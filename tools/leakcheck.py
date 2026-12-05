@@ -32,6 +32,16 @@ of its parent names is a finding of its own, `publish-exclude-path`, and the fil
 THE COMMITTER THAT GITHUB WRITES (MERGE_COMMITTER below) is not matched on a commit with two or more parents (the merge
 commits of GitHub's queue); as an author, with another name, or on a commit with one parent it is matched like any other.
 
+ONLY A NOREPLY ADDRESS MAY AUTHOR OR COMMIT (`identity-not-noreply`). In `commits` and in `diff`, the two modes that judge commits, the author
+address and the committer address of every commit judged must be a GitHub noreply address (`<anything>@users.noreply.github.com`,
+compared without regard to case, with exactly one @); any other address, an empty one, and one with no @ is a finding of its own, naming the commit and the
+header, and printing only the length of the address's domain part, never the address. The one other address that passes is the
+committer of MERGE_COMMITTER, on a commit with two or more parents, where the rule above allows it. `tree` judges no commit and is unchanged.
+An identity header passes only if its raw line holds exactly one `<` and one `>`, with the address between them and neither in the name
+(otherwise the finding is `identity-malformed`: the commit and the header, never the text), and the address that git itself reports for it
+(%ae, %ce) must pass as well: a name that holds angle brackets cannot make the rule judge another address than git does.
+This rule does not depend on the terms: it holds when the vocabulary lists no address at all.
+
 THE GUARD'S OWN FILE. tools/disclosure_guard.py holds the control lines of its structural rules, so a version of it is red
 unless the exceptions file names that exact version. A change that touches it always prints that a person must read it.
 No other file is exempt, and no file is exempt by its name alone.
@@ -69,7 +79,12 @@ VOCAB, DENY, EXCEPTIONS = "publish-vocabulary.tsv", "disclosure-denylist.tsv", "
 EXCLUDE = "PUBLISH-EXCLUDE"
 EXCLUDE_RULE = "publish-exclude-path"
 GUARD_PATH = "tools/disclosure_guard.py"
-MERGE_COMMITTER = "GitHub <" + "@".join(("noreply", "github.com")) + ">"      # in parts: an address rule would find it here
+MERGE_NAME, MERGE_ADDRESS = "GitHub", "@".join(("noreply", "github.com"))      # in parts: an address rule would find it here
+MERGE_COMMITTER = f"{MERGE_NAME} <{MERGE_ADDRESS}>"
+NOREPLY_DOMAIN = "users.noreply." + "github.com"      # the domain of every address that may author or commit a published commit
+IDENTITY_RULE = "identity-not-noreply"
+MALFORMED_RULE = "identity-malformed"      # an identity header that is not exactly one name, then one address between one < and one >
+IDENTITY_LINE = re.compile(r"(author|committer) ([^<>]*?) ?<([^<>]*)>[^<>]*")      # exactly one < and one >, the address between them
 # set by an operator or a runner, never by this tool unless a run asks (see NEUTRALITY TERMS in the module docstring)
 AMBIENT_NEUTRALITY_ENV = ("FACTLATTICE_NEUTRALITY_TERMS", "FACTLATTICE_NEUTRALITY_CONTEXTS", "FACTLATTICE_CORPUS_CONFIG")
 CONTEXTS_FILE = "neutrality-term-contexts.json"
@@ -244,6 +259,59 @@ def scan_command(a, pdir, work, what):
     return cmd
 
 
+def identity_passes(header, name, address, parents):
+    """True when this author or committer may stand on a published commit: a GitHub noreply address (one @, a local part, the noreply
+    domain), or GitHub's own merge committer."""
+    parts = address.lower().split("@")
+    if len(parts) == 2 and parts[0] and parts[1] == NOREPLY_DOMAIN:
+        return True
+    return header == "committer" and parents >= 2 and name == MERGE_NAME and address.lower() == MERGE_ADDRESS
+
+
+def identity_problem(header, m, reported, parents):
+    """-> [(rule, place)] for one identity header of a commit object (`m` its match of IDENTITY_LINE, or None) when it may not stand.
+    `reported` is the address that git itself reads for that header: both readings must pass."""
+    if m is None:
+        return [(MALFORMED_RULE, f"{header} header is not one name and one address in angle brackets")]
+    name, address = m.group(2), m.group(3)
+    bad = [a for a in (address, reported) if not identity_passes(header, name, a, parents)]
+    if not bad:
+        return []
+    size = len(bad[0].rpartition("@")[2]) if "@" in bad[0] else 0
+    return [(IDENTITY_RULE, f"{header} address is not a noreply address (its domain part is {size} characters)")]
+
+
+def identity_findings(raw, parents, reported):
+    """-> [(rule, place)] (no address in a place) for the author and committer headers of one commit object that may not stand.
+    `reported` maps each header to the address git itself reports for it (%ae, %ce)."""
+    seen = {"author": [], "committer": []}
+    for line in raw.split("\n\n", 1)[0].split("\n"):
+        header = line.split(" ", 1)[0]
+        if header in seen:
+            seen[header].append(IDENTITY_LINE.fullmatch(line))
+    out = []
+    for header, matches in seen.items():
+        for m in matches or [None]:          # a header that is missing counts as a malformed one
+            out += identity_problem(header, m, reported.get(header, ""), parents)
+    return out
+
+
+def git_reported(repo, commit):
+    """-> {"author": %ae, "committer": %ce} as git itself reads them (no mailmap)."""
+    lines = git(repo, "log", "-1", "--format=%ae%n%ce", commit, "--").removesuffix("\n").split("\n")
+    return dict(zip(("author", "committer"), lines)) if len(lines) == 2 else {}
+
+
+def add_identity_findings(doc, repo):
+    """The identity rule over every commit that the scan listed: its findings are added to the commit and to the count."""
+    for c in doc["commits"]:
+        raw = git(repo, "cat-file", "commit", c["commit"])
+        found = [{"parent": "-", "where": w, "rule": r} for r, w in identity_findings(raw, len(c["parents"]), git_reported(repo, c["commit"]))]
+        c["findings"] += found
+        doc["findings_count"] += len(found)
+    return doc
+
+
 def run_scan(cmd, work, limit):
     """Run the shared scan -> its report (a dict). A scan that does not end in time, writes no report, or whose exit code
     and report disagree is a refusal, never a pass. The scan's standard input is a pipe that only this process holds open: when this
@@ -274,7 +342,8 @@ def _scan(a, pdir, work, what):
         cmd = scan_command(a, pdir, work, what)
     except READ.Refused as e:
         return dict(_refusal(str(e)), stopped=True)
-    return run_scan(cmd, work, seconds("scan"))
+    doc = run_scan(cmd, work, seconds("scan"))
+    return doc if "--tree" in what else add_identity_findings(doc, pathlib.Path(a.repo).resolve())
 
 
 def _end_scan(p):
@@ -479,7 +548,8 @@ def _check(a, repo, pdir, work):
         emit(f"[leakcheck] COULD NOT RUN: {e}")
         return 2
     findings = [dict(f, where=f["where"].replace("text 1:", "pr-text.txt:")) for f in doc["findings"]]
-    findings += [{"where": f"commit {c['commit'][:12]}: {f['where']} (commit-messages.txt)", "rule": f["rule"]} for c in doc["commits"] for f in c["findings"]]
+    findings += [{"where": f"commit {c['commit'][:12]}: {f['where']}" + ("" if f["rule"] in (IDENTITY_RULE, MALFORMED_RULE) else " (commit-messages.txt)"), "rule": f["rule"]}
+                 for c in doc["commits"] for f in c["findings"]]
     findings += nfound
     refusals = doc["refusals"] + nrefused
     for f in findings:

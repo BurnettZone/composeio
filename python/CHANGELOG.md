@@ -6,6 +6,8 @@
 
 - composeio now requires `composebus==0.1.4` (was 0.1.3), and the `plugins` extra `compose-plugins==0.5.4` (was 0.5.2),
   which requires the same composebus.
+- The publication check now refuses any commit whose author or committer address is not a GitHub noreply address (GitHub's own
+  merge committer on a merge is the one exception), whether or not the address is on a private list.
 
 ### Fixed
 

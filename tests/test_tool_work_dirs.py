@@ -59,7 +59,7 @@ def left(d):
 def git_repo(root, name="tree"):
     r = root / name
     r.mkdir()
-    g = ["git", "-C", str(r), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    g = ["git", "-C", str(r), "-c", "user.name=t", "-c", "user.email=" + "@".join(("t", "users.noreply." + "github.com"))]
     subprocess.run(["git", "init", "-q", "-b", "main", str(r)], check=True)
     (r / "a.txt").write_text("nothing secret\n")
     subprocess.run(g + ["add", "a.txt"], check=True)

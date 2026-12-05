@@ -20,13 +20,15 @@ import sys
 
 import pytest
 
+NOREPLY = "@".join(("tester", "users.noreply." + "github.com"))      # in parts: no file holds an address that a rule would find
+
 REPO = pathlib.Path(__file__).resolve().parents[1]
 TOOLS = REPO / "tools"
 NEGATIVE_CONTROL = REPO / "tests" / "leakcheck" / "negative_control.py"
 EACH_CASES = ("red-each-transient-term", "red-each-message", "red-each-identity", "red-each-file-name", "red-each-binary",
               "red-each-merge-resolution", "red-each-renamed-away", "green-each-ten-commits", "refused-each-no-vocabulary",
               "refused-each-empty-range", "refused-each-shallow", "refused-each-too-many", "refused-each-unknown-parent",
-              "green-each-merge-committer")
+              "green-each-merge-committer", "red-each-not-noreply", "red-each-not-noreply-variants")
 # one case for each KIND OF PLACE that a commit publishes (the negative control runs them on every pull request)
 PLACE_CASES = ("red-place-name-with-a-space", "red-place-after-a-form-feed", "red-place-utf16", "red-place-zip", "red-place-gzip",
                "red-place-bzip2", "red-place-xz", "red-place-png-text", "red-place-link-target", "red-place-header", "red-place-merged-tag",
@@ -57,8 +59,8 @@ def clean_env(tmp_path, **extra):
     home.mkdir(exist_ok=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "COMPOSEIO_", "FACTLATTICE_"))}
     env.update(HOME=str(home), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", TMPDIR=str(tmp_path),
-               GIT_AUTHOR_NAME="tester", GIT_AUTHOR_EMAIL="tester@example.invalid",
-               GIT_COMMITTER_NAME="tester", GIT_COMMITTER_EMAIL="tester@example.invalid", **extra)
+               GIT_AUTHOR_NAME="tester", GIT_AUTHOR_EMAIL=NOREPLY,
+               GIT_COMMITTER_NAME="tester", GIT_COMMITTER_EMAIL=NOREPLY, **extra)
     return env
 
 

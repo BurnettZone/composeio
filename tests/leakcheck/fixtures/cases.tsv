@@ -20,6 +20,8 @@ gitleaks-green	the green-clean range	gitleaks exit 0
 red-each-transient-term	a control string added in one commit and removed in the next	commits: red at the first commit, while the net difference of the range is green
 red-each-message	a control string in the message of the first of two commits	commits: red at that commit, in its message
 red-each-identity	a control string as the author name, author address, committer name and committer address of four commits	commits: red at each commit, in that field
+red-each-not-noreply	an author address and a committer address outside the GitHub noreply domain (one a lookalike), in two commits, and one clean commit	commits: red at each of the two, rule identity-not-noreply, the address never printed, none at the clean commit
+red-each-not-noreply-variants	six outside or malformed identities (a plain address, a suffix, a prefix, a second @, GitHub's merge committer on one parent, brackets in the name), and one upper-case noreply address, each in a commit	commits: red at each of the six with one finding, green at the upper-case one, no address printed
 red-each-file-name	a file whose name holds a control string, renamed in the next commit	commits: red at the first commit (line 0, the name masked), net difference green
 red-each-binary	a binary file holding a control string, removed in the next commit	commits: red at the first commit, net difference green
 red-each-merge-resolution	a control string written while merging (in neither parent), removed in the next commit	commits: red at the merge commit only, net difference green

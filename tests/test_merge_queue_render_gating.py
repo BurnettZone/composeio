@@ -327,8 +327,11 @@ def group_step_faults(script):
 
 # ---- the leak check's base and head, against real git ---------------------------------------------------------------------
 
+NOREPLY = "@".join(("t", "users.noreply." + "github.com"))      # in parts: no file holds an address that a rule would find
+
+
 def git(cwd, *args):
-    r = subprocess.run([GIT, "-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+    r = subprocess.run([GIT, "-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", "user.email=" + NOREPLY, *args],
                        cwd=cwd, env=clean_env(cwd), capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, (args, r.stderr)
     return r.stdout.strip()

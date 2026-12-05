@@ -31,6 +31,8 @@ import zlib
 
 import pytest
 
+NOREPLY = "@".join(("t", "users.noreply." + "github.com"))      # in parts: no file holds an address that a rule would find
+
 REPO = pathlib.Path(__file__).resolve().parents[1]
 LEAKCHECK = REPO / "tools" / "leakcheck.py"
 GUARD = REPO / "tools" / "disclosure_guard.py"
@@ -76,7 +78,7 @@ def write_terms(path: pathlib.Path, age_seconds: int = 60) -> pathlib.Path:
 
 
 def git(repo, *args, data=None):
-    p = subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], capture_output=True, input=data)
+    p = subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=" + NOREPLY, *args], capture_output=True, input=data)
     assert p.returncode == 0, p.stderr.decode(errors="replace")
     return p.stdout.decode(errors="replace").strip()
 
