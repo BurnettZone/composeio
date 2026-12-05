@@ -223,10 +223,10 @@ MESSAGES = {
     "the third line of a message": dict(msg=b"subject\n\nbody " + T + b"\n"),
     "a message in UTF-7": dict(msg=b"+AHoAbwByAGIAbABhAHgAYwBvAHIAcA-\n", extra=b"encoding UTF-7\n"),
     "a message in EBCDIC": dict(msg=TERM.encode("cp037") + b"\n", extra=b"encoding IBM037\n"),
-    "author name": dict(author=(T, b"a@example.invalid")),
-    "author address": dict(author=(b"a", b"x@" + T)),
-    "committer name": dict(committer=(T, b"a@example.invalid")),
-    "committer address": dict(committer=(b"a", b"x@" + T)),
+    "author name": dict(author=(T, R.NOREPLY.encode())),
+    "author address": dict(author=(b"a", T + b"@" + R.NOREPLY_DOMAIN.encode())),      # passes the noreply rule: only the term scan can turn it red
+    "committer name": dict(committer=(T, R.NOREPLY.encode())),
+    "committer address": dict(committer=(b"a", T + b"@" + R.NOREPLY_DOMAIN.encode())),      # passes the noreply rule: only the term scan can turn it red
 }
 
 
@@ -240,8 +240,8 @@ def test_the_message_and_the_names_of_a_commit_are_read(tmp_path, name):
 LATIN1 = {
     "a latin-1 message that says so": dict(msg=UMLAUT.encode("latin-1") + b"\n", extra=b"encoding ISO-8859-1\n"),
     "a latin-1 message that does not say so": dict(msg=UMLAUT.encode("latin-1") + b"\n"),
-    "a latin-1 author name": dict(author=(UMLAUT.encode("latin-1"), b"a@example.invalid")),
-    "a latin-1 author name that says so": dict(author=(UMLAUT.encode("latin-1"), b"a@example.invalid"), extra=b"encoding ISO-8859-1\n"),
+    "a latin-1 author name": dict(author=(UMLAUT.encode("latin-1"), R.NOREPLY.encode())),
+    "a latin-1 author name that says so": dict(author=(UMLAUT.encode("latin-1"), R.NOREPLY.encode()), extra=b"encoding ISO-8859-1\n"),
 }
 
 
@@ -252,7 +252,7 @@ def test_a_commit_in_another_encoding_is_decoded(tmp_path, name):
 
 def test_a_merge_of_a_signed_tag_made_with_plain_git_is_read(tmp_path):
     s = R.Scratch(tmp_path)
-    who = dict(GIT_AUTHOR_NAME="a", GIT_AUTHOR_EMAIL="a@example.invalid", GIT_COMMITTER_NAME="a", GIT_COMMITTER_EMAIL="a@example.invalid")
+    who = dict(GIT_AUTHOR_NAME="a", GIT_AUTHOR_EMAIL=R.NOREPLY, GIT_COMMITTER_NAME="a", GIT_COMMITTER_EMAIL=R.NOREPLY)
     env = {**s.env, **who}
     s.git("update-ref", "refs/heads/main", s.base)
     s.git("reset", "-q", "--hard", env=env)

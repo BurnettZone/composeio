@@ -19,12 +19,14 @@ PHRASE = "quux widgets"
 UMLAUT = "m\u00fcllerzorb"
 T = TERM.encode()
 GITHUB_ADDRESS = "@".join(("noreply", "github.com"))      # in parts: no file holds an address that a rule would find
+NOREPLY_DOMAIN = "users.noreply." + "github.com"
+NOREPLY = "@".join(("a", NOREPLY_DOMAIN))                 # the made-up noreply address that the tests' commits are written with
 VOCABULARY = ("(?i)zorblaxcorp\tZorblaxCorp\tmade up\tmade-up-term\n"
               "(?i)quux widgets\tQuux Widgets\tmade up, two words\tmade-up-phrase\n"
               "m\u00fcllerzorb\tm\u00fcllerzorb\tmade up, not ASCII\tmade-up-umlaut\n")
 DENYLIST = ("(?i)flimflamhost\tflimflamhost\tmade up\tmade-up-host\n"
             f"(?i)\\b{re.escape(GITHUB_ADDRESS)}\t{GITHUB_ADDRESS}\tmade up: an address rule\tmade-up-address\n")
-WHO = (b"a", b"a@example.invalid")
+WHO = (b"a", NOREPLY.encode())
 
 
 def clean_env(tmp, **extra):

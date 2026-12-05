@@ -32,6 +32,8 @@ HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 TOOLS = REPO / "tools"
 CASES = HERE / "fixtures" / "cases.tsv"
+NOREPLY_DOMAIN = "users.noreply." + "github.com"          # in parts: no file holds an address that a rule would find
+OWN_ADDRESS = "negative-control@" + NOREPLY_DOMAIN     # the one address that every commit of the control is written with: only a noreply address passes
 SYNTHETIC_VOCAB = (
     "# synthetic vocabulary for the hosted negative control: made-up terms, no real ones\n"
     "\\bexample-private-host\\.invalid\\b\texample-private-host.invalid\tsynthetic private host\tsynthetic-host\n"
@@ -81,7 +83,7 @@ def commit(repo, files, message, remove=()):
         g(repo, "add", rel)
     for rel in remove:
         g(repo, "rm", "-q", rel)
-    g(repo, "-c", "user.name=negative-control", "-c", "user.email=negative-control@example.invalid",
+    g(repo, "-c", "user.name=negative-control", "-c", "user.email=" + OWN_ADDRESS,
       "commit", "-q", "--no-verify", "-m", message)
     return g(repo, "rev-parse", "HEAD")
 
@@ -139,7 +141,7 @@ def commit_as(repo, files, message, **how):
     for rel in remove:
         g(repo, "rm", "-q", "--", rel)
     env = dict(os.environ)
-    own = ("negative-control", "negative-control@example.invalid")
+    own = ("negative-control", OWN_ADDRESS)
     for role, who in (("AUTHOR", author or own), ("COMMITTER", committer or own)):
         env[f"GIT_{role}_NAME"], env[f"GIT_{role}_EMAIL"] = who
     p = sh(repo, "git", "commit", "-q", "--no-verify", "--allow-empty", "-m", message, env=env)
@@ -170,7 +172,7 @@ def planted_in(guard, pdir, shapes, unsafe):
 def many_commits(repo, base, count):
     """-> the head of `count` empty commits on top of `base`, written by one `git fast-import` (a commit each would take seconds)."""
     stream = "".join(
-        f"commit refs/heads/many\nmark :{i}\ncommitter negative-control <negative-control@example.invalid> {1700000000 + i} +0000\n"
+        f"commit refs/heads/many\nmark :{i}\ncommitter negative-control <{OWN_ADDRESS}> {1700000000 + i} +0000\n"
         f"data 6\nclean\n\nfrom {base if i == 1 else ':' + str(i - 1)}\n\n" for i in range(1, count + 1))
     p = subprocess.run(["git", "fast-import", "--quiet"], cwd=repo, input=stream, capture_output=True, text=True)
     if p.returncode != 0:
@@ -289,10 +291,11 @@ def _identity_case(ctx):
     if name is None:
         ctx.case("red-each-identity", False, "no rule's control can be written into an author or committer field")
         return
+    addressed = name + "@" + NOREPLY_DOMAIN      # an address that passes the noreply rule: only the term scan can turn it red
     repo, base = new_repo(ctx.work, "each-identity")
-    clean_id = ("negative-control", "negative-control@example.invalid")
-    plants = [("author name", dict(author=(name, clean_id[1]))), ("author address", dict(author=(clean_id[0], name))),
-              ("committer name", dict(committer=(name, clean_id[1]))), ("committer address", dict(committer=(clean_id[0], name)))]
+    clean_id = ("negative-control", OWN_ADDRESS)
+    plants = [("author name", dict(author=(name, clean_id[1]))), ("author address", dict(author=(clean_id[0], addressed))),
+              ("committer name", dict(committer=(name, clean_id[1]))), ("committer address", dict(committer=(clean_id[0], addressed)))]
     shas = {label: commit_as(repo, {f"f{i}.txt": "a clean line\n"}, "a clean message", **who) for i, (label, who) in enumerate(plants)}
     rc, res, f, out, _doc = each_commit(repo, base, ctx.pdir, ctx.work, "red-each-identity")
     got = {label: [x for x in f if x["commit"] == sha and x["where"].startswith(label)] for label, sha in shas.items()}
@@ -301,6 +304,51 @@ def _identity_case(ctx):
     ctx.case("red-each-identity", rc == 1 and res == "red" and all(got.values()) and not stray and name_term not in out,
              f"exit {rc}, {res}, fields found {sum(1 for v in got.values() if v)}/4, {len(stray)} stray finding(s) {sorted({x['where'] for x in stray})}"
              + ("; THE PLANTED STRING WAS PRINTED" if name_term in out else ""))
+
+
+def _noreply_case(ctx):
+    """An author address and a committer address outside the noreply domain, each in a commit of its own, are red at that commit with the rule
+    `identity-not-noreply` and print nothing of the address; the clean commit after them is not. Removing the rule turns this case red."""
+    outside = "@".join(("someone", "outside-company.example"))
+    lookalike = OWN_ADDRESS + ".example.org"
+    repo, base = new_repo(ctx.work, "each-not-noreply")
+    own = ("negative-control", OWN_ADDRESS)
+    shas = {"author": commit_as(repo, {"a.txt": "a clean line\n"}, "a clean message", author=("x", outside)),
+            "committer": commit_as(repo, {"b.txt": "a clean line\n"}, "a clean message", committer=("x", lookalike)),
+            "none": commit_as(repo, {"c.txt": "a clean line\n"}, "a clean message", author=own, committer=own)}
+    rc, res, f, out, _doc = each_commit(repo, base, ctx.pdir, ctx.work, "red-each-not-noreply")
+    got = {k: [x for x in f if x["commit"] == sha and x["rule"] == "identity-not-noreply" and x["where"].startswith(k)] for k, sha in shas.items()}
+    shown = any(part in out for part in ("outside-company", "someone", "example.org"))
+    ctx.case("red-each-not-noreply", rc == 1 and res == "red" and len(got["author"]) == 1 and len(got["committer"]) == 1 and not got["none"] and len(f) == 2 and not shown,
+             f"exit {rc}, {res}, author {len(got['author'])}, committer {len(got['committer'])}, clean commit {len(got['none'])}, {len(f)} finding(s)"
+             + ("; THE ADDRESS WAS PRINTED" if shown else ""))
+
+
+def _noreply_variants_case(ctx):
+    """Seven commits whose author or committer is an outside address in a different way (a plain one, a suffix after the noreply domain, a prefix
+    before it, a second @, GitHub's merge committer on a commit with one parent, a name that holds an address in angle brackets, an upper-case
+    noreply domain): each of the first six is red with exactly one finding, the last is green. A rule that is weakened, not removed, turns this red."""
+    outside = "@".join(("someone", "outside-company.example"))
+    github = "@".join(("noreply", "github.com"))
+    repo, base = new_repo(ctx.work, "each-not-noreply-variants")
+
+    def plain(n, **how):
+        return commit_as(repo, {f"v{n}.txt": "a clean line\n"}, "a clean message", **how)
+
+    shas = {"plain": plain(1, author=("x", outside)),
+            "suffix": plain(2, committer=("x", OWN_ADDRESS + ".example.org")),
+            "prefix": plain(3, author=("x", "negative-control@x" + NOREPLY_DOMAIN)),
+            "second at": plain(4, author=("x", "@".join(("someone", "outside-company.example", NOREPLY_DOMAIN)))),
+            "github on one parent": plain(5, committer=("GitHub", github)),
+            "upper case": plain(7, author=("x", OWN_ADDRESS.upper()))}
+    smuggled = raw_commit(repo, g(repo, "rev-parse", "HEAD"), committer=f"a<{outside}> <{OWN_ADDRESS}> 1700000000 +0000")
+    shas["brackets in the name"] = smuggled
+    rc, res, f, out, _doc = each_commit(repo, base, ctx.pdir, ctx.work, "red-each-not-noreply-variants", head=smuggled)
+    counts = {k: sum(1 for x in f if x["commit"] == sha) for k, sha in shas.items()}
+    want = {k: (0 if k == "upper case" else 1) for k in shas}
+    shown = any(part in out for part in ("outside-company", "someone", "example.org"))
+    ctx.case("red-each-not-noreply-variants", rc == 1 and res == "red" and counts == want and not shown,
+             f"exit {rc}, {res}, findings by commit {counts}" + ("; THE ADDRESS WAS PRINTED" if shown else ""))
 
 
 def _name_and_merge_cases(ctx):
@@ -320,7 +368,7 @@ def _name_and_merge_cases(ctx):
     g(repo, "checkout", "-q", "-b", "right", base)
     commit(repo, {"right.txt": "a clean line\n"}, "right side")
     g(repo, "checkout", "-q", "left")
-    g(repo, "-c", "user.name=negative-control", "-c", "user.email=negative-control@example.invalid", "merge", "-q", "--no-ff", "--no-commit", "right")
+    g(repo, "-c", "user.name=negative-control", "-c", "user.email=" + OWN_ADDRESS, "merge", "-q", "--no-ff", "--no-commit", "right")
     want = commit(repo, {"left.txt": f"a line naming {ctx.probe}, written while merging\n"}, "merge right into left")
     commit(repo, {"left.txt": "a clean line\n"}, "reword the left side")
     ctx.red_at("red-each-merge-resolution", "left.txt:1", (repo, base, want), parents=2)
@@ -357,7 +405,7 @@ def _refusal_cases(ctx):
 
 def raw_commit(repo, parent, extra="", message="a clean message\n", committer=None):
     """-> the id of a commit object written as given (the tree of HEAD): a parent that may not exist, header lines of its own."""
-    who = "negative-control <negative-control@example.invalid> 1700000000 +0000"
+    who = f"negative-control <{OWN_ADDRESS}> 1700000000 +0000"
     raw = (f"tree {g(repo, 'rev-parse', 'HEAD^{tree}')}\n" + "".join(f"parent {p}\n" for p in parent.split())
            + f"author {who}\ncommitter {committer or who}\n{extra}\n{message}")
     p = subprocess.run(["git", "hash-object", "-t", "commit", "-w", "--stdin", "--literally"], cwd=repo, input=raw.encode("utf-8"), capture_output=True)
@@ -421,7 +469,7 @@ def _place_cases(ctx):
 
     repo, base = new_repo(ctx.work, "place-tag")
     want = commit(repo, {"notes.txt": "a clean line\n"}, "a clean message")
-    g(repo, "-c", "user.name=negative-control", "-c", "user.email=negative-control@example.invalid", "tag", "-a", "-m", f"a tag that names {ctx.probe}", "v1")
+    g(repo, "-c", "user.name=negative-control", "-c", "user.email=" + OWN_ADDRESS, "tag", "-a", "-m", f"a tag that names {ctx.probe}", "v1")
     rc, res, f, out, doc = each_commit(repo, base, ctx.pdir, ctx.work, "red-place-tag")
     hit = [x for x in doc.get("findings", []) if x["where"].startswith("tag ")]
     ctx.case("red-place-tag", rc == 1 and res == "red" and hit and not f and ctx.probe not in out, f"exit {rc}, {res}, {len(hit)} finding(s) in the tag object")
@@ -466,13 +514,13 @@ def _unreadable_cases(ctx):
     nothing = subprocess.run(["git", "mktree"], cwd=repo, input=b"", capture_output=True).stdout.decode().strip()
     rows = g(repo, "ls-tree", "HEAD") + f"\n040000 tree {nothing}\tempty\n"
     tree = subprocess.run(["git", "mktree"], cwd=repo, input=rows.encode(), capture_output=True).stdout.decode().strip()
-    who = ("-c", "user.name=negative-control", "-c", "user.email=negative-control@example.invalid")
+    who = ("-c", "user.name=negative-control", "-c", "user.email=" + OWN_ADDRESS)
     ctx.refused("refused-place-empty-folder", (repo, base, g(repo, *who, "commit-tree", tree, "-p", base, "-m", "a tree with an empty folder")), "empty folder")
 
     repo, base = new_repo(ctx.work, "refused-entry")
     blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=repo, input=b"clean\n", capture_output=True).stdout.decode().strip()
     tree = subprocess.run(["git", "mktree"], cwd=repo, input=f"100644 blob {blob}\t..\n".encode(), capture_output=True).stdout.decode().strip()
-    who = "negative-control <negative-control@example.invalid> 1700000000 +0000"
+    who = f"negative-control <{OWN_ADDRESS}> 1700000000 +0000"
     raw = f"tree {tree}\nparent {base}\nauthor {who}\ncommitter {who}\n\na tree with an entry named two dots\n"
     head = subprocess.run(["git", "hash-object", "-t", "commit", "-w", "--stdin"], cwd=repo, input=raw.encode(), capture_output=True).stdout.decode().strip()
     ctx.refused("refused-place-entry-name", (repo, base, head), "entry named")
@@ -491,7 +539,7 @@ def _each_commit_cases(case, guard, pdir, *rest):
     empty, probe, work, clean, cbase = rest
     ctx = Ctx(case, guard, pdir, work)
     ctx.probe, ctx.empty, ctx.clean, ctx.cbase = probe, empty, clean, cbase
-    for part in (_text_cases, _identity_case, _name_and_merge_cases, _refusal_cases, _place_cases, _split_cases, _unreadable_cases):
+    for part in (_text_cases, _identity_case, _noreply_case, _noreply_variants_case, _name_and_merge_cases, _refusal_cases, _place_cases, _split_cases, _unreadable_cases):
         part(ctx)
 
 

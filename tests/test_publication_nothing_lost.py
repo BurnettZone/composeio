@@ -193,7 +193,7 @@ def test_each_part_of_the_proof_of_a_signature_is_needed_by_itself():
 
 # ---- an object that is not UTF-8 as a whole ----------------------------------------------------------------------------------------
 
-WHO = (b"Ren\xe9", b"a@example.invalid")
+WHO = (b"Ren\xe9", R.NOREPLY.encode())
 ONE_BYTE = {
     "the author's name": dict(msg=("for " + UMLAUT + "\n").encode(), author=WHO),
     "the same message": dict(msg=("for " + UMLAUT + "\n").encode() + b"caf\xe9\n"),
