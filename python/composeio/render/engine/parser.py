@@ -2047,6 +2047,36 @@ def _load_widget_modules(config: dict) -> None:
 # Entry points
 # ---------------------------------------------------------------------------
 
+def _glob_is_trailing_only(name: str) -> bool:
+    """True when every ``*`` in *name* is the sanctioned whole-name ``*`` or a trailing ``/*``."""
+    body = "" if name == "*" else name[:-2] if name.endswith("/*") else name
+    return "*" not in body
+
+
+def _scene_namespace_names(comp: Composition) -> List[str]:
+    """Every namespace name a scene subscribes to or declares, in source order."""
+    names = [str(d["name"]) for d in comp.namespaces
+             if isinstance(d, dict) and isinstance(d.get("name"), str)]
+    names += [ns for ns, _w in comp.subscriptions]
+    names += [ns for ns, _w, _when, _inv in comp.visible_bindings]
+    names += [b.namespace for b in comp.attr_bindings]
+    names += [d.trigger.namespace for d in comp.behaviors]
+    names += [m.selector.namespace for m in comp.state_machines]
+    return [n for n in names if isinstance(n, str) and n]
+
+
+def check_scene_namespaces(comp: Composition, source: str = "") -> None:
+    """Refuse, at LOAD, a scene namespace with a ``*`` anywhere but a trailing ``/*``
+    ([CXC-PS-NO-SILENT-SUBSCRIBE]): ``a/*/b``, ``*/x`` and ``a*`` are neither an exact
+    name nor a pattern, and would otherwise fail later while the widgets are wired."""
+    for name in _scene_namespace_names(comp):
+        if not _glob_is_trailing_only(name):
+            raise ValueError(
+                f"{source or '<in-memory scene>'}: namespace {name!r} has a '*' that is "
+                f"not a trailing '/*' (or the whole name '*'); a family is 'prefix/*' "
+                f"or '*', anything else is not bus semantics ([CXC-PS-NO-SILENT-SUBSCRIBE])")
+
+
 def parse_widget_tree(config: dict, base_dir: Optional[str] = None,
                        variable_overrides: Optional[Dict[str, Any]] = None
                        ) -> Composition:
@@ -2218,6 +2248,8 @@ def parse_compose_yaml(path: str,
     # than derived later, because the import must resolve BEFORE the tree is built.
     comp = parse_widget_tree(config, base_dir=os.path.dirname(os.path.abspath(path)),
                               variable_overrides=variable_overrides)
+    # Refused HERE, at load, with the file named: a bad name must not wait for widget wiring.
+    check_scene_namespaces(comp, path)
     # [CXC-R-ENGINE-ASSETS] remember the scene's own directory so bundled
     # RELATIVE assets resolve independent of the launch cwd.
     comp.scene_dir = os.path.dirname(os.path.abspath(path))
