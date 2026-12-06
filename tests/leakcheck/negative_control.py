@@ -327,7 +327,8 @@ def _noreply_case(ctx):
 def _noreply_variants_case(ctx):
     """Seven commits whose author or committer is an outside address in a different way (a plain one, a suffix after the noreply domain, a prefix
     before it, a second @, GitHub's merge committer on a commit with one parent, a name that holds an address in angle brackets, an upper-case
-    noreply domain): each of the first six is red with exactly one finding, the last is green. A rule that is weakened, not removed, turns this red."""
+    noreply domain): each of the first six is red with exactly one identity finding (other rules may add theirs: a vocabulary can match the text of a commit),
+    the last has none (an address is the same with its case changed). A rule that is weakened, not removed, turns this red."""
     outside = "@".join(("someone", "outside-company.example"))
     github = "@".join(("noreply", "github.com"))
     repo, base = new_repo(ctx.work, "each-not-noreply-variants")
@@ -344,7 +345,8 @@ def _noreply_variants_case(ctx):
     smuggled = raw_commit(repo, g(repo, "rev-parse", "HEAD"), committer=f"a<{outside}> <{OWN_ADDRESS}> 1700000000 +0000")
     shas["brackets in the name"] = smuggled
     rc, res, f, out, _doc = each_commit(repo, base, ctx.pdir, ctx.work, "red-each-not-noreply-variants", head=smuggled)
-    counts = {k: sum(1 for x in f if x["commit"] == sha) for k, sha in shas.items()}
+    # only the identity rules' findings (not-noreply, malformed): a vocabulary may also match the text of such a commit (GitHub's address, a name), which is its own finding
+    counts = {k: sum(1 for x in f if x["commit"] == sha and x["rule"] in ("identity-not-noreply", "identity-malformed")) for k, sha in shas.items()}
     want = {k: (0 if k == "upper case" else 1) for k in shas}
     shown = any(part in out for part in ("outside-company", "someone", "example.org"))
     ctx.case("red-each-not-noreply-variants", rc == 1 and res == "red" and counts == want and not shown,

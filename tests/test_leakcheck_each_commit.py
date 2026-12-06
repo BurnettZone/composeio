@@ -126,6 +126,23 @@ def test_the_negative_control_runs_every_each_commit_case_and_each_gives_its_ver
     assert r.stdout.count("  SKIP  ") == 3 and "n/a" not in r.stdout, r.stdout      # the three gitleaks cases, and no case that could not be planted
 
 
+def test_the_identity_variants_case_counts_only_identity_findings_whatever_the_vocabulary_holds(tmp_path):
+    """The runner's private vocabulary has rules that also match the text of some variant commits (GitHub's merge committer on one parent, a
+    prefix before the noreply domain), so those commits carry term findings beside the identity finding. The case must count the identity
+    rule's findings only, as red-each-not-noreply does. Made-up rules here stand for them; no real term is used."""
+    pdir = tmp_path / "private"
+    pdir.mkdir()
+    host = "\\bexample-private-host\\.invalid\\b\texample-private-host.invalid\tsynthetic host\tsyn-host\n"
+    addr = "(?i)\\bnoreply@github\\.com\\b\t" + "@".join(("noreply", "github.com")) + "\tmade-up address rule\tsyn-addr\n"
+    name = "(?i)\\bGitHub <\\S+>\tGitHub <q@x.invalid>\tmade-up name rule\tsyn-name\n"
+    prefix = "(?i)@xusers\\.\tq@xusers.invalid\tmade-up prefix rule\tsyn-prefix\n"
+    (pdir / "publish-vocabulary.tsv").write_text(host + addr + name + prefix, encoding="utf-8")
+    (pdir / "disclosure-denylist.tsv").write_text("# made up\n(?i)\\bexample corp\\b\tExample Corp\tsynthetic organisation\tsyn-org\n", encoding="utf-8")
+    r = subprocess.run([sys.executable, "-I", str(NEGATIVE_CONTROL), "--private-dir", str(pdir), "--no-gitleaks"], cwd=tmp_path,
+                       env=clean_env(tmp_path), capture_output=True, text=True, timeout=300)
+    assert "  ok    red-each-not-noreply-variants: " in r.stdout, r.stdout + r.stderr
+
+
 def test_every_each_commit_case_is_a_row_of_the_table():
     rows = [ln.split("\t")[0] for ln in (REPO / "tests" / "leakcheck" / "fixtures" / "cases.tsv").read_text().splitlines()]
     assert sorted(c for c in rows if "-each-" in c) == sorted(EACH_CASES)
