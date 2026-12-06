@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# .githooks/pre-push: the merge gate's own leak check over the commits this push adds, then Gnomon's live pre-push leak check when it is found.
+# `git config core.hooksPath .githooks` wires it in (the same setting that wires .githooks/pre-commit); docs/leakcheck/PRE-PUSH.md.
+#   1. tools/leakcheck.py commits --structural-only: the gate's reader (messages, identities, file names, binaries, merges, renames) with the
+#      PUBLIC structural rules only; it reads no private file and says on every run that the private-term rules did NOT run.
+#   2. Gnomon's live pre-push leak check, found through Gnomon's own resolver (`tools/install_pre_push.py --where` under GNOMON_PROJECT_ROOT,
+#      else $HOME/gnomon), never a clone's own copy, given the same arguments and the same ref lines. Not found: one line says it did NOT
+#      run and why (never the path), and the push goes on.
+# The push fails when either refuses. A push that adds no commit (a delete, a tag or a branch at published commits) says so and passes.
+# Never bypass it with --no-verify. This file holds no absolute path of any machine: it is public.
+set -uo pipefail
+ZERO=0000000000000000000000000000000000000000
+say() { echo "pre-push: $*" >&2; }
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)"
+TOOL="$REPO_ROOT/tools/leakcheck.py"
+if [ -z "$REPO_ROOT" ] || [ ! -f "$TOOL" ]; then
+  say "cannot find tools/leakcheck.py in this worktree (REPO_ROOT='${REPO_ROOT:-<empty>}'): REFUSING; nothing was checked."
+  exit 1
+fi
+input="$(cat)"   # git's ref lines, read ONCE: both checks get this same text
+
+# Published means on the remote this push goes TO ($1: its name, or its address when pushed by address), never on any other remote: a
+# commit that only an internal mirror holds is not yet public. Prints one --glob argument for that remote's tracking refs; nothing when
+# $1 names none of this clone's remotes (then no ref is trusted, and the 200-commit refusal speaks for a long history).
+published_refs() {
+  local to="$1" r u
+  [ -n "$to" ] || return 0
+  while read -r r; do
+    if [ "$r" = "$to" ]; then echo "--glob=refs/remotes/$r/*"; return 0; fi
+  done < <(git remote 2>/dev/null)
+  while read -r r; do
+    while read -r u; do
+      if [ "$u" = "$to" ]; then echo "--glob=refs/remotes/$r/*"; return 0; fi
+    done < <(git remote get-url --all "$r" 2>/dev/null; git remote get-url --push --all "$r" 2>/dev/null)
+  done < <(git remote 2>/dev/null)
+  return 0
+}
+remote_excl=()
+while read -r g; do if [ -n "$g" ]; then remote_excl+=("$g"); fi; done < <(published_refs "${1:-}")
+
+# The commits one pushed ref adds: 0 when there is nothing to check or the check is green, 1 otherwise.
+check_commits() {
+  local ref="$1" sha="$2" old="$4" excl=() count boundary args
+  if [ "${#remote_excl[@]}" -gt 0 ]; then excl=("${remote_excl[@]}"); fi
+  if [ "$old" != "$ZERO" ]; then
+    if ! git cat-file -e "$old^{commit}" 2>/dev/null; then
+      say "$ref: the remote's commit is not in this clone: fetch first, then push again. REFUSING; nothing was checked."
+      return 1
+    fi
+    excl+=("$old")
+  fi
+  if ! count="$(git rev-list --count "$sha" --not ${excl[@]+"${excl[@]}"} 2>/dev/null)"; then
+    say "$ref: git could not list the commits this push adds. REFUSING; nothing was checked."
+    return 1
+  fi
+  if [ "$count" = "0" ]; then say "nothing to check for $ref: every commit it points to is already on a remote ref of the remote being pushed to."; return 0; fi
+  boundary="$(git rev-list --boundary "$sha" --not ${excl[@]+"${excl[@]}"} 2>/dev/null | sed -n 's/^-//p' | head -n 1)"
+  args=(--head "$sha" --all-history)
+  if [ -n "$boundary" ]; then args=(--head "$sha" --base "$boundary"); fi
+  python3 -B "$TOOL" commits --structural-only --repo "$REPO_ROOT" "${args[@]}" >&2
+}
+
+# One pushed ref: an annotated tag object is read (its tagger line and message) whatever commit it points at, then its commits.
+check_ref() {
+  local sha="$2" rc=0
+  if [ "$sha" = "$ZERO" ]; then say "nothing to check for $1: a delete adds no commit."; return 0; fi
+  if [ "$(git cat-file -t "$sha" 2>/dev/null)" = "tag" ]; then
+    python3 -B "$TOOL" tag --repo "$REPO_ROOT" --object "$sha" >&2 || rc=1
+  fi
+  check_commits "$@" || rc=1
+  return "$rc"
+}
+
+own=0
+if [ -z "$input" ]; then say "nothing to check: git gave no ref line."; fi
+while read -r lref lsha rref rsha; do
+  [ -n "${lref:-}" ] || continue
+  check_ref "$lref" "$lsha" "$rref" "$rsha" || own=1
+done <<< "$input"
+if [ "$own" -ne 0 ]; then say "the leak check refused: the push is stopped."; fi
+
+# Gnomon's live check: Gnomon's own resolver says where its live script is (`install_pre_push.py --where`); the project root comes from the
+# environment, else Gnomon's default place under $HOME. Exit 0 prints the script's path; anything else (exit 2, no installer, a failure,
+# a path that is not a file) means the check did not run: one line says so and why, never the path, and ComposeIO's own check stands.
+root="${GNOMON_PROJECT_ROOT:-${HOME:-}/gnomon}"
+installer="$root/tools/install_pre_push.py"
+gn=0
+script=""
+why=""
+if [ ! -f "$installer" ]; then
+  why="Gnomon's installer was not found (set GNOMON_PROJECT_ROOT to Gnomon's project root; the default is \$HOME/gnomon)"
+else
+  script="$(python3 -I "$installer" --where 2>/dev/null)"
+  wrc=$?
+  if [ "$wrc" -eq 2 ]; then why="Gnomon's resolver says no live check is installed (exit 2)"
+  elif [ "$wrc" -ne 0 ]; then why="Gnomon's resolver failed (exit $wrc)"
+  elif [ -z "$script" ] || [ ! -f "$script" ]; then why="Gnomon's resolver named no script that exists"; fi
+fi
+if [ -z "$why" ]; then
+  say "running Gnomon's pre-push leak check from its live project root."
+  printf '%s\n' "$input" | python3 "$script" "$@" >&2
+  gn=$?
+  if [ "$gn" -ne 0 ]; then say "Gnomon's pre-push leak check refused (exit $gn): the push is stopped."; else say "Gnomon's pre-push leak check ran and passed."; fi
+else
+  say "Gnomon's pre-push leak check did NOT run: $why."
+fi
+if [ "$own" -ne 0 ] || [ "$gn" -ne 0 ]; then exit 1; fi
+exit 0

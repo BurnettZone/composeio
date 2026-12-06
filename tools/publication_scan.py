@@ -4,6 +4,8 @@
     publication_scan.py --repo DIR --terms FILE [--terms FILE ...] --base REF --head REF [--net] [options]
     publication_scan.py --repo DIR --terms FILE [--terms FILE ...] --tree REF [options]
         --exceptions FILE            exact path, blob id and reason of each file that a person has read (may be empty)
+        --scoped-exceptions FILE     the same format, but only the rules whose name starts with --scoped-rule-prefix skip that content
+        --scoped-rule-prefix TEXT    the name prefix of the rules a scoped exception is for (default: structural-)
         --report FILE                the result as JSON: counts, findings (place and rule, never text), refusals
         --text FILE                  a text that is published with the change (a title and a description), repeatable
         --held-paths-file NAME       a file at the top of each tree that lists paths which must not be published;
@@ -34,6 +36,8 @@ pattern must match (a rule that misses its own control is refused: it would neve
 empty or holds a refused row is a refusal; so are two terms files with the same content.
 EXCEPTIONS FILE. UTF-8, one a line:  path <TAB> blob id <TAB> reason. The CONTENT of exactly that object at exactly that
 path is not matched (its path still is). Every exception that was used is printed. A changed file has another id.
+A SCOPED EXCEPTIONS FILE has the same format and the same key (exact path and blob id), but it exempts that content from the rules whose name
+starts with the given prefix only: every other rule still reads it.
 
 A FINDING names the rule, the commit, the parent it was read against, and the place: `path #N <path>:<line>`, the header or
 message line of a commit, or the line of a text. The matched text is never printed. A path that itself matches a rule, or
@@ -228,6 +232,7 @@ class Options:
 
     def __init__(self, **given):
         self.exceptions, self.allowed, self.held, self.noted = {}, set(), None, []
+        self.scoped_exceptions, self.scoped_prefix = {}, "structural-"
         self.max_commits, self.budget, self.batch_bytes = MAX_COMMITS, None, READ.BATCH_BYTES
         for key, value in given.items():
             if not hasattr(self, key):
@@ -247,7 +252,7 @@ class Scan:
         self.paths, self.numbers, self.masked = [], {}, set()
         self.entries, self.commits, self.parents = [], [], {}
         self.found = collections.defaultdict(list)       # subject -> [(place, rule)]; a subject is ("commit", id), ("blob", id) ...
-        self.refusals, self.kinds, self.noted, self.used = [], collections.Counter(), {}, []
+        self.refusals, self.kinds, self.noted, self.used, self.scoped_used = [], collections.Counter(), {}, [], []
         self.read_bytes, self.files, self.labels, self.held_files = 0, 0, [], {}
         self.commits_read, self.base_held = 0, set()
 
@@ -385,27 +390,35 @@ class Scan:
                 self.found[("path", n)].append((view, rule))
 
     def _blobs(self):
-        wanted, excepted = {}, set()
+        wanted, excepted, narrow = {}, set(), {}
         for _c, _a, n, mode, oid in self.entries:
             if mode == READ.SUBMODULE_MODE:
                 continue
-            if (self.paths[n - 1], oid) in self.opt.exceptions:
+            key = (self.paths[n - 1], oid)
+            if key in self.opt.exceptions:
                 excepted.add((n, oid))
+            elif key in self.opt.scoped_exceptions:
+                narrow.setdefault(oid, set()).add(n)
             else:
                 wanted.setdefault(oid, n)
+        # a blob that any other entry reads in full is read by every rule: a scoped exception never narrows what that entry needs
+        narrow = {oid: ns for oid, ns in narrow.items() if oid not in wanted}
         self.used, came = sorted(excepted), set()
-        for oid, kind, data in READ.objects(self.git, list(wanted), self.opt.batch_bytes):
+        self.scoped_used = sorted((n, oid) for oid, ns in narrow.items() for n in ns)
+        first = {**{oid: min(ns) for oid, ns in narrow.items()}, **wanted}
+        reduced = [r for r in self.rules if not r.name.startswith(self.opt.scoped_prefix)]
+        for oid, kind, data in READ.objects(self.git, list(first), self.opt.batch_bytes):
             came.add(oid)
             if kind != "blob":
                 raise Refused(f"object {oid[:12]} is listed as a file and is not one")
-            content = Content(self.rules, self.budget)
-            content.read(self._write(data, f"path #{wanted[oid]} {shown(self, wanted[oid])}"))
+            content = Content(self.rules if oid in wanted else reduced, self.budget)
+            content.read(self._write(data, f"path #{first[oid]} {shown(self, first[oid])}"))
             self.kinds.update(content.kinds)
             self.found[("blob", oid)] = [(f"{n}" + (f" ({label})" if label else ""), rule) for n, rule, label in content.hits]
             for problem in content.problems:
-                self.refusals.append(f"path #{wanted[oid]}: {problem}")
-        if came != set(wanted):
-            raise Refused(f"{len(came)} files were read and {len(wanted)} were to be read")
+                self.refusals.append(f"path #{first[oid]}: {problem}")
+        if came != set(first):
+            raise Refused(f"{len(came)} files were read and {len(first)} were to be read")
 
     def finish(self):
         self._paths()
@@ -476,6 +489,7 @@ def result(scan):
                      "unpacked_bytes": scan.budget.limit - scan.budget.left, "rules": len(scan.rules)},
             "objects": list(scan.labels),
             "exceptions_used": [f"path #{n} {shown(scan, n)}" for n, _oid in scan.used],
+            "scoped_exceptions_used": [f"path #{n} {shown(scan, n)}" for n, _oid in scan.scoped_used],
             "noted_paths": {p.decode("utf-8", errors="replace"): [c[:12] if c else "the difference" for c in cs] for p, cs in scan.noted.items()}}
 
 
@@ -490,7 +504,7 @@ def sentence(doc):
 def stopped(reason, started=None):
     """The report of a scan that could not go on."""
     return {"schema": "publication-scan-report/1", "result": "refused", "findings_count": 0, "commits": [], "findings": [],
-            "refusals": [reason], "kinds": {}, "read": {}, "exceptions_used": [], "noted_paths": {}, "stopped": True,
+            "refusals": [reason], "kinds": {}, "read": {}, "exceptions_used": [], "scoped_exceptions_used": [], "noted_paths": {}, "stopped": True,
             **({"seconds": round(time.monotonic() - started, 1)} if started else {})}
 
 
@@ -506,6 +520,8 @@ def arguments(argv):
     ap.add_argument("--all-history", action="store_true", help="with --head: every commit of its history (no --base)")
     ap.add_argument("--tree")
     ap.add_argument("--exceptions")
+    ap.add_argument("--scoped-exceptions")
+    ap.add_argument("--scoped-rule-prefix", default="structural-")
     ap.add_argument("--report")
     ap.add_argument("--text", action="append", default=[])
     ap.add_argument("--held-paths-file")
@@ -525,6 +541,8 @@ def arguments(argv):
 
 def _options(a):
     exceptions, problems = load_exceptions(a.exceptions)
+    scoped, more = load_exceptions(a.scoped_exceptions)
+    problems += [p.replace("exceptions file", "scoped exceptions file", 1) for p in more]
     allowed = set()
     for text in a.allow_merge_committer:
         m = re.fullmatch(r"(.*) <([^<>]*)>", text)
@@ -534,7 +552,8 @@ def _options(a):
             allowed.add((m.group(1).encode("utf-8"), m.group(2).encode("utf-8")))
     held = (a.held_paths_file, a.held_paths_rule) if a.held_paths_file else None
     noted = [p.encode("utf-8") for p in a.note_path]
-    return Options(exceptions=exceptions, allowed=allowed, held=held, noted=noted, max_commits=a.max_commits), problems
+    return Options(exceptions=exceptions, scoped_exceptions=scoped, scoped_prefix=a.scoped_rule_prefix, allowed=allowed, held=held,
+                   noted=noted, max_commits=a.max_commits), problems
 
 
 def _add(scan, git, a):
