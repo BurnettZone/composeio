@@ -1,5 +1,21 @@
 # composebus changelog
 
+## Unreleased
+
+**A bus no longer re-dispatches its own old sends as new ones.** A bus that publishes a namespace it also imports got its
+own sends back from a broadcast transport, and remembered only the last 512 of them to recognise the echoes. A burst of
+more than 512 sends outran that memory; the echoes of the early sends were then dispatched as peer messages, after the
+bus's own newer state, and the state ended on an old value (1100 sends over MQTT, final state 587). Two changes:
+
+- `Transport.echoes_own_sends` (new, default `True`). A transport that guarantees it never hands a bus's own sends back
+  sets it `False`, and the bus then keeps no memory of what it sent through that transport. `MQTTTransport` does (the
+  MQTT 5 `noLocal` subscription option, now on by default; see the composeio changelog).
+- For a transport that still echoes, the memory is bounded by age (`ComposeIOBus.SELF_ECHO_WINDOW_S`, 30 s) with a hard
+  cap (`SELF_ECHO_MEMORY`, 16384; about 4.6 MB at the cap), not by a count of 512. Its two limits are stated: an echo
+  later than the window is not recognised, and for a state it can then write an older value over a newer one; a record
+  the cap evicts while it is still younger than the window is counted in `ComposeIOBus.self_echo_early_evictions` and
+  logged on `composeio.bus`, at most once a minute.
+
 ## 0.1.4 (2026-12-05)
 
 One fix, in the process clock (`composebus.bus_clock`). No existing name, argument or message changes.

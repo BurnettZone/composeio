@@ -551,7 +551,17 @@ class Transport(ABC):
     is generic: a transport never asks WHY a message is not to be held, and
     carries no heartbeat- or time-specific logic. A transport with no queue
     has nothing to honour.
+
+    SELF-ECHO ([CXC-PS-NO-SELF-ECHO]). `echoes_own_sends` is True unless a
+    transport PROMISES that a message the bus sends through it is never handed
+    back to that bus's own subscribers by the substrate (MQTT with the v5
+    `noLocal` subscription option). The default is True: a transport that says
+    nothing is assumed to loop back, and the bus keeps its bounded memory of
+    what it sent to recognise the echo. A transport sets False only when it can
+    guarantee it, and the bus then keeps no memory for it at all.
     """
+
+    echoes_own_sends: bool = True
 
     @abstractmethod
     def send(self, message: BusMessage):
