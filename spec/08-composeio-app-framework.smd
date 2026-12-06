@@ -183,7 +183,7 @@ Non-`_app/` namespaces without `export: true` are still internal-only — they j
 The crossover between internal and external buses is **declared, not implicit**. Each crossover rule is unidirectional:
 
 **Export** (internal → external) — for non-`_app/` namespaces:
-- When the internal bus namespace's state changes, the new value is published to the external bus under the mapped name.
+- Every time a state is published on the internal bus namespace, a change OR a repeat of the same value, that value is published to the external bus under the mapped name. A repeat is the publisher's liveness: the far receiver counts age from the last receipt ([CXC-FRESH-RECEIPT]), so a crossover that forwarded only changes would make a healthy steady publisher read stale.
 - Events on the internal namespace are forwarded to the external namespace.
 - The external bus namespace is registered with the same state engine config as the internal one.
 - Default mapping: same name on both buses. Override: `export_as` in config or `export("internal_name", "external_name")` in code.
@@ -193,10 +193,10 @@ The crossover between internal and external buses is **declared, not implicit**.
 - Logged at WARN on startup. Displayed distinctly in `composeio status`.
 
 **Import** (external → internal):
-- When the external bus namespace's state changes (from MQTT, UART, CAN, or another transport), the new value is published to the internal bus under the mapped name.
+- Every time a state arrives on the external bus namespace (from MQTT, UART, CAN, or another transport), a change OR a repeat, the value is published to the internal bus under the mapped name. The import tells every transport to subscribe the name, whether `connect()` comes before or after `start()`.
 - Default mapping: same name on both buses.
 
-**Bidirectional**: declare both export and import for the same namespace. The framework prevents feedback loops by checking message source — a forwarded message is tagged with source `"crossover"` and ignored by the reverse direction.
+**Bidirectional**: declare both export and import for the same namespace. The framework prevents feedback loops by checking message source — a forwarded message is tagged with source `"crossover"` and an export ignores a message with that source (it came in through an import). The tag is KNOWN to hide the real publisher, and an app that imports and re-exports one name relays nothing onward; both are limits of this guard, and the kernel envelope field `via` (each crossover adds its id; never forward a message that holds your own) is the open item that would lift them. Nothing of it is built ([CXC-FRESH-CONNECTOR-RECEIPT]).
 
 ### 2.5 Transport Configuration [APP-ARCH-TRANSPORT]
 
@@ -578,7 +578,7 @@ A ComposeApp MAY run on a service hub machine but is NOT a workload — it is no
 
 ### 6.2 Relationship to 01-Bus-Protocol [APP-INTEGRATION-PROTOCOL]
 
-The internal and external buses both use the ComposeIO bus protocol. All message types (state, event, config_push, heartbeat, discovery, ack) work on both buses. The crossover forwards **both state changes and events** verbatim — no translation, no adaptation. This applies in all three crossover directions: export (internal → external), import (external → internal), and `route_external` bridges.
+The internal and external buses both use the ComposeIO bus protocol. All message types (state, event, config_push, heartbeat, discovery, ack) work on both buses. The crossover forwards **every state publish (change or repeat) and every event** with source `"crossover"` and the publisher's value and data — no translation, no adaptation, and no dropping of a repeat. This applies in all three crossover directions: export (internal → external), import (external → internal), and `route_external` bridges.
 
 When an external transport (MQTT, UART) is connected to the external bus, the bus MUST wire incoming message dispatch so that messages received from the transport are delivered to the bus's namespace subscribers (both state and event). This ensures that `import_namespace` crossover receives events published by remote applications.
 
@@ -609,8 +609,8 @@ The `app` type extends the existing schema. Namespaces, state engines, bindings,
 A compliant ComposeApp implementation MUST:
 
 1. **[APP-C1]** Maintain two separate ComposeIOBus instances (internal and external) that are not fully bridged
-2. **[APP-C2]** Forward state changes from internal to external only for explicitly exported namespaces
-3. **[APP-C3]** Forward state changes from external to internal only for explicitly imported namespaces
+2. **[APP-C2]** Forward every state publish (change or repeat) from internal to external only for explicitly exported namespaces
+3. **[APP-C3]** Forward every state publish (change or repeat) from external to internal only for explicitly imported namespaces, and subscribe every transport to them
 4. **[APP-C4]** Use the same bus protocol (01-composeio-bus-protocol) on both buses
 5. **[APP-C5]** Support config-driven setup from .compose.yaml
 6. **[APP-C6]** Produce discovery messages on the external bus listing exported namespaces

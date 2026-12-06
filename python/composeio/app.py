@@ -69,7 +69,9 @@ Programmatic setup:
 from __future__ import annotations
 
 import logging
+import threading
 import time
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from composeio.bus import ComposeIOBus
@@ -201,6 +203,32 @@ class AppModule:
         self._subscriptions.clear()
 
 
+# The source a crossover puts on every message it forwards: the loop guard (APP-C7) and, KNOWN, a
+# mask over the real publisher. See [CXC-FRESH-CONNECTOR-RECEIPT].
+CROSSOVER_SOURCE = "crossover"
+
+
+@dataclass(frozen=True)
+class _Link:
+    """One crossover. `ext_ns` is the external name (the guard's key); `outbound` is true for
+    internal -> external (export, route) and false for external -> internal (import)."""
+    src_ns: str
+    dst_ns: str
+    ext_ns: str
+    outbound: bool
+
+
+_STATE_EVENT = frozenset({MessageType.STATE, MessageType.EVENT})
+
+
+def _ignore_change(ns_name, new_val, old_val) -> None:
+    """A subscriber that does nothing: its only job is to make the bus ask the transport."""
+
+
+def _ignore_event(ns_name, event_type, data) -> None:
+    """The event twin of `_ignore_change`."""
+
+
 class ComposeApp:
     """Base class for bus-native Python applications.
 
@@ -270,15 +298,19 @@ class ComposeApp:
         self._exports: dict[str, str] = {}       # internal_ns → external_ns
         self._imports: dict[str, str] = {}        # external_ns → internal_ns
         self._routes: dict[str, str] = {}         # _app/ internal_ns → external route_as name
-        self._export_subs: list[tuple[str, Any]] = []
-        self._import_subs: list[tuple[str, Any]] = []
-        self._route_subs: list[tuple[str, Any]] = []
+        # (bus, on_message callback) pairs: the crossovers ride the bus's message
+        # stream, not the change callback (see _wire_crossover).
+        self._state_subs: list[tuple[Any, Any]] = []
+        # Imported names whose transport subscription is made (see _subscribe_transports).
+        self._subscribed_imports: set[str] = set()
 
         # Feedback-loop guard for bidirectional crossover (APP-C7).
         # When a crossover forwarder is actively publishing, this set
         # contains the namespace being forwarded, preventing re-entrant
-        # forwarding in the reverse direction.
+        # forwarding in the reverse direction. Shared by every thread, so it
+        # is taken and released under a lock (_crossover_enter / _crossover_leave).
         self._crossover_active: set[str] = set()
+        self._crossover_lock = threading.Lock()
 
         # Config source (if loaded from file)
         self._config: dict | None = None
@@ -902,155 +934,110 @@ class ComposeApp:
 
     # --- Internal: crossover wiring ---
 
-    def _wire_exports(self):
-        """Subscribe to internal bus namespaces and forward to external bus.
+    def _crossover_enter(self, key: str) -> bool:
+        """Take the re-entrancy guard for `key`; False when someone already holds it.
 
-        All crossover-forwarded messages use source='crossover' (APP-C7).
-        A feedback-loop guard prevents re-entrant forwarding when the
-        same namespace is both exported and imported (bidirectional crossover).
+        Check and add are ONE step under the lock: the set is shared by every thread, and a
+        bare `if key in set: ... set.add(key)` lets two threads both pass the check."""
+        with self._crossover_lock:
+            if key in self._crossover_active:
+                return False
+            self._crossover_active.add(key)
+            return True
+
+    def _crossover_leave(self, key: str) -> None:
+        with self._crossover_lock:
+            self._crossover_active.discard(key)
+
+    @staticmethod
+    def _publish_forwarded(dst_bus, dst_ns: str, msg) -> None:
+        """Publish `msg` on `dst_bus` as the crossover's own: value, event type and data
+        verbatim, source "crossover" (the loop guard)."""
+        if msg.type is MessageType.STATE:
+            dst_bus.publish_state(dst_ns, msg.value, source=CROSSOVER_SOURCE)
+        elif msg.type is MessageType.EVENT:
+            dst_bus.publish_event(dst_ns, msg.event_type, data=msg.data,
+                                  source=CROSSOVER_SOURCE)
+        else:
+            dst_bus.publish_log(dst_ns, msg.value, source=CROSSOVER_SOURCE)
+
+    def _wire_crossover(self, src_bus, dst_bus, link: _Link, kinds: frozenset) -> None:
+        """Forward every message of `link.src_ns` on `src_bus` to `link.dst_ns` on `dst_bus`.
+
+        ONE implementation for export, route and import (it was three copies, and one of
+        them for events and one for log entries).
+
+        RECEIPT, NOT CHANGE ([CXC-FRESH-RECEIPT], [APP-ARCH-CROSSOVER]).
+        `Namespace.subscribe` callbacks fire only when the value CHANGED, so a
+        crossover that rode them forwarded a steady signal once and then went
+        silent: the far receiver, which counts age from the last receipt,
+        condemned a healthy publisher as stale. A repeat IS the publisher's
+        liveness. The bus's message stream sees every publish and every accepted
+        inbound message, so the connector rides that and forwards each one: it
+        never decides that a repeat is not worth forwarding.
+
+        LOOP GUARD (APP-C7), as it has always been: the forwarded message carries
+        source "crossover", and an EXPORT never forwards a message whose source is
+        "crossover" (it came in through an import: the reverse direction). Within
+        one name, a forward in flight (`_crossover_active`) stands the reverse
+        forwarder down. No record of what was seen, no sequence number read.
+        """
+        def _forward(msg) -> None:
+            if msg.namespace != link.src_ns or msg.type not in kinds:
+                return
+            if link.outbound and msg.source == CROSSOVER_SOURCE:
+                return
+            if not self._crossover_enter(link.ext_ns):
+                return
+            try:
+                self._publish_forwarded(dst_bus, link.dst_ns, msg)
+            finally:
+                self._crossover_leave(link.ext_ns)
+
+        src_bus.on_message(_forward)
+        self._state_subs.append((src_bus, _forward))
+
+    def _wire_exports(self):
+        """Forward internal bus namespaces to the external bus.
+
+        Every state publish (change or repeat, APP-C2), event, and log entry of a
+        log-mode namespace is forwarded with source 'crossover' (APP-C7).
         """
         for internal_ns, external_ns in self._exports.items():
-            # Forward state changes
-            def _make_state_forwarder(int_ns, ext_ns):
-                def _forward(ns_name, new_val, old_val):
-                    # Feedback-loop guard (APP-C7): skip if this namespace
-                    # is already being forwarded by the reverse direction
-                    if ext_ns in self._crossover_active:
-                        return
-                    self._crossover_active.add(ext_ns)
-                    try:
-                        self._external_bus.publish_state(
-                            ext_ns, new_val, source="crossover"
-                        )
-                    finally:
-                        self._crossover_active.discard(ext_ns)
-                return _forward
-
-            forwarder = _make_state_forwarder(internal_ns, external_ns)
-            self._internal_bus.subscribe(internal_ns, forwarder)
-            self._export_subs.append((internal_ns, forwarder))
-
-            # Forward events
-            def _make_event_forwarder(int_ns, ext_ns):
-                def _forward(ns_name, event_type, data):
-                    if ext_ns in self._crossover_active:
-                        return
-                    self._crossover_active.add(ext_ns)
-                    try:
-                        self._external_bus.publish_event(
-                            ext_ns, event_type, data=data, source="crossover"
-                        )
-                    finally:
-                        self._crossover_active.discard(ext_ns)
-                return _forward
-
-            evt_forwarder = _make_event_forwarder(internal_ns, external_ns)
-            self._internal_bus.subscribe_events(internal_ns, evt_forwarder)
-            self._export_subs.append((internal_ns, evt_forwarder))
-
-            # Forward log entries for log-mode namespaces (BP-EXT-LOG)
-            int_ns_obj = self._internal_bus.get_namespace(internal_ns)
-            if int_ns_obj and int_ns_obj.mode == "log":
-                def _make_log_forwarder(int_ns, ext_ns):
-                    def _forward(ns_name, event_type, data):
-                        if event_type != "log_entry":
-                            return
-                        if ext_ns in self._crossover_active:
-                            return
-                        self._crossover_active.add(ext_ns)
-                        try:
-                            self._external_bus.publish_log(
-                                ext_ns, data, source="crossover"
-                            )
-                        finally:
-                            self._crossover_active.discard(ext_ns)
-                    return _forward
-
-                log_forwarder = _make_log_forwarder(internal_ns, external_ns)
-                self._internal_bus.subscribe_events(internal_ns, log_forwarder)
-                self._export_subs.append((internal_ns, log_forwarder))
-
-        # Wire _app/ routes (same forwarding pattern as exports, same source tag)
+            kinds = _STATE_EVENT
+            ns_obj = self._internal_bus.get_namespace(internal_ns)
+            if ns_obj and ns_obj.mode == "log":      # BP-EXT-LOG
+                kinds = kinds | {MessageType.LOG_ENTRY}
+            self._wire_crossover(self._internal_bus, self._external_bus,
+                                 _Link(internal_ns, external_ns, external_ns, True), kinds)
+        # _app/ routes: same forwarding, state and events
         for internal_ns, route_as in self._routes.items():
-            def _make_route_state_forwarder(int_ns, ext_ns):
-                def _forward(ns_name, new_val, old_val):
-                    if ext_ns in self._crossover_active:
-                        return
-                    self._crossover_active.add(ext_ns)
-                    try:
-                        self._external_bus.publish_state(
-                            ext_ns, new_val, source="crossover"
-                        )
-                    finally:
-                        self._crossover_active.discard(ext_ns)
-                return _forward
-
-            forwarder = _make_route_state_forwarder(internal_ns, route_as)
-            self._internal_bus.subscribe(internal_ns, forwarder)
-            self._route_subs.append((internal_ns, forwarder))
-
-            def _make_route_event_forwarder(int_ns, ext_ns):
-                def _forward(ns_name, event_type, data):
-                    if ext_ns in self._crossover_active:
-                        return
-                    self._crossover_active.add(ext_ns)
-                    try:
-                        self._external_bus.publish_event(
-                            ext_ns, event_type, data=data, source="crossover"
-                        )
-                    finally:
-                        self._crossover_active.discard(ext_ns)
-                return _forward
-
-            evt_forwarder = _make_route_event_forwarder(internal_ns, route_as)
-            self._internal_bus.subscribe_events(internal_ns, evt_forwarder)
-            self._route_subs.append((internal_ns, evt_forwarder))
+            self._wire_crossover(self._internal_bus, self._external_bus,
+                                 _Link(internal_ns, route_as, route_as, True), _STATE_EVENT)
 
     def _wire_imports(self):
-        """Subscribe to external bus namespaces and forward to internal bus.
-
-        All crossover-forwarded messages use source='crossover' (APP-C7).
-        A feedback-loop guard prevents re-entrant forwarding when the
-        same namespace is both exported and imported (bidirectional crossover).
-
-        Forwards both state changes AND events (same pattern as _wire_exports).
-        """
+        """Forward external bus namespaces to the internal bus: every state publish
+        (change or repeat, APP-C3) and event, with source 'crossover' (APP-C7)."""
         for external_ns, internal_ns in self._imports.items():
-            # Forward state changes
-            def _make_import_state_forwarder(ext_ns, int_ns):
-                def _forward(ns_name, new_val, old_val):
-                    if ext_ns in self._crossover_active:
-                        return
-                    self._crossover_active.add(ext_ns)
-                    try:
-                        self._internal_bus.publish_state(
-                            int_ns, new_val, source="crossover"
-                        )
-                    finally:
-                        self._crossover_active.discard(ext_ns)
-                return _forward
+            self._subscribe_transports(external_ns)
+            self._wire_crossover(self._external_bus, self._internal_bus,
+                                 _Link(external_ns, internal_ns, external_ns, False),
+                                 _STATE_EVENT)
 
-            forwarder = _make_import_state_forwarder(external_ns, internal_ns)
-            self._external_bus.subscribe(external_ns, forwarder)
-            self._import_subs.append((external_ns, forwarder))
+    def _subscribe_transports(self, external_ns: str) -> None:
+        """Tell every transport to deliver `external_ns` ([APP-C3]).
 
-            # Forward events
-            def _make_import_event_forwarder(ext_ns, int_ns):
-                def _forward(ns_name, event_type, data):
-                    if ext_ns in self._crossover_active:
-                        return
-                    self._crossover_active.add(ext_ns)
-                    try:
-                        self._internal_bus.publish_event(
-                            int_ns, event_type, data=data, source="crossover"
-                        )
-                    finally:
-                        self._crossover_active.discard(ext_ns)
-                return _forward
-
-            evt_forwarder = _make_import_event_forwarder(external_ns, internal_ns)
-            self._external_bus.subscribe_events(external_ns, evt_forwarder)
-            self._import_subs.append((external_ns, evt_forwarder))
+        The forwarders ride `on_message`, which hears only what a transport hands
+        over; a broker hands over only what was subscribed. Subscribing through the
+        bus tells each connected transport, creates the namespace so that a transport
+        connected LATER is subscribed to it by `_add_transport`, and an MQTT reconnect
+        replays it. Once per name, not once per start: a stop and start must not pile
+        up no-op callbacks."""
+        if external_ns in self._subscribed_imports:
+            return
+        self._subscribed_imports.add(external_ns)
+        self._external_bus.subscribe(external_ns, _ignore_change)
+        self._external_bus.subscribe_events(external_ns, _ignore_event)
 
     def _publish_discovery(self):
         """Publish discovery message on external bus listing exported namespaces (APP-C6).
@@ -1090,28 +1077,7 @@ class ComposeApp:
             )
 
     def _teardown_crossovers(self):
-        """Remove crossover subscriptions (exports, imports, and _app/ routes)."""
-        for ns, cb in self._export_subs:
-            ns_obj = self._internal_bus.get_namespace(ns)
-            if ns_obj:
-                try:
-                    ns_obj.unsubscribe(cb)
-                except ValueError:
-                    pass
-        for ns, cb in self._import_subs:
-            ns_obj = self._external_bus.get_namespace(ns)
-            if ns_obj:
-                try:
-                    ns_obj.unsubscribe(cb)
-                except ValueError:
-                    pass
-        for ns, cb in self._route_subs:
-            ns_obj = self._internal_bus.get_namespace(ns)
-            if ns_obj:
-                try:
-                    ns_obj.unsubscribe(cb)
-                except ValueError:
-                    pass
-        self._export_subs.clear()
-        self._import_subs.clear()
-        self._route_subs.clear()
+        """Remove the crossover forwarders (exports, imports, and _app/ routes)."""
+        for bus, cb in self._state_subs:
+            bus.off_message(cb)
+        self._state_subs.clear()

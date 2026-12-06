@@ -60,6 +60,21 @@ artifact-readiness: code-generation
 - verify: python/tests/test_freshness_receiver.py::test_a_republish_of_the_SAME_value_refreshes_the_age
 - part-of: [SPEC:CXC-FRESHNESS]
 
+### [CXC-FRESH-CONNECTOR-RECEIPT] A Connector Forwards Every Receipt — A Repeat Crosses Like A Change
+
+- rule: a connector that carries a STATE namespace across a membrane (a ComposeApp export, route or import; a bus-to-bus bridge) forwards EVERY state receipt on the near side, whether the value changed or repeated, in order. It MUST NOT subscribe to the change callback alone, and MUST NOT drop, merge or delay a repeat. The far side is a receiver in its own right ([CXC-FRESH-ASYMMETRY]) and resets its age on each receipt ([CXC-FRESH-RECEIPT]): to it, the connector's last forwarded message is the publisher's last word. A ComposeApp import also tells every transport to subscribe the imported name, in whichever order `connect()` and `start()` happen, because the forwarder rides the bus's message stream and a broker hands over only what was subscribed.
+- why: `Namespace.publish_state` notifies subscribers only when `new != old`, so a crossover written against `subscribe()` forwards a steady signal once and then goes silent. Measured on public main of 2026-12-05 (survey experiment 4a): one healthy emitter, the same state published 20 times at 5 s, crossed 1 time of 20, and the far receiver judged it STALE at 95 s. The failure shows only for the steadiest signals, which an operator most expects to trust, and it passes any test that publishes changing values.
+- loop-guard: UNCHANGED from before this node, and the only one. The forwarded message carries source "crossover"; an EXPORT or route never forwards a message whose source is "crossover" (it came in through an import: the reverse direction); and within one external name a forward in flight (a set shared by the app's threads, taken and released under a lock) stands the reverse forwarder down. Because every repeat now crosses, the source rule is what ends a cycle: a change-only forward ended one by accident, once the values were equal. Measured bounded, with exact counts, on an in-process hub (synchronous, one delivery thread per port, with echo to the sender) and on localhost mosquitto, for: one app exporting and importing one name, two apps with the same names, a chain, a same-name ring, a ring through different names (A-B-A), a three-app ring, a cycle inside one app, a ring message numbered 0 (clock wrap or an unnumbered bridge), and a burst of 1100 to 1300.
+- limits: (1) KNOWN, NOT A FEATURE: the forwarded source is the tag, so the real publisher is hidden and the far bus attributes the namespace to a node called "crossover" that sends no heartbeat ([DX-CONNECTOR-FORWARDS-NEVER-TRANSFORMS] asks for the source to stay). (2) A RELAY is cut: an app does not re-export, onward through another export or route, ANY name it received through a crossover, whatever the external names are, the same or different, because what it received carries source "crossover"; before this node a change relayed, a repeat never did. Relaying returns only with the kernel envelope field `via` (the open item of this node). (3) The guard set drops a genuine publish of the same external name from another thread while a forward of that name is in flight. (4) ts, sequence and scope are the destination bus's own, as they were.
+- open: the kernel envelope field `via` (each crossover adds its id; a crossover never forwards a message whose via holds its own id). It needs no sequence number and no state, ends every cycle including through a relay, and lets the source stay unchanged; CAN frames cannot carry it, a declared asymmetry ([DX-BRIDGE-ONE-CONTRACT-ASYMMETRY-FIRST]). NOTHING OF IT IS BUILT. An identity guard on (source, sequence) was tried and withdrawn: the sequence wraps to 0 every 65536 messages, CAN and UART frames carry none, a burst beyond its record loops, and a restarted publisher is swallowed.
+- edge: where a link is too narrow to carry every repeat, [DX-BRIDGE-ONE-CONTRACT-ASYMMETRY-FIRST] check 3 applies: the bridge declares the cadence it achieves and the far side rescales the freshness window to it. A bridge never drops repeats silently and leaves the far side's declared cadence unchanged.
+- not-this: not a transform. The connector derives nothing and judges nothing: it does not compare values, and it does not stamp a freshness verdict ([DX-CONNECTOR-FORWARDS-NEVER-TRANSFORMS]).
+- status: implemented
+- implementation: python/composeio/app.py:ComposeApp._wire_crossover
+- verify: python/tests/test_app_crossover_carries_liveness.py::test_a_steady_state_crosses_on_every_publish_not_only_on_change
+- verify: python/tests/test_app_crossover_topologies.py
+- part-of: [SPEC:CXC-FRESHNESS]
+
 ### [CXC-FRESH-LAZY] Expiry Is Computed At READ And Nothing Sweeps
 
 - rule: there is no timer, no reaper and no background task. The verdict is computed inside the `value` property, by whoever asks.
@@ -216,3 +231,4 @@ artifact-readiness: code-generation
 - [CXC-FRESH-WIRE] EXTENDS [SPEC:CXC-CONFIG-BUS]
 - [CXC-FRESH-CPP-FOLLOWON] PORTS [CXC-FRESH-MONOTONIC]
 - [CXC-FRESH-SPEC01-CORRECTION] DOCUMENTS [SPEC:CXC-FRESHNESS]
+- [CXC-FRESH-CONNECTOR-RECEIPT] EXTENDS [CXC-FRESH-RECEIPT]
