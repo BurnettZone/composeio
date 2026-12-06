@@ -59,7 +59,7 @@ def test_pid_written_into_lock(tmp_path):
     fh = acquire_singleton("pidrole", lock_dir=d)
     assert fh is not None
     with open(singleton_lock_path("pidrole", d)) as f:
-        assert f.read().strip() == str(os.getpid())
+        assert f.read().splitlines()[0] == str(os.getpid())   # line 1 is the pid; start= and cmd= follow
     fh.close()
 
 

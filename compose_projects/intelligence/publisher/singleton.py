@@ -27,15 +27,40 @@ same process — which is exactly the in-process console case a broker rule and 
 """
 from __future__ import annotations
 
+import logging
 import os
+import subprocess
 import tempfile
+
+_LOG = logging.getLogger("singleton")
+_LOGGED: set = set()                           # (path, pid, why) already logged: log each once
+
+
+class LockDirMissing(RuntimeError):
+    """A test asked for a singleton lock with no lock dir set. A RuntimeError that carries
+    ``lock_dir_missing`` so a caller can tell it from any other lock fault and re-raise it."""
+    lock_dir_missing = True
 
 
 def singleton_lock_path(name: str, lock_dir: str | None = None) -> str:
     """The host lock file for the daemon role ``name``. Honors
     ``$COMPOSEIO_LOCK_DIR`` (test / multi-tenant override), else the system
-    tempdir. Filename: ``composeio-<name>.lock``."""
-    d = lock_dir or os.environ.get("COMPOSEIO_LOCK_DIR") or tempfile.gettempdir()
+    tempdir. Filename: ``composeio-<name>.lock``.
+
+    In a TEST (``$PYTEST_CURRENT_TEST`` is set) with neither an argument nor
+    ``$COMPOSEIO_LOCK_DIR`` this REFUSES (``RuntimeError``) instead of falling back to
+    the system tempdir: that dir is shared by every process of the user, and a
+    superseding launcher elsewhere on the machine would find a test's pid in it. The
+    python test suite sets a private dir in its conftest, so it never gets here."""
+    d = lock_dir or os.environ.get("COMPOSEIO_LOCK_DIR")
+    if not d:
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            msg = ("singleton lock refused: COMPOSEIO_LOCK_DIR is unset in a test, so the lock would land in "
+                   "the shared system temp dir, where another run could supersede (kill) this process; "
+                   "set COMPOSEIO_LOCK_DIR to a private directory before the process starts")
+            _log_once("", 0, "lock-dir-missing", msg)     # said once; every caller re-raises, none swallows
+            raise LockDirMissing(msg)
+        d = tempfile.gettempdir()
     return os.path.join(d, f"composeio-{name}.lock")
 
 
@@ -59,16 +84,115 @@ def _flock_exclusive_nb(fh) -> bool:
         return False                           # a live holder has it
 
 
+def _read_record(path: str) -> tuple[int, str | None, str | None]:
+    """``(pid, start, command)`` a lock file records. The file is ``<pid>``, then
+    ``start=<process start time>``, then ``cmd=<command line>``, one per line, written by
+    the holder. ``pid`` is 0 when unreadable; ``start``/``command`` are None for a record
+    that carries no identity (an older writer wrote the pid alone)."""
+    try:
+        lines = open(path).read().splitlines()
+    except OSError:
+        return 0, None, None
+    try:
+        pid = int(lines[0].strip()) if lines else 0
+    except ValueError:
+        return 0, None, None
+    start = cmd = None
+    for line in lines[1:]:
+        if line.startswith("start="):
+            start = line[len("start="):]
+        elif line.startswith("cmd="):
+            cmd = line[len("cmd="):]
+    return pid, start, cmd
+
+
 def _recorded_pid(path: str) -> int | None:
     """The pid a lock file records (its holder wrote it), or None if unreadable."""
+    return _read_record(path)[0] or None
+
+
+def _ps_field(pid: int, field: str) -> str | None:
+    """One ``ps`` field of ``pid``: the text, ``""`` if there is no such process, or None
+    if ``ps`` cannot be run (then nothing can be verified)."""
     try:
-        raw = open(path).read().strip()
-    except OSError:
+        out = subprocess.run(["ps", "-ww", "-o", f"{field}=", "-p", str(pid)], capture_output=True,
+                             text=True, timeout=5, env=dict(os.environ, LC_ALL="C"))
+    except (OSError, subprocess.SubprocessError):
         return None
-    try:
-        return int(raw) if raw else None
-    except ValueError:
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
+def _live_identity(pid: int) -> tuple[str, str] | tuple[()] | None:
+    """``(start time, command line)`` of the live process ``pid``; ``()`` if there is
+    none; None if it cannot be told."""
+    start, cmd = _ps_field(pid, "lstart"), _ps_field(pid, "command")
+    if start is None or cmd is None:
         return None
+    return (start, cmd.replace("\n", " ")) if start and cmd else ()
+
+
+_OWN_IDENTITY: dict = {}
+
+
+def _own_identity() -> tuple[str, str] | None:
+    """This process's identity as ``_live_identity`` reports it (cached per pid)."""
+    pid = os.getpid()
+    if pid not in _OWN_IDENTITY:
+        ident = _live_identity(pid)
+        _OWN_IDENTITY.clear()
+        _OWN_IDENTITY[pid] = ident or None
+    return _OWN_IDENTITY[pid]
+
+
+def _write_record(fh) -> None:
+    """Write this process's pid, start time and command line into the held lock."""
+    lines = [str(os.getpid())]
+    ident = _own_identity()
+    if ident:
+        lines += [f"start={ident[0]}", f"cmd={ident[1]}"]
+    fh.write("\n".join(lines) + "\n")
+
+
+def _holder_state(record: tuple[int, str | None, str | None]) -> str:
+    """Is the recorded pid still the process that wrote the lock?
+
+    ``"ok"`` same start time and command line; ``"different"`` a live process that is not
+    the writer (a recycled pid, another program); ``"gone"`` no such process;
+    ``"unverifiable"`` the record carries no identity, or ``ps`` cannot be run. Only
+    ``"ok"`` licenses a signal."""
+    pid, start, cmd = record
+    if start is None or cmd is None:
+        return "unverifiable"
+    live = _live_identity(pid)
+    if live is None:
+        return "unverifiable"
+    if not live:
+        return "gone"
+    return "ok" if live == (start, cmd) else "different"
+
+
+def _log_once(path: str, pid: int, why: str, message: str) -> None:
+    key = (path, pid, why)
+    if key not in _LOGGED:
+        _LOGGED.add(key)
+        _LOG.warning(message)
+
+
+def _unverifiable_line(path: str, record: tuple[int, str | None, str | None]) -> str:
+    """The one line logged when the recorded holder cannot be verified: names the pid and
+    its command line, says it is an older version holding the singleton, and what to do."""
+    pid = record[0]
+    live = _ps_field(pid, "command")
+    if live is None:
+        return (f"singleton {path}: pid {pid} holds the lock but ps cannot be run, so it cannot be "
+                f"verified; not signalling it")
+    if not live:
+        return (f"singleton {path}: the lock is held, but its record (an older version's: pid only) names "
+                f"pid {pid}, which is not running; not signalling anything. Close the older launcher "
+                f"processes that still run, then start again")
+    return (f"singleton {path}: pid {pid} ({live}) is an older version holding the singleton; its lock "
+            f"records no process identity, so it cannot be verified and is not signalled. To take over, "
+            f"close it (quit that launcher yourself), then start again")
 
 
 def _pid_alive(pid: int | None) -> bool:
@@ -95,8 +219,9 @@ def acquire_singleton(name: str, lock_dir: str | None = None):
     Uses a non-blocking exclusive ``flock`` (the shared ``_flock_exclusive_nb``
     primitive — the ONE call site); on a platform without ``fcntl`` (non-POSIX) it
     degrades to always-acquire so the daemon still runs (the broker-level stable
-    client-id then remains the sole guard). Writes the pid into the lock file for
-    operator visibility."""
+    client-id then remains the sole guard). Writes the pid, the process start time and the
+    command line into the lock file (the identity a superseding caller verifies, and
+    operator visibility)."""
     try:
         import fcntl  # noqa: F401 — presence check for the non-POSIX degrade
     except ImportError:                       # non-POSIX: no host lock available
@@ -113,7 +238,7 @@ def acquire_singleton(name: str, lock_dir: str | None = None):
     try:
         fh.seek(0)
         fh.truncate()
-        fh.write(f"{os.getpid()}\n")
+        _write_record(fh)
         fh.flush()
     except OSError:
         pass
@@ -166,10 +291,23 @@ def acquire_singleton_superseding(name: str, lock_dir: str | None = None,
     plain yield-if-held (``acquire_singleton``) would make the new launcher exit
     and SILENTLY fail the restart.
 
-    Try to acquire; if another instance holds the lock, read its pid, SIGTERM it,
-    and poll until it releases (up to ``grace_s``); escalate to SIGKILL if it will
-    not exit. Returns the held lock fh once acquired, or ``None`` if it could not
-    be (holder pid unreadable, or not ours to signal).
+    Try to acquire; if another instance holds the lock, read the identity it
+    recorded (pid, start time, command line), SIGTERM it, and poll until it
+    releases (up to ``grace_s``); escalate to SIGKILL if it will not exit. Returns
+    the held lock fh once acquired, or ``None`` if it could not be (holder pid
+    unreadable, not ours to signal, or not verifiable).
+
+    NEVER SIGNALS A PID IT HAS NOT VERIFIED. Before SIGTERM, and again before
+    SIGKILL, the recorded pid must still be the process that wrote the lock (same
+    start time, same command line). If a live process with that pid is NOT the
+    writer (a recycled pid, another program) nothing is signalled: the lock is
+    treated as stale, taken, and one line is logged. A record with no identity
+    (written by an older version) cannot be verified: nothing is signalled and the
+    call returns ``None`` (yield), one line logged: it names the pid and its command
+    line, says an older version holds the singleton, and that the user can close it.
+    KNOWN LIMIT: the record is a local file, trusted as far as its owner's permissions
+    (a writer of the lock dir can name any same-user pid with its true start time and
+    command line); the check proves the record's claim, not that the pid holds the lock.
 
     Use ONLY where superseding an incumbent is the intended semantic. For a
     console PUBLISHER the incumbent should keep serving — use ``acquire_singleton``
@@ -179,21 +317,101 @@ def acquire_singleton_superseding(name: str, lock_dir: str | None = None,
     fh = acquire_singleton(name, lock_dir)
     if fh is not None:
         return fh                                  # no predecessor — clean acquire
+    path = singleton_lock_path(name, lock_dir)
+    record = _read_record(path)
+    if record[0] <= 0 or record[0] == os.getpid():
+        return acquire_singleton(name, lock_dir)   # no distinct holder to reap
+    return _supersede_verified(name, lock_dir, path, record, (grace_s, poll_s))
+
+
+def _signal_holder(pid: int, sig) -> bool:
+    """Send ``sig`` to a VERIFIED holder; False when it is not ours to signal."""
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        pass                                       # already gone — fall to re-acquire
+    except PermissionError:
+        return False
+    return True
+
+
+def _open_guard(path: str):
+    """The guard of the stale take: an exclusive flock on ``<lock>.take``, or None when
+    another taker holds it (that taker is the one; this one yields)."""
+    try:
+        fh = os.fdopen(os.open(path + ".take", os.O_RDWR | os.O_CREAT, 0o600), "a+")
+    except OSError:
+        return None
+    if _flock_exclusive_nb(fh):
+        return fh
+    fh.close()
+    return None
+
+
+def _replace_lock_file(path: str, judged: tuple):
+    """Swap a fresh, already-locked file in for the lock file at ``path`` (``rename`` is
+    atomic: ``path`` is never missing), after reading the record once more. Returns the
+    held fh, or None if the record changed or the file could not be made."""
+    tmp = f"{path}.new.{os.getpid()}"
+    try:
+        fh = os.fdopen(os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600), "a+")
+    except OSError:
+        return None
+    try:
+        if not _flock_exclusive_nb(fh) or _read_record(path) != judged:
+            raise OSError("the lock changed under the take")
+        _write_record(fh)
+        fh.flush()
+        os.replace(tmp, path)
+        return fh
+    except OSError:
+        fh.close()
+        try:
+            os.unlink(tmp)                         # our own temp file, never the lock
+        except OSError:
+            pass
+        return None
+
+
+def _take_stale(name: str, lock_dir: str | None, path: str, judged: tuple):
+    """The holder ``judged`` recorded is not the process that wrote the lock. Try the lock
+    once more; else replace the lock file, but ONLY under the take guard and only if the
+    record is read AGAIN and is still ``judged`` and still not its writer. A record that
+    now names a live, verified process (a new instance took the lock meanwhile) is never
+    replaced; of several racing takers exactly one replaces, the rest yield (None)."""
+    fh = acquire_singleton(name, lock_dir)
+    if fh is not None:
+        return fh
+    guard = _open_guard(path)
+    if guard is None:
+        return None                                # another taker is mid-take: it is the one
+    try:
+        current = _read_record(path)
+        if current != judged or _holder_state(current) != "different":
+            _log_once(path, current[0], "owned", f"singleton {path}: the lock is now owned by pid "
+                      f"{current[0]}; not replacing it")
+            return acquire_singleton(name, lock_dir)
+        return _replace_lock_file(path, judged)
+    finally:
+        guard.close()
+
+
+def _supersede_verified(name: str, lock_dir: str | None, path: str, record, timing: tuple):
     import time
     import signal
-    path = singleton_lock_path(name, lock_dir)
-    try:
-        holder_pid = int((open(path).read().strip() or "0"))
-    except (OSError, ValueError):
-        holder_pid = 0
-    if holder_pid <= 0 or holder_pid == os.getpid():
-        return acquire_singleton(name, lock_dir)   # no distinct holder to reap
+    grace_s, poll_s = timing
+    pid = record[0]
     for sig, window in ((signal.SIGTERM, grace_s), (signal.SIGKILL, 1.0)):
-        try:
-            os.kill(holder_pid, sig)
-        except ProcessLookupError:
-            pass                                   # already gone — fall to re-acquire
-        except PermissionError:
+        state = _holder_state(record)              # verified before EACH signal
+        if state == "different":
+            _log_once(path, pid, state, f"singleton {path}: pid {pid} is no longer the process that "
+                      f"wrote the lock (start time or command line differ); treating the lock as "
+                      f"stale, not signalling")
+            return _take_stale(name, lock_dir, path, record)
+        if state == "unverifiable":
+            _log_once(path, pid, state, _unverifiable_line(path, record))
+            return None
+        if state == "ok" and not _signal_holder(pid, sig):
             return None                            # not ours to reap
         deadline = time.time() + window
         while time.time() < deadline:

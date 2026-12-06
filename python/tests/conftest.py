@@ -52,6 +52,27 @@ import pytest
 # file would otherwise leak live values into the suite. test_overlay.py passes explicit paths.
 os.environ["COMPOSEIO_OVERLAY_ENV"] = "none"
 
+# ⛔ A PRIVATE SINGLETON-LOCK DIRECTORY ([CXC-TERM-SINGLETON]; g16 suite-pgroup-kill).  With
+# `$COMPOSEIO_LOCK_DIR` unset, `singleton_lock_path` falls back to the SHARED system temp dir, and any
+# in-process `TerminalWidget` records THIS pytest's pid in `composeio-intelligence-launcher-<id>.lock`
+# there.  Another run's (or a real launcher's) `acquire_singleton_superseding` reads that pid and sends
+# SIGTERM then SIGKILL: a whole-suite run died with exit 137, no summary, at 79-94%.  Every test and every
+# child process inherits this dir; a test that wants its own still `monkeypatch.setenv`s over it.
+# See tests/test_suite_lock_isolation.py.  An outer value is kept unless it IS the shared temp dir.
+def _private_lock_dir() -> None:
+    import atexit
+    import shutil
+    import tempfile
+    cur = os.environ.get("COMPOSEIO_LOCK_DIR")
+    if cur and os.path.realpath(cur) != os.path.realpath(tempfile.gettempdir()):
+        return
+    mine = tempfile.mkdtemp(prefix="composeio-test-locks-")
+    os.environ["COMPOSEIO_LOCK_DIR"] = mine
+    atexit.register(shutil.rmtree, mine, True)
+
+
+_private_lock_dir()
+
 # ⛔ THE GLASS POLICY — headless by DEFAULT, glass by ANNOUNCED OPT-IN.
 # The render suite is where scenes actually rasterize, so this is the seam that
 # matters most: without it, a bare `pytest python/tests` opened real windows on
