@@ -116,6 +116,9 @@ def restart_message(device_id: str | None, *, source: str,
         value=RESTART_VALUE,
         source=source,
         scope=scope,
+        # A restart is a COMMAND, never kept for a board that boots later
+        # ([CXC-CBK-COMMAND-NAMESPACE]): a retained copy reboots it again.
+        retain=False,
     )
 
 

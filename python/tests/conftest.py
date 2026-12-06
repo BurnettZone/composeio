@@ -131,6 +131,24 @@ def _seat_sibling_distributions() -> None:
 
 _seat_sibling_distributions()
 
+
+# ⛔ THE TREE, NOT WHAT IS INSTALLED, FOR EVERY CHILD A TEST STARTS. The block above lets an INSTALLED
+# distribution win in THIS process, which is right for a developer's environment but wrong for a
+# subprocess that a test starts to prove the tree: it imported whatever site-packages held (a stale
+# composebus without `declare_command` failed the host smoke test for a reason that said nothing about
+# the tree). PYTHONPATH comes before site-packages for a child, so the tree's two sibling distribution
+# roots, and python/ itself, go FIRST in it. A test that builds its own child environment extends os.environ["PYTHONPATH"],
+# it does not replace it (test_tree_packages_reach_subprocesses.py).
+def _pass_tree_packages_to_children() -> None:
+    # python/ itself too: an editable install of composeio elsewhere on the machine (another
+    # checkout) must not answer for a child either
+    roots = [os.path.join(_PY_ROOT, d) for d in ("composebus", "compose_plugins")] + [_PY_ROOT]
+    rest = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p and p not in roots]
+    os.environ["PYTHONPATH"] = os.pathsep.join(roots + rest)
+
+
+_pass_tree_packages_to_children()
+
 #: The one marker name.  Named once, here; the test files spell it, this file enforces it.
 MARKER = "requires_repo_mcp_config"
 

@@ -383,7 +383,9 @@ class KioskSupervisor:
         bus = ComposeIOBus(bus_id="carousel-kiosk", global_transport=transport)
         for t in INTENT_TARGETS:
             ns = f"_app/{t}/open"
-            bus.ensure_namespace(ns, engine_config="json")
+            # An intent STARTS a window: a command, never retained or replayed to a
+            # restarted kiosk ([CXC-CBK-COMMAND-NAMESPACE]); declared BEFORE subscribing.
+            bus.declare_command(ns)
             bus.subscribe(ns, self.on_intent)
         bus.start()
         self._bus = bus

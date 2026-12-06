@@ -165,6 +165,11 @@ class FingerprintCastingBinder:
     def wire(self) -> None:
         """Subscribe every command namespace + seed empty views.  Idempotent
         enough for a single call at setup."""
+        for ns in (CMD_ADD_PERSON, CMD_CAPTURE, CMD_DEFINE_ROLE,
+                   CMD_DEFINE_CHARACTER, CMD_CAST, CMD_START_GAME):
+            # a button press STARTS something: never retained, never replayed
+            # to a restarted binder ([CXC-CBK-COMMAND-NAMESPACE])
+            self.bus.declare_command(ns)
         self.bus.subscribe(CMD_ADD_PERSON, self._h_add_person)
         self.bus.subscribe(CMD_CAPTURE, self._h_capture)
         self.bus.subscribe(CMD_DEFINE_ROLE, self._h_define_role)

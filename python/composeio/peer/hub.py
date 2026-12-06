@@ -253,8 +253,8 @@ class PeerHub(Transport):
             return {}
         index: dict[str, Any] = {}
         for ns_name, ns_obj in self._bus.namespaces.items():
-            if ns_name == "_bus/time":
-                continue
+            if ns_name == "_bus/time" or ns_obj.command:
+                continue    # a COMMAND is never handed to a joining peer ([CXC-CBK-COMMAND-NAMESPACE])
             for pat in subs:
                 if pattern_matches(pat, ns_name):
                     index[ns_name] = ns_obj.value

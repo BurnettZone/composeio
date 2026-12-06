@@ -322,6 +322,11 @@ class FingerprintManagerPlugin(ComposePlugin):
 
     def _follow(self, device_id: str) -> None:
         assert self._service is not None
+        # The enroll commands this plugin's service originates start a capture on
+        # a reader: never retained, never replayed to a reader that boots later
+        # ([CXC-CBK-COMMAND-NAMESPACE]). Declared BEFORE the service can publish one.
+        self._bus.declare_command(topics.enroll_cmd(device_id))
+        self._bus.declare_command(topics.enroll_cancel_cmd(device_id))
         self._service.follow_device(device_id)
         self._followed.add(device_id)
         # additive recorder for list_recent_fingerprint_ready_events.

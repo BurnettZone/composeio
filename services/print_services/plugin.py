@@ -146,6 +146,10 @@ class _TenantBusClient:
         return True
 
     def subscribe(self, namespace: str, callback: Callable) -> None:
+        # The inbound `/submit` idiom: a command, never retained or replayed
+        # ([CXC-CBK-COMMAND-NAMESPACE]).
+        self._bus.declare_command(namespace)
+
         def _on_state(_name: str, new_value, _old_value):
             callback(new_value, {})
         self._bus.subscribe(namespace, _on_state)
@@ -305,6 +309,9 @@ class PrintServicesPlugin(ComposePlugin):
         svc.start_bus()
 
         # ADDITIVE seams the MCP surface binds to.
+        # The aggregate submit is a COMMAND ([CXC-CBK-COMMAND-NAMESPACE]): never
+        # retained, and a retained copy is never printed after a restart.
+        bus.declare_command(_AGG_SUBMIT_NS)
         bus.subscribe(_AGG_SUBMIT_NS, self._on_aggregate_submit)
         bus.on_message(self._job_query_responder)
         self._publish_aggregate_registry()

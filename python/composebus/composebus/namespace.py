@@ -173,6 +173,20 @@ class Namespace:
         self.quiet_by_construction = quiet_by_construction
         self.hold = bool(hold)
 
+        # COMMAND — is this namespace an instruction to ACT, rather than a fact
+        # to KNOW?  A command published as STATE is kept by the broker like any
+        # state, and every later subscriber (a service after its restart, a
+        # reconnect's reassert) is handed it as a new message and acts on it
+        # again.  `ComposeIOBus.declare_command` sets the opposite of retain: the bus stamps
+        # `BusMessage.retain = False` on every outgoing message, and on receipt a
+        # delivery flagged `retained` is dropped and counted in
+        # `retained_dropped`, never handed to a subscriber, because a publisher
+        # the receiver does not control may not have declared it.
+        # [CXC-CBK-COMMAND-NAMESPACE].  A command that must survive an absent
+        # receiver is a different thing (a future kernel envelope), not retain.
+        self.command = False
+        self.retained_dropped = 0
+
         self.name = name
         self.label = label  # DP-CIO-2: human-readable display name (machine contract vs human contract)
         self.state_engine = state_engine
@@ -533,4 +547,6 @@ class Namespace:
             d["freshness"] = freshness
         if not self.hold:
             d["hold"] = False
+        if self.command:
+            d["command"] = True
         return d

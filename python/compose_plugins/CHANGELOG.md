@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Requires `composebus==0.1.5` (was 0.1.4), which adds the command declaration (a command is never retained, and a
+  retained copy of one is never acted on). Nothing else changes for a plug-in.
+
 ## 0.5.4 (2026-12-05)
 
 ### Changed
