@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -24,7 +25,13 @@ def _atomic_write(path: Path, data: Any) -> None:
 class InstallStore:
     """``{domain: record}``. A record survives uninstall as ``state:
     uninstalled`` (the code and config are gone; the consent records are kept
-    in their own store)."""
+    in their own store).
+
+    Threads of ONE process may write at the same time, also through two objects on one
+    file: one lock is held from the reading to the writing. Two processes on one folder
+    are not covered: the second can undo what the first has just written."""
+
+    _writing = threading.Lock()
 
     def __init__(self, path: "str | Path"):
         self.path = Path(path)
@@ -38,9 +45,10 @@ class InstallStore:
         return self._all().get(domain)
 
     def put(self, domain: str, record: dict) -> None:
-        data = self._all()
-        data[domain] = record
-        _atomic_write(self.path, data)
+        with self._writing:
+            data = self._all()
+            data[domain] = record
+            _atomic_write(self.path, data)
 
     def domains(self) -> "list[str]":
         return sorted(self._all())

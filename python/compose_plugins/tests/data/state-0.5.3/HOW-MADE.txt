@@ -1,0 +1,58 @@
+A state folder that the released compose-plugins 0.5.3 wrote, for test_phost_versions.py
+=====================================================================================
+
+What it is: the state root of a host named "testhost" with one plug-in, "label_printer" 1.0.0
+(contract 0.5, its own process), installed with consent, configured and enabled. The host then
+ended, so the plug-in is still enabled. Nothing here was written by hand, but for one thing:
+the folder's own path is replaced by @STATE@ in the three files installs.json, installs.jsonl
+and consent.jsonl. A test puts the path of its copy there again. The times are UTC.
+
+How to make it again:
+1. Install the release in a fresh environment: pip install compose-plugins==0.5.3
+2. Copy installed/label_printer from here to a new folder "package". It is the source of the
+   plug-in, as `compose-plugin build` left it.
+3. Save the script below as make_state.py outside of any source tree, and run it in an empty
+   folder, in a fresh process that writes no bytecode, with a state folder that doesn't exist:
+   PYTHONDONTWRITEBYTECODE=1 python -I -B /path/to/make_state.py /path/to/package /path/to/state
+Only the times, and the digests made from them, differ then.
+
+----------------------------------------------------------------------------- make_state.py
+import sys
+from importlib.metadata import version
+from pathlib import Path
+
+from composebus.bus import ComposeIOBus
+from compose_plugins.derive import build
+from compose_plugins.host import ConsentDecision, Host
+from compose_plugins.lifecycle import PluginManager
+
+source, state = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
+assert version("compose-plugins") == "0.5.3"
+
+
+class TestHost(Host):
+    def consent_gate(self, request):
+        return ConsentDecision("granted", "op")
+
+    def validate_section(self, section):
+        return []
+
+    def render_section(self, section):
+        return []
+
+    def bus(self):
+        return self._bus
+
+
+host = TestHost("testhost", state_root=state, minimum_isolation="subprocess")
+host._bus = ComposeIOBus(bus_id="test")
+manager = PluginManager(host)
+build(source)
+prompt = manager.prepare_install(source)
+manager.install(source, consented_sha256=prompt.manifest_sha256, operator="op", accepted=True)
+manager.configure("label_printer", {"copies": 2}, operator="op")
+assert manager.enable("label_printer", operator="op") == "running"
+manager.close()                     # as when the host ends: the plug-in stays enabled
+for name in ("installs.json", "installs.jsonl", "consent.jsonl"):
+    path = state / name
+    path.write_text(path.read_text().replace(str(state), "@STATE@"))

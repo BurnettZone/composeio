@@ -49,7 +49,9 @@ Contract 0.3 ([CXC-PC-V03-BASIS]):
 """
 from __future__ import annotations
 
+import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
@@ -63,12 +65,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from .config import config_errors
 from .consent import (
     ConsentContent, ConsentEula, ConsentRecord, ConsentStore, consent_id,
     declarations_change, granted_set, make_record, render_consent, ui_changes, upgrade_widens,
+    without_waking,
 )
 from .derive import DriftRefused, check_drift, drift_from, resolve_entry
 from .errors import (
@@ -78,17 +81,19 @@ from .errors import (
     safe_class_name,
 )
 from .host import ConsentRequest, Host, HostPolicy, HostWarning, check_ui_exposure, policy_view
-from .manifest import (ISOLATION_LEVELS, Manifest, ui_port_arg_tokens, validate_manifest,
-                       warning_problem)
+from .manifest import (ISOLATION_LEVELS, Manifest, matches, ui_port_arg_tokens,
+                       validate_manifest, warning_problem)
 from .version import parse_contract
 from .errors import ManifestShaMismatch
 from .package import ManifestFile, read_eula, read_manifest, verify_manifest_sha256
 from .probe_client import run_probe
-from .runner import InprocessPlugin, SubprocessPlugin
+from .runner import AUDIENCES_LIMIT, QUEUE_BYTES, InprocessPlugin, SubprocessPlugin, check_limits
 from .store import (
     ConfigStore, InstallLog, InstallLogFinding, InstallStore,
     install_log_findings as _install_log_findings, operator_problem,
 )
+
+logger = logging.getLogger(__name__)
 
 STATES = ("available", "installed", "enabled", "disabled", "uninstalled")
 ALLOWED: "dict[str, frozenset[str]]" = {
@@ -245,11 +250,20 @@ def ui_exposure_findings(host: Host) -> "tuple[UiExposureFinding, ...]":
 
 
 class PluginManager:
-    """The host-neutral manager. One per host instance."""
+    """The host-neutral manager. One per host instance. (0.6) ``host_kinds``: the kinds of
+    notices that the host itself sends, beside ``watch``. ``queue_limit``, ``write_timeout_s``
+    and, as keywords, ``queue_bytes`` and ``audiences_limit`` hold for the link of each plug-in
+    in its own process, with the defaults of ``runner.SubprocessPlugin``."""
 
-    def __init__(self, host: Host):
+    def __init__(self, host: Host, *, host_kinds: "Iterable[str]" = (),
+                 queue_limit: int = 1000, write_timeout_s: float = 300.0, **more_limits: int):
         if not isinstance(host, Host):
             raise TypeError("PluginManager needs a Host")
+        self._link_limits = _link_limits(queue_limit, write_timeout_s, more_limits)
+        self._host_kinds = frozenset(host_kinds) | {"watch"}
+        for kind in self._host_kinds:
+            if not matches("notice_kind", kind):
+                raise ValueError(f'host_kinds: {kind!r} is not a kind, write for example "mail"')
         # (0.5) [CXC-PC-V05-UI-EXPOSURE] rules (7), (8): read once, checked before
         # anything is created or written, never changed by the library
         self._ui_exposure = check_ui_exposure(getattr(host, "ui_exposure", "loopback"))
@@ -275,6 +289,9 @@ class PluginManager:
         #: uninstall, enable, disable and record_decline for their whole run
         self._locks: "dict[object, threading.RLock]" = {}
         self._locks_guard = threading.Lock()
+        #: (0.6) domain -> the kinds that its running install or update will own
+        self._reserved: "dict[str, list[str]]" = {}
+        self._kinds_guard = threading.Lock()
 
     # ---- state ------------------------------------------------------------ #
     def state(self, domain: str) -> str:
@@ -334,6 +351,7 @@ class PluginManager:
             eula = ConsentEula(path=ef.path, text=ef.text, sha256=ef.sha256)
         with self._lock(m.domain):
             self._check(kind, m.domain)
+            self._check_kinds(m)
             runs_as = self.actual_level(m.data, m.domain)
             # (0.3) the host's policy hook, at prepare and again (through _fresh)
             # inside install and upgrade; it may refuse, and it adds host warnings
@@ -354,6 +372,8 @@ class PluginManager:
                     and eula.sha256 != rec.get("eula_sha256"),
                     host_warnings=host_warnings, ui_exposure=self._ui_exposure)
                 gate = self._upgrade_gate_needed(rec, m, content, runs_as)
+            if getattr(self.host, "notices_wake", True) is False:
+                content = without_waking(content)
             fingerprint = self._fingerprint(m.domain)
         return (ConsentPrompt(kind, str(source), m, mf.sha256, content, runs_as, gate=gate),
                 fingerprint)
@@ -449,6 +469,43 @@ class PluginManager:
                         {"capabilities": old.get("capabilities"),
                          "warning_digests": old.get("warning_digests")},
                         self._declared_of(m, content)))
+
+    # ---- 0.6: one owner for each kind of notice ------------------------------ #
+    def _kind_owners(self, domain: str) -> "dict[str, str]":
+        """Who owns which kind, but for ``domain`` itself: the host, the installed plug-ins,
+        and those whose install or update runs now."""
+        kinds = {d: Manifest(self.installs.get(d).get("manifest") or {}).notice_publishes
+                 for d in self.installs.domains()}
+        mine = kinds.get(domain, ())    # it keeps these, also when the host claims one later
+        claims = [("the host", self._host_kinds)]
+        claims += [(f"the plug-in {d}", theirs) for d, theirs in
+                   (*kinds.items(), *self._reserved.items()) if d != domain]
+        return {kind: who for who, theirs in claims for kind in theirs if kind not in mine}
+
+    def _check_kinds(self, m: Manifest, reserve: bool = False) -> None:
+        """Refuse a kind that has another owner; else, with ``reserve``, keep the kinds for
+        ``m`` until :meth:`_operation` ends. The check and the reservation are one step."""
+        kinds = m.notice_publishes
+        with self._kinds_guard:
+            owners = self._kind_owners(m.domain) if kinds else {}
+            taken = [Refusal(f"notices.publishes[{i}]", f'"{kind}" belongs to {owners[kind]}')
+                     for i, kind in enumerate(kinds) if kind in owners]
+            if taken:
+                raise ManifestRefused(taken)
+            if reserve:
+                self._reserved[m.domain] = kinds
+
+    @contextmanager
+    def _operation(self, source):
+        """One install or update: it holds its domain's lock, and gives back at its end the
+        kinds it reserved (by then they are in the install record, or free again)."""
+        domain = self._peek_domain(source)
+        with self._lock(domain):
+            try:
+                yield
+            finally:
+                with self._kinds_guard:
+                    self._reserved.pop(domain, None)
 
     # ---- 0.2: issued prompts and record_decline ---------------------------- #
     def _lock(self, domain) -> "threading.RLock":
@@ -756,6 +813,7 @@ class PluginManager:
         if prompt.manifest_sha256 != consented_sha256:
             raise ManifestShaMismatch(expected=consented_sha256, actual=prompt.manifest_sha256,
                                       location=str(source))
+        self._check_kinds(prompt.manifest, reserve=True)
         return prompt
 
     # ---- install ---------------------------------------------------------- #
@@ -763,7 +821,7 @@ class PluginManager:
                 accepted: bool, consented_eula_sha256: "str | None" = None,
                 acknowledged_warnings: "dict[str, str] | None" = None) -> dict:
         self._check_operator(operator)
-        with self._lock(self._peek_domain(source)):
+        with self._operation(source):
             prompt = self._fresh("install", source, consented_sha256)
             if accepted:      # rulings r27 A2: a refuse checks neither the EULA sha nor acks
                 self._check_eula(prompt, consented_eula_sha256, "install")
@@ -861,9 +919,9 @@ class PluginManager:
             return self._enable(domain, operator)
 
     def _enable(self, domain: str, operator: "str | None" = None,
-                ui_port: "int | None" = None) -> str:
+                ui_args: "dict | None" = None) -> str:
         was = self._check("enable", domain)
-        *launch, undo = self._checked(domain, ui_port)
+        *launch, undo = self._checked(domain, ui_args)
         rec, level = launch[0], launch[1]
         rec["state"] = "enabled"
         rec["runs_as"] = level
@@ -916,7 +974,7 @@ class PluginManager:
             if isinstance(run, InprocessPlugin) and run.bus is not None:
                 run.bus.unsubscribe_all()
 
-    def _checked(self, domain: str, ui_port: "int | None") -> tuple:
+    def _checked(self, domain: str, ui_ahead: "dict | None") -> tuple:
         """The checks enable and resume share; writes nothing."""
         rec = self.installs.get(domain)
         level = self.actual_level(rec["manifest"], domain,
@@ -925,6 +983,7 @@ class PluginManager:
         code_root = str(self._code_root(rec))
         undo = cls = None
         ui_args: dict = {}
+        given = {"data_dir": os.path.abspath(self._data_folder(domain))}
         if level == "inprocess":
             snap = _snapshot()                         # r18: enable is ATOMIC
             prev_loaded = self._loaded.get(domain)
@@ -962,16 +1021,18 @@ class PluginManager:
             if rec["manifest"].get("ui") and not errs:
                 # [CXC-PC-V05-UI-PROCESS] rule (2): the HOST assigns the port; a bad one
                 # is refused HERE, before anything is written
-                ui_args = {"ui_port_arg": ui_port_arg_tokens(rec["manifest"]["ui"]["port_arg"]),
-                           "ui_port": (ui_port if ui_port is not None
-                                       else self._assigned_ui_port(domain))}
-        return rec, level, cls, errs, ui_args, code_root, config, undo
+                ui_args = ui_ahead or self._ui_args(domain, rec["manifest"]["ui"])
+        if "home_network" in (rec["manifest"].get("ui") or {}):
+            given["ui_home"] = ui_args.get("ui_home")    # only a plug-in that asks gets it
+        return rec, level, cls, errs, {**ui_args, "given": given}, code_root, config, undo
 
     def _launch(self, domain: str, rec: dict, level: str, cls, errs, ui_args: dict,
                 code_root: str, config: Any) -> str:
         if errs:
             self._set_status(domain, f"parked({'; '.join(errs)})")
             return self.status(domain)
+        given = ui_args.pop("given")
+        ui_args.pop("ui_home", None)             # it is in ``given``
         sink = lambda status, d=domain: self._set_status(d, status)  # noqa: E731
         if level == "inprocess":
             run = InprocessPlugin(cls, cls.Config(**config), self.host.bus(), sink,
@@ -981,11 +1042,36 @@ class PluginManager:
             run = SubprocessPlugin(domain=domain, entry=rec["manifest"]["run"]["entry"],
                                    sys_path=[code_root], config=config, bus=self.host.bus(),
                                    publishes=set(m.publishes), subscribes=set(m.subscribes),
-                                   on_status=sink, **ui_args)
+                                   notice_publishes=m.notice_publishes,
+                                   notice_subscribes=m.notice_subscribes,
+                                   on_status=sink, **self._link_limits, **ui_args)
         self.instantiations += 1
+        run.given = given
         self._running[domain] = run
         run.start()
         return self.status(domain)
+
+    def _ui_args(self, domain: str, ui: dict) -> dict:
+        """What the host says about a plug-in's page for ONE launch in its own process."""
+        return {"ui_port_arg": ui_port_arg_tokens(ui["port_arg"]),
+                "ui_port": self._assigned_ui_port(domain),
+                "ui_home": self._ui_home(domain) if "home_network" in ui else None}
+
+    def _ui_home(self, domain: str) -> "dict | None":
+        """(0.6) The host's answer for ONE launch. A raise counts as None; another value than
+        the two is refused. No text here holds the answer, since the token is in it."""
+        try:
+            home = self.host.ui_home(domain)
+        except Exception as exc:                 # noqa: BLE001 - the page stays at home's door
+            logger.warning("plug-in %s: ui_home raised %s; it counts as None", domain,
+                           safe_class_name(exc))
+            return None
+        problem = _ui_home_problem(home)
+        if problem is not None:
+            raise PluginContractRefusal(
+                f"ui_home REFUSED for {domain!r}: {problem}; the host must return None or "
+                '{"host": "<IPv4 address>", "token": "<text>"}')
+        return home
 
     def _assigned_ui_port(self, domain: str) -> int:
         """The host's port for ONE launch, validated here, before the operation that
@@ -1034,6 +1120,18 @@ class PluginManager:
         if callable(is_up) and is_up():
             return getattr(run, "ui_port", None)
         return None
+
+    def tab(self, domain: str) -> "dict | None":
+        """(0.6) The tab that the plug-in asks for: ``after``, the host's page above it, and
+        ``badge``, the kind of notice whose number it shows, each None when not asked for.
+        None for a plug-in without ``tab``. Read-only."""
+        tab = self._installed_for_ui(domain, "tab")["manifest"].get("tab")
+        return None if tab is None else {key: tab.get(key) for key in ("after", "badge")}
+
+    def link_counts(self, domain: str) -> "dict[str, int]":
+        """(0.6) The counts of the plug-in's present run in its own process; {} without one."""
+        run = self._running.get(domain)
+        return run.counts() if isinstance(run, SubprocessPlugin) else {}
 
     def _import_inprocess(self, rec: dict, code_root: str) -> type:
         top = rec["manifest"]["run"]["entry"].split(":")[0].split(".")[0]
@@ -1099,7 +1197,7 @@ class PluginManager:
                 accepted: bool, consented_eula_sha256: "str | None" = None,
                 acknowledged_warnings: "dict[str, str] | None" = None) -> dict:
         self._check_operator(operator)
-        with self._lock(self._peek_domain(source)):
+        with self._operation(source):
             prompt = self._fresh("upgrade", source, consented_sha256)
             if accepted:      # rulings r27 A2
                 self._check_eula(prompt, consented_eula_sha256, "upgrade")
@@ -1116,10 +1214,10 @@ class PluginManager:
             # the operator's decline wins: a declined upgrade asks the host for NO port. The
             # relaunch's port is asked after the decline branch and before the gate, so a bad
             # one is refused before the upgrade records anything
-            port_ahead = None
+            ui_ahead = None
             if accepted and was == "enabled" and m.data.get("ui") and \
                     self.actual_level(m.data, m.domain, consented=prompt.runs_as) == "subprocess":
-                port_ahead = self._assigned_ui_port(m.domain)
+                ui_ahead = self._ui_args(m.domain, m.data["ui"])
             record = None
             if needs_gate:
                 record = self._gate(prompt, operator, accepted, acks)  # refused: no change
@@ -1152,14 +1250,14 @@ class PluginManager:
             if was == "enabled":
                 # re-validated; invalid config parks. The operator was checked above and the
                 # domain lock is held, so the enable runs directly with the port assigned ahead
-                self._enable(m.domain, operator, ui_port=port_ahead)
+                self._enable(m.domain, operator, ui_args=ui_ahead)
             return self.installs.get(m.domain)
 
     # ---- uninstall -------------------------------------------------------- #
     def _data_folder(self, domain: str) -> Path:
         d = self.host.data_dir(domain)
         if not isinstance(d, (str, os.PathLike)):
-            raise PluginContractRefusal(f"uninstall REFUSED: the host's data_dir for "
+            raise PluginContractRefusal(f"REFUSED: the host's data_dir for "
                                         f"{domain!r} is {type(d).__name__}, not a path")
         return Path(d)
 
@@ -1353,6 +1451,39 @@ def _purge_modules(rec: dict) -> None:
     root = str(Path(rec["path"]))
     while root in sys.path:
         sys.path.remove(root)
+
+
+def _link_limits(queue_limit: int, write_timeout_s: float, more: "dict[str, int]") -> dict:
+    """The limits of each link, checked; a TypeError names a keyword that is no limit."""
+    unknown = sorted(set(more) - {"queue_bytes", "audiences_limit"})
+    if unknown:
+        raise TypeError(f"PluginManager() got an unexpected keyword argument {unknown[0]!r}")
+    limits = {"queue_limit": queue_limit, "queue_bytes": more.get("queue_bytes", QUEUE_BYTES),
+              "write_timeout_s": write_timeout_s,
+              "audiences_limit": more.get("audiences_limit", AUDIENCES_LIMIT)}
+    check_limits(**limits)
+    return limits
+
+
+def _ui_home_problem(home: Any) -> "str | None":
+    if home is None:
+        return None
+    if not isinstance(home, dict) or set(home) != {"host", "token"}:
+        return "it is no object with exactly host and token"
+    if not isinstance(home["token"], str) or not home["token"]:
+        return "its token is no text, or empty"
+    try:
+        host = ipaddress.IPv4Address(home["host"]) if isinstance(home["host"], str) else None
+    except ValueError:
+        host = None
+    if host is None or host.is_unspecified:
+        return "its host is no IPv4 address of this computer (0.0.0.0 is all of them)"
+    for why, bad in (("a loopback address", host.is_loopback),
+                     ("a multicast address", host.is_multicast),
+                     ("the broadcast address", host == ipaddress.IPv4Address("255.255.255.255"))):
+        if bad:
+            return f"its host {host} is {why}, which other devices of the home network can't open"
+    return None
 
 
 def _wheel_pkg(whl: Path) -> str:

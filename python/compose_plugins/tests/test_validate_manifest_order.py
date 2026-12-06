@@ -137,9 +137,9 @@ EVERY_FAULT_0_1 = {
 
 @pytest.mark.parametrize("contract, message", [
     ("0.9", "REFUSED — the manifest is written against contract 0.9, this host implements "
-            "contract 0.5 (newer MINOR; this host cannot read it)"),
+            "contract 0.6 (newer MINOR; this host cannot read it)"),
     ("1.0", "REFUSED — the manifest is written against contract 1.0, this host implements "
-            "contract 0.5 (different MAJOR)"),
+            "contract 0.6 (different MAJOR)"),
     ("1", 'REFUSED — \'1\' is malformed (expected "MAJOR.MINOR", for example "0.1")'),
     (None, 'REFUSED — None is not a string (expected "MAJOR.MINOR")'),
     (0.5, 'REFUSED — 0.5 is not a string (expected "MAJOR.MINOR")'),

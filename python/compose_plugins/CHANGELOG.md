@@ -1,5 +1,146 @@
 # Changelog
 
+## 0.6.0 (2026-12-05)
+
+Contract 0.6. Plug-ins of contract 0.1 to 0.5 run on as they are, and neither `resume` nor an update that asks for no more
+brings a new question. It needs the same `composebus==0.1.4` as 0.5.4.
+
+### Added, for plug-in authors
+
+- **Notices.** A notice says what is pending for somebody: 2 mails, 1 question, a full disk. It is a STATE message named
+  `notice/<audience>/<kind>`, and `operator` is the person. The new package `compose_plugins.peers` has three base
+  classes. An `Emitter` repeats the whole state on a period, so nothing is lost when a listener starts late. A `Collector`
+  hears the names that it lists and tells each item once: an urgent one at once, others at their age, as one short line.
+  It keeps the items of a source that has gone offline and marks them "as of". A `Watchdog` reports such a source, once for
+  each outage. `help(compose_plugins.peers)` has an example that runs.
+- **The manifest key `notices`**, which a plug-in in its own process needs to send or read them:
+  `{"publishes": ["mail"], "subscribes": ["notice/operator/*"]}`. Each entry has its own line in the consent. What isn't
+  named there doesn't get through.
+- **The manifest key `tab`**, beside `ui`: `{"after": "decisions", "badge": "mail"}` asks for a tab below one of the host's
+  pages, with the number of your notices of that kind.
+- **`ui.home_network`**, the reason why your page should open from other devices in the home network. If the operator
+  agrees and the host offers it, the plug-in has `ui_home` before `start`: `{"host": "<IPv4 address>", "token": "<text>"}`,
+  else None. The host must give an address that other devices can open: `0.0.0.0`, a loopback address, a multicast
+  address or `255.255.255.255` refuses the start and says why.
+- **`data_dir`** is set before `start`: the full path of the folder that is the plug-in's own. It stays the same after an
+  update. The library doesn't make the folder.
+
+### Added, for hosts
+
+- `PluginManager(host, host_kinds=..., queue_limit=1000, queue_bytes=64 MiB, write_timeout_s=300.0,
+  audiences_limit=64)`, and the same limits for `runner.SubprocessPlugin`. `host_kinds` are the kinds of notices
+  that the host sends itself. Each kind has one owner: an install or an update that declares the kind of the host or of
+  another installed plug-in is refused, naming the owner.
+- `PluginManager.link_counts(domain)`: how many states were replaced, events dropped and messages refused in this run.
+- `PluginManager.tab(domain)`: the tab that the plug-in asks for, or None. The host draws it.
+- `Host.notices_wake`: set it to False when a notice of a plug-in never wakes an idle agent; the consent then doesn't say
+  that it can. `Host.ui_home(domain)`: the address and a new token for a page at home; the default gives None.
+
+### Changed
+
+- **A host no longer waits for a plug-in in its own process.** Each has a queue and a thread that writes to it. When
+  `queue_limit` messages wait, only the newest state of each name is kept, and after that new events are dropped. Until now
+  the sender waited, and with it the host's clock and all other plug-ins. So a plug-in that is slow for long can miss
+  events. The queue is also full when the lines that wait pass `queue_bytes` (64 MiB). A STATE of a name that doesn't
+  wait goes to the end all the same, up to twice `queue_limit` lines and twice `queue_bytes`; above that it takes the
+  place of the oldest STATE that waits, which is removed and counts as a state replaced.
+- **A message of a plug-in's process may weigh at most 64 KiB decoded**, a count of memory and not of bytes: a notice of
+  256 KiB that is a list of `{}` is held as 6 MiB, and the host bus keeps 1,000 messages and the last value of each
+  name. The weight is an upper bound of what the parse holds on every supported Python (3.10 to 3.14: a text that is
+  not ASCII is priced at its largest header and 4 bytes a character), checked before anything is kept or published: on
+  the raw line, by a count of four bytes at C speed (a line of 16 MiB of `[]` costs a count, not a parse) and by a
+  scan for a run of more than 32 digits (an integer of thousands of digits costs a quarter of a second of the GIL
+  to parse; this holds inside a text too: a notice or an event whose text has 33 or more digits in a row is refused
+  and counted in `heavy["prescan"]`, so write a long number in groups), and exactly on what the parse made. A refused
+  message counts in `publishes_refused` and `heavy`, is logged once a minute, and the plug-in runs on. So the log of
+  the host bus holds at most 1,000 x 64 KiB = 62.5 MiB of them (about 66 MiB with what is around each message). This
+  is the rule for an event as well: a message over 64 KiB decoded is refused. A right frame of a notice weighs about
+  31 kB at the most. Measured on 49 shapes each sized to just under the
+  limit, the worst held-to-estimate ratio is 0.9996 on Python 3.9 to 3.11 and 0.9994 on 3.12 to 3.14 (3.9 is outside
+  the supported range, `requires-python >= 3.10`, and gave the same figures as 3.10), so it never passes 1.0; and the
+  longest stall of the host on the worst line shape (3,800 integers of 4,300 digits) is 13 to 16 ms, where it was about
+  260 ms before.
+- **A line from a plug-in's process longer than 16 MiB ends it**, with the status `failed(protocol: line too long)`;
+  the host doesn't hold more of it.
+- **One plug-in reaches at most `audiences_limit` (64) audiences with one kind of notice in a run.** A notice to
+  another audience is refused and counted in `publishes_refused`, with one log line a minute for the kind.
+- **What a sender gives is held within limits, each counted in `counts()` when it is hit.** A Collector clamps a
+  sender's numbers on the way in and counts such a frame as `clamped`: `period_s` into 0.5 s to 3,600 s, `validity_s`
+  and an item's `after_s` to at most 30 days (`validity_s` stays at least three of the clamped periods), `total` to at
+  most 1,000,000; only the clamped numbers are used. It holds at most `names_limit` (1,000) names and `emitters_limit`
+  (1,000) emitters, not counting those in `expects`. A frame under a new name above the limit, if nothing else refuses
+  it, takes the place of the silent name (no frame for three of its periods) that has been quiet longest, which is
+  forgotten with its items (`names-dropped`); if no name is silent, the frame is refused (`too-many-names`). A frame
+  of a new emitter above its limit takes the place of the emitter silent longest, if it has been silent past its
+  forgetting time (three clamped periods and 300 s); that one is forgotten with its items (`emitters-evicted`), else
+  the frame is refused (`too-many-emitters`). A name without items that has had no frame for a
+  day is forgotten, so the limit frees again; so is an emitter not in `expects` that holds no item once its last frame
+  is three of its periods and the outage timeout (300 s) old, 3 hours and 5 minutes at most (a Collector that was away
+  first waits one more of its periods), with its condition. Between two steps at most four frames of a name wait, the
+  last heard, and four times `names_limit` in all; above that the oldest heard goes (`inbox-dropped`). A Collector now
+  reads a frame in the sender's thread, looking at 256 KiB of it at most, and keeps only what it read: a text over its
+  limit (`instance` 33 characters, `emitter` and `kind` 32, `audience` 64, the name 104, `fragment` 40, an item's `id`
+  128 and `text` 60, `as_of` and `since` 24) makes the frame a `bad-frame`, counted at once, of which nothing is kept
+  or used as a key. An audience
+  with eight open tickets gets no new digest until one is answered or `ticket_s` has passed, and a step offers at most
+  32 digests: the next goes on with the audiences after the last one served. There are at most 200 marks for a name
+  and 20,000 in all; above that the oldest go (`marks-dropped`): of a name the mark touched least lately, and for all,
+  those of the name touched least lately. Its item may be told again. A mark of an item that its name no longer sends
+  goes once the item has been out of its frames for more than a day, also while the name speaks; a frame and a step
+  change only the marks they touch, and a step saves only when one changed. All digests of a step share one read-only
+  mapping of the conditions. A step and a digest cost time in proportion to what is held. The test
+  `test_bounds_fuzz.py` drives 1 to 64 random senders that break these rules, with every text at its limit and over
+  it and emitters that hold an item and fall silent, through a Collector and through the host. It checks each limit
+  and the time of a step after every step, the memory after the sends and after each step, and the peak of each hear
+  and step with the largest fields; `test_bounds_faults.py` takes each cap and clamp out, one at a time, and wants it
+  red. It measures what it names; it does not show that nothing else grows.
+- **A status in a plug-in's own words is cut to 1,000 characters**, such as the reason of `degraded(...)`; and of the
+  error output of a plug-in's process that has ended at most 64 KiB is read, without waiting for a process that it
+  started and that keeps the output open. A message put into a full queue costs the same however many wait, but for
+  one pass through the queue after a name was put twice while it wasn't full.
+- **A notice frame larger than 256 KiB is refused as `bad-frame`**: by the host, which counts it in
+  `publishes_refused` and logs it, and by a Collector, which counts it in `counts()`. A refused name is kept in
+  `refused_frames` and logged cut to 200 characters.
+- **An Emitter whose wall clock is outside the years 2000 to 2200 sends nothing**, since every reader refuses such a frame:
+  it logs that at most once a minute and counts each round and goodbye not sent in its new `counts()` as
+  `clock-out-of-range`. A board whose clock isn't set yet reads 1970.
+- **A notice frame whose `as_of` or `since` lies before 2000 or after 2200 is refused** as `bad-frame`, also in the
+  Emitter's check of its own frame: an item with such a `since` makes that audience's frame `unreadable`.
+  `format_line` raises only for a `limit` below 60: a time that the zone can't show is written in UTC, as `(as of 00:00Z)`.
+- **A plug-in that takes nothing from a waiting message for `write_timeout_s` is ended**, with the status
+  `failed(link broken: nothing read for 300s)`. `resume` starts it again.
+- What a plug-in may not publish, and an event that was dropped, gives a warning in the log of `compose_plugins.runner`, at
+  most once a minute for each name. `refused_frames` keeps the first 100 of a run.
+- The library sets the attribute `data_dir` before `start` only on a plug-in that has no value of its own of that name
+  (none, or None); one that made an attribute of that name keeps it. `ui_home` is set only for a plug-in that declares
+  `ui.home_network`; any other keeps what it made of that name.
+- **`Host.data_dir(domain)` is now asked at every `enable` and `resume`**, also for plug-ins of contract 0.1 to 0.5. A
+  host whose `data_dir` raises, or gives no path, now refuses to start them. A relative path is made full at that moment,
+  from the working directory of the host process, so give a full one.
+- **The `emitter` of a notice frame is the sender's own word, not proven.** A plug-in that may send a notice of any kind
+  can name another's emitter, so a Collector can't tell two senders that use one name apart, and a `Watchdog` of the
+  host's own emitters can be fooled by a plug-in that is allowed notices: a `stopping` frame under the name of one of
+  them opens an outage that isn't there, `ok` frames under it hide one that is. Let a Watchdog expect only emitters whose
+  senders you trust.
+- A manifest that states contract 0.5 or older and has `notices`, `tab` or `ui.home_network` is refused, naming the key and
+  0.6.
+- `runner.SubprocessPlugin` is a dataclass. Its arguments and checks are the same, and its `repr` shows no configuration.
+- Two more long functions are split into named steps (the child runner's `main` and the check of `bus`). Nothing changes
+  for a caller.
+
+### Fixed
+
+- **Two operations on different plug-ins at the same moment could fail or lose an install record.**
+  `InstallStore.put` now holds a lock from the reading to the writing. It covers the threads of one process, not two
+  processes on one folder.
+
+### Before you go back to 0.5
+
+Once the operator has agreed to a plug-in with `notices`, `tab` or `ui.home_network`, a 0.5 library can't read
+`consent.jsonl` any more, also after that plug-in is uninstalled. `resume` still works there, but `configure`, `enable`,
+`disable`, uninstalling and an update without a question are refused for every plug-in. Keep a copy of the state folder
+from before the first such install.
+
 ## 0.5.4 (2026-12-05)
 
 ### Changed

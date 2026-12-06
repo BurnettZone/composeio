@@ -448,9 +448,82 @@ def test_CXC_PC_V05_T_UI_NO_CONSENT(tmp_path):
 # =========================================================================== #
 # [CXC-PC-V05-T-VERSION-TABLE-0-5]
 # =========================================================================== #
-def test_CXC_PC_V05_T_VERSION_TABLE_0_5(tmp_path):
+def _table_row_problems(tmp_path, row) -> "list[str]":
+    """One row: the validator and the install agree with it, and a refusal has its words."""
+    from wave2_helpers import fixture_copy
+    rid, contract, ui, extra, ok, words = row
+    problems: "list[str]" = []
+    (tmp_path / rid).mkdir()
+
+    def edit(d, contract=contract, ui=ui, extra=extra, rid=rid):
+        d["contract"] = contract
+        if ui is not _ABSENT:
+            d["ui"] = copy.deepcopy(ui)
+        d.update(copy.deepcopy(extra))
+        if rid == "0.5-all":
+            d["config_schema"]["properties"]["path"] = {"type": "string"}
+    src = fixture_copy(tmp_path / rid, "v1", edit=edit, name="pkg")
+    host, pm = make03(tmp_path / rid / "st")
+    v_ok, _, _ = _outcome(lambda: _validate(_shipped_manifest(src)))
+    i_ok, text, _ = _outcome(lambda: pm.prepare_install(src))
+    if (v_ok, i_ok) != (ok, ok):
+        problems.append(f"{rid}: validator ok={v_ok}, install ok={i_ok}, want {ok}: {text}")
+        return problems
+    for w in words:
+        if w not in text:
+            problems.append(f"{rid}: refusal lacks {w!r}: {text}")
+    if ok:
+        p = do_install(pm, src)
+        if rid == "0.5-all":
+            adv = p.manifest.advisories
+            if [(a.code, a.field) for a in adv] != [
+                    ("config-grant-bearing", "config_schema/properties/path")]:
+                problems.append(f"{rid}: advisories {adv!r}")
+    return problems
+
+
+def _table_schema_problems() -> "list[str]":
     import compose_plugins.manifest as M
     from compose_plugins.version import HOST_CONTRACT
+    problems: "list[str]" = []
+    # the library constant, the shipped schema and the four earlier schema files
+    shipped5 = json.loads(resources.files("compose_plugins.schema")
+                          .joinpath("manifest-0.5.schema.json").read_text())
+    if not (HOST_CONTRACT == "0.6" and shipped5["x-compose-plugins-contract"] == "0.5"):
+        problems.append(f"constant {HOST_CONTRACT!r} vs schema "
+                        f"{shipped5['x-compose-plugins-contract']!r}")
+    if M.schema()["x-compose-plugins-contract"] != "0.6":
+        problems.append("schema() is not the 0.6 schema")
+    if "ui" not in shipped5["properties"]:
+        problems.append("the 0.5 schema has no ui property")
+    for c in ("0.1", "0.2", "0.3", "0.4"):
+        got = hashlib.sha256(resources.files("compose_plugins.schema")
+                             .joinpath(f"manifest-{c}.schema.json").read_bytes()).hexdigest()
+        if got != BASE_DIGESTS[f"schema/manifest-{c}.schema.json"]:
+            problems.append(f"manifest-{c}.schema.json changed: {got}")
+    return problems
+
+
+def _table_refusal_problems() -> "list[str]":
+    problems: "list[str]" = []
+    # the version table itself
+    from compose_plugins.errors import ContractVersionRefused
+    from compose_plugins.version import check_contract
+    for c in ("0.0", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6"):
+        check_contract(c)
+    with pytest.raises(ContractVersionRefused) as ei:
+        check_contract("0.7")
+    if not ("contract 0.7" in str(ei.value) and "contract 0.6" in str(ei.value)):
+        problems.append(f"0.7 refusal does not name both versions: {ei.value}")
+    # a 0.4 library refuses a 0.5 manifest by the same rule, naming both
+    with pytest.raises(ContractVersionRefused) as ei4:
+        check_contract("0.5", host_contract="0.4")
+    if not ("0.5" in str(ei4.value) and "0.4" in str(ei4.value)):
+        problems.append("a 0.4 host does not refuse 0.5 naming both")
+    return problems
+
+
+def test_CXC_PC_V05_T_VERSION_TABLE_0_5(tmp_path):
     cap = {"capabilities": ["agent-messaging"],
            "warnings": [{"id": "w", "title": "t", "text": "x"}]}
     rows = [
@@ -468,66 +541,10 @@ def test_CXC_PC_V05_T_VERSION_TABLE_0_5(tmp_path):
          ("may_not_embed", "defined from contract 0.4")),
         ("0.2-caps", "0.2", _ABSENT, {"capabilities": ["agent-messaging"]}, False,
          ("capabilities", "defined from contract 0.3")),
-        ("0.6-plain", "0.6", _ABSENT, {}, False, ("0.6", "0.5")),
+        ("0.7-plain", "0.7", _ABSENT, {}, False, ("0.7", "0.6")),
     ]
-    problems: "list[str]" = []
-    from wave2_helpers import fixture_copy
-    for rid, contract, ui, extra, ok, words in rows:
-        (tmp_path / rid).mkdir()
-
-        def edit(d, contract=contract, ui=ui, extra=extra, rid=rid):
-            d["contract"] = contract
-            if ui is not _ABSENT:
-                d["ui"] = copy.deepcopy(ui)
-            d.update(copy.deepcopy(extra))
-            if rid == "0.5-all":
-                d["config_schema"]["properties"]["path"] = {"type": "string"}
-        src = fixture_copy(tmp_path / rid, "v1", edit=edit, name="pkg")
-        host, pm = make03(tmp_path / rid / "st")
-        v_ok, _, _ = _outcome(lambda: _validate(_shipped_manifest(src)))
-        i_ok, text, _ = _outcome(lambda: pm.prepare_install(src))
-        if (v_ok, i_ok) != (ok, ok):
-            problems.append(f"{rid}: validator ok={v_ok}, install ok={i_ok}, want {ok}: {text}")
-            continue
-        for w in words:
-            if w not in text:
-                problems.append(f"{rid}: refusal lacks {w!r}: {text}")
-        if ok:
-            p = do_install(pm, src)
-            if rid == "0.5-all":
-                adv = p.manifest.advisories
-                if [(a.code, a.field) for a in adv] != [
-                        ("config-grant-bearing", "config_schema/properties/path")]:
-                    problems.append(f"{rid}: advisories {adv!r}")
-    # the library constant, the shipped schema and the four earlier schema files
-    shipped5 = json.loads(resources.files("compose_plugins.schema")
-                          .joinpath("manifest-0.5.schema.json").read_text())
-    if not (HOST_CONTRACT == "0.5" == shipped5["x-compose-plugins-contract"]):
-        problems.append(f"constant {HOST_CONTRACT!r} vs schema "
-                        f"{shipped5['x-compose-plugins-contract']!r}")
-    if M.schema()["x-compose-plugins-contract"] != "0.5":
-        problems.append("schema() is not the 0.5 schema")
-    if "ui" not in shipped5["properties"]:
-        problems.append("the 0.5 schema has no ui property")
-    for c in ("0.1", "0.2", "0.3", "0.4"):
-        got = hashlib.sha256(resources.files("compose_plugins.schema")
-                             .joinpath(f"manifest-{c}.schema.json").read_bytes()).hexdigest()
-        if got != BASE_DIGESTS[f"schema/manifest-{c}.schema.json"]:
-            problems.append(f"manifest-{c}.schema.json changed: {got}")
-    # the version table itself
-    from compose_plugins.errors import ContractVersionRefused
-    from compose_plugins.version import check_contract
-    for c in ("0.0", "0.1", "0.2", "0.3", "0.4", "0.5"):
-        check_contract(c)
-    with pytest.raises(ContractVersionRefused) as ei:
-        check_contract("0.6")
-    if not ("contract 0.6" in str(ei.value) and "contract 0.5" in str(ei.value)):
-        problems.append(f"0.6 refusal does not name both versions: {ei.value}")
-    # a 0.4 library refuses a 0.5 manifest by the same rule, naming both
-    with pytest.raises(ContractVersionRefused) as ei4:
-        check_contract("0.5", host_contract="0.4")
-    if not ("0.5" in str(ei4.value) and "0.4" in str(ei4.value)):
-        problems.append("a 0.4 host does not refuse 0.5 naming both")
+    problems = [p for row in rows for p in _table_row_problems(tmp_path, row)]
+    problems += _table_schema_problems() + _table_refusal_problems()
     assert not problems, "\n".join(problems)
 
 
@@ -570,11 +587,11 @@ def _type_of(prop: dict) -> str:
 
 def _check_pinned(s5: dict, validator_core, validator_optional, validator_required) -> "list[str]":
     bad = []
-    if set(s5["properties"]) != set(FROZEN_0_5) or set(validator_core) != set(FROZEN_0_5):
+    if set(s5["properties"]) != set(FROZEN_0_5) or set(validator_core) != set(FROZEN_0_5) | {"notices", "tab"}:
         bad.append("field set differs")
     if set(s5["required"]) != {f for f, (r, _, _) in FROZEN_0_5.items() if r == "required"}:
         bad.append("required set differs")
-    if set(validator_optional) != {f for f, (r, _, _) in FROZEN_0_5.items() if r == "optional"}:
+    if set(validator_optional) != {f for f, (r, _, _) in FROZEN_0_5.items() if r == "optional"} | {"notices", "tab"}:
         bad.append("validator optional set differs")
     for field, (_, typ, _) in FROZEN_0_5.items():
         if field in s5["properties"] and _type_of(s5["properties"][field]) != typ:
@@ -620,7 +637,7 @@ def test_CXC_PC_V05_MANIFEST_FROZEN_HOLDS_field_set_is_pinned():
     assert _check_pinned(broken, M.CORE_FIELDS, M.OPTIONAL_FIELDS, M.REQUIRED_FIELDS)
 
 
-def test_CXC_PC_V05_T_READS_0_4(tmp_path):
+def _frozen_file_problems() -> "list[str]":
     from compose_plugins.version import HOST_CONTRACT
     problems: "list[str]" = []
     # every fixture file and earlier schema file equals its digest at the 0.4 base
@@ -634,11 +651,16 @@ def test_CXC_PC_V05_T_READS_0_4(tmp_path):
     extra = [p for p in on_disk if p not in BASE_DIGESTS]
     if extra:
         problems.append(f"files added under fixtures/: {extra}")
-    if HOST_CONTRACT != "0.5":
+    if HOST_CONTRACT != "0.6":
         problems.append(f"HOST_CONTRACT is {HOST_CONTRACT!r}")
+    return problems
+
+
+def _plain_manifest_problems(tmp_path) -> "list[str]":
+    from wave2_helpers import fixture_copy
+    problems: "list[str]" = []
     # a manifest of contract 0.1 to 0.4 reads on a 0.5 host as before: same
     # manifest_sha256 of the shipped bytes, no ui
-    from wave2_helpers import fixture_copy
     for contract in ("0.1", "0.2", "0.3", "0.4"):
         (tmp_path / contract).mkdir()
         src = fixture_copy(tmp_path / contract, "v1",
@@ -651,6 +673,12 @@ def test_CXC_PC_V05_T_READS_0_4(tmp_path):
             problems.append(f"{contract}: manifest_sha256 changed")
         if contract in ("0.3", "0.4") and p.manifest.advisories != ():
             problems.append(f"{contract} plain manifest drew an advisory")
+    return problems
+
+
+def _path_and_ui_path_problems(tmp_path) -> "list[str]":
+    from wave2_helpers import fixture_copy
+    problems: "list[str]" = []
     # a 0.4 manifest whose config_schema has a property named `path` carries the
     # same advisory on a 0.5 host as under 0.4 (the 0.3 features apply to 0.3 and later)
     (tmp_path / "path").mkdir()
@@ -671,6 +699,12 @@ def test_CXC_PC_V05_T_READS_0_4(tmp_path):
         ok, text, _ = _outcome(lambda: pm.prepare_install(src))
         if not ok:
             problems.append(f"a 0.4 manifest repeating ui_path={val!r} was refused: {text}")
+    return problems
+
+
+def _caps_problems(tmp_path) -> "list[str]":
+    from wave2_helpers import fixture_copy
+    problems: "list[str]" = []
     # the 0.3 and 0.4 features are valid under 0.5
     (tmp_path / "caps").mkdir()
     src = fixture_copy(tmp_path / "caps", "v1", name="pkg", edit=lambda d: d.update(
@@ -680,6 +714,14 @@ def test_CXC_PC_V05_T_READS_0_4(tmp_path):
     p = pm.prepare_install(src)
     if p.manifest.capabilities != ("agent-messaging",) or p.manifest.may_not_embed is not True:
         problems.append("0.5 manifest lost its capabilities or may_not_embed")
+    return problems
+
+
+def test_CXC_PC_V05_T_READS_0_4(tmp_path):
+    problems = (_frozen_file_problems()
+                + _plain_manifest_problems(tmp_path)
+                + _path_and_ui_path_problems(tmp_path)
+                + _caps_problems(tmp_path))
     assert not problems, "\n".join(problems)
 
 

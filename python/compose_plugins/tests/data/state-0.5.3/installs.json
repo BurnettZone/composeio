@@ -1,0 +1,59 @@
+{
+  "label_printer": {
+    "consented_runs_as": "subprocess",
+    "domain": "label_printer",
+    "event_seq": 3,
+    "granted": [
+      "bus.publish:plugins/label_printer/printed:EVENT",
+      "bus.subscribe:plugins/label_printer/job:EVENT"
+    ],
+    "installed_at": "2026-12-05T01:09:58.064477Z",
+    "manifest": {
+      "bus": {
+        "publishes": [
+          {
+            "namespace": "plugins/label_printer/printed",
+            "type": "EVENT"
+          }
+        ],
+        "subscribes": [
+          {
+            "namespace": "plugins/label_printer/job",
+            "type": "EVENT"
+          }
+        ]
+      },
+      "config_schema": {
+        "properties": {
+          "copies": {
+            "default": 1,
+            "title": "Copies",
+            "type": "integer"
+          }
+        },
+        "title": "Config",
+        "type": "object"
+      },
+      "contract": "0.5",
+      "description": "Answers each job with the number of labels.",
+      "documentation": "https://example.invalid/label_printer",
+      "domain": "label_printer",
+      "hosts": {
+        "testhost": {}
+      },
+      "isolation_floor": "subprocess",
+      "name": "Label Printer",
+      "requirements": [],
+      "run": {
+        "entry": "label_printer.plugin:LabelPrinter",
+        "form": "python"
+      },
+      "version": "1.0.0"
+    },
+    "manifest_sha256": "6952c3fb29ce1f989bc8e4da0342e59541097a6dc28136b640b593e4b3e70e0d",
+    "path": "@STATE@/installed/label_printer",
+    "runs_as": "subprocess",
+    "state": "enabled",
+    "version": "1.0.0"
+  }
+}

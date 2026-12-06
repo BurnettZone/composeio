@@ -36,7 +36,7 @@ heavier dependency is an extra:
 |---|---|---|
 | `mqtt` | paho-mqtt (1.6.1 or 2.x) | the MQTT transport, the usual external bus |
 | `render` | numpy, skia-python, freetype-py, PySDL2 | the render engine, widgets, Composer and live windows |
-| `plugins` | compose-plugins 0.5.4 | the ComposeServer plug-in host |
+| `plugins` | compose-plugins 0.6.0 | the ComposeServer plug-in host |
 | `uart` | pyserial | the serial transport |
 | `terminal` | pyte | the terminal surfaces |
 | `ws` | websockets | the WebSocket listen connector |

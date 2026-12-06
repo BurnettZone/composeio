@@ -74,6 +74,7 @@ FROZEN = {
     "may_not_embed": ("optional", "boolean", "0.4"),
     # (0.5) [CXC-PC-V05-MANIFEST-FROZEN-HOLDS] rule (2): the one field 0.5 adds
     "ui": ("optional", "object", "0.5"),
+    "notices": ("optional", "object", "0.6"), "tab": ("optional", "object", "0.6"),
     "config_schema": ("required", "object", "0.1"),   # generated; always present when built
 }
 
@@ -94,9 +95,9 @@ def test_CXC_PC_V03_MANIFEST_FROZEN_field_set_is_pinned():
     import compose_plugins.manifest as M
     # [CXC-PC-V05-MANIFEST-FROZEN-HOLDS]: the 0.3 file keeps the 0.3 field set; the
     # 0.5 file and the validator carry it plus `may_not_embed` and `ui`
-    assert set(_schema("0.3")["properties"]) == set(FROZEN) - {"may_not_embed", "ui"}
-    assert set(_schema("0.4")["properties"]) == set(FROZEN) - {"ui"}
-    s3 = _schema("0.5")
+    assert set(_schema("0.3")["properties"]) == set(FROZEN) - {"may_not_embed", "ui", "notices", "tab"}
+    assert set(_schema("0.4")["properties"]) == set(FROZEN) - {"ui", "notices", "tab"}
+    s3 = _schema("0.6")
     assert set(s3["properties"]) == set(FROZEN) == set(M.CORE_FIELDS)
     assert set(s3["required"]) == {f for f, (r, _, _) in FROZEN.items() if r == "required"}
     assert set(M.REQUIRED_FIELDS + M.GENERATED_FIELDS) == set(s3["required"])
@@ -106,7 +107,7 @@ def test_CXC_PC_V03_MANIFEST_FROZEN_field_set_is_pinned():
         assert _type_of(s3["properties"][field]) == typ, field
         in01, in02 = field in _schema("0.1")["properties"], field in _schema("0.2")["properties"]
         in03 = field in _schema("0.3")["properties"]
-        assert ("0.1" if in01 else "0.2" if in02 else "0.3" if in03 else "0.4" if field in _schema("0.4")["properties"] else "0.5") == frm, field
+        assert ("0.1" if in01 else "0.2" if in02 else "0.3" if in03 else "0.4" if field in _schema("0.4")["properties"] else "0.5" if field in _schema("0.5")["properties"] else "0.6") == frm, field
     assert s3["additionalProperties"] is False
     # no required field was ever added after 0.1 (a field is added only as optional)
     assert set(_schema("0.1")["required"]) == set(_schema("0.2")["required"]) == set(
@@ -169,7 +170,7 @@ def test_CXC_PC_V03_T_READS_0_2_conformance_script_passes_steps_and_NC1_to_NC10(
         assert f"STEP {sid} " in text, sid
         i = text.index(f"STEP {sid} ")
         assert "-> PASS" in text[i:i + 6000].split("STEP ", 2)[1], sid
-    assert "contract=0.5" in text       # [CXC-PC-V05-VERSION-0-5] rule (1)
+    assert "contract=0.6" in text       # [CXC-PC-V05-VERSION-0-5] rule (1)
 
 
 def test_CXC_PC_V03_T_READS_0_2_the_two_new_controls_can_fail(tmp_path, monkeypatch):
@@ -193,11 +194,11 @@ def test_CXC_PC_V03_T_READS_0_2_the_two_new_controls_can_fail(tmp_path, monkeypa
 
 def test_CXC_PC_V03_NC_CONTRACT_MISMATCH_input_is_the_next_minor():
     """CXC-PC-V03-VERSION-0-3 negative-control-input: NC3 sends the host's MINOR plus
-    one ("0.6" from 0.5, [CXC-PC-V05-VERSION-0-5] consequence), so the control still tests
+    one ("0.7" from 0.6, [CXC-PC-V05-VERSION-0-5] consequence), so the control still tests
     a manifest newer than the host."""
     from compose_plugins import conformance
     from compose_plugins.version import HOST_CONTRACT
-    assert conformance._next_minor(HOST_CONTRACT) == "0.6"
+    assert conformance._next_minor(HOST_CONTRACT) == "0.7"
 
 
 # =========================================================================== #

@@ -125,6 +125,9 @@ class Host:
     #: beyond loopback MUST set "beyond-loopback"; an upgrade that adds, changes or
     #: removes ``ui`` is then a consent trigger.
     ui_exposure: str = "loopback"
+    #: (0.6) whether a notice of a plug-in can wake an idle agent of this host; the consent
+    #: screen says so, unless this is False
+    notices_wake: bool = True
 
     def __init__(self, name: str, *, state_root: "str | Path",
                  minimum_isolation: str = "inprocess",
@@ -199,6 +202,15 @@ class Host:
             s.bind(("127.0.0.1", 0))
             return s.getsockname()[1]
 
+    def ui_home(self, domain: str) -> "dict | None":
+        """(0.6) Where the page of a plug-in that declares ``ui.home_network`` can also be
+        reached: None (the default), or ``{"host": "<IPv4 address>", "token": "<text>"}``
+        with a token that is new at each call. Called once at each launch, never at the
+        in-process level. The plug-in then listens at its port on that address too, and
+        the host opens the page there with ``?ui_token=<token>``. When the address changes,
+        the host starts the plug-in again."""
+        return None
+
     # ---- (0.3) the two optional members ----------------------------------- #
     def policy(self, view: PolicyView) -> HostPolicy:
         """[CXC-PC-V03-HOST-POLICY-HOOK]: host-required warnings keyed on the
@@ -209,7 +221,8 @@ class Host:
 
     def data_dir(self, domain: str) -> Path:
         """[CXC-PC-V03-UNINSTALL-DATA-CHOICE] / [CXC-PC-V03-RULING-DATA-FOLDER]:
-        the plug-in's data folder, ``<state_root>/data/<domain>`` by default. The
+        the plug-in's data folder, ``<state_root>/data/<domain>`` by default. (0.6)
+        The plug-in is told its full path as ``data_dir`` before each start. The
         library creates, reads and writes nothing in it; it only removes it, at
         uninstall with ``delete_data``, after a path-safety preflight."""
         return self.state_root / "data" / domain

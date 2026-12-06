@@ -1,0 +1,42 @@
+{
+  "contract": "0.5",
+  "domain": "label_printer",
+  "name": "Label Printer",
+  "version": "1.0.0",
+  "description": "Answers each job with the number of labels.",
+  "documentation": "https://example.invalid/label_printer",
+  "requirements": [],
+  "run": {
+    "form": "python",
+    "entry": "label_printer.plugin:LabelPrinter"
+  },
+  "isolation_floor": "subprocess",
+  "hosts": {
+    "testhost": {}
+  },
+  "config_schema": {
+    "properties": {
+      "copies": {
+        "default": 1,
+        "title": "Copies",
+        "type": "integer"
+      }
+    },
+    "title": "Config",
+    "type": "object"
+  },
+  "bus": {
+    "publishes": [
+      {
+        "namespace": "plugins/label_printer/printed",
+        "type": "EVENT"
+      }
+    ],
+    "subscribes": [
+      {
+        "namespace": "plugins/label_printer/job",
+        "type": "EVENT"
+      }
+    ]
+  }
+}

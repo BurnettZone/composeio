@@ -25,6 +25,11 @@ from composeio import composeserver_plugins as CP
 from composeio.composeserver import ComposeServer
 from composeio.composeserver_loader import load_tenant_manifest
 
+#: the contract of the compose_plugins of THIS tree (0.6 since compose-plugins 0.6.0). Written here,
+#: not read from the package under test; conftest.py puts the tree's package first on the path,
+#: and test_sibling_distributions.py is red if an installed one is imported instead
+CONTRACT = "0.6"
+
 
 @pytest.fixture(autouse=True)
 def _release_plugin_managers():
@@ -248,9 +253,8 @@ def test_tenant_manifest_domain_with_an_install_record_is_enabled(tmp_path, leve
         assert wait_for(lambda: bus.get_state("plugins/hello_world/greeting")
                         == "from tenant manifest")
         status = bus.get_state("_server/plugins/hello_world/status")
-        # the host reports the contract its compose_plugins implements: 0.5
-        # since compose-plugins 0.5.0 ([CXC-PC-V05-VERSION-0-5] rule (1))
-        assert status["status"] == "running" and status["contract"] == "0.5"
+        # the host reports the contract its compose_plugins implements (CONTRACT)
+        assert status["status"] == "running" and status["contract"] == CONTRACT
     finally:
         host.manager.disable("hello_world")
 
@@ -271,7 +275,7 @@ def test_conformance_passes_on_composeserver(tmp_path, level):
     assert rc == 0, text
     # spec 95 r24: foreign_host "gnomon", and no host_section, so every manifest
     # the runner installs carries hosts.composeio == {}
-    assert f"isolation={level} contract=0.5 foreign_host=gnomon " in text
+    assert f"isolation={level} contract={CONTRACT} foreign_host=gnomon " in text
     written = [ln for ln in text.splitlines() if "observed hosts.composeio written" in ln]
     assert written and all(ln.endswith(": {}") for ln in written), written
     assert "unknown key in hosts.gnomon -> state: installed" in text
