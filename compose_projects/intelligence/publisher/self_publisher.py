@@ -347,6 +347,26 @@ def _parse_mqtt_url(url: str) -> tuple[str, int]:
     return host or "localhost", int(port) if port else 1883
 
 
+def _apply_readings(lines: dict, ctx, rl, self_ns) -> dict:
+    """Add the hud readings to the computed lines, then apply the carried-identity rewrite."""
+    if ctx is not None:
+        # Rich gauge payload ([CXC-ICV-GAUGE] dict form): pct + token breakdown +
+        # a display source label matching the pre-vis ("src: stdin · used_percentage").
+        lines["self/context_pct"] = {"pct": ctx["pct"], "tokens": ctx["tokens"],
+                                     "max_tokens": ctx["max_tokens"],
+                                     "source": "stdin · used_percentage"}
+    # self/rate_limit from the hud external-usage snapshot (the ledger's rate-limit cells).
+    # None (absent/malformed/stale/no-reading) -> omit the line -> the ledger keeps its seed.
+    if rl is not None:
+        lines["self/rate_limit"] = rl
+    # [CXC-IH-5A] carried-identity rewrite (opt-in). Applied AFTER every reading is built
+    # so it catches the whole set (context_pct override + rate_limit included); a no-op in
+    # legacy mode so the live architect's `self/*` topics are byte-for-byte unchanged.
+    if self_ns:
+        lines = apply_self_id_namespace(lines, self_ns)
+    return lines
+
+
 def run(jsonl_path: str, mqtt_url: str, meta: str | None, state_file: str | None,
         poll_s: float, external_usage_path: str | None = None,
         external_usage_max_age: float | None = 300.0,
@@ -415,43 +435,27 @@ def run(jsonl_path: str, mqtt_url: str, meta: str | None, state_file: str | None
                      f"{'yes (authoritative context)' if hud_seen else 'no -> jsonl estimate'}; "
                      f"rate_limit={'yes' if rl_seen else 'no -> ledger keeps seed'} <- {ext_path})\n")
 
-    def _tick() -> None:
-        try:
-            d = SelfSensor.from_jsonl(jsonl_path, registration_manifest=meta).parse()
-            # Authoritative context first (haven-hud snapshot); tee it to the state file so the
-            # launcher's HarnessMonitor sees the real % too. Fall back to a wired --emit-state
-            # file, then to the over-reading JSONL estimate.
-            ctx = _read_hud_cache(jsonl_path)
-            if ctx is not None:
-                _write_state_file(state_file, ctx)
-                level = ctx["level"]
-            else:
-                level = _read_state_level(state_file)
-            lines = compute_lines(d, level)
-            if ctx is not None:
-                # Rich gauge payload ([CXC-ICV-GAUGE] dict form): pct + token breakdown +
-                # a display source label matching the pre-vis ("src: stdin · used_percentage").
-                lines["self/context_pct"] = {"pct": ctx["pct"], "tokens": ctx["tokens"],
-                                             "max_tokens": ctx["max_tokens"],
-                                             "source": "stdin · used_percentage"}
-            # self/rate_limit from the hud external-usage snapshot (the ledger's rate-limit cells).
-            # None (absent/malformed/stale/no-reading) -> omit the line -> the ledger keeps its seed.
-            rl = _read_external_usage(ext_path, external_usage_max_age)
-            if rl is not None:
-                lines["self/rate_limit"] = rl
-            # [CXC-IH-5A] carried-identity rewrite (opt-in). Applied AFTER every reading is built
-            # so it catches the whole set (context_pct override + rate_limit included); a no-op in
-            # legacy mode so the live architect's `self/*` topics are byte-for-byte unchanged.
-            if self_ns:
-                lines = apply_self_id_namespace(lines, self_ns)
-            for ns, val in lines.items():
-                _emit(ns, val)
-            source_bus.manifest(SRC, only_if_grown=True)
-        except Exception as exc:  # a bad read must never kill the daemon
-            sys.stderr.write(f"[self_publisher] read error (continuing): {exc!r}\n")
+    def _tick_body() -> None:
+        d = SelfSensor.from_jsonl(jsonl_path, registration_manifest=meta).parse()
+        # Authoritative context first (haven-hud snapshot); tee it to the state file so the
+        # launcher's HarnessMonitor sees the real % too. Fall back to a wired --emit-state
+        # file, then to the over-reading JSONL estimate.
+        ctx = _read_hud_cache(jsonl_path)
+        if ctx is not None:
+            _write_state_file(state_file, ctx)
+            level = ctx["level"]
+        else:
+            level = _read_state_level(state_file)
+        lines = _apply_readings(
+            compute_lines(d, level), ctx,
+            _read_external_usage(ext_path, external_usage_max_age), self_ns)
+        for ns, val in lines.items():
+            _emit(ns, val)
+        source_bus.manifest(SRC, only_if_grown=True)
 
+    _tick = source_bus.guarded_tick(_tick_body, name=SRC, bus=b)  # one failure: logged, then "failing"
     _tick()                            # publish NOW, then park — see slice 2
-    source_bus.park(stop, poll_s=poll_s, on_tick=_tick)
+    source_bus.park(stop, poll_s=poll_s, on_tick=_tick, name=SRC, bus=b)
     return 0
 
 

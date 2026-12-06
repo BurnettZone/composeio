@@ -144,6 +144,26 @@ class Curator:
 # (run(), the paho publish loop, the self/decisions publish, the singleton); what
 # remains there is the PURE shaper build_projection(), which this module still imports.
 # ---------------------------------------------------------------------------
+def _curate_handler(curator, reassert, publish_new, corpus: str, anchor: str):
+    """The bus callback for a curation intent: apply it, re-project, publish the new value."""
+    def on_curate(ns: str, value, _old) -> None:
+        if ns != CURATE_NS:
+            return                       # another `_app/decisions/*` member
+        intent = value.get("val", value) if isinstance(value, dict) else value
+        if not isinstance(intent, dict):
+            return
+        out = curator.apply(intent)
+        sys.stderr.write(f"[decisions_curator] apply {intent.get('op')} "
+                         f"{intent.get('id')} -> ok={out.get('ok')}\n")
+        if out.get("ok"):
+            pl = curator.reproject(str(intent.get("corpus") or corpus),
+                                   anchor or str(intent.get("id") or ""))
+            if pl is not None:
+                reassert.send(lambda: publish_new(pl))   # a NEW value of our own
+
+    return on_curate
+
+
 def run(mqtt_url: str, corpus: str, factlattice_root: str,
         anchor: str = "", _loops: Optional[int] = None,
         *, bus=None, stop=None) -> int:
@@ -196,20 +216,7 @@ def run(mqtt_url: str, corpus: str, factlattice_root: str,
             reassert.try_resend(
                 lambda: b.publish_state(DECISIONS_NS, last["pl"], source=SRC))
 
-    def on_curate(ns: str, value, _old) -> None:
-        if ns != CURATE_NS:
-            return                       # another `_app/decisions/*` member
-        intent = value.get("val", value) if isinstance(value, dict) else value
-        if not isinstance(intent, dict):
-            return
-        out = curator.apply(intent)
-        sys.stderr.write(f"[decisions_curator] apply {intent.get('op')} "
-                         f"{intent.get('id')} -> ok={out.get('ok')}\n")
-        if out.get("ok"):
-            pl = curator.reproject(str(intent.get("corpus") or corpus),
-                                   anchor or str(intent.get("id") or ""))
-            if pl is not None:
-                reassert.send(lambda: _publish_new(pl))   # a NEW value of our own
+    on_curate = _curate_handler(curator, reassert, _publish_new, corpus, anchor)
 
     b.subscribe_pattern("_app/decisions/*", on_curate)
     sys.stderr.write(f"[decisions_curator] listening {CURATE_NS}\n")
@@ -217,7 +224,7 @@ def run(mqtt_url: str, corpus: str, factlattice_root: str,
         # bounded run, for a test harness — the ONLY caller that passes _loops
         time.sleep(0.5 * _loops)
         return 0
-    source_bus.park(stop, poll_s=TICK_S, on_tick=renew)
+    source_bus.park(stop, poll_s=TICK_S, on_tick=renew, name=SRC, bus=b)
     return 0
 
 

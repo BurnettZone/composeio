@@ -82,16 +82,14 @@ def run(meta_path: str, mqtt_url: str, poll_s: float,
     source_bus.manifest(SRC)
     sys.stderr.write(f"[meta_publisher] {meta_path} -> {NS} every {poll_s}s\n")
 
-    def _tick() -> None:
-        try:
-            with open(meta_path, encoding="utf-8") as f:
-                meta = json.load(f)
-            b.publish_state(NS, project(meta), source=SRC)
-        except Exception as exc:  # a bad read must never kill the daemon
-            sys.stderr.write(f"[meta_publisher] read error (continuing): {exc!r}\n")
+    def _tick_body() -> None:
+        with open(meta_path, encoding="utf-8") as f:
+            meta = json.load(f)
+        b.publish_state(NS, project(meta), source=SRC)
 
+    _tick = source_bus.guarded_tick(_tick_body, name=SRC, bus=b)  # one failure: logged, then "failing"
     _tick()                            # publish NOW, then park — see slice 2
-    source_bus.park(stop, poll_s=poll_s, on_tick=_tick)
+    source_bus.park(stop, poll_s=poll_s, on_tick=_tick, name=SRC, bus=b)
     return 0
 
 

@@ -436,13 +436,17 @@ class PrintServicesPlugin(ComposePlugin):
         stop = self._hb_stop
         svc = self._service
         assert stop is not None and svc is not None
-        while not stop.wait(svc.heartbeat_s):
-            try:
-                svc._publish_all_registry()
-                self._publish_aggregate_registry()
-                svc._publish_all_status()
-            except Exception:  # noqa: BLE001 — a heartbeat tick must not die
-                logger.exception("print_services plugin heartbeat tick raised")
+        # The shared guarded tick loop ([CXC-SOB-TICK-SURVIVES]): one failed beat is logged
+        # (thinned for a persistent fault), says "failing" as state, and the next beat runs.
+        from composeio.source_bus import park
+
+        def _beat() -> None:
+            svc._publish_all_registry()
+            self._publish_aggregate_registry()
+            svc._publish_all_status()
+
+        park(stop, poll_s=svc.heartbeat_s, on_tick=_beat,
+             name="print_services_plugin", bus=self._bus)
 
 
 # --------------------------------------------------------------------------- #

@@ -17,9 +17,14 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
+from composeio.source_bus import guarded_tick
+
 from .correlation import CorrelationTracker
 
 logger = logging.getLogger("composeio.mcp.intelligence")
+
+#: The name the heartbeat's health is published under (one name for every session).
+HEARTBEAT_SOURCE = "composer-mcp-heartbeat"
 
 # Intelligence capabilities derived from the tool set
 CAPABILITIES = ["layout", "binding", "property", "structure", "file", "review"]
@@ -100,27 +105,37 @@ class IntelligenceSession:
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
 
     async def _heartbeat_loop(self) -> None:
-        """Publish heartbeat every 10 seconds (CXC-INTEL-HEARTBEAT)."""
+        """Publish heartbeat every 10 seconds (CXC-INTEL-HEARTBEAT).
+
+        An asyncio task, so ``park`` does not run it; each beat goes through the shared
+        ``guarded_tick`` ([CXC-SOB-TICK-SURVIVES]): one failed publish is logged and the next beat
+        runs, and the failure is said as STATE on ``_source/composer-mcp-heartbeat/health``
+        ([CXC-SOB-TICK-HEALTH]; no "stopped": other sessions share the name).
+        """
+        beat = guarded_tick(self._beat, name=HEARTBEAT_SOURCE, bus=self._external_bus)
         try:
             while True:
                 await asyncio.sleep(10)
-                self._external_bus.publish_event(
-                    "composer/intelligence/heartbeat",
-                    "heartbeat",
-                    data={
-                        "agent_id": self._state.agent_id,
-                        "active_task": self._state.active_task,
-                        "source": self._state.agent_id,
-                        "timestamp": time.time(),
-                    },
-                    source=self._state.agent_id,
-                )
-                logger.debug(
-                    f"Heartbeat: {self._state.agent_id} "
-                    f"(task: {self._state.active_task})"
-                )
+                beat()
         except asyncio.CancelledError:
             logger.debug("Heartbeat loop cancelled")
+
+    def _beat(self) -> None:
+        self._external_bus.publish_event(
+            "composer/intelligence/heartbeat",
+            "heartbeat",
+            data={
+                "agent_id": self._state.agent_id,
+                "active_task": self._state.active_task,
+                "source": self._state.agent_id,
+                "timestamp": time.time(),
+            },
+            source=self._state.agent_id,
+        )
+        logger.debug(
+            f"Heartbeat: {self._state.agent_id} "
+            f"(task: {self._state.active_task})"
+        )
 
     async def leave(self) -> None:
         """Leave the bus. Called on SSE disconnect (MCP-LIFECYCLE-LEAVE)."""

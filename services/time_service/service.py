@@ -86,11 +86,14 @@ class TimeService:
         self._bus = bus
         # Declare with the json engine so an epoch int (and a body's shifted
         # epoch) validates cleanly; a strict/range engine would reject it.
-        bus.ensure_namespace(topics.BASE, "json")
+        # The cadence is DECLARED ([CXC-SOB-TICK-HEALTH]): if the tick thread stops, the base
+        # and every body derived from it read STALE after 3 intervals, not "current" for ever.
+        bus.register_namespace(topics.BASE, "json", refresh_interval=self.tick_interval)
         for b in self.bodies:
             if not b.realizes_in(self.profile.base_mode):
                 continue
-            bus.ensure_namespace(topics.body(b.name), "json")
+            bus.register_namespace(topics.body(b.name), "json",
+                                   refresh_interval=self.tick_interval)
             bus.subscribe(topics.BASE, self._body_publisher(b))
 
     def _body_publisher(self, body: TimeBody) -> Callable[[str, Any, Any], None]:
@@ -152,19 +155,19 @@ class TimeService:
             self._game_start = self.clock()
         # Immediate snapshot: a subscriber present at start must not wait a whole
         # interval for the first value ([DD-TIME-SCHEDULE-RETAINED]).
-        self.tick()
-        self._stop.clear()
-        self._thread = threading.Thread(
-            target=self._loop, name="time_service-tick", daemon=True
-        )
-        self._thread.start()
+        # lazy: this module names no kernel class at import time (the services suites collect
+        # it before conftest seats python/ on sys.path)
+        from composeio.source_bus import guarded_tick, start_tick_thread
 
-    def _loop(self) -> None:
-        # `Event.wait(interval)` returns True only when stop() is signalled, so
-        # the loop ticks every interval and exits promptly on stop — no busy-wait,
-        # no drift-accumulating sleep-then-check race.
-        while not self._stop.wait(self.tick_interval):
-            self.tick()
+        # The FIRST tick is guarded too: one failed first measurement must not stop the
+        # service from starting ([CXC-SOB-TICK-SURVIVES]); the loop shares the same guard.
+        tick = guarded_tick(self.tick, name="time_service", bus=self._bus)
+        tick()
+        self._stop.clear()
+        # The shared guarded tick loop ([CXC-SOB-TICK-SURVIVES]): the stop Event is also the
+        # timer, so there is no busy-wait; a failed tick is logged and the next one runs.
+        self._thread = start_tick_thread(
+            "time_service", self.tick_interval, tick, stop=self._stop, bus=self._bus)
 
     def stop(self) -> None:
         """Signal the tick loop to stop and join it."""

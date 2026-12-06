@@ -181,18 +181,16 @@ def run(ledger_path: str, mqtt_url: str, session: Optional[str],
     sys.stderr.write(f"[deliverable_publisher] {ledger_path} -> {NS} every "
                      f"{poll_s}s; opened={opened_path}\n")
 
-    def _tick() -> None:
-        try:
-            with open(ledger_path, encoding="utf-8") as f:
-                text = f.read()
-            b.publish_state(NS, compute_payload(text, session,
-                                                _load_opened(opened_path)),
-                            source=SRC)
-        except Exception as exc:  # a bad read must never kill the daemon
-            sys.stderr.write(f"[deliverable_publisher] read error (continuing): {exc!r}\n")
+    def _tick_body() -> None:
+        with open(ledger_path, encoding="utf-8") as f:
+            text = f.read()
+        b.publish_state(NS, compute_payload(text, session,
+                                            _load_opened(opened_path)),
+                        source=SRC)
 
+    _tick = source_bus.guarded_tick(_tick_body, name=SRC, bus=b)  # one failure: logged, then "failing"
     _tick()                            # publish NOW, then park — see slice 2
-    source_bus.park(stop, poll_s=poll_s, on_tick=_tick)
+    source_bus.park(stop, poll_s=poll_s, on_tick=_tick, name=SRC, bus=b)
     return 0
 
 

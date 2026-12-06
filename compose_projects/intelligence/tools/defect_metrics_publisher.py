@@ -271,20 +271,17 @@ def run(mqtt_url: str, interval: float, intelligence_id: str,
     except Exception as exc:  # noqa: BLE001 — reconcile is best-effort
         sys.stderr.write(f"[defect_metrics_publisher] reconcile skipped: {exc!r}\n")
 
-    def _tick() -> None:
-        try:
-            payload = build_rollup()
-            b.publish_state(ns, payload, source=SRC)
-            sys.stderr.write(f"[defect_metrics_publisher] published "
-                             f"{payload['total']} investigation(s), "
-                             f"{len(payload['fix_resistant'])} fix-resistant\n")
-        except Exception as exc:
-            sys.stderr.write(f"[defect_metrics_publisher] read error "
-                             f"(continuing): {exc!r}\n")
+    def _tick_body() -> None:
+        payload = build_rollup()
+        b.publish_state(ns, payload, source=SRC)
+        sys.stderr.write(f"[defect_metrics_publisher] published "
+                         f"{payload['total']} investigation(s), "
+                         f"{len(payload['fix_resistant'])} fix-resistant\n")
 
+    _tick = source_bus.guarded_tick(_tick_body, name=SRC, bus=b)  # one failure: logged, then "failing"
     if _loops is None:
         _tick()                        # publish NOW, then park — see slice 2
-        source_bus.park(stop, poll_s=interval, on_tick=_tick)
+        source_bus.park(stop, poll_s=interval, on_tick=_tick, name=SRC, bus=b)
     else:
         for _i in range(_loops):       # bounded, for tests only
             _tick()
