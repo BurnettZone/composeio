@@ -57,7 +57,8 @@ REQUIRED_FIELDS = ("contract", "domain", "name", "version", "description",
                    "documentation", "requirements", "run", "hosts")
 OPTIONAL_FIELDS = ("issue_tracker", "codeowners", "isolation_floor", "bus",
                    "standard_questions", "permissions", "license", "eula",
-                   "capabilities", "warnings", "may_not_embed", "ui")
+                   "capabilities", "warnings", "may_not_embed", "ui", "notices",
+                   "tab")
 #: [CXC-PC-V02-VERSION-0-2] rule (3): fields defined from contract 0.2. A
 #: manifest is read by the contract it STATES, so one that states an earlier
 #: contract and carries any of these is refused naming the key.
@@ -71,6 +72,16 @@ FIELDS_FROM_0_4 = ("may_not_embed",)
 #: [CXC-PC-V05-UI] rule (3): the one field defined from contract 0.5, read by the
 #: contract the manifest STATES, like the fields above
 FIELDS_FROM_0_5 = ("ui",)
+#: the fields defined from contract 0.6, read by the contract the manifest STATES, like
+#: the fields above: the notices a plug-in sends and reads, and its tab in the host
+FIELDS_FROM_0_6 = ("notices", "tab")
+#: the one key inside ``ui`` defined from contract 0.6: why the page shall be reachable
+#: from the home network
+UI_HOME_KEY = "home_network"
+HOME_REASON_MAX = 120
+TAB_KEYS = ("after", "badge")
+NOTICES_KEYS = ("publishes", "subscribes")
+NOTICES_MAX = 16
 #: [CXC-PC-V05-UI] rule (5): the only keys inside ``ui``, required first
 UI_REQUIRED_KEYS = ("port_arg", "ui_path")
 UI_KEYS = ("port_arg", "ui_path", "health_path")
@@ -226,6 +237,9 @@ _CC_NO_LF = _cls(((0x0, 0x9), (0xb, 0x1f), (0x7f, 0x9f)))
 _FS_SEGMENT = rf"(?!\.\.?(?:/|{_END}))[^/~*?\[{_CC}]+"
 _EULA_SEG = rf"(?!\.\.?(?:/|{_END}))[^/\\{_CC}]+"
 _PIN_VERSION = r"[A-Za-z0-9][A-Za-z0-9.+!_-]*"
+#: the two parts of a notice's name, ``notice/<audience>/<kind>``
+_AUDIENCE = r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}"
+_KIND = r"[a-z][a-z0-9_-]{0,31}"
 # PEP 503 spellings of the host-provided names (case-insensitive by hand)
 _HOST_PROVIDED_LOOKAHEAD = (
     r"(?!(?:[Cc][Oo][Mm][Pp][Oo][Ss][Ee][Bb][Uu][Ss]"
@@ -269,6 +283,9 @@ PATTERNS = {
     "warning_title": rf"^[^{_LB}]*[^{_BLANK}][^{_LB}]*{_END}",
     # not blank, no control character other than line feed
     "warning_text": rf"^[^{_CC_NO_LF}]*[^{_BLANK}{_CC_NO_LF}][^{_CC_NO_LF}]*{_END}",
+    "notice_kind": rf"^{_KIND}{_END}",
+    # notice/*, notice/*/<kind>, notice/<audience>/* or notice/<audience>/<kind>
+    "notice_entry": (rf"^notice/(?:\*|\*/{_KIND}|{_AUDIENCE}/\*|{_AUDIENCE}/{_KIND}){_END}"),
     "standard_questions": (r"^(?![/\\])(?![A-Za-z]:)"
                            r"(?!(?:[\s\S]*[/\\])?\.\.(?:[/\\]|(?![\s\S])))[\s\S]+" + _END),
 }
@@ -280,6 +297,18 @@ def matches(rule: str, value: object) -> bool:
     """True iff ``value`` is a string the named pattern accepts (``re.search``,
     which is JSON Schema's ``pattern`` semantics)."""
     return isinstance(value, str) and re.search(PATTERNS[rule], value) is not None
+
+
+def is_notice(name: object) -> bool:
+    """True iff ``name`` is the whole name of a notice, ``notice/<audience>/<kind>``."""
+    return matches("notice_entry", name) and "*" not in name  # type: ignore[operator]
+
+
+def notice_covers(entry: str, other: str) -> bool:
+    """True iff ``entry`` takes every notice that ``other`` (an entry or a name) takes."""
+    def parts(text: str) -> "list[str]":       # ``notice/*`` reads as ``notice/*/*``
+        return [*text.split("/"), "*"][1:3]
+    return all(a in ("*", b) for a, b in zip(parts(entry), parts(other)))
 
 
 _LINE_BREAK_RE = re.compile(f"[{_LB}]")
@@ -549,6 +578,30 @@ class Manifest:
                 for e in self.data.get("bus", {}).get("subscribes", [])]
 
     @property
+    def notice_publishes(self) -> "list[str]":
+        """(0.6) The kinds of notices the plug-in may send; [] when none."""
+        return list(self.data.get("notices", {}).get("publishes", []))
+
+    @property
+    def notice_subscribes(self) -> "list[str]":
+        """(0.6) The entries of the notices the plug-in may read; [] when none."""
+        return list(self.data.get("notices", {}).get("subscribes", []))
+
+    @property
+    def page_grants(self) -> "list[tuple[str, str, str]]":
+        """(0.6) What the page asks for, as (label, consent line, grant)."""
+        out, tab = [], self.data.get("tab")
+        if tab is not None:
+            below = f' below "{tab["after"]}"' if "after" in tab else ""
+            number = " with a number" if "badge" in tab else ""
+            comma = "," if below and number else ""
+            out.append(("page", f"shows a tab{below}{comma}{number}", "ui.tab"))
+        if UI_HOME_KEY in (self.data.get("ui") or {}):
+            out.append(("page", "can be opened from other devices in your home network: "
+                        + self.data["ui"][UI_HOME_KEY], "ui.home_network"))
+        return out
+
+    @property
     def network_permissions(self) -> "list[tuple[str, str, str]]":
         """Declared (direction, target, purpose); [] when none declared."""
         return [(e["direction"], e["target"], e["purpose"])
@@ -607,6 +660,8 @@ def validate_manifest(manifest: Any, *, host: str,
     from_0_4 = _refuse_keys_of_a_later_contract(manifest, stated, 4, FIELDS_FROM_0_4, refuse)
     # (0.5) [CXC-PC-V05-UI] rule (3): the same reading for the 0.5 key
     from_0_5 = _refuse_keys_of_a_later_contract(manifest, stated, 5, FIELDS_FROM_0_5, refuse)
+    # (0.6) the same reading for the 0.6 key
+    from_0_6 = _refuse_keys_of_a_later_contract(manifest, stated, 6, FIELDS_FROM_0_6, refuse)
 
     # 2. Unknown / reserved top-level keys, and 3. missing required fields.
     _check_key_set(manifest, refuse)
@@ -621,6 +676,7 @@ def validate_manifest(manifest: Any, *, host: str,
     _check_fields_from_0_3(manifest, from_0_3, refuse)
     _check_may_not_embed(manifest, from_0_4, refuse)
     ui_valid = _check_ui(manifest, from_0_5, out, refuse)
+    _check_fields_from_0_6(manifest, from_0_6, refuse)
     _check_hosts(manifest, host, section_validator, ui_valid, refuse)
 
     if out:
@@ -880,7 +936,9 @@ def _check_ui(manifest: dict, defined: bool, out: "list[Refusal]", refuse) -> bo
     ui_valid = False
     if "ui" in manifest and defined:
         before = len(out)
-        _validate_ui(manifest["ui"], refuse)
+        ui = manifest["ui"]                      # (0.6) home_network is checked on its own
+        _validate_ui({k: v for k, v in ui.items() if k != UI_HOME_KEY}
+                     if isinstance(ui, dict) else ui, refuse)
         ui_valid = len(out) == before
     return ui_valid
 
@@ -918,6 +976,80 @@ def _check_own_host_section(manifest: dict, v: dict, host: str,
     # OWN section is compared with the core ui; no other section is read
     if ui_valid and isinstance(v[host], dict):
         _check_ui_agreement(manifest["ui"], host, v[host], refuse)
+
+
+def _check_fields_from_0_6(manifest: dict, defined: bool, refuse) -> None:
+    """``notices`` and ``tab``, read only if the stated contract defines them, and
+    ``ui.home_network``, which is refused naming 0.6 if it doesn't."""
+    if "notices" in manifest and defined:
+        _validate_notices(manifest["notices"], refuse)
+    if "tab" in manifest and defined:
+        _validate_tab(manifest["tab"], manifest, refuse)
+    ui = manifest.get("ui")
+    if not isinstance(ui, dict) or UI_HOME_KEY not in ui:
+        return
+    why = ui[UI_HOME_KEY]
+    if not defined:
+        refuse(f"ui.{UI_HOME_KEY}", "defined from contract 0.6; this manifest states contract "
+                                    f"{manifest.get('contract')!r}, which does not define it")
+    elif not matches("permission_purpose", why) or len(why) > HOME_REASON_MAX:
+        refuse(f"ui.{UI_HOME_KEY}", f"{why!r} must be the reason that the consent shows: one "
+                                    f"line of 1 to {HOME_REASON_MAX} characters, not blank")
+
+
+def _validate_tab(tab: Any, manifest: dict, refuse) -> None:
+    """(0.6) ``tab``: where the host shows the page, and the kind whose number stands on it."""
+    if not isinstance(tab, dict):
+        refuse("tab", f"{tab!r} must be an object {{after, badge}} (may be {{}})")
+        return
+    if "ui" not in manifest:
+        refuse("tab", "needs the key ui: a tab shows the plug-in's page")
+    for key, value in tab.items():
+        if key not in TAB_KEYS:
+            refuse(f"tab.{key}", f"unknown key {key!r} in tab (the keys are {', '.join(TAB_KEYS)})")
+        elif not matches("notice_kind", value):
+            refuse(f"tab.{key}", f"{value!r} must be a word like \"decisions\" (small letters, "
+                                 "digits, _ and -, at most 32, a letter first)")
+        elif key == "badge" and not _publishes_kind(manifest.get("notices", {}), value):
+            refuse("tab.badge", f"{value!r} is not in notices.publishes")
+
+
+def _publishes_kind(notices: Any, kind: str) -> bool:
+    """True also when ``notices`` is refused itself, so that only that is named."""
+    sent = notices.get("publishes", []) if isinstance(notices, dict) else None
+    return not isinstance(sent, list) or kind in sent
+
+
+def _validate_notices(notices: Any, refuse) -> None:
+    """(0.6) ``notices``: the kinds sent and the entries read, each list optional."""
+    if not isinstance(notices, dict):
+        refuse("notices", f"{notices!r} must be an object {{publishes, subscribes}}")
+        return
+    for key, entries in notices.items():
+        if key not in NOTICES_KEYS:
+            refuse(f"notices.{key}", f"unknown key {key!r} in notices (the keys are "
+                                     f"{', '.join(NOTICES_KEYS)})")
+        elif not isinstance(entries, list):
+            refuse(f"notices.{key}", f"{entries!r} must be a list of strings (may be [])")
+        else:
+            for i, entry in enumerate(entries[:NOTICES_MAX + 1]):
+                problem = _notice_problem(key, entries, i)
+                if problem is not None:
+                    refuse(f"notices.{key}[{i}]", f"{entry!r} {problem}")
+
+
+def _notice_problem(key: str, entries: list, i: int) -> "str | None":
+    """Why entry ``i`` of the list ``key`` is refused, with the right form if it is the form."""
+    entry = entries[i]
+    if i >= NOTICES_MAX:
+        return f"is one too many: at most {NOTICES_MAX} entries are allowed"
+    if key == "subscribes" and not matches("notice_entry", entry):
+        return ("is not notice/*, notice/*/<kind>, notice/<audience>/* or "
+                'notice/<audience>/<kind>; write "notice/operator/mail"')
+    if key == "publishes" and not matches("notice_kind", entry):
+        last = entry.split("/")[-1].lower() if isinstance(entry, str) else ""
+        return f'is not a kind; write "{last if matches("notice_kind", last) else "mail"}"'
+    return "stands in the list twice" if entry in entries[:i] else None
 
 
 def ui_port_arg_tokens(value: Any) -> "list[str] | None":
@@ -996,6 +1128,17 @@ def _is_exact_topic(ns: str) -> bool:
     return True
 
 
+def _topic_problem(ns: str) -> str:
+    """Why ``ns``, which is no exact topic of a plug-in, is refused in ``bus``."""
+    if ns.startswith("notice/"):
+        return (f"{ns!r} is a notice: name it under the key notices (contract 0.6), "
+                "not in bus")
+    return (f"{ns!r} is not an exact topic: contract 0.1 "
+            "namespaces are plugins/<domain>/<segment>[/<segment>...], each "
+            "segment [A-Za-z0-9_-]+, single '/' separators, no wildcards "
+            "(*, #, +), no '.' or '..' segments")
+
+
 def _validate_bus(bus: Any, domain: "str | None", refuse) -> None:
     if not isinstance(bus, dict):
         refuse("bus", f"{bus!r} must be an object {{publishes, subscribes}}")
@@ -1007,59 +1150,68 @@ def _validate_bus(bus: Any, domain: "str | None", refuse) -> None:
     for list_key in BUS_FIELDS:
         if list_key not in bus:
             refuse(f"bus.{list_key}", "required field missing (use [] for none)")
+        elif not isinstance(bus[list_key], list):
+            refuse(f"bus.{list_key}",
+                   f"{bus[list_key]!r} must be a list of {{namespace, type}}")
+        else:
+            _validate_bus_list(f"bus.{list_key}", bus[list_key], domain, installed_types, refuse)
+
+
+def _validate_bus_list(where: str, entries: list, domain: "str | None",
+                       installed_types: "tuple[str, ...]", refuse) -> None:
+    """One of the two lists of ``bus``: each entry by itself, then no pair twice."""
+    seen: set = set()
+    for i, entry in enumerate(entries):
+        path = f"{where}[{i}]"
+        if not isinstance(entry, dict):
+            refuse(path, f"{entry!r} must be an object {{namespace, type}}")
             continue
-        entries = bus[list_key]
-        if not isinstance(entries, list):
-            refuse(f"bus.{list_key}", f"{entries!r} must be a list of {{namespace, type}}")
+        for key in entry:
+            if key not in BUS_ENTRY_FIELDS:
+                refuse(f"{path}.{key}", _describe_unknown_key(key, "bus-entry"))
+        problems = {"namespace": _bus_namespace_problem(entry, domain),
+                    "type": _bus_type_problem(entry, installed_types)}
+        for key, problem in problems.items():
+            if problem is not None:
+                refuse(f"{path}.{key}", problem)
+        if any(problems.values()):
             continue
-        seen: set = set()
-        for i, entry in enumerate(entries):
-            path = f"bus.{list_key}[{i}]"
-            if not isinstance(entry, dict):
-                refuse(path, f"{entry!r} must be an object {{namespace, type}}")
-                continue
-            for key in entry:
-                if key not in BUS_ENTRY_FIELDS:
-                    refuse(f"{path}.{key}", _describe_unknown_key(key, "bus-entry"))
-            ns, typ = entry.get("namespace"), entry.get("type")
-            ok = True
-            if "namespace" not in entry:
-                refuse(f"{path}.namespace", "required field missing")
-                ok = False
-            elif not isinstance(ns, str):
-                refuse(f"{path}.namespace", f"{ns!r} must be a string")
-                ok = False
-            elif not _is_exact_topic(ns):
-                refuse(f"{path}.namespace", f"{ns!r} is not an exact topic: contract 0.1 "
-                       "namespaces are plugins/<domain>/<segment>[/<segment>...], each "
-                       "segment [A-Za-z0-9_-]+, single '/' separators, no wildcards "
-                       "(*, #, +), no '.' or '..' segments")
-                ok = False
-            elif domain is not None and ns.split("/")[1] != domain:
-                refuse(f"{path}.namespace", f"{ns!r} is outside this plug-in's "
-                       f"own namespace plugins/{domain}/ (contract 0.1 allows only "
-                       f"namespaces under plugins/<domain>/)")
-                ok = False
-            if "type" not in entry:
-                refuse(f"{path}.type", "required field missing")
-                ok = False
-            elif typ in BUS_TYPES_ALLOWED:
-                pass
-            elif isinstance(typ, str) and typ in installed_types:
-                refuse(f"{path}.type", f"{typ!r} is a composebus MessageType reserved "
-                       "to kernel/host traffic; a plug-in may declare STATE or EVENT only")
-                ok = False
-            else:
-                refuse(f"{path}.type", f"{typ!r} is not a composebus MessageType "
-                       f"member (valid names: {', '.join(installed_types)}; a "
-                       "plug-in may declare STATE or EVENT only)")
-                ok = False
-            if ok:
-                pair = (ns, typ)
-                if pair in seen:
-                    refuse(path, f"duplicate {{namespace: {ns!r}, type: {typ!r}}} "
-                           f"within bus.{list_key}")
-                seen.add(pair)
+        pair = (entry["namespace"], entry["type"])
+        if pair in seen:
+            refuse(path, f"duplicate {{namespace: {pair[0]!r}, type: {pair[1]!r}}} "
+                         f"within {where}")
+        seen.add(pair)
+
+
+def _bus_namespace_problem(entry: dict, domain: "str | None") -> "str | None":
+    """Why the ``namespace`` of a bus entry is refused; None when it isn't."""
+    if "namespace" not in entry:
+        return "required field missing"
+    ns = entry["namespace"]
+    if not isinstance(ns, str):
+        return f"{ns!r} must be a string"
+    if not _is_exact_topic(ns):
+        return _topic_problem(ns)
+    if domain is not None and ns.split("/")[1] != domain:
+        return (f"{ns!r} is outside this plug-in's "
+                f"own namespace plugins/{domain}/ (contract 0.1 allows only "
+                f"namespaces under plugins/<domain>/)")
+    return None
+
+
+def _bus_type_problem(entry: dict, installed_types: "tuple[str, ...]") -> "str | None":
+    """Why the ``type`` of a bus entry is refused; None when it isn't."""
+    if "type" not in entry:
+        return "required field missing"
+    typ = entry["type"]
+    if typ in BUS_TYPES_ALLOWED:
+        return None
+    if isinstance(typ, str) and typ in installed_types:
+        return (f"{typ!r} is a composebus MessageType reserved "
+                "to kernel/host traffic; a plug-in may declare STATE or EVENT only")
+    return (f"{typ!r} is not a composebus MessageType "
+            f"member (valid names: {', '.join(installed_types)}; a "
+            "plug-in may declare STATE or EVENT only)")
 
 
 def ipv6_rfc5952(text: str) -> "str | None":
@@ -1382,7 +1534,7 @@ def config_advisories(config_schema: Any) -> "tuple[Advisory, ...]":
 #: byte-identical to compose-plugins 0.1.0's.
 SCHEMA_RESOURCES = {"0.1": "manifest-0.1.schema.json", "0.2": "manifest-0.2.schema.json",
                     "0.3": "manifest-0.3.schema.json", "0.4": "manifest-0.4.schema.json",
-                    "0.5": "manifest-0.5.schema.json"}
+                    "0.5": "manifest-0.5.schema.json", "0.6": "manifest-0.6.schema.json"}
 #: the schema of the contract this library implements
 SCHEMA_RESOURCE = SCHEMA_RESOURCES[HOST_CONTRACT]
 #: the fields each shipped schema carries beyond contract 0.1's
@@ -1390,7 +1542,9 @@ _SCHEMA_FIELDS_FROM = {"0.1": (), "0.2": FIELDS_FROM_0_2,
                        "0.3": FIELDS_FROM_0_2 + FIELDS_FROM_0_3,
                        "0.4": FIELDS_FROM_0_2 + FIELDS_FROM_0_3 + FIELDS_FROM_0_4,
                        "0.5": FIELDS_FROM_0_2 + FIELDS_FROM_0_3 + FIELDS_FROM_0_4
-                       + FIELDS_FROM_0_5}
+                       + FIELDS_FROM_0_5,
+                       "0.6": FIELDS_FROM_0_2 + FIELDS_FROM_0_3 + FIELDS_FROM_0_4
+                       + FIELDS_FROM_0_5 + FIELDS_FROM_0_6}
 
 #: the rules a JSON Schema cannot express; the validator alone enforces them
 SCHEMA_INEXPRESSIBLE = (
@@ -1440,17 +1594,22 @@ SCHEMA_INEXPRESSIBLE = (
     "string is split into tokens on spaces and tabs; and a value that a host "
     "section repeats from ui must be the same (a port_arg by token sequence), "
     "which is checked against the installing host's own section only",
+    # ---- (0.6) the rule below is in the 0.6 schema only ----
+    "notices is defined from contract 0.6: a manifest that states an earlier "
+    "contract and carries it is refused naming the key (a cross-field rule); so are "
+    "tab and ui.home_network; and tab.badge is a kind from notices.publishes",
 )
 
 
 #: how many SCHEMA_INEXPRESSIBLE entries each contract's schema lists
-_INEXPRESSIBLE_COUNT = {"0.1": 8, "0.2": 11, "0.3": len(SCHEMA_INEXPRESSIBLE) - 2,
-                        "0.4": len(SCHEMA_INEXPRESSIBLE) - 1,
-                        "0.5": len(SCHEMA_INEXPRESSIBLE)}
+_INEXPRESSIBLE_COUNT = {"0.1": 8, "0.2": 11, "0.3": len(SCHEMA_INEXPRESSIBLE) - 3,
+                        "0.4": len(SCHEMA_INEXPRESSIBLE) - 2,
+                        "0.5": len(SCHEMA_INEXPRESSIBLE) - 1,
+                        "0.6": len(SCHEMA_INEXPRESSIBLE)}
 
 
 def build_schema(contract: str = HOST_CONTRACT) -> dict:
-    """The manifest JSON Schema of ``contract`` ("0.1" to "0.5"), from
+    """The manifest JSON Schema of ``contract`` ("0.1" to "0.6"), from
     :data:`PATTERNS` and the field tuples. The 0.1 schema is exactly the one
     compose-plugins 0.1.0 shipped."""
     if contract not in SCHEMA_RESOURCES:
@@ -1544,6 +1703,11 @@ def build_schema(contract: str = HOST_CONTRACT) -> dict:
                                       "text": pat("warning_text",
                                                   maxLength=WARNING_TEXT_MAX)}}},
            "may_not_embed": {"type": "boolean"},
+           "notices": {"type": "object", "additionalProperties": False,
+                       "properties": {
+                           key: {"type": "array", "maxItems": NOTICES_MAX,
+                                 "uniqueItems": True, "items": pat(rule)}
+                           for key, rule in zip(NOTICES_KEYS, ("notice_kind", "notice_entry"))}},
            "ui": {"type": "object", "additionalProperties": False,
                   "required": list(UI_REQUIRED_KEYS),
                   "properties": {
@@ -1554,6 +1718,12 @@ def build_schema(contract: str = HOST_CONTRACT) -> dict:
                            "contains": {"type": "string", "pattern": r"\{port\}"}}]},
                       "ui_path": {"type": "string", "pattern": "^/"},
                       "health_path": {"type": "string", "pattern": "^/"}}}}
+    if "tab" in extra_fields:
+        new["tab"] = {"type": "object", "additionalProperties": False,
+                      "properties": {key: pat("notice_kind") for key in TAB_KEYS}}
+        new["ui"]["properties"][UI_HOME_KEY] = pat("permission_purpose",
+                                                   maxLength=HOME_REASON_MAX)
+        out["dependentRequired"] = {"tab": ["ui"]}
     if extra_fields:
         # after standard_questions, as the 0.2 schema has always placed them
         props = {}
@@ -1611,7 +1781,7 @@ def schema_for(manifest: Any) -> dict:
 __all__ = [
     "BUS_TYPES_ALLOWED", "BUS_TYPES_RESERVED", "CORE_FIELDS", "GENERATED_FIELDS",
     "HA_OTHER_NAMES_RESERVED", "HA_RESERVED_KEYS", "HOST_PROVIDED_PACKAGES",
-    "FIELDS_FROM_0_2", "FIELDS_FROM_0_3", "FIELDS_FROM_0_4", "FIELDS_FROM_0_5", "UI_KEYS", "ui_port_arg_tokens", "Advisory", "config_advisories", "warning_problem",
+    "FIELDS_FROM_0_2", "FIELDS_FROM_0_3", "FIELDS_FROM_0_4", "FIELDS_FROM_0_5", "FIELDS_FROM_0_6", "UI_KEYS", "ui_port_arg_tokens", "Advisory", "config_advisories", "warning_problem",
     "name_tokens", "GRANT_NAME_TOKENS", "GRANT_FORMATS", "CAPABILITY_AGENT_MESSAGING",
     "CAPABILITIES_MAX", "WARNINGS_MAX", "WARNING_KEYS", "LICENSE_MAX_CHARS", "LICENSE_RESERVED_WORDS", "license_problem",
     "Manifest", "NO_PACKAGE", "OPTIONAL_FIELDS", "OTHER_RESERVED_KEYS",
@@ -1623,7 +1793,7 @@ __all__ = [
     "PERMISSIONS_FIELDS", "PURPOSE_MAX_CODE_POINTS", "ipv6_rfc5952",
     "permission_path_problem", "permission_target_problem",
     "check_bus_type_vocabulary", "check_host_name",
-    "has_line_break", "is_blank", "matches", "parse_pin",
+    "has_line_break", "is_blank", "is_notice", "matches", "notice_covers", "parse_pin",
     "render_schema_file",
     "message_type_names", "normalize_requirement_name", "schema",
     "validate_manifest",

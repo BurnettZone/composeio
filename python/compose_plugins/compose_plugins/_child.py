@@ -3,9 +3,10 @@
 
 It reads ``configure`` then ``start``, builds a PRIVATE in-process ComposeBus
 (never started: no clock, no heartbeat, no connector), starts the plug-in on
-it, and bridges: every message the plug-in emits on a declared publish becomes
-a bus frame to the host; every bus frame from the host is replayed with source
-``_host`` (never echoed back). It polls ``health_reason()`` and reports
+it, and bridges: every message the plug-in emits on a declared publish, and every
+STATE under ``notice/`` (the host holds it to the declared kinds), becomes a bus
+frame to the host; every bus frame from the host is replayed with source ``_host``
+(never echoed back). It polls ``health_reason()`` and reports
 ``_ctl: health`` / ``_ctl: degraded`` on change. ``stop`` stops the plug-in and
 exits 0. An exception in the plug-in exits non-zero with the reason on stderr.
 """
@@ -17,12 +18,13 @@ import socket
 import sys
 import threading
 import traceback
+from typing import Any, Callable
 
-from composebus.transport import BusMessage
+from composebus.transport import BusMessage, MessageType
 
 from .derive import resolve_entry
 from .runner import (CTL_TO_CHILD, HOST_SOURCE, RunnerRefused, apply_to_bus, ctl_frame,
-                     frame_from_message, recover_ui_port)
+                     frame_from_message, give, recover_ui_port)
 
 HEALTH_POLL_S = 0.2
 
@@ -109,25 +111,27 @@ def _recovered_ui_port(template: "list[str] | None", appended: "list[str]",
     return ui_port
 
 
-def main(argv: "list[str] | None" = None) -> int:
-    # the runner's OWN options, by name; each is read once, from the front. Whatever follows
-    # them is the tokens a host appended for a declared ``ui``: read once, below, to recover
-    # the port, and passed to nothing else. A valid port declaration such as "--fd {port}" or
-    # "-h {port}" therefore cannot collide (its words come after the runner's own).
-    parsed = _runner_words(list(sys.argv[1:] if argv is None else argv))
-    if parsed is None:
-        return 2
-    args, appended = parsed
-    sock = socket.socket(fileno=args.fd)
-    rfile = sock.makefile("rb")
-    wlock = threading.Lock()
+def _tell(plugin, cfg: dict, ui_port: "int | None") -> None:
+    """Set what the plug-in is told BEFORE its start."""
+    if cfg.get("ui_port_arg") is not None:
+        plugin.ui_port = ui_port            # an int
+    give(plugin, cfg.get("given", {}))      # nothing from a host before 0.6
 
-    def send(data: bytes) -> None:
-        with wlock:
-            sock.sendall(data)
 
-    def read_obj() -> dict:
-        raw = rfile.readline()
+class _Link:
+    """The child's end of the link: one thread reads the host's frames, any thread may send."""
+
+    def __init__(self, fd: int):
+        self._sock = socket.socket(fileno=fd)
+        self._rfile = self._sock.makefile("rb")
+        self._wlock = threading.Lock()
+
+    def send(self, data: bytes) -> None:
+        with self._wlock:
+            self._sock.sendall(data)
+
+    def read_obj(self) -> dict:
+        raw = self._rfile.readline()
         if not raw:
             raise SystemExit(0)   # host closed the link
         obj = json.loads(raw)
@@ -138,43 +142,38 @@ def main(argv: "list[str] | None" = None) -> int:
             raise SystemExit(4)
         return obj
 
-    cfg = _handshake(read_obj)
-    if cfg is None:
-        return 4
-    for p in reversed(cfg["sys_path"]):
-        sys.path.insert(0, p)
-    publishes = {tuple(x) for x in cfg["publishes"]}
-    template = cfg.get("ui_port_arg")      # None: the manifest declares no ``ui``
-    if _extra_word_refused(template, appended):
-        return 2
-    try:
-        ui_port = _recovered_ui_port(template, appended, from_sys_argv=argv is None)
-    except RunnerRefused as exc:
-        print(str(exc), file=sys.stderr)
-        return 3
 
-    from composebus.bus import ComposeIOBus
-    bus = ComposeIOBus(bus_id=f"child-{cfg['domain']}")
-
+def _bridge_to_host(bus, link: _Link, publishes: "set[tuple[str, str]]") -> None:
+    """What the plug-in says on ``bus`` goes to the host, as far as it may."""
     def forward(msg: BusMessage) -> None:
         if msg.source == HOST_SOURCE:
             return
-        if (msg.namespace, msg.type.name) in publishes:
-            send(frame_from_message(msg))
+        # every notice goes on, also one of an undeclared kind: the host refuses and names it
+        if (msg.namespace, msg.type.name) in publishes or (
+                msg.type is MessageType.STATE and msg.namespace.startswith("notice/")):
+            link.send(frame_from_message(msg))
 
     bus.on_message(forward)
+
+
+def _started(cfg: dict, bus, ui_port: "int | None") -> Any:
+    """The plug-in, made, told and started; None, with the reason on stderr, when that raised."""
     try:
         cls = resolve_entry(cfg["entry"])
         plugin = cls(config=cfg["config"])
-        if template is not None:
-            plugin.ui_port = ui_port        # an int, set BEFORE start
+        _tell(plugin, cfg, ui_port)
         plugin.start(bus)
     except Exception as exc:
         traceback.print_exc(file=sys.stderr)
         where = f" (ui_port {ui_port})" if ui_port is not None else ""
         print(f"start raised {type(exc).__name__}: {exc}{where}", file=sys.stderr)
-        return 3
+        return None
+    return plugin
 
+
+def _report_health(plugin, send: "Callable[[bytes], None]") -> threading.Event:
+    """Report the health now, and from a thread of its own on each change, until the event
+    that this returns is set."""
     stop = threading.Event()
     last: "list[object]" = [object()]
 
@@ -197,8 +196,13 @@ def main(argv: "list[str] | None" = None) -> int:
                 stop.set()
 
     threading.Thread(target=poll, daemon=True).start()
+    return stop
+
+
+def _serve(plugin, bus, link: _Link, stop: threading.Event) -> int:
+    """Replay what the host sends, until its ``stop``."""
     while True:
-        obj = read_obj()
+        obj = link.read_obj()
         if obj.get("_ctl") == "stop":
             stop.set()
             plugin.stop()
@@ -206,6 +210,40 @@ def main(argv: "list[str] | None" = None) -> int:
         if "_ctl" in obj:
             continue   # configure/start again: ignored
         apply_to_bus(bus, BusMessage.from_json(obj), HOST_SOURCE)
+
+
+def main(argv: "list[str] | None" = None) -> int:
+    # the runner's OWN options, by name; each is read once, from the front. Whatever follows
+    # them is the tokens a host appended for a declared ``ui``: read once, below, to recover
+    # the port, and passed to nothing else. A valid port declaration such as "--fd {port}" or
+    # "-h {port}" therefore cannot collide (its words come after the runner's own).
+    parsed = _runner_words(list(sys.argv[1:] if argv is None else argv))
+    if parsed is None:
+        return 2
+    args, appended = parsed
+    link = _Link(args.fd)
+    cfg = _handshake(link.read_obj)
+    if cfg is None:
+        return 4
+    for p in reversed(cfg["sys_path"]):
+        sys.path.insert(0, p)
+    publishes = {tuple(x) for x in cfg["publishes"]}
+    template = cfg.get("ui_port_arg")      # None: the manifest declares no ``ui``
+    if _extra_word_refused(template, appended):
+        return 2
+    try:
+        ui_port = _recovered_ui_port(template, appended, from_sys_argv=argv is None)
+    except RunnerRefused as exc:
+        print(str(exc), file=sys.stderr)
+        return 3
+
+    from composebus.bus import ComposeIOBus
+    bus = ComposeIOBus(bus_id=f"child-{cfg['domain']}")
+    _bridge_to_host(bus, link, publishes)
+    plugin = _started(cfg, bus, ui_port)
+    if plugin is None:
+        return 3
+    return _serve(plugin, bus, link, _report_health(plugin, link.send))
 
 
 if __name__ == "__main__":

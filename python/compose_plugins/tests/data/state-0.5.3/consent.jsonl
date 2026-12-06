@@ -1,0 +1,1 @@
+{"decided_at": "2026-12-05T01:09:58.062768Z", "decided_by": "op", "decision": "granted", "domain": "label_printer", "granted": ["bus.publish:plugins/label_printer/printed:EVENT", "bus.subscribe:plugins/label_printer/job:EVENT"], "host": "testhost", "manifest_sha256": "6952c3fb29ce1f989bc8e4da0342e59541097a6dc28136b640b593e4b3e70e0d", "version": "1.0.0"}

@@ -93,12 +93,12 @@ def test_selection_is_by_the_manifests_own_contract():
     assert M.schema_for({"contract": "0.4"})["x-compose-plugins-contract"] == "0.4"
     # [CXC-PC-V05-VERSION-0-5] rule (6): 0.5 is now shipped and selects its own file
     assert M.schema_for({"contract": "0.5"})["x-compose-plugins-contract"] == "0.5"
-    # no contract, or one this library does not ship ("0.6" from 0.5, by
+    # no contract, or one this library does not ship ("0.7" from 0.6, by
     # [CXC-PC-V05-VERSION-0-5] rule (4)): the host's own schema,
     # whose contract enum then refuses it
-    for m in ({}, {"contract": "0.6"}, {"contract": 2}):
+    for m in ({}, {"contract": "0.7"}, {"contract": 2}):
         s = M.schema_for(m)
         assert s["x-compose-plugins-contract"] == M.HOST_CONTRACT
     assert M.schema() == M.schema(M.HOST_CONTRACT)
     with pytest.raises(ValueError):
-        M.schema("0.6")      # [CXC-PC-V05-VERSION-0-5] rule (4): "0.6" is the unshipped one
+        M.schema("0.7")      # [CXC-PC-V05-VERSION-0-5] rule (4): "0.7" is the unshipped one

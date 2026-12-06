@@ -23,7 +23,7 @@ import html
 import json
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
@@ -32,7 +32,7 @@ from .errors import ConsentRefused
 from .manifest import (
     BUS_GRANT_RE, CODE_GRANT_RE, FILESYSTEM_ACCESS, ISOLATION_LEVELS,
     NETWORK_DIRECTIONS, Manifest, check_host_name, has_line_break, is_blank, matches,
-    parse_pin, permission_path_problem, permission_target_problem,
+    notice_covers, parse_pin, permission_path_problem, permission_target_problem,
 )
 
 # --------------------------------------------------------------------------- #
@@ -56,6 +56,8 @@ def code_grant(pin: str) -> str:
     return f"code:{name}=={version}"
 
 
+NOTICE_PUBLISH_PREFIX = "notice.publish:"
+NOTICE_SUBSCRIBE_PREFIX = "notice.subscribe:"
 NETWORK_GRANT_PREFIX = "permission.network:"
 FILESYSTEM_GRANT_PREFIX = "permission.filesystem:"
 
@@ -74,10 +76,13 @@ def filesystem_grant(access: str, path: str) -> str:
 def _covered(grant: str, old: "set[str]") -> bool:
     """[CXC-PC-CONSENT-WIDENING] permissions-widen: in the subset test a
     granted ``permission.filesystem:read-write:<path>`` covers
-    ``permission.filesystem:read:<path>``; every other grant covers only
+    ``permission.filesystem:read:<path>``, and (0.6) a granted entry of notices
+    covers each entry that takes no notice more; every other grant covers only
     itself."""
     if grant in old:
         return True
+    if grant.startswith(NOTICE_SUBSCRIBE_PREFIX):
+        return any(notice_covers(g, grant) for g in old if g.startswith(NOTICE_SUBSCRIBE_PREFIX))
     read = f"{FILESYSTEM_GRANT_PREFIX}read:"
     if grant.startswith(read):
         return f"{FILESYSTEM_GRANT_PREFIX}read-write:{grant[len(read):]}" in old
@@ -120,6 +125,9 @@ def granted_set(manifest: Manifest, *, host: str,
     grants = [code_grant(r) for r in manifest.data["requirements"]]
     grants += [bus_publish_grant(ns, t) for ns, t in manifest.publishes]
     grants += [bus_subscribe_grant(ns, t) for ns, t in manifest.subscribes]
+    grants += [NOTICE_PUBLISH_PREFIX + kind for kind in manifest.notice_publishes]
+    grants += [NOTICE_SUBSCRIBE_PREFIX + entry for entry in manifest.notice_subscribes]
+    grants += [grant for _, _, grant in manifest.page_grants]
     grants += [network_grant(d, t) for d, t, _ in manifest.network_permissions]
     grants += [filesystem_grant(a, p) for a, p, _ in manifest.filesystem_permissions]
     grants += [p.grant for p in _host_permissions(manifest, host, render_host_section)]
@@ -415,6 +423,38 @@ def _bus_lines(prev: "set[str] | None", manifest: Manifest) -> "list[ConsentLine
     return out
 
 
+NOTICE_WAKES = "; a notice can wake an idle agent"
+NOTICE_INPROCESS_SUFFIX = " (it runs inside the host, which can't hold it to this)"
+
+
+def _notice_reads(entry: str) -> str:
+    """What the consent screen says of an entry of ``notices.subscribes``."""
+    audience, kind = [*entry.split("/"), "*"][1:3]
+    which = "" if kind == "*" else f'"{kind}" '
+    if audience == "*":
+        return f"reads all {which}notices meant for you or for any agent, with their text"
+    whom = "you" if audience == "operator" else audience
+    return f"reads the {which}notices meant for {whom}"
+
+
+def _notice_lines(prev: "set[str] | None", manifest: Manifest,
+                  runs_as: str) -> "list[ConsentLine]":
+    """(0.6) One line for each kind sent and each entry read; nothing for none."""
+    end = NOTICE_INPROCESS_SUFFIX if runs_as == "inprocess" else ""
+    out = [_line(prev, "notices", f'sends "{kind}" notices to you and to any agent, in its own '
+                 f"words{NOTICE_WAKES}{end}", NOTICE_PUBLISH_PREFIX + kind)
+           for kind in manifest.notice_publishes]
+    return out + [_line(prev, "notices", _notice_reads(entry) + end,
+                        NOTICE_SUBSCRIBE_PREFIX + entry) for entry in manifest.notice_subscribes]
+
+
+def without_waking(content: "ConsentContent") -> "ConsentContent":
+    """(0.6) ``content`` for a host whose notices from plug-ins never wake an agent."""
+    return replace(content, lines=tuple(
+        replace(ln, value=ln.value.replace(NOTICE_WAKES, "")) if ln.label == "notices" else ln
+        for ln in content.lines))
+
+
 def _permission_lines(prev: "set[str] | None", manifest: Manifest) -> "list[ConsentLine]":
     """The declared permissions under their one heading; nothing at all when
     none is declared."""
@@ -511,6 +551,8 @@ def render_consent(manifest: Manifest, *, host: str, runs_as: str,
     out.append(_runs_as_line(prev, previous_runs_as, runs_as))
     out += _code_lines(prev, data)
     out += _bus_lines(prev, manifest)
+    out += _notice_lines(prev, manifest, runs_as)
+    out += [_line(prev, *page) for page in manifest.page_grants]
     out += _permission_lines(prev, manifest)
     out += _host_lines(prev, manifest, host, render_host_section)
     caps = manifest.capabilities
@@ -584,10 +626,18 @@ def text_field_problem(name: str, value: object) -> "str | None":
     return None
 
 
+def _notice_grant_ok(grant: str) -> bool:
+    prefix, _, what = grant.partition(":")
+    rule = {NOTICE_PUBLISH_PREFIX: "notice_kind",
+            NOTICE_SUBSCRIBE_PREFIX: "notice_entry"}.get(prefix + ":")
+    return rule is not None and matches(rule, what)
+
+
 def grant_problem(grant: object, host: str) -> "str | None":
     """r9/r21: a granted string is exactly one of bus.publish:<namespace>:<TYPE>,
     bus.subscribe:<namespace>:<TYPE>, code:<pep503-name>==<version>,
     permission.network:<direction>:<target>, permission.filesystem:<access>:<path>,
+    (0.6) notice.publish:<kind>, notice.subscribe:<entry>, ui.tab, ui.home_network,
     or ``<host>:<permission>`` for THIS record's host."""
     p = text_field_problem("granted entry", grant)
     if p is not None:
@@ -597,6 +647,8 @@ def grant_problem(grant: object, host: str) -> "str | None":
         ok = BUS_GRANT_RE.fullmatch(grant) is not None
     elif grant.startswith("code:"):
         ok = CODE_GRANT_RE.fullmatch(grant) is not None
+    elif grant.startswith(("notice.", "ui.")):
+        ok = grant in ("ui.tab", "ui.home_network") or _notice_grant_ok(grant)
     elif grant.startswith(NETWORK_GRANT_PREFIX):
         direction, sep, target = grant[len(NETWORK_GRANT_PREFIX):].partition(":")
         ok = bool(sep) and direction in NETWORK_DIRECTIONS \
@@ -614,7 +666,8 @@ def grant_problem(grant: object, host: str) -> "str | None":
         return (f"granted entry {grant!r} is not one of the r9 forms "
                 f"(bus.publish:<namespace>:<TYPE>, bus.subscribe:<namespace>:<TYPE>, "
                 f"code:<pep503-name>==<version>, permission.network:<direction>:<target>, "
-                f"permission.filesystem:<access>:<path>, {host}:<permission>)")
+                f"permission.filesystem:<access>:<path>, notice.publish:<kind>, "
+                f"notice.subscribe:<entry>, ui.tab, ui.home_network, {host}:<permission>)")
     return None
 
 

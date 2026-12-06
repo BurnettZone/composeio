@@ -1,10 +1,15 @@
 # compose-plugins
 
 The shared plug-in contract library for ComposeIO's ComposeServer and for
-Gnomon, implementing the Shared Plug-in Contract v0.5 (ComposeIO spec 95,
+Gnomon, implementing the Shared Plug-in Contract v0.6 (ComposeIO spec 95,
 `[SPEC:CXC-PLUGIN-CONTRACT]`, revision r24 plus its v0.2 delta plus the v0.3, v0.4 and v0.5 deltas,
-sections 18, 20 and 21). It is the layer a plug-in is INSTALLED and CONSENTED to, plus the shared
-manager that drives it. See `CHANGELOG.md` for what each release changes and what was measured.
+sections 18, 20 and 21, and the notices of contract 0.6). It is the layer a plug-in is INSTALLED and
+CONSENTED to, plus the shared manager that drives it. See `CHANGELOG.md` for what each release changes
+and what was measured.
+
+Contract 0.6 adds notices on the bus, a tab for a plug-in's page and its page at home (see "For
+plug-in authors" below), and a host that never waits for a plug-in in its own process. Plug-ins of
+contract 0.1 to 0.5 run on as they are.
 
 Contract 0.5 is an additive MINOR over 0.4 that adds one optional manifest field, `ui` (an
 object with `port_arg`, `ui_path` and optional `health_path`; valid only in a manifest that
@@ -40,7 +45,7 @@ confirm step in front of uninstall in the web manager. The one non-additive
 change: the web manager's `POST .../uninstall` no longer uninstalls, it shows
 the confirm screen.
 
-One runtime dependency: `composebus==0.1.2` (the runtime `ComposePlugin` and
+One runtime dependency: `composebus==0.1.4` (the runtime `ComposePlugin` and
 its `MessageType` names). No ComposeIO distribution is required, so a host
 that is not ComposeIO can use the library on its own.
 
@@ -56,7 +61,8 @@ that is not ComposeIO can use the library on its own.
 | `compose_plugins.lifecycle` | `PluginManager`: install, configure, enable, disable, upgrade and uninstall, with the state machine of the contract |
 | `compose_plugins.config` | config validated against `config_schema` before the plug-in is instantiated; invalid config parks loudly |
 | `compose_plugins.derive` | `compose-plugin build` (writes `config_schema` and `bus` into `manifest.json` from the class) and the enable-time class/manifest drift check |
-| `compose_plugins.runner` | running a plug-in in-process, or in a child process over an inherited `AF_UNIX` socketpair (never a network listener) |
+| `compose_plugins.runner` | running a plug-in in-process, or in a child process over an inherited `AF_UNIX` socketpair (never a network listener); a queue and a writer thread for each child, so the host never waits |
+| `compose_plugins.peers` | (0.6) notices on the bus: the base classes `Emitter`, `Collector` and `Watchdog`, the data classes of a notice, `format_line`, and the stores `MemoryStore` and `FileStore` |
 | `compose_plugins.store` | the install records (the registry), stored config, and the append-only install event log `InstallLog` with its findings |
 | `compose_plugins.web` | the plain Plugin Manager: server-rendered HTML, a mountable WSGI app that is correct under any URL prefix, with the host's auth hook and CSRF defence |
 | `compose_plugins.conformance` | the conformance script (below) |
@@ -70,6 +76,156 @@ mf = read_manifest("path/to/plugin_dir_or.whl")      # executes nothing
 m = validate_manifest(mf.data, host="myhost",
                       section_validator=my_section_validator, package=mf.package)
 ```
+
+## For plug-in authors
+
+Contract 0.6 adds three optional keys to `manifest.json`. A manifest that states contract 0.5 or
+older and has one of them is refused, naming the key and 0.6.
+
+- **`notices`**: the notices a plug-in in its own process may send and read,
+  `{"publishes": ["mail"], "subscribes": ["notice/operator/*"]}`. A notice is a STATE message named
+  `notice/<audience>/<kind>`, and `operator` is the person. `publishes` lists kinds; `subscribes`
+  lists `notice/*`, `notice/*/<kind>`, `notice/<audience>/*` or `notice/<audience>/<kind>`, at most
+  16 of each. Each entry has its own line in the consent, and the host passes nothing else. One
+  plug-in reaches at most 64 audiences with one kind in a run; the host refuses and counts the rest.
+- **`tab`**, beside `ui`: `{"after": "decisions", "badge": "mail"}` asks for a tab below one of the
+  host's pages, with the number of your notices of that kind. `{}` asks for a tab at the host's usual
+  place.
+- **`home_network`**, in `ui`: the reason why your page should open from other devices in the home
+  network. If the operator agrees and the host offers it, the plug-in has `ui_home` before `start`:
+  `{"host": "<IPv4 address>", "token": "<text>"}`, else None. A plug-in without `home_network` gets
+  no `ui_home`.
+
+Before `start` every plug-in also has `data_dir`: the full path of the folder that is its own. It
+stays the same after an update; the library doesn't make the folder. A plug-in that has a value of
+its own under that name keeps it.
+
+The package `compose_plugins.peers` has three base classes for notices. An `Emitter` repeats what
+is pending, whole, every `period_s`, so nothing is lost when a listener starts late. A `Collector`
+hears the names in its `accepts` and passes each item on once: an urgent one at once, others at
+their age, as one short line. It keeps the items of a source that went offline and marks them "as
+of". A `Watchdog` is a Collector that reports an emitter of its `expects` that went offline, once
+for each outage. This example is the one in `help(compose_plugins.peers)`:
+
+```python
+>>> from datetime import datetime, timezone
+>>> from composebus.bus import ComposeIOBus
+>>> from compose_plugins.peers import Collector, Emitter, Item, MemoryStore, State, format_line
+>>> noon = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+>>> class Mail(Emitter):
+...     name = kind = "mail"
+...     def audiences(self):
+...         return ["agent-a"]
+...     def snapshot(self, audience):
+...         return State((Item("m1", since=noon, when="now", text="Disk full"),), "1 mail")
+>>> class Printer(Collector):
+...     accepts = ("notice/agent-a/*",)
+...     def deliver(self, digest):
+...         print(digest.audience, "has", format_line(digest))
+...         return self.confirmed(digest.ticket)
+>>> bus = ComposeIOBus()
+>>> mail, printer = Mail(bus), Printer(bus, store=MemoryStore())
+>>> for one in (printer, mail):
+...     one.start(worker=False)
+>>> mail.step(0.0, noon)
+1
+>>> printer.step(0.0, noon)
+agent-a has 1 mail
+1
+>>> mail.stop(noon)
+>>> printer.stop()
+```
+
+What a sender gives is held within limits, and each limit is counted in `counts()` when it is hit. A
+Collector clamps a sender's numbers on the way in and counts such a frame as `clamped`: `period_s`
+into 0.5 s to 3,600 s, `validity_s` and an item's `after_s` to at most 30 days (`validity_s` stays
+at least three of the clamped periods), `total` to at most 1,000,000. Only the clamped numbers are
+used. It holds at most `names_limit` names (1,000) and `emitters_limit` emitters (1,000; the
+emitters in `expects` that have spoken are counted too). A frame under a new name above the limit, if nothing else refuses it,
+takes the place of the silent name (no frame for three of its periods) that has been quiet longest,
+which is forgotten with its items and counted as `names-dropped`. If no name is silent, the frame is
+refused as `too-many-names`. A frame of a new emitter above its limit takes the place of the emitter
+that has been silent longest, if that one has been silent past its forgetting time (three of its
+clamped periods and 300 s, 3 hours and 5 minutes at most); it is forgotten with its items and counted
+as `emitters-evicted`. If none is that silent, the frame is refused as `too-many-emitters`. An
+emitter in `expects` is never forgotten for another. The emitter is the sender's own word (see below),
+so a sender that keeps 1,000 emitter names alive, each renewed once in about three of its periods,
+keeps a new honest emitter out (`too-many-emitters`) for as long as it does so; the ones in `expects`
+are not counted against that. A name without items that has had no frame for a day is forgotten, and so is an
+emitter not in `expects` that holds no item once its last frame is three of its periods and 300 s
+old (3 hours and 5 minutes at most; a Collector that was away first waits one more of its periods),
+with its condition. Between two steps at most four frames of one name wait, the last heard, and four
+times `names_limit` in all; above that the oldest heard goes, counted as `inbox-dropped`. An
+audience with eight open tickets gets no new digest until one is answered or `ticket_s` has passed,
+and a step offers at most 32 digests: the next step goes on with the audiences after the last one
+served. There are at most 200 marks for a name and 20,000 in all; above that the oldest go, counted
+as `marks-dropped`: of a name the mark touched least lately, and for all, those of the name touched
+least lately. Its item may be told again. `confirmed` saves the marks before it returns, so a step with 32 answers
+saves up to 32 times; with 20,000 marks of ids of 128 characters (allowed) each save replaces and syncs
+a file of 2.7 MB: about 88 MB and 0.5 s a step on the disk of the review. A mark of an item that its name no longer sends goes once
+the item has been out of the frames for more than a day. A frame larger than 256 KiB, or whose
+`as_of` or `since` lies before 2000 or after 2200, is refused as `bad-frame`, and so is a frame with a
+text over its limit, in characters: `instance` 33, `emitter` 32, `kind` 32, `audience` 64, the name 104,
+`fragment` 40, an item's `id` 128 and `text` 60, `as_of` and `since` 24. The limits are checked before
+anything else is read, and a refused frame is counted at once and nothing of it is kept or used as a
+key, so what waits for a step is at most four frames a name, each of the size of a right frame. An Emitter whose wall
+clock is outside 2000 to 2200 sends nothing, logs that at most once a minute and counts it in
+`counts()` as `clock-out-of-range`. A step costs time in proportion to what is held. The test
+`test_bounds_fuzz.py` drives 1 to 64 random senders that break these rules, with every text at its limit
+and over it, and emitters that hold an item and fall silent while new ones ask, through a Collector and
+through the host, and checks each limit and the time of a step after every step, and the memory
+after the sends and after each step; in the tests with the largest fields it measures the peak of each
+hear and step. `test_bounds_faults.py` takes each cap and clamp out, one at a time, and wants the
+instrument red. It measures what it names; it does not show that nothing else grows. A host keeps the
+last value of each name that a plug-in's notices reach on its bus for as long as the host runs (up to
+64 audiences of each kind a run, set by the host's bus, not by this package).
+
+**What a child may make the host hold is counted in decoded weight, not in bytes.** A line is
+counted in bytes, memory is paid in objects: a notice of 256 KiB that is a list of `{}` is held as
+6 MiB, and the host's bus keeps 1,000 messages. So every message of a plug-in's process that the
+host would keep or publish may weigh at most 64 KiB decoded (`compose_plugins.weight`: a list 104
+bytes, a dict 104 and 64 more if it is not empty, a place of a dict 72, a number 48, an ASCII text 80
+and a byte for each character, any other text 104 and 4 bytes for each character). These are the
+WORST that Python 3.10 to 3.14 takes, so the weight is an upper bound of what the parse holds: held
+over weight is at most 1.0 for every shape of the tests, measured with `tracemalloc` and with the
+allocator's own sizes (a right frame is under 300 nodes and weighs about 31 kB with 20 items and
+every text at its limit). It is checked before anything is kept or published: on the raw line, by a
+count of `[`, `{`, `,` and `:` at C speed, so that a line of 16 MiB of `[]` costs a count and not a
+parse (the 16 MiB limit of a line is the contract's and stays); on the raw line again, by a scan for
+a run of more than 32 digits, which is refused as well (an integer of thousands of digits takes
+Python a quarter of a second to parse, with the GIL held; ints of 64 bits have 20 digits, a float
+17); and exactly on what the parse made. The scan reads the raw line before it is parsed, so it
+applies everywhere in a message, inside a text too: a notice or an event whose text holds 33 or more
+digits in a row is refused and counted (`publishes_refused` and `heavy["prescan"]`), and the plug-in runs
+on. If a text must carry a long number, write it as something other than one unbroken run of digits, for
+example in groups (`1234 5678 ...`). Each
+refusal counts in `publishes_refused`, in the plug-in's `heavy` (`prescan` and `exact`) and in one
+log line a minute, and the plug-in runs on. The log of the host bus (1,000 messages) holds at most
+1,000 x 64 KiB = 62.5 MiB of decoded objects (about 66 MiB with the 4 KiB around each message),
+and each name keeps at most 64 KiB, on every supported Python, by construction (the most that a
+message of any shape of the tests held in the instrument was 0.99 of its 64 KiB). While it is read, one line of 16 MiB takes up to about 37 MiB of the host's memory at its peak, for each plug-in that reads one at the time. This is for every message
+of a child, an event too: a message of a plug-in over 64 KiB decoded, such as a picture sent as one
+text, is refused; send it by another way (a file whose name is the message). The text of the reason
+of a `degraded` control frame is the one text that is cut and kept, to 1,000 characters.
+
+**The `emitter` of a frame is the sender's own word.** Nothing proves it: any code that may send a
+notice can write another's emitter name into its frame. So a Collector can't tell two senders that
+use one name apart, and a `Watchdog` of the host's own emitters can be fooled by a plug-in that is
+allowed notices of any kind: a `stopping` frame under the name `disk` opens an outage that isn't
+there, and `ok` frames under it hide one that is. Let a Watchdog expect only emitters whose senders
+you trust. A frame of another emitter's name with a short `period_s` replaces what a Collector holds of that
+emitter, and at the limit a new emitter can then evict the honest one that it was taken for; its next frame
+brings the state back, one period later, but the items of a source that is offline do not return. Likewise,
+at the limit a source that has been offline more than three of its periods and 300 s loses the items that
+a Collector keeps for it to any new emitter, counted as `emitters-evicted`: the line that a Collector keeps
+the items of a source that went offline holds below the limit, and at it for the time of the forgetting.
+
+## Before you go back to 0.5
+
+Once the operator has agreed to a plug-in with `notices`, `tab` or `ui.home_network`, a 0.5 library
+can't read `consent.jsonl` any more, also after that plug-in is uninstalled. `resume` still works
+there, but `configure`, `enable`, `disable`, uninstalling and an update without a question are
+refused for every plug-in. Keep a copy of the state folder from before the first such install.
 
 ## Starting enabled plug-ins after a restart
 
