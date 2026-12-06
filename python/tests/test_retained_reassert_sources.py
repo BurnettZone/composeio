@@ -20,6 +20,7 @@ import sys
 import types
 
 import pytest
+from . import _local_clock  # the shared fake-clock sleep patch: module-local, never the global time.sleep
 
 from composeio import source_bus
 from composeio.bus import ComposeIOBus
@@ -172,7 +173,7 @@ def _run_watcher(world, monkeypatch, *, cycles, interval=1.0, probe=None):
         world.clock.t += s
         if probe is not None:
             probe(world.clock.t)
-    monkeypatch.setattr(deliverable_watcher.time, "sleep", sleep)
+    _local_clock.install(monkeypatch, deliverable_watcher, sleep)
     deliverable_watcher.run(str(world.tmp / "ledger.md"), "", interval,
                             _loops=cycles, persist=lambda *a: None, bus=world.bus)
 

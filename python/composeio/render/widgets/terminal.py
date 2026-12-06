@@ -1070,7 +1070,9 @@ class TerminalWidget(Widget):
             from singleton import acquire_singleton_superseding
             self._singleton_lock = acquire_singleton_superseding(
                 f"intelligence-launcher-{self.intelligence_id}")
-        except Exception:
+        except Exception as exc:
+            if getattr(exc, "lock_dir_missing", False):
+                raise                     # a test with no lock dir: logged once by the lock, never swallowed
             self._singleton_lock = None   # a lock we cannot take must not block a launch
 
     def note_superseded(self) -> None:

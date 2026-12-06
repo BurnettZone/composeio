@@ -117,8 +117,11 @@ def acquire_surface_singleton(app_id, *, supersede: bool = False,
     WITHOUT opening a window.  `supersede=True` reaps the recorded holder and takes
     over — for a deliberate bounce only, per the module docstring.
 
-    Never raises.  A missing intelligence tree, or a platform without `fcntl`,
-    degrades to "acquired" so the surface still launches: this node removes a
+    Never raises, except for one refusal that is a setup fault: in a test with no
+    `COMPOSEIO_LOCK_DIR` the lock would land in the shared system temp dir (see
+    `singleton_lock_path`); that RuntimeError is logged once, with what to set, and
+    re-raised, never swallowed.  A missing intelligence tree, or a platform without
+    `fcntl`, degrades to "acquired" so the surface still launches: this node removes a
     duplicate window, it must never become a new reason a console cannot start.
     """
     mod = _singleton_module()
@@ -129,5 +132,7 @@ def acquire_surface_singleton(app_id, *, supersede: bool = False,
                else mod.acquire_singleton)
     try:
         return acquire(key, lock_dir)
-    except Exception:                            # a lock fault must not block a launch
+    except Exception as exc:                     # a lock fault must not block a launch
+        if getattr(exc, "lock_dir_missing", False):
+            raise                                # ...but a missing lock dir in a test is loud
         return open(os.devnull, "w")
