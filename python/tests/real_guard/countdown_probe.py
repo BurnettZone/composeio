@@ -67,6 +67,28 @@ def run_ticks(clock, seconds):
         time.sleep(0.25)
 
 
+def stall():
+    """A runner that deschedules this process between the last tick and the judging
+    (COUNTDOWN_PROBE_STALL_S, default 0): the slow-runner case, made deterministic."""
+    time.sleep(float(os.environ.get("COUNTDOWN_PROBE_STALL_S", "0")))
+
+
+def in_counts_to(clock, sn, target, settle_s=5.0):
+    """`/in` is DERIVED once per tick (>= 1 s apart, then one broker hop to the sniffer),
+    so a read at an arbitrary instant is up to a cadence old and `int()` of two clocks
+    can differ by 2.  Judge the CONDITION, not the instant: keep ticking until the last
+    `/in` the broker delivered is within 1 s of `target - now`, or `settle_s` passes.
+    A countdown that really counts to the wrong time never satisfies it."""
+    end = time.monotonic() + settle_s
+    while True:
+        li = last_in(sn)
+        if li is not None and abs(li - (target - int(time.time()))) <= 1:
+            return True, li
+        if time.monotonic() >= end:
+            return False, li
+        run_ticks(clock, 0.25)
+
+
 def countdown_at(sn, since=0.0):
     return [(t, json.loads(p)["val"]) for t, _, p, _, _ in sn.entries(AT_TOPIC)
             if t >= since and json.loads(p).get("src") == "countdown"]
@@ -105,9 +127,9 @@ def main():
             sends = countdown_at(sn)
             row(2, "every countdown /at carries the new time and it was renewed",
                 len(sends) >= 3 and all(v == new for _, v in sends), sends)
-            li = last_in(sn)
-            row(3, "/in counts to the new time",
-                li is not None and abs(li - (new - int(time.time()))) <= 1, li)
+            stall()
+            ok, li = in_counts_to(clock, sn, new)
+            row(3, "/in counts to the new time", ok, li)
         elif scenario == "live-after":
             run_ticks(clock, 1.0)
             written = time.monotonic()
@@ -118,9 +140,9 @@ def main():
                 svc.active[SUBJECT].at_unix == foreign, svc.active[SUBJECT].at_unix)
             after = countdown_at(sn, since=written)
             row(2, "the service sends no /at after the foreign write", after == [], after)
-            li = last_in(sn)
-            row(3, "/in counts to the foreign time",
-                li is not None and abs(li - (foreign - int(time.time()))) <= 1, li)
+            stall()
+            ok, li = in_counts_to(clock, sn, foreign)
+            row(3, "/in counts to the foreign time", ok, li)
         else:
             raise SystemExit(f"unknown scenario {scenario!r}")
         svc.stop()
