@@ -25,6 +25,7 @@ import os
 import sys
 
 import pytest
+from . import _local_clock  # the shared fake-clock sleep patch: module-local, never the global time.sleep
 
 from composeio import source_bus
 from composeio.bus import ComposeIOBus
@@ -403,7 +404,7 @@ def _two_writer_sequence(world, monkeypatch, tmp_path):
         world.clock.t += s
         if world.clock.t == 1010.0:
             deliverable_monitor._emit(world.bus, _MOD, _alert("y.md"))
-    monkeypatch.setattr(deliverable_watcher.time, "sleep", sleep)
+    _local_clock.install(monkeypatch, deliverable_watcher, sleep)
     deliverable_watcher.run(str(tmp_path / "l.md"), "", 1.0, _loops=50,
                             persist=lambda *a: None, bus=world.bus)
     return [(json.loads(p)["src"], json.loads(p)["val"]["name"])
@@ -418,6 +419,28 @@ def _row(wire):
 def test_a_source_does_not_resend_after_another_writer_has_written_the_namespace(
         world, monkeypatch, tmp_path):
     _row(_two_writer_sequence(world, monkeypatch, tmp_path))
+
+
+def test_the_two_writer_row_is_immune_to_another_thread_sleeping(world, monkeypatch, tmp_path):
+    """The row drives ITS OWN clock: a thread that calls the global `time.sleep` while the sequence runs
+    (as any helper thread, or a `ps` probe's wait loop on a loaded runner, does) must not move it.
+    PR 81's CI failed on exactly this: the test replaced the global `time.sleep`."""
+    import threading
+    import time as _time
+    stop, real_sleep = threading.Event(), _time.sleep
+
+    def sleeper():
+        while not stop.is_set():
+            _time.sleep(0.001)          # resolved at call time, so it hits whatever the test installed
+            real_sleep(0.001)
+    t = threading.Thread(target=sleeper, daemon=True)
+    t.start()
+    try:
+        _row(_two_writer_sequence(world, monkeypatch, tmp_path))
+    finally:
+        stop.set()
+        t.join(5)
+        assert not t.is_alive()
 
 
 def test_a_source_without_a_multi_writer_guard_fails_the_two_writer_row(

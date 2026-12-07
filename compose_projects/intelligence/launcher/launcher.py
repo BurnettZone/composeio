@@ -671,6 +671,25 @@ class Launcher:
         """Flush any output the child left in the PTY buffer after it exited."""
         self.child.drain_final(self._sink(out_fd))
 
+    def _take_singleton(self) -> None:
+        """Take the superseding singleton (see `run`). Best-effort, except one refusal: in a
+        test with no `COMPOSEIO_LOCK_DIR` it is logged here, with what to set, and re-raised."""
+        try:
+            sys.path.insert(0, os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "publisher"))
+            from singleton import acquire_singleton_superseding
+            self._singleton_lock = acquire_singleton_superseding(
+                f"intelligence-launcher-{self.id}")
+            if self._singleton_lock is None:
+                self._log(f"[launcher] {_iso_now()} singleton: predecessor not "
+                          f"reapable; launching anyway (restart must not block)")
+        except Exception as exc:                  # never let the guard block a re-host
+            if getattr(exc, "lock_dir_missing", False):
+                self._log(f"[launcher] {_iso_now()} singleton refused (set COMPOSEIO_LOCK_DIR): {exc}")
+                raise
+            self._log(f"[launcher] {_iso_now()} singleton acquire skipped: {exc!r}")
+            self._singleton_lock = None
+
     # ── Full run (production) ───────────────────────────────
     def run(self) -> int:
         # SUPERSEDE singleton ([SPEC:CXC-IC-SINGLETON] launcher case, D5 2026-07-23):
@@ -682,18 +701,7 @@ class Launcher:
         # (flock releases on death, so a crash never blocks a restart). Best-effort:
         # if a predecessor genuinely can't be reaped we still launch — a restart
         # must not be blocked — but that is the rare not-ours-to-signal case.
-        try:
-            sys.path.insert(0, os.path.join(
-                os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "publisher"))
-            from singleton import acquire_singleton_superseding
-            self._singleton_lock = acquire_singleton_superseding(
-                f"intelligence-launcher-{self.id}")
-            if self._singleton_lock is None:
-                self._log(f"[launcher] {_iso_now()} singleton: predecessor not "
-                          f"reapable; launching anyway (restart must not block)")
-        except Exception as exc:                  # never let the guard block a re-host
-            self._log(f"[launcher] {_iso_now()} singleton acquire skipped: {exc!r}")
-            self._singleton_lock = None
+        self._take_singleton()
         self._install_signals()
         # [CXC-IC-SELF-IDENTITY] PASS the session transcript identity to the child, never let it
         # GUESS. The launcher KNOWS the session (RESUME_SESSION) and already derives its .jsonl for

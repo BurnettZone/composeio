@@ -16,6 +16,7 @@ Fakes: one fake broker PER transport, expiry honoured on one injected clock.
 from __future__ import annotations
 import json, os, sys, types
 import pytest
+from . import _local_clock  # the shared fake-clock sleep patch: module-local, never the global time.sleep
 from composeio import source_bus
 from composeio.bus import ComposeIOBus
 from composeio.transport_mqtt import MQTTTransport
@@ -207,7 +208,7 @@ def run_watcher(w, monkeypatch, *, cycles, script, interval=1.0, probe=None):
     def sleep(s):
         w.clock.t += s
         if probe: probe(w.clock.t)
-    monkeypatch.setattr(deliverable_watcher.time, "sleep", sleep)
+    _local_clock.install(monkeypatch, deliverable_watcher, sleep)
     deliverable_watcher.run(str(w.tmp / "l.md"), "", interval, _loops=cycles,
                             persist=lambda *a: None, bus=w.bus)
 
