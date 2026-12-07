@@ -1,0 +1,357 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "compose-plugins manifest.json, contract 0.6",
+  "description": "The static, host-neutral plug-in manifest of [SPEC:CXC-PLUGIN-CONTRACT] v0.6. GENERATED from compose_plugins.manifest (build_schema); the validator there is AUTHORITATIVE and uses the same patterns. Patterns are written to mean the same under ECMA-262 (with the u flag) and Python re; whitespace and Unicode format (Cf) sets are frozen at Unicode 15.1.0. Rules this schema cannot express: (1) bus namespaces under plugins/<THIS manifest's domain>/ (needs the domain value); (2) the installing host's own key in hosts, and that host's validation of its own section (needs the installing host); (3) standard_questions naming a directory that exists inside the package, case-exactly and without leaving it through a symlink (needs the package); (4) which refusal text a refused key gets (reserved vs unknown); (5) reader rules applied before JSON exists: UTF-8, no duplicate keys, finite numbers only, at most 256 KiB, nesting at most 64 levels, manifest.json not a symlink; (6) a bracketed IPv6 permissions.network target in RFC 5952 canonical form (needs an address parse; the schema checks lowercase hex and ':' only); (7) a permissions.filesystem path of at most 4096 bytes in UTF-8 (maxLength counts code points); (8) no duplicate permissions entry (the same direction and target within network; the same path, whatever its access, within filesystem); (9) license and eula are defined from contract 0.2: a manifest that states an earlier contract and carries either is refused naming the key (a cross-field rule); (10) license holding an SPDX license expression of ASCII characters (the expression grammar is a function, not one pattern; ids are not looked up in the SPDX License List); (11) eula naming, in at most 255 bytes of UTF-8, a regular file inside the package, not a symlink and not reached through one, holding 1 to 262144 bytes of UTF-8 text with no byte-order mark, no control character other than tab, line feed and carriage return, no bidirectional control character, and not only whitespace (needs the package); (12) capabilities and warnings are defined from contract 0.3: a manifest that states an earlier contract and carries either is refused naming the key (a cross-field rule); (13) a warning title of at most 120 code points and a warning text of at most 2000 code points (maxLength counts code points; the validator counts them the same way), a warning id unique within warnings (uniqueItems compares whole objects), and a capability token not repeated; (14) may_not_embed is defined from contract 0.4: a manifest that states an earlier contract and carries it is refused naming the key (a cross-field rule); (15) ui is defined from contract 0.5: a manifest that states an earlier contract and carries it is refused naming the key (a cross-field rule); a port_arg list must hold a {port} placeholder in at least one element, and a port_arg string is split into tokens on spaces and tabs; and a value that a host section repeats from ui must be the same (a port_arg by token sequence), which is checked against the installing host's own section only; (16) notices is defined from contract 0.6: a manifest that states an earlier contract and carries it is refused naming the key (a cross-field rule); so are tab and ui.home_network; and tab.badge is a kind from notices.publishes.",
+  "x-compose-plugins-contract": "0.6",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract",
+    "domain",
+    "name",
+    "version",
+    "description",
+    "documentation",
+    "requirements",
+    "run",
+    "hosts",
+    "config_schema"
+  ],
+  "properties": {
+    "contract": {
+      "type": "string",
+      "enum": [
+        "0.0",
+        "0.1",
+        "0.2",
+        "0.3",
+        "0.4",
+        "0.5",
+        "0.6"
+      ]
+    },
+    "domain": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*(?![\\s\\S])"
+    },
+    "name": {
+      "type": "string",
+      "pattern": "[^\\u0009-\\u000d\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028-\\u2029\\u202f\\u205f\\u3000\\u00ad\\u0600-\\u0605\\u061c\\u06dd\\u070f\\u0890-\\u0891\\u08e2\\u180e\\u200b-\\u200f\\u202a-\\u202e\\u2060-\\u2064\\u2066-\\u206f\\ufeff\\ufff9-\\ufffb\ud804\udcbd\ud804\udccd\ud80d\udc30-\ud80d\udc3f\ud82f\udca0-\ud82f\udca3\ud834\udd73-\ud834\udd7a\udb40\udc01\udb40\udc20-\udb40\udc7f]"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*)?(?:\\+[0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*)?(?![\\s\\S])"
+    },
+    "description": {
+      "type": "string",
+      "pattern": "^[^\\u000a-\\u000d\\u001c-\\u001e\\u0085\\u2028-\\u2029]*[^\\u0009-\\u000d\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028-\\u2029\\u202f\\u205f\\u3000\\u00ad\\u0600-\\u0605\\u061c\\u06dd\\u070f\\u0890-\\u0891\\u08e2\\u180e\\u200b-\\u200f\\u202a-\\u202e\\u2060-\\u2064\\u2066-\\u206f\\ufeff\\ufff9-\\ufffb\ud804\udcbd\ud804\udccd\ud80d\udc30-\ud80d\udc3f\ud82f\udca0-\ud82f\udca3\ud834\udd73-\ud834\udd7a\udb40\udc01\udb40\udc20-\udb40\udc7f][^\\u000a-\\u000d\\u001c-\\u001e\\u0085\\u2028-\\u2029]*(?![\\s\\S])"
+    },
+    "documentation": {
+      "type": "string",
+      "pattern": "^https://[^\\u0009-\\u000d\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028-\\u2029\\u202f\\u205f\\u3000/?#]+[^\\u0009-\\u000d\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028-\\u2029\\u202f\\u205f\\u3000]*(?![\\s\\S])"
+    },
+    "issue_tracker": {
+      "type": "string",
+      "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://[^\\u0009-\\u000d\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028-\\u2029\\u202f\\u205f\\u3000/?#]+[^\\u0009-\\u000d\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028-\\u2029\\u202f\\u205f\\u3000]*(?![\\s\\S])"
+    },
+    "codeowners": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^@[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?(?![\\s\\S])"
+      }
+    },
+    "requirements": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^(?!(?:[Cc][Oo][Mm][Pp][Oo][Ss][Ee][Bb][Uu][Ss]|[Cc][Oo][Mm][Pp][Oo][Ss][Ee][-_.]+[Pp][Ll][Uu][Gg][Ii][Nn][Ss]|[Cc][Oo][Mm][Pp][Oo][Ss][Ee][Ii][Oo])==)[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?==[A-Za-z0-9][A-Za-z0-9.+!_-]*(?![\\s\\S])"
+      }
+    },
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "form",
+        "entry"
+      ],
+      "properties": {
+        "form": {
+          "const": "python"
+        },
+        "entry": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*(?![\\s\\S])"
+        }
+      }
+    },
+    "isolation_floor": {
+      "enum": [
+        "inprocess",
+        "subprocess"
+      ]
+    },
+    "config_schema": {
+      "type": "object"
+    },
+    "bus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "publishes",
+        "subscribes"
+      ],
+      "properties": {
+        "publishes": {
+          "$ref": "#/$defs/busList"
+        },
+        "subscribes": {
+          "$ref": "#/$defs/busList"
+        }
+      }
+    },
+    "standard_questions": {
+      "type": "string",
+      "pattern": "^(?![/\\\\])(?![A-Za-z]:)(?!(?:[\\s\\S]*[/\\\\])?\\.\\.(?:[/\\\\]|(?![\\s\\S])))[\\s\\S]+(?![\\s\\S])"
+    },
+    "license": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "eula": {
+      "type": "string",
+      "pattern": "^(?![A-Za-z]:)(?:(?!\\.\\.?(?:/|(?![\\s\\S])))[^/\\\\\\u0000-\\u001f\\u007f-\\u009f]+/)*(?!\\.\\.?(?:/|(?![\\s\\S])))[^/\\\\\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"
+    },
+    "capabilities": {
+      "type": "array",
+      "maxItems": 16,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9-]{0,63}(?![\\s\\S])"
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "title",
+          "text"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "title": {
+            "type": "string",
+            "pattern": "^[^\\u000a-\\u000d\\u001c-\\u001e\\u0085\\u2028-\\u2029]*[^\\u0009-\\u000d\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028-\\u2029\\u202f\\u205f\\u3000\\u00ad\\u0600-\\u0605\\u061c\\u06dd\\u070f\\u0890-\\u0891\\u08e2\\u180e\\u200b-\\u200f\\u202a-\\u202e\\u2060-\\u2064\\u2066-\\u206f\\ufeff\\ufff9-\\ufffb\ud804\udcbd\ud804\udccd\ud80d\udc30-\ud80d\udc3f\ud82f\udca0-\ud82f\udca3\ud834\udd73-\ud834\udd7a\udb40\udc01\udb40\udc20-\udb40\udc7f][^\\u000a-\\u000d\\u001c-\\u001e\\u0085\\u2028-\\u2029]*(?![\\s\\S])",
+            "maxLength": 120
+          },
+          "text": {
+            "type": "string",
+            "pattern": "^[^\\u0000-\\u0009\\u000b-\\u001f\\u007f-\\u009f]*[^\\u0009-\\u000d\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028-\\u2029\\u202f\\u205f\\u3000\\u00ad\\u0600-\\u0605\\u061c\\u06dd\\u070f\\u0890-\\u0891\\u08e2\\u180e\\u200b-\\u200f\\u202a-\\u202e\\u2060-\\u2064\\u2066-\\u206f\\ufeff\\ufff9-\\ufffb\ud804\udcbd\ud804\udccd\ud80d\udc30-\ud80d\udc3f\ud82f\udca0-\ud82f\udca3\ud834\udd73-\ud834\udd7a\udb40\udc01\udb40\udc20-\udb40\udc7f\\u0000-\\u0009\\u000b-\\u001f\\u007f-\\u009f][^\\u0000-\\u0009\\u000b-\\u001f\\u007f-\\u009f]*(?![\\s\\S])",
+            "maxLength": 2000
+          }
+        }
+      }
+    },
+    "may_not_embed": {
+      "type": "boolean"
+    },
+    "ui": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "port_arg",
+        "ui_path"
+      ],
+      "properties": {
+        "port_arg": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "\\{port\\}"
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "contains": {
+                "type": "string",
+                "pattern": "\\{port\\}"
+              }
+            }
+          ]
+        },
+        "ui_path": {
+          "type": "string",
+          "pattern": "^/"
+        },
+        "health_path": {
+          "type": "string",
+          "pattern": "^/"
+        },
+        "home_network": {
+          "type": "string",
+          "pattern": "^[^\\u000a-\\u000d\\u001c-\\u001e\\u0085\\u2028-\\u2029]*[^\\u0009-\\u000d\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028-\\u2029\\u202f\\u205f\\u3000\\u00ad\\u0600-\\u0605\\u061c\\u06dd\\u070f\\u0890-\\u0891\\u08e2\\u180e\\u200b-\\u200f\\u202a-\\u202e\\u2060-\\u2064\\u2066-\\u206f\\ufeff\\ufff9-\\ufffb\ud804\udcbd\ud804\udccd\ud80d\udc30-\ud80d\udc3f\ud82f\udca0-\ud82f\udca3\ud834\udd73-\ud834\udd7a\udb40\udc01\udb40\udc20-\udb40\udc7f][^\\u000a-\\u000d\\u001c-\\u001e\\u0085\\u2028-\\u2029]*(?![\\s\\S])",
+          "maxLength": 120
+        }
+      }
+    },
+    "notices": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "publishes": {
+          "type": "array",
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,31}(?![\\s\\S])"
+          }
+        },
+        "subscribes": {
+          "type": "array",
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^notice/(?:\\*|\\*/[a-z][a-z0-9_-]{0,31}|[A-Za-z0-9][A-Za-z0-9_-]{0,63}/\\*|[A-Za-z0-9][A-Za-z0-9_-]{0,63}/[a-z][a-z0-9_-]{0,31})(?![\\s\\S])"
+          }
+        }
+      }
+    },
+    "tab": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "after": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,31}(?![\\s\\S])"
+        },
+        "badge": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,31}(?![\\s\\S])"
+        }
+      }
+    },
+    "permissions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "network": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/networkPermission"
+          }
+        },
+        "filesystem": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/filesystemPermission"
+          }
+        }
+      }
+    },
+    "hosts": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "pattern": "^(?!(?:bus|code|permission)(?![\\s\\S]))[a-z][a-z0-9_]*(?![\\s\\S])"
+      }
+    }
+  },
+  "$defs": {
+    "busList": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "namespace",
+          "type"
+        ],
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^plugins/[a-z][a-z0-9_]*(?:/[A-Za-z0-9_-]+)+(?![\\s\\S])"
+          },
+          "type": {
+            "enum": [
+              "STATE",
+              "EVENT"
+            ]
+          }
+        }
+      }
+    },
+    "networkPermission": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "direction",
+        "target",
+        "purpose"
+      ],
+      "properties": {
+        "direction": {
+          "enum": [
+            "outbound",
+            "inbound"
+          ]
+        },
+        "target": {
+          "type": "string",
+          "pattern": "^(?:any|(?!any:)(?:(?=[a-z0-9.-]{1,253}(?::|(?![\\s\\S])))(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)*(?=[0-9]*[a-z-])[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?|(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])(?:\\.(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])){3}|\\[[0-9a-f:]{2,39}\\])(?::(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?)(?![\\s\\S])"
+        },
+        "purpose": {
+          "type": "string",
+          "pattern": "^[^\\u000a-\\u000d\\u001c-\\u001e\\u0085\\u2028-\\u2029]*[^\\u0009-\\u000d\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028-\\u2029\\u202f\\u205f\\u3000\\u00ad\\u0600-\\u0605\\u061c\\u06dd\\u070f\\u0890-\\u0891\\u08e2\\u180e\\u200b-\\u200f\\u202a-\\u202e\\u2060-\\u2064\\u2066-\\u206f\\ufeff\\ufff9-\\ufffb\ud804\udcbd\ud804\udccd\ud80d\udc30-\ud80d\udc3f\ud82f\udca0-\ud82f\udca3\ud834\udd73-\ud834\udd7a\udb40\udc01\udb40\udc20-\udb40\udc7f][^\\u000a-\\u000d\\u001c-\\u001e\\u0085\\u2028-\\u2029]*(?![\\s\\S])",
+          "maxLength": 200
+        }
+      }
+    },
+    "filesystemPermission": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "access",
+        "purpose"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^/(?:(?!\\.\\.?(?:/|(?![\\s\\S])))[^/~*?\\[\\u0000-\\u001f\\u007f-\\u009f]+(?:/(?!\\.\\.?(?:/|(?![\\s\\S])))[^/~*?\\[\\u0000-\\u001f\\u007f-\\u009f]+)*)?(?![\\s\\S])"
+        },
+        "access": {
+          "enum": [
+            "read",
+            "read-write"
+          ]
+        },
+        "purpose": {
+          "type": "string",
+          "pattern": "^[^\\u000a-\\u000d\\u001c-\\u001e\\u0085\\u2028-\\u2029]*[^\\u0009-\\u000d\\u001c-\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028-\\u2029\\u202f\\u205f\\u3000\\u00ad\\u0600-\\u0605\\u061c\\u06dd\\u070f\\u0890-\\u0891\\u08e2\\u180e\\u200b-\\u200f\\u202a-\\u202e\\u2060-\\u2064\\u2066-\\u206f\\ufeff\\ufff9-\\ufffb\ud804\udcbd\ud804\udccd\ud80d\udc30-\ud80d\udc3f\ud82f\udca0-\ud82f\udca3\ud834\udd73-\ud834\udd7a\udb40\udc01\udb40\udc20-\udb40\udc7f][^\\u000a-\\u000d\\u001c-\\u001e\\u0085\\u2028-\\u2029]*(?![\\s\\S])",
+          "maxLength": 200
+        }
+      }
+    }
+  },
+  "dependentRequired": {
+    "tab": [
+      "ui"
+    ]
+  }
+}

@@ -44,17 +44,32 @@ SIB = "sibling_one"
 PROBE_HELPERS = '''
 
 import json as _json, os as _os, subprocess as _sp, sys as _sys, threading as _th, time as _time
-from http.server import BaseHTTPRequestHandler as _H, ThreadingHTTPServer as _S
+import socketserver as _ss
+from http.server import BaseHTTPRequestHandler as _H, ThreadingHTTPServer as _TS
+
+
+class _S(_TS):
+    """No name lookup: HTTPServer.server_bind asks socket.getfqdn(host) for a name that no
+    test reads, and a resolver that is slow makes the bind outlast the host's start wait."""
+
+    def server_bind(self):
+        _ss.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
 
 _HELPER = (
-    "import sys, time\\n"
+    "import sys, time, socketserver\\n"
     "from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\\n"
+    "class S(ThreadingHTTPServer):\\n"
+    "    def server_bind(self):\\n"
+    "        socketserver.TCPServer.server_bind(self)\\n"
+    "        self.server_name, self.server_port = self.server_address[:2]\\n"
     "class H(BaseHTTPRequestHandler):\\n"
     "    def do_GET(self):\\n"
     "        self.send_response(200); self.send_header('Content-Length', '2'); self.end_headers()\\n"
     "        self.wfile.write(b'ok')\\n"
     "    def log_message(self, *a): pass\\n"
-    "s = ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H)\\n"
+    "s = S(('127.0.0.1', int(sys.argv[1])), H)\\n"
     "import threading; threading.Thread(target=s.serve_forever, daemon=True).start()\\n"
     "time.sleep(90)\\n")
 
@@ -1090,3 +1105,44 @@ def test_CXC_PC_V05_T_UI_PROCESS_P9f_the_port_heading_appears_only_when_the_plug
     rc, err = _child_run(["--bogus", "7"], None)              # no ui: nothing to do with ports
     assert rc == 2 and "unknown runner option '--bogus'" in err, (rc, err)
     assert "ui port not recovered" not in err and "port tokens" not in err, err
+
+
+# =========================================================================== #
+# The probe waits for no name lookup
+# =========================================================================== #
+#: A child that looks a name up fails at once and says so. ``http.server.HTTPServer`` does,
+#: in ``server_bind``: ``socket.getfqdn(host)``, a reverse lookup that asks the machine's
+#: resolver. Where that is slow (a CI runner's, for 23 minutes of one run) the bind of the
+#: probe takes longer than the host's 15 s wait for the start handshake, and every test that
+#: starts a probe fails with "no start handshake", though the library did nothing wrong.
+NO_LOOKUP = '''
+import socket
+
+
+def _refused(*args, **kwargs):
+    raise RuntimeError("a name lookup was made by the probe: socket.getfqdn/gethostbyaddr%r" % (args,))
+
+
+socket.getfqdn = socket.gethostbyaddr = _refused
+'''
+
+
+@pytest.mark.parametrize("mode", ["bind", "any", "helper"])
+def test_the_probe_serves_its_port_without_a_name_lookup(tmp_path, probe_env, monkeypatch, mode):
+    guard = tmp_path / "no-lookup"
+    guard.mkdir()
+    (guard / "sitecustomize.py").write_text(NO_LOOKUP)
+    old = os.environ.get("PYTHONPATH")
+    monkeypatch.setenv("PYTHONPATH", str(guard) + (os.pathsep + old if old else ""))
+    monkeypatch.setenv("UI_PROBE_MODE", mode)
+    p = free_port()
+    host, pm = _stack(tmp_path / "nolookup", "subprocess", [p])
+    status = install_enable(pm, _make(tmp_path, "src"))
+    assert status == "running", status
+
+    def served():
+        try:
+            return http_status(p) == 200
+        except OSError:
+            return False
+    assert wait_for(served, 5.0), f"nothing serves {p} in mode {mode!r}: the probe's server did not bind"

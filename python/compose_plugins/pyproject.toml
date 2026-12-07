@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "compose-plugins"
-version = "0.5.4"
+version = "0.6.0"
 description = "The shared plug-in contract library (manifest, consent, version rule) for ComposeIO and Gnomon hosts"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -21,7 +21,7 @@ compose-plugin = "compose_plugins.derive:main"
 
 [tool.setuptools]
 packages = [
-    "compose_plugins", "compose_plugins.schema", "compose_plugins.fixtures",
+    "compose_plugins", "compose_plugins.schema", "compose_plugins.fixtures", "compose_plugins.peers",
     "compose_plugins.fixtures.hello_world_v1", "compose_plugins.fixtures.hello_world_v1.hello_world",
     "compose_plugins.fixtures.hello_world_v2", "compose_plugins.fixtures.hello_world_v2.hello_world",
     "compose_plugins.fixtures.hello_world_eula", "compose_plugins.fixtures.hello_world_eula.hello_world",

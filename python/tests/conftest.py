@@ -113,44 +113,53 @@ if _PY_ROOT not in sys.path:
     sys.path.insert(0, _PY_ROOT)
 
 
-# ⛔ MONOREPO RESOLUTION OF THE SIBLING DISTRIBUTIONS — for this process AND its children.
+# ⛔ MONOREPO RESOLUTION OF THE SIBLING DISTRIBUTIONS — THIS TREE'S, FIRST, for this process AND
+# its children.
 # python/ holds two distribution DIRECTORIES beside composeio: python/composebus/ and
 # python/compose_plugins/, each wrapping its real package one level down. With python/ on
 # sys.path (every `cd python && pytest tests`, including scripts/pre-commit-tests.sh), the bare
 # outer directory satisfies `import compose_plugins` as an EMPTY namespace package, so collection
-# fails with "No module named 'compose_plugins.conformance'". composeio._seat_composebus repairs
-# composebus in-process only, and only once composeio is imported — but test_composeserver_plugins
-# imports compose_plugins FIRST, and the plug-in runner and probe spawn
-# `python -m compose_plugins._child|_probe` children that never import composeio at all.
-# Same rule as _seat_composebus: an INSTALLED distribution always wins; otherwise the sibling
-# root is APPENDED to sys.path (a regular package beats a namespace portion at any position,
-# and appending never shadows a name python/ already provides) and to PYTHONPATH, which every
-# subprocess child inherits. Removal condition: both distributions installed in the dev env.
+# fails with "No module named 'compose_plugins.conformance'" unless the inner root is on the path.
+# THE FIRST VERSION OF THIS RULE LET AN INSTALLED DISTRIBUTION WIN. That ran this tree's tests
+# against whatever was installed in the environment (compose-plugins 0.5.4 while this tree is
+# 0.6.x): a suite that is green with the OLD code certifies nothing about the tree under test, and
+# a test of the host's contract was fixed to read its expectation from the imported package so
+# that it was green with both. So the tree's own roots are put FIRST on sys.path and on
+# PYTHONPATH (every subprocess child inherits it: the plug-in runner and probe spawn
+# `python -m compose_plugins._child|_probe` and they never import composeio), and
+# test_sibling_distributions.py fails when an installed copy is the one imported.
 def _seat_sibling_distributions() -> None:
     import importlib
-    import importlib.util
 
+    roots = [os.path.join(_PY_ROOT, dist) for dist in ("composebus", "compose_plugins")]
+    for root in roots:                               # the last inserted is the first
+        if root in sys.path:
+            sys.path.remove(root)
+        sys.path.insert(0, root)
+    parts = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p and p not in roots]
+    os.environ["PYTHONPATH"] = os.pathsep.join(roots[::-1] + parts)
     for dist in ("composebus", "compose_plugins"):
         loaded = sys.modules.get(dist)
-        if loaded is not None and getattr(loaded, "__file__", None):
-            continue
-        try:
-            spec = importlib.util.find_spec(dist)
-        except (ImportError, ValueError):
-            spec = None
-        if spec is not None and spec.origin is not None:
-            continue
-        root = os.path.join(_PY_ROOT, dist)
-        if root not in sys.path:
-            sys.path.append(root)
-        parts = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
-        if root not in parts:
-            os.environ["PYTHONPATH"] = os.pathsep.join(parts + [root])
-        sys.modules.pop(dist, None)
+        where = getattr(loaded, "__file__", None) or ""
+        if loaded is not None and not where.startswith(os.path.join(_PY_ROOT, dist) + os.sep):
+            for name in [n for n in sys.modules if n == dist or n.startswith(dist + ".")]:
+                sys.modules.pop(name)             # imported from elsewhere before this ran
     importlib.invalidate_caches()
 
 
 _seat_sibling_distributions()
+
+
+def _imported_from() -> str:
+    """The header lines that say, in every run's log, which file each package was imported from."""
+    import importlib
+
+    lines = []
+    for dist in ("composebus", "compose_plugins", "composeio"):
+        module = importlib.import_module(dist)
+        lines.append(f"{dist} {getattr(module, '__version__', '?')} imported from {module.__file__}")
+    return "\n".join(lines)
+
 
 #: The one marker name.  Named once, here; the test files spell it, this file enforces it.
 MARKER = "requires_repo_mcp_config"
@@ -222,7 +231,8 @@ def pytest_report_header(config) -> str:
     driver = os.environ.get("SDL_VIDEODRIVER", "<unset>")
     return (f"mcp-config gate: {st['path']} {where}\n"
             f"glass policy: SDL_VIDEODRIVER={driver} "
-            f"({'GLASS ENABLED — windows may open' if _glass_enabled() else 'headless'})")
+            f"({'GLASS ENABLED — windows may open' if _glass_enabled() else 'headless'})\n"
+            + _imported_from())
 
 
 def pytest_collection_modifyitems(config, items) -> None:
