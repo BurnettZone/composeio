@@ -1,5 +1,24 @@
 # composebus changelog
 
+## Unreleased (proposed 0.1.5; the version move is the architect's)
+
+One behaviour change, in `subscribe` and `subscribe_events`. No other name, argument or message changes.
+
+**An exact subscribe call that is handed a pattern now raises.** `subscribe("a/*", cb)` and `subscribe_events("a/*", cb)`
+accepted the name, made a namespace literally called `a/*`, and never called back: nothing was ever delivered and
+nothing said so. Any name with a `*` in it now raises `ValueError` at the call, before a namespace or a transport
+subscription is made, and the message names `subscribe_pattern`. `Module.subscribe` and the plug-in bus proxy go through
+these calls and raise the same way.
+
+**If you call `subscribe` or `subscribe_events`:** a name without a `*` is accepted as before. If your code passed a name
+with one, that subscription never delivered; change it to `subscribe_pattern("a/*", cb)` (states only, called on every
+publish, the matching namespace is passed to the callback).
+
+What did not change, and is now written down (spec 21, `CXC-PS-DELIVERY`): an exact subscribe is called only when the value
+changed; `subscribe_pattern("a/*")` is called on every receipt, equal or not; events and log entries reach only
+`subscribe_events` of that exact name and `on_message`, never a pattern; `subscribe_pattern("a/x")` with no glob keeps the
+on-change behaviour of an exact name.
+
 ## 0.1.4 (2026-12-05)
 
 One fix, in the process clock (`composebus.bus_clock`). No existing name, argument or message changes.

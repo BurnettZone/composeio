@@ -110,6 +110,29 @@ def validate_pattern(pattern: str) -> None:
             f"are not bus semantics (see [CXC-FL-PATTERN])")
 
 
+def require_exact_name(name: str, call: str) -> None:
+    """Refuse a glob (``*``) or an MQTT wildcard (``#``, ``+``) handed to an EXACT subscribe call
+    ([CXC-PS-NO-SILENT-SUBSCRIBE]).
+
+    ``subscribe`` and ``subscribe_events`` used to accept ``"a/*"``, make a
+    namespace literally called ``a/*`` and never deliver to it: a subscription
+    that cannot deliver, accepted without a word. A family is asked for with
+    ``subscribe_pattern`` (states only, on every receipt, [CXC-PS-DELIVERY]).
+    """
+    if "#" in name or "+" in name:
+        raise ValueError(
+            f"{call}({name!r}): '#' and '+' are MQTT topic wildcards, not part "
+            f"of an exact namespace name, and this call would never deliver. "
+            f"For a family use subscribe_pattern('prefix/*', cb) or "
+            f"subscribe_pattern('*', cb) — see [CXC-PS-NO-SILENT-SUBSCRIBE]")
+    if "*" in name:
+        raise ValueError(
+            f"{call}({name!r}): a '*' is not part of an exact namespace name, "
+            f"and this call would never deliver. For a family use "
+            f"subscribe_pattern({name!r}, cb) (trailing glob 'prefix/*' or '*'; "
+            f"states only, called on every receipt) — see [CXC-PS-DELIVERY]")
+
+
 class ComposeIOBus:
     """The ComposeIO bus — namespace registry, pub/sub, scope resolution.
 
@@ -1164,7 +1187,12 @@ class ComposeIOBus:
         """Subscribe to state changes on a namespace.
 
         Callback signature: (namespace_name: str, new_value: Any, old_value: Any)
+
+        An EXACT name only, and called only when the value CHANGED
+        ([CXC-PS-DELIVERY]). A name with a ``*`` raises ``ValueError``
+        ([CXC-PS-NO-SILENT-SUBSCRIBE]): use ``subscribe_pattern``; so does a ``#`` or ``+``.
         """
+        require_exact_name(namespace, "subscribe")
         ns = self.ensure_namespace(namespace)
         ns.subscribe(callback)
         # Also subscribe on transports so they deliver messages for this namespace
@@ -1175,7 +1203,14 @@ class ComposeIOBus:
         """Subscribe to events on a namespace.
 
         Callback signature: (namespace_name: str, event_type: str, data: dict)
+
+        An EXACT name only; log entries of a log-mode namespace arrive here too
+        (event_type "log_entry"). A name with a ``*`` raises ``ValueError``
+        ([CXC-PS-NO-SILENT-SUBSCRIBE]). Events and log entries never reach a
+        pattern subscriber; a family of them is read through ``on_message``
+        ([CXC-PS-DELIVERY]).
         """
+        require_exact_name(namespace, "subscribe_events")
         ns = self.ensure_namespace(namespace)
         ns.subscribe_events(callback)
         # Subscribe on transports so they deliver messages for this namespace
@@ -1191,7 +1226,9 @@ class ComposeIOBus:
         — the actual matching namespace is passed, so a family subscriber
         knows which member spoke.  The callback fires on every matching
         publish (old may equal new: liveness, not just change — discovery
-        needs the pulse).
+        needs the pulse).  STATES ONLY: an event or a log entry never reaches
+        a pattern subscriber, and an exact name given here (no glob) keeps the
+        on-change contract of ``subscribe`` ([CXC-PS-DELIVERY]).
 
         Pattern language: 'prefix/*' (the prefix and its whole subtree) or
         '*' (everything).  Anything else raises ValueError — this is a
