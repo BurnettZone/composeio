@@ -220,17 +220,6 @@ artifact-readiness: system-design
 - protocol-compatibility: the engine Composer speaks the SAME `composer/*` namespaces as the CTk Composer — `composer/command/execute` (MCP `_publish_command` shape), `composer/canvas/*`, `composer/config/*`, `composer/intelligence/*` — so intelligence_mcp drives it with ZERO server changes. Composite-mode vocabulary: module_id="composite"; row/column ≡ y/x px; rowspan/columnspan ≡ h/w px; set_property visible/z_index = Layers-tab eye/reorder; WC tab = imported state `composer/wc/active_tab`.
 - evidence: 203 render tests green on macOS AND RPi5 (M4 adds 24: engine-additions goldens incl. Red-Alert visible toggle + Dialog open/closed; document round-trip; bus-driven mutation; intelligence snapshots; M31 gate). M31 built via bus commands end-to-end; exported artifact committed as `render/examples/m31_workshop.compose.yaml` and runs standalone on macOS + RPi5 — **full Composer window AND standalone artifact byte-identical macOS↔RPi5 (0 px, max delta 0)**. Live-window interaction smoke 12/12 (`tests/render/smoke_m4_composer.py`: tab click, catalog add, drag-move +60/+40, SE-handle resize, eye toggle, Dialog open/scrim-dismiss; 385fps macOS full-redraw). Intelligence over REAL MQTT (<dev-broker-host>) 5/5 (`smoke_m4_intelligence_mqtt.py`: remote add_widget/set_property/tab-switch/state-snapshot from a separate bus peer). RPi5 kiosk live window 59.5fps at 1440x900.
 - engine-additions-status: all three landed + golden-tested in `tests/render/test_m4_engine_additions.py` (15 tests). Grid weights: `row_weights`/`column_weights` = "equal" | dict | list on GridContainer + both parser dialects; all-zero = top-pack; legacy stretch default untouched. visible: binding: bool | namespace-string (truthy) | {namespace, when, invert, initial} on any widget. DialogWidget: modal hit-capture verified (scrim swallows, panel children reachable, scrim-tap dismiss publishes "off").
-- change: "Flex containers gained a grow factor (layout.grow / spec key `grow`) with CSS `flex: N` semantics (basis 0, free-space share) — an M4 layout addition beyond the three planned."
-- context_for_change:
-  - prior_state: "FlexContainer children always took their measured size; there was no way to express the Composer's 2/3-1/3 WW/WC split or fill-remaining-height panels."
-  - reasoning: "Grid track weights fix weighted spreading INSIDE a grid, but the Composer chrome (and any module that should fill its panel) needs proportional main-axis division in a flex; basis-0 grow is the smallest primitive that provides it and is what the pre-vis's CSS grid `2fr 1fr` reduces to."
-  - rejected_alternative: "Additive grow (keep measured basis, share only leftover) — implemented first; children that measure 'fill' leave zero leftover, so proportions silently degenerate."
-  - invalidating_assumption: "That percent sizing ('66%') would have sufficed; it breaks when siblings are fixed-px (rulers, bars) since percentages don't subtract them."
-- change: "Two additive `.compose.yaml` keys emitted/consumed by Composer: `visible:` on any widget (the sanctioned engine-addition #2) and `design.purpose` (metadata only; the runtime parser ignores it)."
-- context_for_change:
-  - prior_state: "No declarative visibility; the design block had no purpose/description field."
-  - reasoning: "purpose is the Overview tab's intent text and belongs in the artifact (an Intelligence reading the file should see the design intent); it is additive metadata, unknown-key-safe in every parser."
-  - invalidating_assumption: "That design-block metadata stays parser-ignored. If a future schema validation pass goes strict, register both keys in [SPEC:CIO-CONFIG-SCHEMA]."
 - deferred-from-m4 (first pass): zoom/pan/measure rail tools (zoom pinned 100%); drag-reorder in Layers (arrow buttons instead of grip-drag); binding editor + namespace picker UIs (Overview shows derived read-only summaries; + New creates a default json namespace); undo/redo history module (command protocol carries do/undo; no stack yet); preview-actuation mode (WW is select-tool only — preview widgets follow the DESIGN bus live but taps edit, not actuate); multiline purpose editing; catalog search; resizable splitter (fixed 2fr/1fr); UART cluster is an honest stub; design>module>widget hierarchy collapsed to the single composite module. CTk Composer untouched (reference, per [CXC-RM-CTK-RETIRE]).
 - depends-on: [CXC-RM-M2]
 - part-of: [PROJECT:CXC-ROADMAP]
@@ -239,6 +228,26 @@ artifact-readiness: system-design
 - stage-source: set by composeux-architect at conversion, 2026-11-30, from the item's own status text
 - workspace: composeio
 - project-name: composeio
+- see-also: [CXC-RM-M4-FLEX-GROW-CHANGE], [CXC-RM-M4-VISIBLE-AND-PURPOSE-CHANGE]
+
+### Flex containers gained a grow factor [CXC-RM-M4-FLEX-GROW-CHANGE]
+
+- change: "Flex containers gained a grow factor (layout.grow / spec key `grow`) with CSS `flex: N` semantics (basis 0, free-space share) — an M4 layout addition beyond the three planned."
+- context_for_change:
+  - prior_state: "FlexContainer children always took their measured size; there was no way to express the Composer's 2/3-1/3 WW/WC split or fill-remaining-height panels."
+  - reasoning: "Grid track weights fix weighted spreading INSIDE a grid, but the Composer chrome (and any module that should fill its panel) needs proportional main-axis division in a flex; basis-0 grow is the smallest primitive that provides it and is what the pre-vis's CSS grid `2fr 1fr` reduces to."
+  - rejected_alternative: "Additive grow (keep measured basis, share only leftover) — implemented first; children that measure 'fill' leave zero leftover, so proportions silently degenerate."
+  - invalidating_assumption: "That percent sizing ('66%') would have sufficed; it breaks when siblings are fixed-px (rulers, bars) since percentages don't subtract them."
+- part-of: [CXC-RM-M4]
+
+### The additive keys visible and design.purpose [CXC-RM-M4-VISIBLE-AND-PURPOSE-CHANGE]
+
+- change: "Two additive `.compose.yaml` keys emitted/consumed by Composer: `visible:` on any widget (the sanctioned engine-addition #2) and `design.purpose` (metadata only; the runtime parser ignores it)."
+- context_for_change:
+  - prior_state: "No declarative visibility; the design block had no purpose/description field."
+  - reasoning: "purpose is the Overview tab's intent text and belongs in the artifact (an Intelligence reading the file should see the design intent); it is additive metadata, unknown-key-safe in every parser."
+  - invalidating_assumption: "That design-block metadata stays parser-ignored. If a future schema validation pass goes strict, register both keys in [SPEC:CIO-CONFIG-SCHEMA]."
+- part-of: [CXC-RM-M4]
 
 ### [CXC-RM-BINDING-EDITOR] Composer Binding Editor + Source Tab (Composer follow-on)
 - goal: The next Composer pass after the binding/behavior layer lands — give the WC real editing surfaces: (1) a **visual binding editor** (DP-CXC-3) that authors [SPEC:CXC-BIND] — namespace picker / drag-connect + behavior config (blink/pulse/rotate/… with params), never raw YAML; (2) a **Source (YAML) tab**.

@@ -46,6 +46,11 @@ created: 2026-07-18
 - the section map: the LEFT entries are Bootstrap Manifest, Identity, Dusk Gifts, Retention, Heartbeat, Escalation Filter, Permissions, Agents, Skills. The four settings sections (Retention · Heartbeat · Escalation Filter · Permissions) are the EXISTING `config_settings` widget, individually addressable via an ADDITIVE `sections` filter prop: `sections:[<key>]` draws that ONE card full-width in the right pane; `sections` UNSET preserves the legacy 2×2 card grid byte-for-byte (backward-compatible — the widget's cards, hit-geometry, and publishes are untouched). Agents and Skills are the two loaded-per-session sections ([CXC-IC-CONFIG-LOADED]).
 - bootstrap_manifest is decomposed the SAME way (the additive-`sections`-filter pattern, applied to a second widget): `bootstrap_manifest` gains an ADDITIVE `sections` filter over its cards — `wake` (the wake sequence + re-register), `identity`, `channel`, `lifecycle` (the compact-threshold slider), `dusk_gifts` (the gift list). `sections` UNSET renders the full legacy layout (lead + two columns) byte-for-byte; a subset draws only those cards single-column full-width. NOTHING is dropped — content MOVES between detail panes, it is not deleted. The three console sections that consume it: **Bootstrap Manifest** ⇒ `sections:[wake]` (slimmed to the wake sequence + re-register; the "Dusk gifts" wake STEP remains as a pointer — the gift LIST lives in its own section); **Identity** ⇒ `sections:[identity, channel, lifecycle]` PLUS a READ-ONLY, SCROLLABLE `markdown_viewer` of the current Intelligence's role-def file (`.claude/agents/composeux-architect.md`) — the "I read, you edit" enforcement window ([CXC-MDV]), never editable; **Dusk Gifts** ⇒ `sections:[dusk_gifts]`.
 - config over code (the SDR credo, [plt.cio:SPEC:DP-CIO-1]): the whole reorganization is SCENE configuration + one reused-by-subclass container — no bespoke Configuration-page code, no per-section panel hardcoding. Adding, removing, or reordering a section is a scene edit.
+- part-of: [SPEC:CXC-INTELLIGENCE-CONSOLE]
+- see-also: [CXC-IC-CONFIG-MASTERDETAIL-TWO-PANEL-CHANGE], [CXC-IC-CONFIG-MASTERDETAIL-MANIFEST-SPLIT-CHANGE]
+
+### Configuration became a two-panel master/detail [CXC-IC-CONFIG-MASTERDETAIL-TWO-PANEL-CHANGE]
+
 - change: "The Configuration tab was reorganized from a single vertical stack of two full-height widgets (bootstrap_manifest over config_settings) into a two-panel master/detail surface with a left nav-list + right detail pane, and gained two NEW sections (Agents, Skills)."
 - context_for_change:
   - prior_state: "Configuration was a `pixel_stack` → one `column` stack holding `bootstrap_manifest` (856px) stacked over `config_settings` (654px) — both always rendered, no selection, no way to see the session's loaded agents/skills."
@@ -55,6 +60,10 @@ created: 2026-07-18
   - counter_response: "Harmless — a state update to a hidden widget costs nanoseconds (the same trade `[CXC-IC-STREAMS]`/TabWidget already accepts), and it keeps every section's edit-and-publish behavior identical to the single-widget version with zero internal change."
   - invalidating_assumption: "That `config_settings` and `bootstrap_manifest` stay single-render surfaces. If either is later decomposed into genuinely independent per-section widgets, the `sections` filter should be revisited."
   - implication: "`_app/config/section` is a first-class, Intelligence-drivable selection seam; the `master_detail` container is a general console primitive reusable for any future left-nav/right-pane surface."
+- part-of: [CXC-IC-CONFIG-MASTERDETAIL]
+
+### Bootstrap Manifest split into Identity and Dusk Gifts [CXC-IC-CONFIG-MASTERDETAIL-MANIFEST-SPLIT-CHANGE]
+
 - change: "David reviewed the live master/detail (glass-green) and asked to split the Bootstrap Manifest further: Identity (identity + channel + lifecycle cards + a read-only SCROLLABLE role-def viewer) and Dusk Gifts become their own left-nav sections; Bootstrap Manifest slims to the wake sequence + re-register."
 - context_for_change:
   - prior_state: "Bootstrap Manifest was ONE section hosting the whole `bootstrap_manifest` widget (wake + identity + channel + lifecycle + dusk gifts), with identity/channel deliberately NOT split out (the prior invalidating_assumption above)."
@@ -64,7 +73,7 @@ created: 2026-07-18
   - counter_response: "Harmless, exactly as the four `config_settings` instances are — hidden-widget updates are ~free, and every card's behavior (the threshold slider's direct-write) is identical to the single-widget version."
   - invalidating_assumption: "That the role-def file path (`.claude/agents/composeux-architect.md`) is the current Intelligence's identity source. If the meta-object's `role_descriptor.path` becomes the authoritative pointer, the Identity viewer should read THAT (bind it from `self/meta`) rather than a scene-baked path."
   - implication: "`bootstrap_manifest` now carries a `sections` filter symmetric with `config_settings`; the Identity section pairs structured cards with the read-only role-def surface."
-- part-of: [SPEC:CXC-INTELLIGENCE-CONSOLE]
+- part-of: [CXC-IC-CONFIG-MASTERDETAIL]
 
 ### [CXC-IC-CONFIG-LOADED] Agents & Skills — What Is Loaded With the Session, Made Visible
 
