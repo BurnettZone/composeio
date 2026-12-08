@@ -75,7 +75,7 @@ class _FakeMqttClient:
     def publish(self, topic, payload, qos=0, retain=False, properties=None):
         self.published.append((topic, payload, qos))
 
-    def subscribe(self, topic, qos=1):
+    def subscribe(self, topic, qos=1, options=None, properties=None):
         pass
 
 

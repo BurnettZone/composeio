@@ -358,12 +358,38 @@ class ComposeIOBus:
 
     # --- Self-echo suppression ([SPEC:CXC-PATSUB] [CXC-PS-NO-SELF-ECHO]) ---
     #
-    # How many emissions we remember.  Bounded so the set cannot grow without
-    # limit on a busy bus; an echo that arrives after this many further sends
-    # simply is not suppressed, which degrades to the old duplicate rather than
-    # to a dropped message.  Every echo measured on the live broker came back
-    # within ~0.7 ms, i.e. within the next message or two.
-    SELF_ECHO_MEMORY = 512
+    # THE FIX IS NOT HERE.  A transport that can promise it never hands a bus's
+    # own sends back says so (`Transport.echoes_own_sends = False`; MQTT does,
+    # with the v5 `noLocal` subscription option) and this memory is not kept at
+    # all.  A memory of what was sent always has an edge, and a state delivered
+    # late from it is an OLD value written over a new one, so the stable fix
+    # removes the echo.
+    #
+    # THIS IS THE FALLBACK for a transport that still echoes.  A record is kept
+    # until its echo arrives or SELF_ECHO_WINDOW_S has passed, whichever is
+    # first.  Its two edges, both stated:
+    #   * an echo later than the window is not recognised: it is dispatched as a
+    #     peer message and, for a STATE, can regress the value (fails open);
+    #   * SELF_ECHO_MEMORY is the hard cap, far above any burst the window can
+    #     hold at the measured send rate; a record the cap evicts while it is
+    #     still younger than the window is COUNTED (`self_echo_early_evictions`)
+    #     and LOGGED, at most once per SELF_ECHO_LOG_INTERVAL_S, never silent.
+    SELF_ECHO_WINDOW_S = 30.0
+    SELF_ECHO_MEMORY = 16384
+    SELF_ECHO_LOG_INTERVAL_S = 60.0
+    _echo_clock = staticmethod(time.monotonic)
+    # Per-instance counters, defaulted here (an int or None) and rebound on the
+    # instance at first use, so `__init__` is not touched.  Guarded by
+    # `_emitted_lock`.
+    _early_evictions = 0
+    _early_evictions_reported = 0
+    _early_evictions_logged_at: "float | None" = None
+
+    @property
+    def self_echo_early_evictions(self) -> int:
+        """How many remembered sends the cap has evicted while still younger
+        than the window (each is an echo that may no longer be recognised)."""
+        return self._early_evictions
 
     @staticmethod
     def _echo_fingerprint(message: BusMessage) -> str:
@@ -380,14 +406,59 @@ class ComposeIOBus:
         return json.dumps(message.to_json(), sort_keys=True,
                           separators=(",", ":"))
 
+    def _external_may_echo(self) -> bool:
+        """True unless EVERY external connector promises not to echo."""
+        return any(getattr(c, "echoes_own_sends", True)
+                   for c in self._global_connectors + self._remote_connectors)
+
     def _remember_emitted(self, message: BusMessage):
         """Record an envelope this bus is handing to an EXTERNAL transport."""
+        if not self._external_may_echo():
+            return
         fp = self._echo_fingerprint(message)
         with self._emitted_lock:
-            fps = self._emitted_fingerprints
-            fps[fp] = None
-            while len(fps) > self.SELF_ECHO_MEMORY:
-                del fps[next(iter(fps))]
+            report = self._store_emitted(fp)
+        if report:
+            logger.warning(
+                "self-echo memory full: %d remembered send(s) younger than the "
+                "%.0f s window were evicted (self_echo_early_evictions=%d in "
+                "total). An echo of an evicted send is no longer recognised and "
+                "is dispatched as a peer message; for a state it can regress the "
+                "value to an older one. MQTT avoids this with noLocal; this "
+                "transport does not.",
+                report, self.SELF_ECHO_WINDOW_S, self._early_evictions)
+
+    def _store_emitted(self, fp: str) -> int:
+        """Remember `fp`, age out and cap the memory.  -> early evictions to
+        report now (0: none, or already reported within the log interval).
+        Called with `_emitted_lock` held."""
+        fps = self._emitted_fingerprints
+        now = self._echo_clock()
+        fps[fp] = now
+        horizon = now - self.SELF_ECHO_WINDOW_S
+        early = 0
+        while fps:
+            oldest = next(iter(fps))
+            if fps[oldest] >= horizon:
+                if len(fps) <= self.SELF_ECHO_MEMORY:
+                    break
+                early += 1
+            del fps[oldest]
+        if not early:
+            return 0
+        self._early_evictions += early
+        return self._eviction_report_due(now)
+
+    def _eviction_report_due(self, now: float) -> int:
+        """How many early evictions to log now, or 0 inside the log interval.
+        Called with `_emitted_lock` held."""
+        last = self._early_evictions_logged_at
+        if last is not None and now - last < self.SELF_ECHO_LOG_INTERVAL_S:
+            return 0
+        self._early_evictions_logged_at = now
+        due = self._early_evictions - self._early_evictions_reported
+        self._early_evictions_reported = self._early_evictions
+        return due
 
     def _is_own_echo(self, message: BusMessage) -> bool:
         """True if *message* is this bus's own emission coming back.

@@ -17,6 +17,14 @@
   the human's last message to the Intelligence again.
 - The CAN bridge and the peer hub's hello index no longer hand a late joiner the last command. The WebSocket replay marks
   a command `retained`, and a bus that declared it drops the copy.
+- `MQTTTransport` now subscribes with the MQTT 5 `noLocal` option on every `composeio/` subscription (`no_local=True`, the
+  default; was `False`): the broker no longer hands a client its own publishes back. This fixes a bus that exports and
+  imports one namespace ending a burst on an old value (1100 sends, final state 587). Pass `no_local=False` to get the
+  loopback back. Foreign channels are not changed. A broker that only speaks MQTT 3.1.1 still refuses this transport's
+  connection, as before; if paho cannot express `noLocal` the transport logs that once and the bus's own memory of what it
+  sent (see the composebus changelog) suppresses the echoes. A publisher that no longer waits on its own echoes can send
+  faster than before: a subscriber that reads slower than the burst can lose messages to the broker's own queue limit
+  (mosquitto `max_queued_messages`, 1000 by default).
 - The publication check now refuses any commit whose author or committer address is not a GitHub noreply address (GitHub's own
   merge committer on a merge is the one exception), whether or not the address is on a private list.
 

@@ -46,7 +46,11 @@ from composeio.command_shape import is_command_shape
 
 ROOT = Path(__file__).resolve().parents[2]
 SCAN_DIRS = ("compose_projects", "python/composeio", "services")
-SUBSCRIBE_CALLS = ("subscribe", "subscribe_pattern")
+SUBSCRIBE_CALLS = ("subscribe", "subscribe_pattern", "_sub")
+#: Where the topic is when it is not the first argument: the MQTT transport subscribes through its
+#: `_sub(client, topic, options)` helper (one place for the subscription options), and the topic is
+#: the SECOND argument.
+TOPIC_ARG = {"_sub": 1}
 
 _CP = "compose_projects/intelligence"
 _PC = "python/composeio"
@@ -98,6 +102,9 @@ SUBSCRIPTIONS: dict[tuple[str, str], tuple] = {
     (f"{_PC}/fleet.py", "_device/*"): ("state", "a TRANSPORT subscription: reads device announces and status for a report"),
     (f"{_PC}/transport_mqtt.py", "*/+/*"): (
         "state", "the MQTT transport's own broker topic filter; the bus's dispatch drops a retained command it delivers"),
+    (f"{_PC}/transport_mqtt.py", "*/+/_bus/#"): (
+        "state", "the MQTT transport's own filter for the bus's infrastructure topics (`_bus/time`, "
+                 "liveness): states, never a command; the scan reads it now that it reads `_sub`"),
     ("services/can_mqtt_bridge/bridge.py", "*/#"): (
         "state", "OPEN ITEM, not a claim of safety: a bus-less bridge hands a broker-retained copy of a wired "
                  "namespace to the CAN side as a fresh frame ([CXC-CBK-COMMAND-NAMESPACE] open items)"),
@@ -196,10 +203,13 @@ def _symbol(node: ast.AST) -> str:
 
 
 def _calls(tree: ast.AST):
-    """(call name, first argument, line) of every `x.name(arg, ...)` in a module."""
+    """(call name, topic argument, line) of every `x.name(arg, ...)` in a module. The topic is the
+    first argument, except for the helpers in TOPIC_ARG."""
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args:
-            yield node.func.attr, node.args[0], node.lineno
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            at = TOPIC_ARG.get(node.func.attr, 0)
+            if len(node.args) > at:
+                yield node.func.attr, node.args[at], node.lineno
 
 
 def _values(arg: ast.AST, names: dict[str, str], loops: dict[str, list[str]]) -> list[str]:
@@ -394,6 +404,18 @@ def test_a_planted_consumer_of_any_verb_turns_the_scan_red(verb):
     fixed = {"python/composeio/zz_planted.py":
              f'def f(bus, cb):\n    bus.declare_command("{ns}")\n    bus.subscribe("{ns}", cb)\n'}
     assert not [b for b in violations(_with(fixed)) if "zz_planted" in b]
+
+
+def test_a_planted_consumer_through_the_sub_helper_is_seen_by_its_second_argument():
+    """`_sub(client, topic, options)` carries the topic second: the scan reads it there, and not
+    the client in front of it."""
+    plant = {"python/composeio/zz_planted.py":
+             'def f(t, client):\n    t._sub(client, "unit/robot/play", None)\n'}
+    assert any("unit/robot/play" in v for v in violations(_with(plant)))
+    declared = {"python/composeio/zz_planted.py":
+                'def f(t, client, bus):\n    bus.declare_command("unit/robot/play")\n'
+                '    t._sub(client, "unit/robot/play", None)\n'}
+    assert not any("zz_planted" in v for v in violations(_with(declared)))
 
 
 def test_one_declaration_does_not_cover_another_consumer_in_the_same_file():
