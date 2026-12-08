@@ -201,6 +201,113 @@ created: 2026-07-18
     invalidating_assumption: "That the singleton scope is the HOST. If console daemons ever run in isolated containers (one daemon-set per container, no shared tempdir), a host flock no longer sees a sibling on another host and the broker-level stable client-id becomes the sole guard — revisit with a broker-side singleton (a shared subscription, or a session-takeover LWT)."
     implication: "channel_bridge de-forks onto the shared helper (IC-C15 filename `composeio-channel-bridge-<id>.lock` preserved byte-for-byte); ~15 daemons gain a short yield at the top of run() plus a stable client-id; `test_singleton_hardening.py` asserts the single-call-site invariant and the yield behavior."
 - part-of: [SPEC:CXC-INTELLIGENCE-CONSOLE]
+- see-also: [CXC-IC-SINGLETON-LOCK-RECORD]
+
+### [CXC-IC-SINGLETON-LOCK-RECORD] Singleton lock record
+
+- status: proposed
+- definition: the record a singleton lock file ([CXC-IC-SINGLETON]) holds for its holder, and how a superseding launcher reads it. The requirements below are part-of this node: what the record holds, when the holder computes it, how it writes it, how a superseder waits for it, and what a superseder does when none comes.
+- rationale: FINDINGS section 1 proposes this node under spec 34 (one change per node). The patch's own spec hunk and its test comment name it [CXC-IC-SINGLETON-LOCK-RECORD]; the requirement nodes below are its children, so the patch's id exists and the REQ and SCEN ids stay.
+- part-of: [CXC-IC-SINGLETON]
+- spec-lifecycle-state: passed (2026-12-08: profile lint 0 errors; one Opus audit, MINOR-REVISION, AUDIT.md; fixes applied once, FIXES.md; no invented finding kept; defect-driven, no human words behind it: truth is g16/flaky/FINDINGS.md)
+
+### [REQ-IC-SINGLETON-RECORD-CONTENT] Singleton lock record: its content
+
+- status: proposed
+- definition: the lock file of a singleton ([CXC-IC-SINGLETON]) that is held MUST hold the record of its holder: three lines, in this order: the holder's pid, `start=<process start time>`, `cmd=<command line>`. When `ps` cannot be read (it cannot be run, or reports nothing) the record MUST be the pid alone, as the patched `_own_record` writes it. A superseding launcher reads the pid from the first line and verifies the holder against the other two before it signals; a pid-only record cannot be verified, so the superseder does not signal it.
+- rationale: FINDINGS section 1 names this as a spec gap: the lock-record contract was never specified; PR #81 (05b88a8) added the start time and command line to the record in code and tests, with no spec node. The pid-alone case is the patched `_own_record` (fix-test1.patch) and is treated as a known state by `_read_record`. Evidence: g16/flaky/FINDINGS.md section 1 (Spec gap).
+- x-verify-machine: test_the_lock_file_records_pid_start_time_and_command_line (python/tests/test_singleton_supersede_verified.py:83 in the patch) reads the lock file and asserts lines 0 to 2. It does not pin "nothing else" (no fourth line). The pid-only record is read by test_a_record_without_identity_is_not_signalled_and_the_supersede_yields in the same file.
+- part-of: [CXC-IC-SINGLETON-LOCK-RECORD]
+- see-also: [SCEN-IC-SINGLETON-RECORD-CONTENT]
+
+#### [SCEN-IC-SINGLETON-RECORD-CONTENT] A held lock names its holder
+
+- when: a process takes a singleton lock with acquire_singleton and the lock file is read while it still holds the lock
+- then: when `ps` can be read, the file holds the process's pid on line 1, `start=<start time>` on line 2 and `cmd=<command line>` on line 3, and nothing else; when `ps` cannot be read, the file holds the pid alone
+- part-of: [REQ-IC-SINGLETON-RECORD-CONTENT]
+
+### [REQ-IC-SINGLETON-RECORD-BEFORE-LOCK] Singleton lock record: when the holder computes its own record
+
+- status: proposed
+- definition: a process MUST compute its own record (the start time and the command line, which come from two `ps` runs) BEFORE it takes the lock. No `ps` run MAY sit between the moment the lock is held and the moment the record is written.
+- rationale: FINDINGS section 1, cause: acquire_singleton took the flock, truncated the file, and only then ran `ps` twice, so the lock file was EMPTY for 5-6 ms on a quiet machine and 8-35 ms under load. Before PR #81 (05b88a8^) the same test passed 60 of 60 runs under the same load; at HEAD it failed 21 of 40 (whole file) and 7 of 40 and 14 of 60 (alone) under a 24-process load. Evidence: g16/flaky/FINDINGS.md section 1 (Cause, Evidence); RED: 4 new tests fail deterministically on the old code; GREEN: 38 pass.
+- x-verify-machine: test_the_pids_identity_is_read_before_the_lock_is_taken in python/tests/test_singleton_supersede_verified.py records the order of the `ps` calls and the lock call in acquire_singleton and asserts the lock call comes after every `ps` call. test_a_superseder_that_arrives_while_the_holder_names_itself_still_reaps_it (a holder whose `ps` takes 0.4 s per call is superseded, and exits with -SIGTERM) pins this writer-side requirement too: on the patched code the slow `ps` runs before the lock, so the superseder never meets an empty file there.
+- part-of: [CXC-IC-SINGLETON-LOCK-RECORD]
+- see-also: [SCEN-IC-SINGLETON-RECORD-BEFORE-LOCK]
+
+#### [SCEN-IC-SINGLETON-RECORD-BEFORE-LOCK] The identity is read before the lock
+
+- when: acquire_singleton runs on a fresh role with the cached own identity cleared, and every `ps` call and the lock call are recorded in order
+- then: every recorded `ps` call comes before the lock call, and acquire_singleton returns the held lock
+- part-of: [REQ-IC-SINGLETON-RECORD-BEFORE-LOCK]
+
+### [REQ-IC-SINGLETON-RECORD-ONE-WRITE] Singleton lock record: how the holder writes it
+
+- status: proposed
+- definition: once the holder has the lock it MUST write its whole record in ONE write of under a page, straight after the truncate: no `ps` run and no wait between the lock, the truncate and the write. A reader then sees none of the new record or all of it. In the moment between the flock and the truncate the file may still show the previous holder's record; the superseder tolerates that, because it re-reads.
+- rationale: FINDINGS section 1, fix: compute the own record before taking the lock, write it in ONE write right after. A holder can still be descheduled between the lock and its first write; one write of under a page keeps what a reader can see of the new record to none of it or all of it (the patch's own invalidating assumption: the record is one write of under a page). Evidence: g16/flaky/FINDINGS.md section 1 (Fix; fix-test1.patch on branch defect/singleton-record-never-empty). The original test under the failing load: alone 0 of 80 failures, whole file 0 of 40.
+- x-verify-machine: the no-`ps` half is pinned by test_the_pids_identity_is_read_before_the_lock_is_taken in python/tests/test_singleton_supersede_verified.py. NO test in the patch pins the one-write half. A test to add: count the writes to the lock file between the lock and the end of acquire_singleton (a mock of the file object, or any count that needs no strace) and assert exactly one, and that the file read right after holds the whole record. The check is a count of writes, never a timing.
+- part-of: [CXC-IC-SINGLETON-LOCK-RECORD]
+- see-also: [SCEN-IC-SINGLETON-RECORD-ONE-WRITE]
+
+#### [SCEN-IC-SINGLETON-RECORD-ONE-WRITE] The record arrives in one write
+
+- when: a process takes a singleton lock with acquire_singleton and the writes to the lock file are counted from the moment the lock is held
+- then: exactly one write is counted, it holds the whole record, and no `ps` run came between the lock and that write
+- part-of: [REQ-IC-SINGLETON-RECORD-ONE-WRITE]
+
+### [REQ-IC-SINGLETON-SUPERSEDER-RECORD-WAIT] Singleton superseder: the bounded wait for a record
+
+- status: proposed
+- definition: acquire_singleton_superseding, on finding the lock held and the file naming no pid, MUST wait for the record, re-trying the lock on each poll (the holder may have gone), for at most min(grace window, 2 s) plus at most one poll interval. If the record appears it MUST be used as if it had been there at the first read. If the lock comes free during the wait, the superseder MUST return that lock.
+- rationale: FINDINGS section 1, fix: a superseder that finds the lock held with no record waits for it, bounded by min(grace, 2 s). The writer side alone cannot close the gap, because a holder can be descheduled for as long as the machine is busy. The loop can run one poll interval past its deadline. Evidence: g16/flaky/FINDINGS.md section 1 (Fix); probe1.py: 26 of 60 failures under load, each "lock file empty, child alive, nothing logged".
+- x-verify-machine: test_superseder_waits_for_an_empty_record, which the builder writes: a holder takes the lock and delays its write, so the superseder meets an EMPTY record on the patched code; the superseder (grace 3.0 s) returns a lock, not `None`, and the holder is ended once its record is written. The test MUST go red if `_await_record` is removed. Also test_a_record_that_appears_while_the_superseder_waits_is_used in python/tests/test_singleton_supersede_verified.py (the lock is held, the file is empty, a record naming a sleeper process is written 0.3 s later, grace 3.0 s: the superseder returns the lock and the sleeper is not signalled because the record names a different start time; this exercises the stale-take path). The bound is checked by the test of [REQ-IC-SINGLETON-SUPERSEDER-NO-RECORD-LINE].
+- part-of: [CXC-IC-SINGLETON-LOCK-RECORD]
+- see-also: [SCEN-IC-SINGLETON-SUPERSEDER-RECORD-WAIT], [SCEN-IC-SINGLETON-SUPERSEDER-LOCK-FREE-DURING-WAIT]
+
+#### [SCEN-IC-SINGLETON-SUPERSEDER-RECORD-WAIT] A record that arrives during the wait is used
+
+- when: a lock is held with an empty file, a record naming a live process appears 0.3 s later, and a superseder runs with a grace window of 3.0 s
+- then: the superseder does not return `None` at the first read; it waits, reads the record, and takes the lock
+- part-of: [REQ-IC-SINGLETON-SUPERSEDER-RECORD-WAIT]
+
+#### [SCEN-IC-SINGLETON-SUPERSEDER-LOCK-FREE-DURING-WAIT] The lock comes free during the wait
+
+- when: a lock is held with an empty file, a superseder is waiting for a record, and the holder lets go of the lock during the wait
+- then: the superseder returns that lock
+- x-test-name: EMPTY
+- x-follow-up: no test names this scenario yet; EMPTY marks a follow-up for the builder, not a test that exists.
+- part-of: [REQ-IC-SINGLETON-SUPERSEDER-RECORD-WAIT]
+
+### [REQ-IC-SINGLETON-SUPERSEDER-EMPTY-RECORD] Singleton superseder: the empty record
+
+- status: proposed
+- definition: a superseder MUST NOT take an empty record, or a record with no pid, from a lock that is held as meaning "no distinct holder". Such a lock is a holder still writing its record. A superseder never returns `None` BECAUSE the record was empty or not yet written when it first read it: it waits for the record ([REQ-IC-SINGLETON-SUPERSEDER-RECORD-WAIT]). A lock still without a record when that bounded wait ends is the case of [REQ-IC-SINGLETON-SUPERSEDER-NO-RECORD-LINE]. Other paths that return `None` (a racing taker, the record changing under the take, the final acquire) are out of this requirement's scope.
+- rationale: FINDINGS section 1, cause: acquire_singleton_superseding read the record right after seeing the lock held; empty gave pid 0, read as "no distinct holder", and it returned `None` silently. A launcher restarting during a predecessor's start-up failed silently, which is the hazard supersede exists to prevent. Evidence: g16/flaky/FINDINGS.md section 1 (Cause); probe1.py under load, 26 of 60 failures, every one "lock file empty, child alive, nothing logged".
+- x-verify-machine: test_superseder_waits_for_an_empty_record (described under [REQ-IC-SINGLETON-SUPERSEDER-RECORD-WAIT]; the builder writes it), which gives the superseder an EMPTY record and asserts it returns a lock (not `None`) and the holder is ended. The test of the holder whose `ps` is slow does not pin this requirement (see [REQ-IC-SINGLETON-RECORD-BEFORE-LOCK]).
+- part-of: [CXC-IC-SINGLETON-LOCK-RECORD]
+- see-also: [SCEN-IC-SINGLETON-SUPERSEDER-EMPTY-RECORD]
+
+#### [SCEN-IC-SINGLETON-SUPERSEDER-EMPTY-RECORD] The empty-window race the investigation measured
+
+- when: a holder has taken the lock and has not yet written its record (the lock file is empty, the holder is alive), and a superseder arrives in that window
+- then: the superseder does not return `None` at once; it supersedes the holder once the record is written (the same outcome as a superseder arriving after the window)
+- part-of: [REQ-IC-SINGLETON-SUPERSEDER-EMPTY-RECORD]
+
+### [REQ-IC-SINGLETON-SUPERSEDER-NO-RECORD-LINE] Singleton superseder: the line logged when no record comes
+
+- status: proposed
+- definition: if the held lock still has no record when the bounded wait ends, the superseder MUST yield (return `None`) and MUST log one line per process (as `_log_once` does), saying that the lock is held and its file names no holder. It MUST NOT signal any pid it did not read from a record. The wait MUST end within min(grace window, 2 s) plus at most one poll interval.
+- rationale: FINDINGS section 1: before the fix the failure left no trace ("nothing logged"). A restart that waits at most 2 s and says why is not a restart that fails without a word. The line goes through `_log_once`, which deduplicates for the life of the process on the lock path, the pid and the reason, so a second such yield in the same process adds no second line. Evidence: g16/flaky/FINDINGS.md section 1 (Evidence: every failure "nothing logged"; Fix: logs one line if none appears).
+- x-verify-machine: test_a_held_lock_that_never_gets_a_record_ends_the_wait_and_says_so in python/tests/test_singleton_supersede_verified.py: a held lock with an empty file, grace 0.3 s: the call returns `None`, the log holds exactly one record containing "names no holder", and the elapsed time is checked against the bound above (min(grace, 2 s) plus one poll interval). The patch asserts only under 2 s; the test is changed to assert the bound, and the builder sets the scheduling margin.
+- part-of: [CXC-IC-SINGLETON-LOCK-RECORD]
+- see-also: [SCEN-IC-SINGLETON-SUPERSEDER-NO-RECORD-LINE]
+
+#### [SCEN-IC-SINGLETON-SUPERSEDER-NO-RECORD-LINE] A lock that never gets a record
+
+- when: a lock is held, its file stays empty, and a superseder runs with a grace window of 0.3 s
+- then: the superseder returns `None` within 0.3 s plus one poll interval and logs one line containing "names no holder"
+- part-of: [REQ-IC-SINGLETON-SUPERSEDER-NO-RECORD-LINE]
 
 ### [CXC-IC-SURFACE-SINGLETON] The SURFACE Is a Singleton Too — the Window, Not Only Its Daemons
 

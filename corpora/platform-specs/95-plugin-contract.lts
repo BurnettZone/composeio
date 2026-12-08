@@ -617,6 +617,78 @@ updated: 2026-12-04
 - status: decided
 - part-of: [SPEC:CXC-PLUGIN-CONTRACT]
 - see-also: [CXC-CBK-SUBPROCESS-DAUGHTERCARD], [CXC-CSL-SUBPROCESS-PENDING], [CXC-CS-ISOLATION-FLOOR], [CXC-PC-HOST-ISOLATION-CHOICE], [CXC-PC-PRE-INTEGRATION]
+- see-also: [CXC-PC-RUNNER-SIGNALS]
+
+### [CXC-PC-RUNNER-SIGNALS] Subprocess runner: signals
+
+- status: proposed
+- definition: what the subprocess runner's child does with SIGINT and SIGTERM, and how a host stops a child. The requirements and the known limits below are part-of this node.
+- rationale: FINDINGS section 2 proposes this node under spec 95 ("spec node CXC-PC-RUNNER-SIGNALS in spec 95 recording the behaviour and limit"). The patch's test comment names it [CXC-PC-RUNNER-SIGNALS]; the requirement and risk nodes below are its children, so the patch's id exists and the REQ, SCEN and RISK ids stay.
+- part-of: [CXC-PC-SUBPROCESS-RUNNER]
+- spec-lifecycle-state: passed (2026-12-08: profile lint 0 errors; one Opus audit, MINOR-REVISION, AUDIT.md; fixes applied once, FIXES.md; no invented finding kept; defect-driven, no human words behind it: truth is g16/flaky/FINDINGS.md)
+
+### [REQ-PC-RUNNER-SIGTERM] Plug-in child: SIGTERM
+
+- status: proposed
+- definition: the child MUST install no signal handler of its own. A SIGTERM sent to a child that is running MUST end it at once: exit status -15 (killed by SIGTERM), nothing written to stderr.
+- rationale: the behaviour is pinned today by compose_plugins/tests/test_child_main_characterization.py::test_real_signals_are_not_handled (its parametrisation `(signal.SIGTERM, -signal.SIGTERM, None)`, line 906 per the audit) and by no spec node. Evidence: g16/flaky/FINDINGS.md section 2; the exit status and the empty stderr are taken from the node text in fix-test2.patch.
+- x-verify-machine: test_real_signals_are_not_handled (the SIGTERM parameter) in python/compose_plugins/tests/test_child_main_characterization.py.
+- part-of: [CXC-PC-RUNNER-SIGNALS]
+- see-also: [SCEN-PC-RUNNER-SIGTERM]
+
+#### [SCEN-PC-RUNNER-SIGTERM] A running child receives SIGTERM
+
+- when: a real child has been started, has sent its `running` report, has been given 0.25 s to settle, and receives SIGTERM
+- then: the child ends with exit status -15 and its stderr is empty
+- part-of: [REQ-PC-RUNNER-SIGTERM]
+
+### [REQ-PC-RUNNER-SIGINT-WHILE-SERVING] Plug-in child: SIGINT once it is serving
+
+- status: proposed
+- definition: for a child whose SIGINT disposition is the default, once the child is serving (it has sent its first `running` or `degraded` report, has started its health thread and is waiting for the host's next frame), a SIGINT MUST raise KeyboardInterrupt in its main thread. The child MUST end with exit status -2 and the last line on its stderr MUST be `KeyboardInterrupt`. A child that inherits SIGINT ignored (for example a host started with `&` from a non-interactive shell) is not covered, and the runner does not reset it ([RISK-PC-RUNNER-SIGINT-INHERITED-IGNORED]).
+- rationale: this is the behaviour test_real_signals_are_not_handled[2--2-KeyboardInterrupt] pins; FINDINGS section 2, cause B: a SIGINT that arrived 1 ms or later after `running` ended the child in 600 of 600 runs, and after the 0.25 s settle wait in 120 of 120 runs under load. Evidence: g16/flaky/FINDINGS.md section 2. The definition of "serving" is the findings' description of the start-up order ("sends `running` before starting its health thread and parking"). The default-disposition precondition is FINDINGS cause A.
+- x-verify-machine: test_real_signals_are_not_handled[2--2-KeyboardInterrupt] in python/compose_plugins/tests/test_child_main_characterization.py, which sends the signal 0.25 s after it reads `running` (SIGNAL_SETTLE_S in fix-test2.patch) to a child started with the default SIGINT disposition (the test helper's `_default_sigint` hook).
+- part-of: [CXC-PC-RUNNER-SIGNALS]
+- see-also: [SCEN-PC-RUNNER-SIGINT-WHILE-SERVING], [RISK-PC-RUNNER-SIGINT-STARTUP-WINDOW], [RISK-PC-RUNNER-SIGINT-INHERITED-IGNORED]
+
+#### [SCEN-PC-RUNNER-SIGINT-WHILE-SERVING] A serving child receives SIGINT
+
+- when: a real child whose SIGINT disposition is the default has been started, has sent `running`, has been given 0.25 s to settle, and receives SIGINT
+- then: the child ends with exit status -2, the last line of its stderr is `KeyboardInterrupt`
+- part-of: [REQ-PC-RUNNER-SIGINT-WHILE-SERVING]
+
+### [REQ-PC-RUNNER-HOST-STOP-PATH] Plug-in host: how it stops a child
+
+- status: proposed
+- definition: the host never relies on a signal for an ORDERLY stop: it MUST send the stop frame, and MUST use SIGKILL only after 5 s as a last resort.
+- rationale: FINDINGS section 2, cause B: "The host never relies on SIGINT (stop frame, then SIGKILL after 5 s)". This is why the lost-SIGINT window is a known limit ([RISK-PC-RUNNER-SIGINT-STARTUP-WINDOW]) and not a defect that blocks a host. Evidence: g16/flaky/FINDINGS.md section 2.
+- x-verify-machine: a test with a child that ignores the `stop` frame: the host sends `stop`, waits, and the child is killed by SIGKILL at 5 s (give or take the poll), with no SIGINT or SIGTERM sent. NO such test is named in the findings or the patch (see the inference list in REPORT.md).
+- part-of: [CXC-PC-RUNNER-SIGNALS]
+- see-also: [SCEN-PC-RUNNER-HOST-STOP-PATH]
+
+#### [SCEN-PC-RUNNER-HOST-STOP-PATH] A child that does not end on the stop frame
+
+- when: a host stops a child, and the child does not end after the `stop` frame
+- then: the host sends no SIGINT and no SIGTERM, and kills the child with SIGKILL 5 s after the `stop` frame
+- part-of: [REQ-PC-RUNNER-HOST-STOP-PATH]
+
+### [RISK-PC-RUNNER-SIGINT-STARTUP-WINDOW] Plug-in child: a SIGINT in the start-up window
+
+- status: proposed
+- definition: between the child's first health report and the moment it waits for the host's next frame, the child is still starting its health thread. A SIGINT that arrives in that window is not promised to end the child as in [REQ-PC-RUNNER-SIGINT-WHILE-SERVING]. It may be lost (the child hangs until the next frame or signal) or end the child with exit status 1 and a `RuntimeError` ("release unlocked lock" in Thread.start) from the thread machinery. This is a recorded limit. It is not a requirement to fix it and no test asserts the opposite.
+- rationale: FINDINGS labels this cause B "under-spec" (section 2): the start-up window was never specified. Measured 2026-12-08 (FINDINGS section 2, cause B): 13 of 700 children (quiet machine), 17 of 400 and 9 of 250 (under load), 0 of 600 at 1 ms or more after `running`. Nothing in the host depends on it, because the host stops a child with the `stop` frame and SIGKILL ([REQ-PC-RUNNER-HOST-STOP-PATH]). The findings do not recommend the optional patch that masks SIGINT in the health thread (optional-test2-mask-sigint-in-health-thread.patch: NOT recommended). Evidence: g16/flaky/FINDINGS.md section 2.
+- invalidating_assumption: that no host stops a child by SIGINT. Both hosts stop a child with the `stop` frame today ([REQ-PC-RUNNER-HOST-STOP-PATH]); if a host ever needs Ctrl-C to be exact in the window, this limit is reopened.
+- part-of: [CXC-PC-RUNNER-SIGNALS]
+- see-also: [REQ-PC-RUNNER-SIGINT-WHILE-SERVING], [REQ-PC-RUNNER-HOST-STOP-PATH]
+
+### [RISK-PC-RUNNER-SIGINT-INHERITED-IGNORED] Plug-in child: a SIGINT disposition inherited as ignored
+
+- status: proposed
+- definition: a child that inherits SIGINT as ignored (for example a host started with `&` from a non-interactive shell) is not covered by [REQ-PC-RUNNER-SIGINT-WHILE-SERVING]: an ignored signal stays ignored across exec, Python then installs no KeyboardInterrupt handler, and the child never ends on a SIGINT. The runner does not reset SIGINT in the child. This is a recorded limit; no product change is made.
+- rationale: FINDINGS section 2, cause A (deterministic, test isolation): a run started with `&` from a non-interactive shell inherits SIGINT ignored, and the child never ends ("30 s timeout every time"). The fix in fix-test2.patch is a `_default_sigint` pre-exec hook in the test's Child helper only; the audit read python/compose_plugins/compose_plugins/runner.py:661-664 (live 8b41951) and found the child started with no preexec_fn and no SIGINT reset. So the helper differs from the runner it copies, and the requirement holds only for the default disposition. Evidence: g16/flaky/FINDINGS.md section 2 (cause A); AUDIT.md finding M1.
+- invalidating_assumption: that the runner starts the child with the SIGINT disposition it inherits. A runner change that resets SIGINT to the default in the child closes this limit and lets [REQ-PC-RUNNER-SIGINT-WHILE-SERVING] drop its precondition.
+- part-of: [CXC-PC-RUNNER-SIGNALS]
+- see-also: [REQ-PC-RUNNER-SIGINT-WHILE-SERVING]
 
 ### [CXC-PC-RUNNER-LOCAL-ONLY] The child's bus link is local-only BY CONSTRUCTION: an AF_UNIX socketpair created by the host and inherited by the child
 

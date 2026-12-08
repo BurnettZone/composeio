@@ -144,13 +144,20 @@ def _own_identity() -> tuple[str, str] | None:
     return _OWN_IDENTITY[pid]
 
 
-def _write_record(fh) -> None:
-    """Write this process's pid, start time and command line into the held lock."""
+def _own_record() -> str:
+    """The text of this process's lock record: its pid, start time and command line. Runs
+    ``ps`` (once per process, cached), so call it BEFORE taking a lock, never while holding
+    one that a superseding launcher may be reading."""
     lines = [str(os.getpid())]
     ident = _own_identity()
     if ident:
         lines += [f"start={ident[0]}", f"cmd={ident[1]}"]
-    fh.write("\n".join(lines) + "\n")
+    return "\n".join(lines) + "\n"
+
+
+def _write_record(fh, record: str | None = None) -> None:
+    """Write this process's record into the held lock."""
+    fh.write(_own_record() if record is None else record)
 
 
 def _holder_state(record: tuple[int, str | None, str | None]) -> str:
@@ -231,6 +238,7 @@ def acquire_singleton(name: str, lock_dir: str | None = None):
     # holder's pid intact in the file so a superseding caller can read + reap it.
     # A "w" open truncated it on every contended attempt — the pid vanished and
     # SUPERSEDE had nobody to signal.
+    record = _own_record()                     # BEFORE the lock: two `ps` runs must not sit between lock and record
     fh = open(path, "a+")
     if not _flock_exclusive_nb(fh):
         fh.close()
@@ -238,7 +246,7 @@ def acquire_singleton(name: str, lock_dir: str | None = None):
     try:
         fh.seek(0)
         fh.truncate()
-        _write_record(fh)
+        fh.write(record)                       # ONE write, straight after the truncate: no `ps`, no wait
         fh.flush()
     except OSError:
         pass
@@ -318,10 +326,37 @@ def acquire_singleton_superseding(name: str, lock_dir: str | None = None,
     if fh is not None:
         return fh                                  # no predecessor — clean acquire
     path = singleton_lock_path(name, lock_dir)
-    record = _read_record(path)
+    record = _await_record(path, name, lock_dir, (grace_s, poll_s))
+    if not isinstance(record, tuple):
+        return record                              # the holder let go while we waited: ``record`` is the lock
     if record[0] <= 0 or record[0] == os.getpid():
         return acquire_singleton(name, lock_dir)   # no distinct holder to reap
     return _supersede_verified(name, lock_dir, path, record, (grace_s, poll_s))
+
+
+RECORD_WAIT_S = 2.0          # how long a superseder waits for a holder that has the lock but no record yet
+
+
+def _await_record(path: str, name: str, lock_dir: str | None, timing: tuple):
+    """The record of the holder of ``path``. A holder takes the lock and then writes its
+    record, so for an instant a held lock has an EMPTY file: that is a holder not yet
+    ready to be read, not a lock with nobody to reap. Wait for the record (re-trying the
+    lock on each poll: the holder may be gone); the held lock fh if it came free; the
+    record read last (pid 0) if none appeared within ``RECORD_WAIT_S`` or the grace."""
+    import time
+    grace_s, poll_s = timing
+    record = _read_record(path)
+    deadline = time.time() + min(RECORD_WAIT_S, grace_s)
+    while record[0] <= 0 and time.time() < deadline:
+        time.sleep(poll_s)
+        fh = acquire_singleton(name, lock_dir)
+        if fh is not None:
+            return fh
+        record = _read_record(path)
+    if record[0] <= 0:
+        _log_once(path, 0, "no-record", f"singleton {path}: the lock is held but its file names no holder "
+                  f"after {RECORD_WAIT_S:g}s; nothing to signal, yielding")
+    return record
 
 
 def _signal_holder(pid: int, sig) -> bool:
@@ -353,6 +388,7 @@ def _replace_lock_file(path: str, judged: tuple):
     atomic: ``path`` is never missing), after reading the record once more. Returns the
     held fh, or None if the record changed or the file could not be made."""
     tmp = f"{path}.new.{os.getpid()}"
+    record_text = _own_record()
     try:
         fh = os.fdopen(os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600), "a+")
     except OSError:
@@ -360,7 +396,7 @@ def _replace_lock_file(path: str, judged: tuple):
     try:
         if not _flock_exclusive_nb(fh) or _read_record(path) != judged:
             raise OSError("the lock changed under the take")
-        _write_record(fh)
+        _write_record(fh, record_text)
         fh.flush()
         os.replace(tmp, path)
         return fh

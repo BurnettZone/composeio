@@ -47,12 +47,17 @@ SYNTH_DENY = "# synthetic\n(?i)\\bexample corp\\b\tExample Corp\tsynthetic\tsynt
 
 
 def _engine_importable() -> bool:
+    """True when the engine imports the way tools/disclosure_guard.py imports it: in a fresh `python -I` process with this checkout put
+    first on sys.path. Probing this process instead is wrong: other test modules add an engine folder to sys.path at import time and
+    never remove it, so the probe said yes while the leakcheck subprocess (which does not inherit sys.path) could not import it."""
+    probe = ("import sys; sys.path.insert(0, sys.argv[1])\n"
+             "from factlattice import registry\n"
+             "from factlattice_engine import config\n"
+             "from factlattice_engine.privacy import private_reason\n")
     try:
-        for name in ("factlattice.registry", "factlattice_engine.config", "factlattice_engine.privacy"):
-            importlib.import_module(name)
-    except Exception:  # noqa: BLE001
+        return subprocess.run([sys.executable, "-I", "-c", probe, str(REPO)], capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.SubprocessError):
         return False
-    return True
 
 
 needs_engine = pytest.mark.skipif(not _engine_importable(), reason="the corpus exemption reads the FactLattice engine's registry loader")

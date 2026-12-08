@@ -24,6 +24,8 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 import pytest
 
@@ -207,3 +209,199 @@ def test_outside_a_test_a_missing_lock_dir_still_uses_the_system_temp_dir(monkey
     monkeypatch.delenv("COMPOSEIO_LOCK_DIR", raising=False)
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     assert sg.singleton_lock_path("anyrole") == os.path.join(tempfile.gettempdir(), "composeio-anyrole.lock")
+
+
+# ---------------------------------------------------------------------------------------------------------
+# A held lock whose record is not written yet is a holder still starting, not a lock with nobody to reap
+# ([CXC-IC-SINGLETON-LOCK-RECORD]).  A holder takes the lock and then writes its record; before this change the
+# two `ps` runs that name the process sat BETWEEN the two, so a superseder that arrived in that gap read an empty
+# file, found "no distinct holder" and yielded without a word (the launcher's restart failed silently).  The
+# timing below is made, not waited for: no test here depends on how busy the machine is.
+# ---------------------------------------------------------------------------------------------------------
+_SLOW_HOLDER = (
+    "import sys, time; sys.path.insert(0, %r); import singleton as sg\n"
+    "real = sg._ps_field\n"
+    "def slow(pid, field):\n"
+    "    time.sleep(0.4)\n"
+    "    return real(pid, field)\n"
+    "sg._ps_field = slow\n"
+    "fh = sg.acquire_singleton_reclaiming(%r, %r, poll_s=0.01)\n"
+    "time.sleep(60)\n")
+
+
+def test_a_superseder_that_arrives_while_the_holder_names_itself_still_reaps_it(tmp_path):
+    """A holder whose `ps` takes 0.4 s per call (a loaded machine) is superseded all the same."""
+    d, role = str(tmp_path), "role-slow-holder"
+    child = subprocess.Popen([sys.executable, "-c", _SLOW_HOLDER % (PUBLISHER, role, d)])
+    path = sg.singleton_lock_path(role, d)
+    try:
+        for _ in range(400):                         # until the lock is held: seen, never taken, from outside
+            if sg.probe_singleton_path(path)[0]:
+                break
+            child.poll() is None or pytest.fail("the holder died")
+            time.sleep(0.01)
+        else:
+            pytest.fail("the holder never took the lock")
+        fh = sg.acquire_singleton_superseding(role, lock_dir=d, grace_s=3.0, poll_s=0.02)
+        assert fh is not None, "a held lock with no record yet was read as 'nobody to reap' and yielded"
+        assert child.wait(timeout=10) == -signal.SIGTERM
+        fh.close()
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=10)
+
+
+def test_a_record_that_appears_while_the_superseder_waits_is_used(tmp_path, sleeper):
+    d, role = str(tmp_path), "role-late-record"
+    path = sg.singleton_lock_path(role, d)
+    held = _hold(path, "")                           # the lock is held and the file is empty
+    late = threading.Timer(0.3, lambda: (held.write(_identity_record(sleeper.pid, "Mon Jan  1 00:00:00 2001", "x")),
+                                         held.flush()))
+    late.start()
+    try:
+        fh = sg.acquire_singleton_superseding(role, lock_dir=d, grace_s=3.0, poll_s=0.02)
+        assert fh is not None, "the record written 0.3 s later was never looked for"
+        assert sleeper.poll() is None, "the record named a different process: it must not be signalled"
+        fh.close()
+    finally:
+        late.cancel()
+        held.close()
+
+
+def test_a_held_lock_that_never_gets_a_record_ends_the_wait_and_says_so(tmp_path, caplog):
+    d, role = str(tmp_path), "role-no-record"
+    held = _hold(sg.singleton_lock_path(role, d), "")
+    try:
+        t0 = time.monotonic()
+        with caplog.at_level(logging.WARNING, logger="singleton"):
+            fh = sg.acquire_singleton_superseding(role, lock_dir=d, grace_s=0.3, poll_s=0.02)
+        elapsed = time.monotonic() - t0
+        assert fh is None
+        _assert_the_wait_ended_at_its_bound(elapsed, grace_s=0.3, poll_s=0.02)
+        assert len([r for r in caplog.records if "names no holder" in r.getMessage()]) == 1
+    finally:
+        held.close()
+
+
+def test_the_pids_identity_is_read_before_the_lock_is_taken(tmp_path):
+    """No `ps` between the lock and its record: whatever the machine does, the record follows the lock at once."""
+    calls = []
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(sg, "_OWN_IDENTITY", {})
+        real_flock = sg._flock_exclusive_nb
+        m.setattr(sg, "_flock_exclusive_nb", lambda fh: (calls.append("lock"), real_flock(fh))[1])
+        real_ps = sg._ps_field
+        m.setattr(sg, "_ps_field", lambda pid, field: (calls.append("ps"), real_ps(pid, field))[1])
+        fh = sg.acquire_singleton("role-order", lock_dir=str(tmp_path))
+    try:
+        assert fh is not None
+        assert calls.index("lock") > max(i for i, c in enumerate(calls) if c == "ps"), calls
+    finally:
+        fh.close()
+
+
+# ---------------------------------------------------------------------------------------------------------
+# [REQ-IC-SINGLETON-SUPERSEDER-RECORD-WAIT], [REQ-IC-SINGLETON-RECORD-ONE-WRITE] and the wait bound of
+# [REQ-IC-SINGLETON-SUPERSEDER-NO-RECORD-LINE].  Nothing below waits for the machine: the holder's delay is
+# made by the holder, the write count is a count, and the bound is the code's own (min(grace, 2 s) plus at most
+# one poll interval) checked from both sides.
+# ---------------------------------------------------------------------------------------------------------
+SCHEDULING_MARGIN_S = 1.5    # what a busy machine may add to a bound before the test calls it a breach
+CLOCK_SLACK_S = 0.05         # the code times its wait on the wall clock, the test on the monotonic one
+
+
+def _assert_the_wait_ended_at_its_bound(elapsed: float, grace_s: float, poll_s: float) -> None:
+    bound = min(grace_s, 2.0)            # the spec's 2 s, not the code's constant
+    assert elapsed >= bound - CLOCK_SLACK_S, f"the superseder gave up after {elapsed:.3f}s, before {bound}s"
+    assert elapsed <= bound + poll_s + SCHEDULING_MARGIN_S, f"the wait ran {elapsed:.3f}s, past {bound}s + a poll"
+
+
+_LATE_HOLDER = (
+    "import os, sys, time; sys.path.insert(0, %r); import singleton as sg\n"
+    "ident = sg._own_identity()\n"                     # worked out first, as acquire_singleton does
+    "record = '%%d\\nstart=%%s\\ncmd=%%s\\n' %% ((os.getpid(),) + tuple(ident))\n"
+    "fh = open(%r, 'a+')\n"
+    "assert sg._flock_exclusive_nb(fh)\n"                # the shared helper: the one flock call site
+    "fh.seek(0); fh.truncate()\n"
+    "print('locked', flush=True)\n"                     # the lock is held and the file is EMPTY from here
+    "time.sleep(%r)\n"
+    "fh.write(record); fh.flush()\n"
+    "time.sleep(60)\n")
+
+
+def test_superseder_waits_for_an_empty_record(tmp_path):
+    """A holder takes the lock and delays its record: the superseder meets an EMPTY file, waits for the record, then
+    supersedes the holder (it returns the lock, not None).  Goes red when `_await_record` is taken out."""
+    d, role = str(tmp_path), "role-late-writer"
+    path = sg.singleton_lock_path(role, d)
+    child = subprocess.Popen([sys.executable, "-c", _LATE_HOLDER % (PUBLISHER, path, 0.6)],
+                             stdout=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout.readline().strip() == "locked"
+        assert open(path).read() == "", "the holder must still be without a record when the superseder arrives"
+        fh = sg.acquire_singleton_superseding(role, lock_dir=d, grace_s=3.0, poll_s=0.02)
+        assert fh is not None, "a held lock with an empty file was read as 'nobody to reap' and yielded"
+        assert child.wait(timeout=10) == -signal.SIGTERM, "the holder was not ended once its record was written"
+        fh.close()
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=10)
+        child.stdout.close()
+
+
+class _CountingFile:
+    """The lock file object, with every call that changes the file recorded in order in `events`."""
+
+    def __init__(self, fh, events):
+        self._fh, self._events = fh, events
+
+    def write(self, data):
+        self._events.append(("write", data))
+        return self._fh.write(data)
+
+    def truncate(self, *args):
+        self._events.append(("truncate", None))
+        return self._fh.truncate(*args)
+
+    def __getattr__(self, name):
+        return getattr(self._fh, name)
+
+
+def test_the_holder_writes_its_whole_record_in_one_write_straight_after_the_lock(tmp_path):
+    """[REQ-IC-SINGLETON-RECORD-ONE-WRITE]: from the lock to the end of acquire_singleton the file is written once, with
+    the whole record, and no `ps` run comes between the lock and that write.  A count, not a timing."""
+    events = []
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(sg, "_OWN_IDENTITY", {})                       # `ps` is run inside this call, so the order is seen
+        real_ps, real_flock = sg._ps_field, sg._flock_exclusive_nb
+        m.setattr(sg, "_ps_field", lambda pid, field: (events.append(("ps", field)), real_ps(pid, field))[1])
+        m.setattr(sg, "_flock_exclusive_nb", lambda fh: (events.append(("lock", None)), real_flock(fh))[1])
+        m.setattr(sg, "open", lambda *a, **k: _CountingFile(open(*a, **k), events), raising=False)
+        fh = sg.acquire_singleton("role-one-write", lock_dir=str(tmp_path))
+    try:
+        assert fh is not None
+        after_lock = events[[e[0] for e in events].index("lock") + 1:]
+        assert [e[0] for e in after_lock] == ["truncate", "write"], after_lock   # no `ps`, one write
+        whole = open(sg.singleton_lock_path("role-one-write", str(tmp_path))).read()
+        assert after_lock[-1][1] == whole
+        assert whole.splitlines()[0] == str(os.getpid()) and len(whole.splitlines()) == 3
+    finally:
+        fh.close()
+
+
+def test_the_wait_for_a_record_is_capped_at_two_seconds_whatever_the_grace(tmp_path, caplog):
+    """[REQ-IC-SINGLETON-SUPERSEDER-NO-RECORD-LINE]: with grace 3.0 s the wait still ends at min(3.0, 2) s plus a poll."""
+    d, role = str(tmp_path), "role-capped"
+    held = _hold(sg.singleton_lock_path(role, d), "")
+    try:
+        t0 = time.monotonic()
+        with caplog.at_level(logging.WARNING, logger="singleton"):
+            fh = sg.acquire_singleton_superseding(role, lock_dir=d, grace_s=3.0, poll_s=0.05)
+        elapsed = time.monotonic() - t0
+        assert fh is None
+        _assert_the_wait_ended_at_its_bound(elapsed, grace_s=3.0, poll_s=0.05)
+        assert elapsed < 3.0, "the grace must not lengthen a wait the cap ends"
+    finally:
+        held.close()
