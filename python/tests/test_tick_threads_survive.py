@@ -218,6 +218,52 @@ def _drive_inprocess_health_poll(flaky, monkeypatch, tmp_path):
     return _stop_and_restore
 
 
+def _drive_session_heartbeat(flaky, monkeypatch, tmp_path):
+    """The Composer MCP session heartbeat: an asyncio TASK, so park does not run it. Its loop runs
+    on an event loop in a thread; the heartbeat publish raises on call 2 (`flaky`), and the sleep
+    between beats is shortened to PERIOD."""
+    import asyncio
+
+    # services/ holds a folder called composer_mcp that is not the package: take the package in
+    # THIS tree (services/composer_mcp/composer_mcp), and put the modules back afterwards.
+    saved = {m: sys.modules[m] for m in list(sys.modules)
+             if m == "composer_mcp" or m.startswith("composer_mcp.")}
+    for mod in saved:
+        del sys.modules[mod]
+    monkeypatch.syspath_prepend(str(ROOT / "services" / "composer_mcp"))
+    from composer_mcp import intelligence
+
+    assert Path(intelligence.__file__).is_relative_to(ROOT)
+    real_sleep = asyncio.sleep
+
+    async def fast_sleep(_s):
+        await real_sleep(PERIOD)
+
+    monkeypatch.setattr(intelligence.asyncio, "sleep", fast_sleep)
+    bus = ComposeIOBus()
+    real_publish_event = bus.publish_event
+
+    def publish_event(namespace, *args, **kwargs):
+        if namespace == "composer/intelligence/heartbeat":
+            flaky.hit()
+        return real_publish_event(namespace, *args, **kwargs)
+
+    monkeypatch.setattr(bus, "publish_event", publish_event)
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    session = intelligence.IntelligenceSession(bus)
+    asyncio.run_coroutine_threadsafe(session.ensure_joined(), loop).result(5)
+
+    def _stop():
+        asyncio.run_coroutine_threadsafe(session.leave(), loop).result(5)
+        loop.call_soon_threadsafe(loop.stop)
+        for m in [m for m in sys.modules if m == "composer_mcp" or m.startswith("composer_mcp.")]:
+            del sys.modules[m]
+        sys.modules.update(saved)
+
+    return _stop
+
+
 CASES = {
     "storage_monitor": _drive_storage_monitor,
     "time_service": _drive_time_service,
@@ -231,6 +277,7 @@ CASES = {
     "can_mqtt_bridge._status_loop": _drive_can_bridge_status,
     "fleet_hud.feed": _drive_fleet_hud_feed,
     "compose_plugins.runner in-process health poll": _drive_inprocess_health_poll,
+    "composer_mcp.IntelligenceSession._heartbeat_loop": _drive_session_heartbeat,
 }
 
 

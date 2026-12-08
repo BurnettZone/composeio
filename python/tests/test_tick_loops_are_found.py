@@ -4,6 +4,9 @@
 we know of; a loop added later is not in its list. These scans read every non-test ``.py`` file in
 the repository with ``ast`` and fail on:
 
+The allow-lists are keyed on (file, QUALIFIED name: ``Class.method``, or ``outer.inner`` for a nested
+function), so a new loop whose function merely shares a bare name with an allowed one is not covered.
+
 (a) a ``park(..., on_tick=...)`` call that passes no ``name`` or no ``bus``: the tick is guarded
     by ``park`` itself, but the source would not say "failing"/"ok"/"stopped" as state.
 (b) a thread target (``threading.Thread(target=...)``, or the ``run`` of a ``Thread`` subclass)
@@ -34,11 +37,9 @@ being built here, so this list is the honest statement of what a green run does 
     Exception: pass``): any ``try`` with a keep-going handler inside the loop counts as handling,
     whatever it wraps; a handler that ends the loop under an ``if`` (``except Exception: if x:
     return``): only the handler's own top-level statements are read;
-  * a NEW loop whose function has the same name as an allow-listed one IN THE SAME FILE: the
-    allow-list is keyed on (file, function name), so it is silently covered;
   * ``functools.partial`` targets, ``threading.Timer`` re-arming, a loop in a helper the target
-    calls, asyncio task loops (the session heartbeat of composer_mcp is the one known and has its
-    own test), a ``park(on_tick=, **kw)`` is flagged although it may pass both (a false positive),
+    calls, asyncio task loops (the session heartbeat of composer_mcp is the one known; it is driven by
+    CASES in test_tick_threads_survive.py), a ``park(on_tick=, **kw)`` is flagged although it may pass both (a false positive),
     a ``with suppress(...)`` body counts as unhandled (another false positive);
   * files under a ``tests``, ``build``, ``dist``, ``venv`` folder and files named ``test_*.py``
     are not read (``git ls-files`` shows only tests there today).
@@ -73,13 +74,32 @@ def _call_name(call: ast.Call) -> str | None:
     return fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", None)
 
 
+def _qualified_names(tree: ast.AST) -> dict[ast.AST, str]:
+    """Map every function node to its qualified name: ``Class.method``, ``outer.inner``."""
+    out: dict[ast.AST, str] = {}
+
+    def visit(node: ast.AST, prefix: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                name = f"{prefix}.{child.name}" if prefix else child.name
+                if not isinstance(child, ast.ClassDef):
+                    out[child] = name
+                visit(child, name)
+            else:
+                visit(child, prefix)
+
+    visit(tree, "")
+    return out
+
+
 def _enclosing_functions(tree: ast.AST) -> dict[ast.AST, str]:
-    """Map every node to the name of the function it sits in ('' at module level)."""
+    """Map every node to the QUALIFIED name of the function it sits in ('' at module level)."""
+    qual = _qualified_names(tree)
     out: dict[ast.AST, str] = {}
 
     def visit(node: ast.AST, current: str) -> None:
         for child in ast.iter_child_nodes(node):
-            name = child.name if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else current
+            name = qual.get(child, current)
             out[child] = name
             visit(child, name)
 
@@ -90,16 +110,16 @@ def _enclosing_functions(tree: ast.AST) -> dict[ast.AST, str]:
 # --------------------------------------------------------------------------- #
 # scan (a): park(on_tick=) must pass name and bus
 # --------------------------------------------------------------------------- #
-#: park calls that may pass no name/bus, each with its reason. (relative path, enclosing function)
+#: park calls that may pass no name/bus, each with its reason. (relative path, QUALIFIED enclosing function)
 PARK_ALLOW = {
     ("python/composeio/source_bus.py", "_selftest"):
         "park's own self-test drives it bare, on purpose, to test the unnamed case",
-    ("python/composeio/source_bus.py", "_runner2"):
+    ("python/composeio/source_bus.py", "_selftest._runner2"):
         "the same self-test (a nested helper of it)",
-    ("compose_projects/intelligence/launcher/monitor.py", "run_forever"):
+    ("compose_projects/intelligence/launcher/monitor.py", "HarnessMonitor.run_forever"):
         "the harness monitor is pure logic over injected callables and holds no bus by design "
         "(its docstring); it is guarded and logs, but cannot publish a health state",
-    ("services/can_mqtt_bridge/bridge.py", "_status_loop"):
+    ("services/can_mqtt_bridge/bridge.py", "CANMQTTBridge._status_loop"):
         "the bridge holds a raw MQTT client, not a ComposeIO bus; a missing status publication "
         "is itself its signal (the comment in _status_loop)",
 }
@@ -140,7 +160,7 @@ def _scan_a() -> tuple[int, list[str]]:
 # scan (b): a thread target whose while loop has no exception handling
 # --------------------------------------------------------------------------- #
 #: Thread targets whose loop is not a periodic tick that must survive an exception, or which
-#: handle it in a way the scan cannot read. (relative path, target function name): reason.
+#: handle it in a way the scan cannot read. (relative path, QUALIFIED target function name): reason.
 #: A short list; every entry has a reason, and an entry that admits a known gap names the gap (KNOWN GAP).
 #: Adding to it is a decision, and an entry that no longer matches fails the test.
 THREAD_ALLOW = {
@@ -149,36 +169,41 @@ THREAD_ALLOW = {
         "start_tick_thread resolves to it)",
     ("tools/publication_scan.py", "_end_with_stdin"):
         "waits for standard input to close, then ends the process; not a tick",
-    ("python/composeio/transport_synthetic.py", "_generation_loop"):
+    ("python/composeio/transport_synthetic.py", "SyntheticTransport._generation_loop"):
         "a test/demo generator: a failure is logged, clears _running and ends it on purpose",
-    ("python/composeio/transport_replay.py", "_playback_loop"):
+    ("python/composeio/transport_replay.py", "ReplayTransport._playback_loop"):
         "a replay transport: a failure is logged, clears _running and ends it on purpose",
-    ("python/composeio/transport_mqtt.py", "_retry_main"):
+    ("python/composeio/transport_mqtt.py", "MQTTTransport._retry_main"):
         "held-queue retry: one try around the whole loop logs and ends it, and its finally clears "
         "_retry_active so the next held send starts a new thread; not periodic",
-    ("python/composeio/render/widgets/terminal.py", "_read_loop"):
+    ("python/composeio/render/widgets/terminal.py", "TerminalWidget._read_loop"):
         "PTY reader: a read error ends the session by design and the widget shows 'disconnected'",
-    ("python/composeio/peer/link.py", "_run"):
+    ("python/composeio/peer/link.py", "PeerLink._run"):
         "KNOWN GAP, NOT FIXED: the reconnect loop of one socket session handles OSError at "
         "connect only; any other exception ends the thread and the link stays down with no "
         "sign. This is the defect this file guards against; it is listed, not accepted",
-    ("python/composeio/peer/hub.py", "_accept_loop"):
+    ("python/compose_plugins/compose_plugins/runner.py", "_Writer.run"):
+        "the one writer of a plug-in's link: it blocks on its queue and writes what is there, not a "
+        "periodic tick; a write error (OSError, a TimeoutError among them) ends it on purpose and "
+        "is reported as the plug-in's status by `_broken` (found when this scan met the host's "
+        "queue-and-writer change)",
+    ("python/composeio/peer/hub.py", "PeerHub._accept_loop"):
         "socket accept loop: ends when the listening socket closes (OSError), by design",
-    ("python/composeio/peer/frame.py", "_writer"):
+    ("python/composeio/peer/frame.py", "MuxConn._writer"):
         "blocks on a condition and writes queued frames, not a periodic tick; send errors are "
         "handled inside the loop and end the connection by design",
-    ("python/composebus/composebus/bus_clock.py", "_run"):
+    ("python/composebus/composebus/bus_clock.py", "BusClock._run"):
         "the shared clock: tick_once() isolates each subscriber callback (log and survive). "
         "KNOWN GAP, NOT FIXED: _sleep_s, _next_due and _steady in the loop body itself are "
         "unguarded, so an exception there ends the clock that feeds every heartbeat",
-    ("compose_projects/intelligence/console/data_sources.py", "_guarded"):
+    ("compose_projects/intelligence/console/data_sources.py", "DataSourceSupervisor._guarded"):
         "the supervisor of one source: it catches BaseException around src.run() on purpose, "
         "logs the crash once and does not restart it (CXC-SOB-RUN-BLOCKS)",
-    ("services/can_mqtt_bridge/stress.py", "throttle_loop"):
+    ("services/can_mqtt_bridge/stress.py", "cmd_contention.throttle_loop"):
         "a stress-test harness script, not a service",
-    ("services/can_mqtt_bridge/stress.py", "ack_loop"):
+    ("services/can_mqtt_bridge/stress.py", "cmd_ackstarve.ack_loop"):
         "a stress-test harness script, not a service",
-    ("services/wake_word/detector.py", "_listen_loop"):
+    ("services/wake_word/detector.py", "WakeWordDetector._listen_loop"):
         "the loop only sleeps while the audio callback does the work; the callback has its own "
         "try/except and the stream open is inside a try",
 }
@@ -241,8 +266,9 @@ def thread_targets(tree: ast.AST) -> list[tuple[int, str, list[ast.AST]]]:
 
 
 def unguarded_thread_loops(source: str) -> tuple[list[tuple[int, str, str, int]], int]:
-    """([(thread line, label, function, while line)], number of unresolved targets)."""
+    """([(thread line, label, QUALIFIED function name, while line)], number of unresolved targets)."""
     tree = ast.parse(source)
+    qual = _qualified_names(tree)
     bad, unresolved = [], 0
     for line, label, fns in thread_targets(tree):
         if not fns:
@@ -250,7 +276,7 @@ def unguarded_thread_loops(source: str) -> tuple[list[tuple[int, str, str, int]]
         for fn in fns:
             for loop in (n for n in _walk_no_defs(fn) if isinstance(n, ast.While)):
                 if not _loop_is_handled(loop):
-                    bad.append((line, label, fn.name, loop.lineno))
+                    bad.append((line, label, qual[fn], loop.lineno))
     return bad, unresolved
 
 
@@ -330,9 +356,26 @@ def test_scan_b_flags_a_thread_loop_without_exception_handling():
         "            self.work()\n"
     )
     bad, unresolved = unguarded_thread_loops(planted)
-    assert sorted(f for _l, _lab, f, _w in bad) == ["_bare", "_gives_up", "_narrow",
-                                                    "_via_lambda", "run"]
+    assert sorted(f for _l, _lab, f, _w in bad) == ["S._bare", "S._gives_up", "S._narrow",
+                                                    "S._via_lambda", "T.run"]
     assert unresolved == 1                      # other.elsewhere: named, not resolved
+
+
+def test_an_allow_listed_bare_name_in_a_new_class_is_not_covered():
+    """The allow-list is keyed on the QUALIFIED name: a new class whose loop is called ``_run`` (a
+    name already allowed for ``PeerLink``) is a new, unguarded loop and stays red."""
+    planted = (
+        "import threading\n"
+        "class NewLink:\n"
+        "    def start(self):\n"
+        "        threading.Thread(target=self._run).start()\n"
+        "    def _run(self):\n"
+        "        while True:\n"
+        "            self.work()\n"
+    )
+    bad, _unresolved = unguarded_thread_loops(planted)
+    assert [func for _l, _lab, func, _w in bad] == ["NewLink._run"]
+    assert ("python/composeio/peer/link.py", "NewLink._run") not in THREAD_ALLOW
 
 
 def test_the_scans_read_the_real_tree():
