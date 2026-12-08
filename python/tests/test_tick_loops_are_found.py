@@ -576,6 +576,34 @@ def sleeping_loops_unguarded(source: str, exempt: bool = False) -> list[tuple[st
     return bad
 
 
+def _after_refs(fn: ast.AST) -> list[tuple[ast.Call, str]]:
+    """[(the ``after`` call, the bare name of the callback it re-arms)] in ``fn``'s own body."""
+    out = []
+    for c in _walk_no_defs(fn):
+        if isinstance(c, ast.Call) and _call_name(c) == "after" and len(c.args) >= 2:
+            cb = c.args[1]
+            if isinstance(cb, ast.Lambda) and isinstance(cb.body, ast.Call):
+                cb = cb.body.func
+            key = (cb.attr if isinstance(cb, ast.Attribute)
+                   else cb.id if isinstance(cb, ast.Name) else "")
+            if key:
+                out.append((c, key))
+    return out
+
+
+def _reaches_itself(f: ast.AST, edges: dict) -> bool:
+    """Whether following ``edges`` (function -> the functions it re-arms) from ``f`` comes back to ``f``."""
+    seen, todo = set(), list(edges[f])
+    while todo:
+        g = todo.pop()
+        if g is f:
+            return True
+        if g not in seen:
+            seen.add(g)
+            todo.extend(edges[g])
+    return False
+
+
 def after_chains_unguarded(source: str, exempt: bool = False) -> list[tuple[str, int]]:
     """[(QUALIFIED function, line)] of every function that re-arms itself through a Tk ``after`` (directly, or
     through a chain of such functions in the same file) and does not call the guard (nor, in an ``exempt``
@@ -583,40 +611,15 @@ def after_chains_unguarded(source: str, exempt: bool = False) -> list[tuple[str,
     chain survives, but Tk prints a traceback per failed tick and nothing says ``failing``."""
     tree = ast.parse(source)
     qual = _qualified_names(tree)
-
-    def refs(fn: ast.AST) -> list[tuple[ast.Call, str]]:
-        out = []
-        for c in _walk_no_defs(fn):
-            if isinstance(c, ast.Call) and _call_name(c) == "after" and len(c.args) >= 2:
-                cb = c.args[1]
-                if isinstance(cb, ast.Lambda) and isinstance(cb.body, ast.Call):
-                    cb = cb.body.func
-                key = (cb.attr if isinstance(cb, ast.Attribute)
-                       else cb.id if isinstance(cb, ast.Name) else "")
-                if key:
-                    out.append((c, key))
-        return out
-
     by_bare: dict[str, list[ast.AST]] = {}
     for f in qual:
         by_bare.setdefault(f.name, []).append(f)
-    edges = {f: {t for _c, k in refs(f) for t in by_bare.get(k, [])} for f in qual}
-
-    def reaches_itself(f: ast.AST) -> bool:
-        seen, todo = set(), list(edges[f])
-        while todo:
-            g = todo.pop()
-            if g is f:
-                return True
-            if g not in seen:
-                seen.add(g)
-                todo.extend(edges[g])
-        return False
+    edges = {f: {t for _c, k in _after_refs(f) for t in by_bare.get(k, [])} for f in qual}
 
     bad = []
     held = _self_guards(tree)
     for f, name in qual.items():
-        if not edges[f] or not reaches_itself(f):
+        if not edges[f] or not _reaches_itself(f, edges):
             continue
         own = list(_walk_no_defs(f))
         if _calls_a_guard(iter(own), _bound_guards(f) | held) or _keeps_going(iter(own), exempt):

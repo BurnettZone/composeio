@@ -46,6 +46,7 @@ Run:   python3 deliverable_monitor.py --jsonl <session.jsonl> --repo-root . \
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import sys
@@ -179,6 +180,69 @@ def _process_write(rel_path: str, ledger: str, repo_root: str,
             "node_id": nid, "change": kind}
 
 
+def _acquire_singleton_lock():
+    """The console-global singleton ([SPEC:CXC-IC-SINGLETON]): the lock, or None when a second instance must yield."""
+    try:
+        from singleton import acquire_singleton
+    except ImportError:
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                        os.pardir, "publisher"))
+        from singleton import acquire_singleton
+    return acquire_singleton("deliverable-monitor")
+
+
+def _declare_alert_namespaces(b) -> None:
+    # EXPLICIT scope, never Scope.AUTO ([CXC-SOB-DECLARE]). `deliverable/*` is an
+    # intra-app CANDIDATE, census-gated ([CXC-SOB-INVENTORY] family rules); Stage A
+    # pins GLOBAL, its current effective scope, so the wire does not move. The
+    # console scene declares BOTH `scope: global` too, so a disagreement here
+    # would raise at startup rather than let one side silently win.
+    for ns in (NS_NEW, NS_MODIFIED):
+        source_bus.declare(b, ns, scope=Scope.GLOBAL, source=SRC,
+                           label="deliverable alert")
+    source_bus.manifest(SRC)
+
+
+def _alert_for_path(path: str, ledger: str, repo_root: str, session: Optional[str], seen: Set[str]):
+    """(repo-relative path, alert) for one written path; None when it is outside the root, the sweep
+    failed (logged: never let one write kill the tailer) or the sweep saw no change."""
+    rel = _rel(repo_root, path)
+    if rel is None:
+        return None
+    try:
+        alert = _process_write(rel, ledger, repo_root, session, seen)
+    except Exception as exc:  # never let one write kill the tailer
+        sys.stderr.write(f"[deliverable_monitor] sweep error (continuing): {exc!r}\n")
+        return None
+    if alert and alert["change"] in ("new", "modified"):
+        return rel, alert
+    return None
+
+
+def _handle_line(line: str, b, alert_for) -> None:
+    """The per-line work: a transcript line's qualifying writes become `deliverable/*` alerts on the bus.
+    ``alert_for(path)`` is `_alert_for_path` with the ledger, root, session and seen-set bound."""
+    try:
+        entry = json.loads(line)
+    except json.JSONDecodeError:
+        return
+    for path in qualifying_writes(entry):
+        found = alert_for(path)
+        if found:
+            rel, alert = found
+            _emit(b, f"deliverable/{alert['change']}", alert)
+            sys.stderr.write(f"[deliverable_monitor] {alert['change']}: {rel}\n")
+
+
+def _idle_hook(stop):
+    """The idle hook of the tail: the ONLY code that runs on a quiet transcript, so the ONLY place a stop
+    signal can be noticed without waiting for the next line."""
+    def _idle() -> None:
+        if stop is not None and stop.is_set():
+            raise _Stopped()
+    return _idle
+
+
 def run(jsonl: str, ledger: str, repo_root: str, mqtt_url: str,
         session: Optional[str], poll_s: float, *, bus=None, stop=None) -> int:
     """[SPEC:CXC-SOURCES-ON-BUS] slice 5b — publish-only, TRANSCRIPT-based.
@@ -199,37 +263,19 @@ def run(jsonl: str, ledger: str, repo_root: str, mqtt_url: str,
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from tail_follow import follow_lines  # the ONE partial-line-safe tail reader (de-forked)
     # SINGLETON ([SPEC:CXC-IC-SINGLETON]): console-global; a second instance yields.
-    try:
-        from singleton import acquire_singleton
-    except ImportError:
-        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                        os.pardir, "publisher"))
-        from singleton import acquire_singleton
-    lock = acquire_singleton("deliverable-monitor")
+    lock = _acquire_singleton_lock()
     if lock is None:
         sys.stderr.write("[deliverable_monitor] another deliverable-monitor holds the singleton; yielding\n")
         return 0                       # the ONE legitimate early return
 
     b = source_bus.acquire_bus(mqtt_url, label=LABEL, bus=bus)
-    # EXPLICIT scope, never Scope.AUTO ([CXC-SOB-DECLARE]). `deliverable/*` is an
-    # intra-app CANDIDATE, census-gated ([CXC-SOB-INVENTORY] family rules); Stage A
-    # pins GLOBAL, its current effective scope, so the wire does not move. The
-    # console scene declares BOTH `scope: global` too, so a disagreement here
-    # would raise at startup rather than let one side silently win.
-    for ns in (NS_NEW, NS_MODIFIED):
-        source_bus.declare(b, ns, scope=Scope.GLOBAL, source=SRC,
-                           label="deliverable alert")
-    source_bus.manifest(SRC)
+    _declare_alert_namespaces(b)
 
     sys.stderr.write(f"[deliverable_monitor] tailing {jsonl}; ledger={ledger}; "
                      f"emit {NS_NEW} + {NS_MODIFIED}\n")
     seen: Set[str] = set()
 
-    def _idle() -> None:
-        # The ONLY code that runs on a quiet transcript — so the ONLY place a stop
-        # signal can be noticed without waiting for the next line.
-        if stop is not None and stop.is_set():
-            raise _Stopped()
+    _idle = _idle_hook(stop)
 
     # seek to end — the history is never re-scanned (sibling of transcript_publisher).
     # follow_lines yields only COMPLETE lines: a partial mid-write line (e.g. a large Write/Edit
@@ -237,28 +283,15 @@ def run(jsonl: str, ledger: str, repo_root: str, mqtt_url: str,
     with open(jsonl, encoding="utf-8", errors="replace") as f:
         f.seek(0, os.SEEK_END)
         cur: list = [None]             # the line the guarded per-line tick works on
+        alert_for = functools.partial(_alert_for_path, ledger=ledger, repo_root=repo_root,
+                                      session=session, seen=seen)
 
         def _line_tick() -> None:
             # The per-line work publishes `deliverable/*` to the bus, so it is a tick of a source:
             # it runs through the ONE guard ([CXC-SOB-TICK-SURVIVES]). One malformed transcript
             # line (a `message` that is not a dict, say) is logged and the NEXT line is read;
             # it does not end `run()`.
-            try:
-                entry = json.loads(cur[0])
-            except json.JSONDecodeError:
-                return
-            for path in qualifying_writes(entry):
-                rel = _rel(repo_root, path)
-                if rel is None:
-                    continue
-                try:
-                    alert = _process_write(rel, ledger, repo_root, session, seen)
-                except Exception as exc:  # never let one write kill the tailer
-                    sys.stderr.write(f"[deliverable_monitor] sweep error (continuing): {exc!r}\n")
-                    continue
-                if alert and alert["change"] in ("new", "modified"):
-                    _emit(b, f"deliverable/{alert['change']}", alert)
-                    sys.stderr.write(f"[deliverable_monitor] {alert['change']}: {rel}\n")
+            _handle_line(cur[0], b, alert_for)
 
         _line_guarded = source_bus.guarded_tick(_line_tick, name=SRC, bus=b)
         try:
