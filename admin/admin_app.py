@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import customtkinter as ctk
 
+from composeio import source_bus
 from composeio.storage import BusStorageClient
 from composeio.docstore import DocStore
 
@@ -195,14 +196,18 @@ class ServicesMonitorTab(ctk.CTkFrame):
                                     state="disabled", wrap="word")
         self.text.pack(fill="both", expand=True, padx=8, pady=8)
 
-        # Auto-refresh
+        # Auto-refresh. The refresh is a periodic tick, so it runs through the ONE guard
+        # ([CXC-SOB-TICK-SURVIVES]): one failure is logged and the next refresh still runs.
+        self._guarded_update = source_bus.guarded_tick(self._update_status, name="admin-services-monitor")
         self._refresh_tick()
 
     def _refresh_tick(self):
         if not self._auto_refresh:
             return
-        self._update_status()
-        self.after(5000, self._refresh_tick)
+        try:
+            self._guarded_update()
+        finally:
+            self.after(5000, self._refresh_tick)     # the chain is re-armed whatever the body did
 
     def _update_status(self):
         lines = []
@@ -306,13 +311,16 @@ class NamespaceInspectorTab(ctk.CTkFrame):
                                     state="disabled", wrap="none")
         self.text.pack(fill="both", expand=True, padx=8, pady=(0, 8))
 
+        self._guarded_update = source_bus.guarded_tick(self._update, name="admin-namespace-inspector")
         self._refresh_tick()
 
     def _refresh_tick(self):
         if not self._auto_refresh:
             return
-        self._update()
-        self.after(5000, self._refresh_tick)
+        try:
+            self._guarded_update()       # one bad row is logged; it does not end the refresh
+        finally:
+            self.after(5000, self._refresh_tick)     # the chain is re-armed whatever the body did
 
     def _update(self):
         try:

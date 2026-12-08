@@ -635,6 +635,21 @@ def run(jsonl_path: str, intelligence_id: str, mqtt_url: str, from_start: bool =
 
         _idle_guarded = source_bus.guarded_tick(_idle_tick, name=SRC, bus=b)
 
+        def _busy_tick() -> None:
+            # New activity just landed — re-classify against it and publish on change. The same
+            # periodic work as `_idle_tick`, so it goes through the same guard: on a busy transcript
+            # (`_idle` never runs) one Exception here would otherwise end `run()`.
+            now = time.time()
+            last_avatar[0] = now
+            av = pub.avatar_event(now)
+            if av:
+                emit_avatar(av)
+            # R3: a transcript that never reaches EOF never runs `_idle`
+            if last_av[0] is not None and reassert.due():
+                emit_avatar(last_av[0])
+
+        _busy_guarded = source_bus.guarded_tick(_busy_tick, name=SRC, bus=b)
+
         def _idle() -> None:
             # The stop check ([CXC-SOB-RUN-BLOCKS] leg 3): `follow_lines` is an
             # infinite generator and this idle hook is the ONLY code that runs on a
@@ -658,15 +673,7 @@ def run(jsonl_path: str, intelligence_id: str, mqtt_url: str, from_start: bool =
                     continue
                 for namespace, payload in pub.process_entry(entry):
                     emit(namespace, payload)
-                # New activity just landed — re-classify against it and publish on change.
-                now = time.time()
-                last_avatar[0] = now
-                av = pub.avatar_event(now)
-                if av:
-                    emit_avatar(av)
-                # R3: a transcript that never reaches EOF never runs `_idle`
-                if last_av[0] is not None and reassert.due():
-                    emit_avatar(last_av[0])
+                _busy_guarded()
         except _Stopped:
             pass                       # the supervisor asked us to stand down
     return 0

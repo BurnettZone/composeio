@@ -441,6 +441,200 @@ def _drive_config_watch(flaky, monkeypatch, tmp_path):
     return lambda: (stop.set(), t.join(3.0))
 
 
+def _drive_headless_run(flaky):
+    """The render runtime's production daemon (``HeadlessRuntime.run``): the loop's own work
+    (``_drain_ctl``, inside ``advance_to``) raises on call 2."""
+    from composeio.render.engine.headless import HeadlessRuntime
+
+    rt = HeadlessRuntime()
+    rt._started = True                 # no load, no broker: an empty roster, the loop still runs
+    real = rt._drain_ctl
+    rt._drain_ctl = lambda: (flaky.hit(), real())[1]
+    t = threading.Thread(target=rt.run, daemon=True)
+    t.start()
+
+    def _stop():
+        rt._running = False
+        t.join(3.0)
+        assert not t.is_alive(), "HeadlessRuntime.run did not end after _running was cleared"
+
+    return _stop
+
+
+def _drive_transcript_busy(flaky, monkeypatch, tmp_path):
+    """The BUSY path of the transcript publisher: lines keep arriving, so ``_idle`` never runs; the
+    avatar re-classification that follows each line raises on call 2 (call 1 is the start-up
+    baseline). The idle path never calls it here (``AVATAR_POLL_S`` is huge)."""
+    import json
+    import tail_follow
+    import transcript_publisher as tp
+
+    real_follow = tail_follow.follow_lines
+    monkeypatch.setattr(tail_follow, "follow_lines",
+                        lambda fh, poll_s=0.5, on_idle=None: real_follow(fh, poll_s=PERIOD, on_idle=on_idle))
+    monkeypatch.setattr(tp, "AVATAR_POLL_S", 1e9)
+    monkeypatch.setattr(tp.TranscriptPublisher, "avatar_event", lambda _self, _now: (flaky.hit(), None)[1])
+    jsonl = tmp_path / "busy.jsonl"
+    jsonl.write_text("")
+    stop = threading.Event()
+    t = threading.Thread(
+        target=lambda: tp.run(str(jsonl), f"busy-guard-{id(flaky)}", "mqtt://127.0.0.1:1",
+                              bus=ComposeIOBus(), stop=stop), daemon=True)
+    t.start()
+    line = json.dumps({"type": "user", "message": {"content": "hi"}}) + "\n"
+
+    def _feed():
+        with open(jsonl, "a", encoding="utf-8") as f:
+            while not stop.is_set():
+                f.write(line)
+                f.flush()
+                time.sleep(PERIOD)
+
+    feeder = threading.Thread(target=_feed, daemon=True)
+    feeder.start()
+
+    def _stop():
+        stop.set()
+        feeder.join(3.0)
+        t.join(3.0)
+
+    return _stop
+
+
+class _FakeTk:
+    """The part of Tk that re-arms a chain: ``after(ms, fn)`` queues ``fn``, one thread runs the queue
+    (each callback ``PERIOD`` after the last) and, as Tk does, reports an exception and carries on with
+    whatever was queued. A chain whose callback raised before re-arming has nothing queued: it is dead."""
+
+    def __init__(self):
+        import queue
+        self.q = queue.Queue()
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def after(self, _ms, fn):
+        self.q.put(fn)
+
+    def start(self):
+        self.thread.start()
+        return self.stop
+
+    def _run(self):
+        import queue
+        while not self.stopped.is_set():
+            try:
+                fn = self.q.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            time.sleep(PERIOD)
+            try:
+                fn()
+            except Exception:  # noqa: BLE001 — what Tk's report_callback_exception does
+                pass
+
+    def stop(self):
+        self.stopped.set()
+        self.thread.join(3.0)
+
+
+class _Widget:
+    """Any customtkinter widget, for a test that has no display: every method answers another widget."""
+
+    def __init__(self, *_a, **_k):
+        pass
+
+    def __getattr__(self, _name):
+        return lambda *_a, **_k: _Widget()
+
+
+def _import_with_stub_ctk(monkeypatch, module):
+    """Import a Tk window module of this repository with ``customtkinter`` stubbed (the test needs no
+    display and no installed toolkit)."""
+    import importlib
+
+    stub = types.ModuleType("customtkinter")
+    stub.__getattr__ = lambda name: type(name, (_Widget,), {})
+    monkeypatch.setitem(sys.modules, "customtkinter", stub)
+    monkeypatch.syspath_prepend(str(ROOT))
+    for m in [m for m in sys.modules if m == module or m.startswith(module.split(".")[0] + ".")]:
+        monkeypatch.delitem(sys.modules, m)
+    return importlib.import_module(module)
+
+
+def _drive_admin_namespace_refresh(flaky, monkeypatch, tmp_path):
+    """The admin console's namespace table (a 5 s Tk ``after`` chain): the row formatting, which is not
+    inside the table's own try, raises on call 2 (one bad row)."""
+    admin_app = _import_with_stub_ctk(monkeypatch, "admin.admin_app")
+    tk = _FakeTk()
+
+    class Row(dict):
+        def get(self, key, default=None):
+            flaky.hit()
+            return super().get(key, default)
+
+    class Tab(admin_app.NamespaceInspectorTab):
+        after = lambda self, ms, fn: tk.after(ms, fn)       # noqa: E731
+
+    client = types.SimpleNamespace(list_namespaces=lambda: [Row(name="a/b", engine="json")])
+    try:
+        Tab(None, client)
+    except Exception:  # noqa: BLE001 — the first draw raising is the defect under test, not a crash here
+        pass
+    return tk.start()
+
+
+def _drive_admin_services_refresh(flaky, monkeypatch, tmp_path):
+    """The admin console's services monitor (a 5 s Tk ``after`` chain): writing the text box, which is
+    outside the sections' own try blocks, raises on call 2."""
+    import socket
+
+    admin_app = _import_with_stub_ctk(monkeypatch, "admin.admin_app")
+    tk = _FakeTk()
+
+    class _Sock:
+        def settimeout(self, _s):
+            pass
+
+        def connect_ex(self, _addr):
+            return 0
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(socket, "socket", lambda *_a, **_k: _Sock())
+
+    class Tab(admin_app.ServicesMonitorTab):
+        after = lambda self, ms, fn: tk.after(ms, fn)       # noqa: E731
+
+    client = types.SimpleNamespace(status=lambda: {}, list_namespaces=lambda: [], list_workloads=lambda: [])
+    try:
+        tab = Tab(None, client)
+    except Exception:  # noqa: BLE001
+        tab = None
+    if tab is not None:
+        tab.text = types.SimpleNamespace(configure=lambda **_k: flaky.hit(), delete=lambda *_a: None,
+                                         insert=lambda *_a: None)
+    return tk.start()
+
+
+def _drive_simulator_charge_tick(flaky, monkeypatch, tmp_path):
+    """The simulator's capacitor timer (a 200 ms Tk ``after`` chain that PUBLISHES to the bus): the
+    publish raises on call 2."""
+    app = _import_with_stub_ctk(monkeypatch, "simulator.app")
+    tk = _FakeTk()
+
+    class Sim(app.SimulatorApp):
+        after = lambda self, ms, fn: tk.after(ms, fn)       # noqa: E731
+
+    sim = Sim.__new__(Sim)
+    sim._charging = True
+    sim._charge_value = 0.0
+    sim.bus = types.SimpleNamespace(publish_state=lambda *_a, **_k: flaky.hit(),
+                                    publish_event=lambda *_a, **_k: None)
+    sim._charge_tick()
+    return tk.start()
+
+
 CASES = {
     "storage_monitor": _drive_storage_monitor,
     "time_service": _drive_time_service,
@@ -463,6 +657,11 @@ CASES = {
     "peer.link.PeerLink._run": _drive_peer_link_session,
     "transcript_publisher.run idle hook": _drive_transcript_idle,
     "uart_mqtt_bridge.ConfigServer.run_watch": _drive_config_watch,
+    "render.headless.HeadlessRuntime.run": _drive_headless_run,
+    "transcript_publisher.run busy path": _drive_transcript_busy,
+    "admin.NamespaceInspectorTab._refresh_tick": _drive_admin_namespace_refresh,
+    "admin.ServicesMonitorTab._refresh_tick": _drive_admin_services_refresh,
+    "simulator.SimulatorApp._charge_tick": _drive_simulator_charge_tick,
 }
 
 
@@ -814,3 +1013,30 @@ def test_run_keeps_its_singleton_while_it_parks(hold, monkeypatch, tmp_path):
     finally:
         stop.set()
         t.join(3.0)
+
+
+def test_a_peer_link_without_auto_reconnect_ends_after_a_failed_session(monkeypatch):
+    """``auto_reconnect=False`` means ONE session, then the link ends, however the session ended. A
+    session that FAILS (an exception the guard swallows) must not turn into a reconnect: that was the
+    regression of putting the attempt under the guard."""
+    from composeio.peer import link as link_mod
+
+    attempts = []
+
+    class Conn:
+        def __init__(self, *_a, **_k):
+            attempts.append(1)
+            raise RuntimeError("injected: the session object cannot be built")
+
+    monkeypatch.setattr(link_mod, "socket", types.SimpleNamespace(
+        create_connection=lambda *_a, **_k: object()))
+    monkeypatch.setattr(link_mod, "F", types.SimpleNamespace(**{**vars(link_mod.F), "MuxConn": Conn}))
+    link = link_mod.PeerLink("127.0.0.1", 1, [], backoff_initial=0.005, backoff_max=0.01,
+                             jitter=0.0, connect_timeout=0.01, auto_reconnect=False)
+    link.start()
+    try:
+        assert _wait_for(lambda: not link._runner.is_alive(), timeout=3.0), (
+            f"the link went on after a failed session with auto_reconnect=False ({len(attempts)} attempts)")
+        assert len(attempts) == 1
+    finally:
+        link.stop()

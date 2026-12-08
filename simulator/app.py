@@ -270,12 +270,25 @@ class SimulatorApp(ctk.CTkFrame):
             self._charge_value = 0.0
             self.bus.publish_state("ftl_cap_charge", 0, source="charge_timer")
 
+    _charge_guard = None
+
     def _charge_tick(self):
-        """Capacitor charge timer — 2% per second when armed."""
+        """Capacitor charge timer — 2% per second when armed. It publishes to the bus on a timer, so each
+        step runs through the ONE guard ([CXC-SOB-TICK-SURVIVES]): a failed publish is logged and the
+        chain is re-armed whatever happened, so the gauge does not freeze with no sign."""
+        from composeio.source_bus import guarded_tick
+
+        if self._charge_guard is None:
+            self._charge_guard = guarded_tick(self._charge_step, name="simulator-charge", bus=self.bus)
+        try:
+            self._charge_guard()
+        finally:
+            self.after(200, self._charge_tick)
+
+    def _charge_step(self):
         if self._charging:
             self._charge_value = min(100, self._charge_value + 0.4)  # 0.4 per 200ms = 2/sec
             self.bus.publish_state("ftl_cap_charge", int(self._charge_value), source="charge_timer")
-        self.after(200, self._charge_tick)
 
     def _on_sim_jump(self):
         """Simulated jump button press (mirrors physical CH32V003 button)."""

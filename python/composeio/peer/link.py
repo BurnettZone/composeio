@@ -221,7 +221,9 @@ class PeerLink(Transport):
         while not self._stop.is_set():
             self._give_up = False
             attempt()
-            if self._give_up:
+            # One session, then end, however it ended: an attempt that raised (the guard logged it and
+            # swallowed it) never reaches the end of `_attempt` where `_give_up` is worked out.
+            if self._give_up or not self._auto_reconnect or self._stop.is_set():
                 return
             self._sleep_backoff(self._delay)
             self._delay = min(self._delay * 2, self._backoff_max)
