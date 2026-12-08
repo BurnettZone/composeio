@@ -146,6 +146,10 @@ class _TenantBusClient:
         return True
 
     def subscribe(self, namespace: str, callback: Callable) -> None:
+        # The inbound `/submit` idiom: a command, never retained or replayed
+        # ([CXC-CBK-COMMAND-NAMESPACE]).
+        self._bus.declare_command(namespace)
+
         def _on_state(_name: str, new_value, _old_value):
             callback(new_value, {})
         self._bus.subscribe(namespace, _on_state)
@@ -305,6 +309,9 @@ class PrintServicesPlugin(ComposePlugin):
         svc.start_bus()
 
         # ADDITIVE seams the MCP surface binds to.
+        # The aggregate submit is a COMMAND ([CXC-CBK-COMMAND-NAMESPACE]): never
+        # retained, and a retained copy is never printed after a restart.
+        bus.declare_command(_AGG_SUBMIT_NS)
         bus.subscribe(_AGG_SUBMIT_NS, self._on_aggregate_submit)
         bus.on_message(self._job_query_responder)
         self._publish_aggregate_registry()
@@ -436,13 +443,17 @@ class PrintServicesPlugin(ComposePlugin):
         stop = self._hb_stop
         svc = self._service
         assert stop is not None and svc is not None
-        while not stop.wait(svc.heartbeat_s):
-            try:
-                svc._publish_all_registry()
-                self._publish_aggregate_registry()
-                svc._publish_all_status()
-            except Exception:  # noqa: BLE001 — a heartbeat tick must not die
-                logger.exception("print_services plugin heartbeat tick raised")
+        # The shared guarded tick loop ([CXC-SOB-TICK-SURVIVES]): one failed beat is logged
+        # (thinned for a persistent fault), says "failing" as state, and the next beat runs.
+        from composeio.source_bus import park
+
+        def _beat() -> None:
+            svc._publish_all_registry()
+            self._publish_aggregate_registry()
+            svc._publish_all_status()
+
+        park(stop, poll_s=svc.heartbeat_s, on_tick=_beat,
+             name="print_services_plugin", bus=self._bus)
 
 
 # --------------------------------------------------------------------------- #

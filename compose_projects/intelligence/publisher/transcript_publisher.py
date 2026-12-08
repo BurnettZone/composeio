@@ -518,6 +518,120 @@ def _parse_mqtt_url(url: str) -> tuple[str, int]:
 _ID_FAMILIES = ("self", "thread")
 
 
+def _acquire_relay_singleton(key: str):
+    """The per-<id> singleton ([SPEC:CXC-IC-SINGLETON]): the lock, or None when a second instance must yield."""
+    try:
+        from singleton import acquire_singleton
+    except ImportError:
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                        os.pardir, "publisher"))
+        from singleton import acquire_singleton
+    return acquire_singleton(key)
+
+
+def _feeds_text(intelligence_id: str, namespace_by_id: bool) -> str:
+    if not namespace_by_id:
+        return "thread/narration, self/activity, self/subagents, self/avatar/expression"
+    return (f"thread/{intelligence_id}/narration, self/{intelligence_id}/activity, "
+            f"self/{intelligence_id}/subagents, self/{intelligence_id}/avatar/expression")
+
+
+class _Relay:
+    """The bus side of one transcript relay: the lazy declare + publish of every namespace, and the avatar's
+    two ticks (`idle_tick`, `busy_tick`), which the caller runs through the ONE guard ([CXC-SOB-TICK-SURVIVES])."""
+
+    def __init__(self, b, pub: "TranscriptPublisher", intelligence_id: str, namespace_by_id: bool):
+        self.b = b
+        self.pub = pub
+        self.intelligence_id = intelligence_id
+        self.namespace_by_id = namespace_by_id
+        self.declared: set[str] = set()
+        # [CXC-SOB-RETAINED-REASSERT-WITHIN-HORIZON] the avatar expression is published
+        # on a TRANSITION only, so on a steady expression the broker's retained copy
+        # would lapse after its horizon. The shared helper says when the unchanged
+        # value must be re-sent; every avatar publish restarts its timer.
+        avatar_ns = (scope_namespace(NS_AVATAR, intelligence_id, _ID_FAMILIES)
+                     if namespace_by_id else NS_AVATAR)
+        self.reassert = source_bus.RetainedReassert(b, avatar_ns, tick_s=AVATAR_POLL_S)
+        self.last_av = None
+        self.last_avatar = time.time()
+
+    #: DYNAMIC NAMESPACE SET, declared LAZILY ([CXC-SOB-DECLARE]) — see
+    #: `self_publisher` for the full reasoning. A transcript can legitimately
+    #: produce a namespace for the first time an hour into a session, so a
+    #: hardcoded startup list would be a lie that passes the SOB-C3 audit.
+    #: `manifest(only_if_grown=True)` logs a line the moment one first appears.
+    def emit(self, namespace: str, payload) -> None:
+        # [CXC-IH-5A] carried-identity rewrite (opt-in). `<family>/<rest>` -> `<family>/<id>/<rest>`
+        # for the self+thread families; a no-op in legacy mode so the live topics are byte-for-byte
+        # unchanged. The envelope `ns` and the MQTT topic BOTH carry the scoped name so a subscriber
+        # bound to `self/<id>/*` / `thread/<id>/*` receives it and the wire is self-describing.
+        if self.namespace_by_id:
+            namespace = scope_namespace(namespace, self.intelligence_id, _ID_FAMILIES)
+        if namespace not in self.declared:
+            source_bus.declare(self.b, namespace, scope=Scope.GLOBAL, source=SRC)
+            self.declared.add(namespace)
+            source_bus.manifest(SRC, only_if_grown=True)
+        self.b.publish_state(namespace, payload, source=SRC)
+
+    def emit_avatar(self, av) -> None:
+        self.emit(*av)
+        self.last_av = av
+        self.reassert.sent()
+
+    def renew(self) -> None:
+        if self.last_av is not None and self.reassert.due():
+            self.emit_avatar(self.last_av)          # the unchanged value, renewed
+
+    def idle_tick(self) -> None:
+        # No new complete line: re-classify on a slow cadence so a finished burst of work
+        # decays focused -> contemplative -> grounded even though no new lines arrive.
+        # This is a periodic tick, so it runs through the ONE guard
+        # ([CXC-SOB-TICK-SURVIVES]): an Exception in it is logged and the next idle
+        # call runs; it does not end `run()`.
+        now = time.time()
+        if now - self.last_avatar >= AVATAR_POLL_S:
+            self.last_avatar = now
+            av = self.pub.avatar_event(now)
+            if av:
+                self.emit_avatar(av)
+        self.renew()
+
+    def busy_tick(self) -> None:
+        # New activity just landed — re-classify against it and publish on change. The same
+        # periodic work as `idle_tick`, so it goes through the same guard: on a busy transcript
+        # (`_idle` never runs) one Exception here would otherwise end `run()`.
+        now = time.time()
+        self.last_avatar = now
+        av = self.pub.avatar_event(now)
+        if av:
+            self.emit_avatar(av)
+        self.renew()   # R3: a transcript that never reaches EOF never runs `_idle`
+
+
+def _idle_hook(stop, idle_guarded):
+    """The idle hook of the tail. It does the stop check ([CXC-SOB-RUN-BLOCKS] leg 3): `follow_lines` is an
+    infinite generator and this hook is the ONLY code that runs on a quiet transcript, so it is the only place
+    a stop signal can be noticed without waiting for the next line — which may never come. The stop check
+    stays OUTSIDE the guard: `_Stopped` is an Exception and the guard would swallow it."""
+    def _idle() -> None:
+        if stop is not None and stop.is_set():
+            raise _Stopped()
+        idle_guarded()
+    return _idle
+
+
+def _relay_line(line: str, relay: "_Relay", busy) -> None:
+    """One transcript line: publish what it yields, then the guarded busy tick; a line that is not JSON is skipped."""
+    try:
+        entry = json.loads(line)
+    except (json.JSONDecodeError, ValueError):
+        return
+    for namespace, payload in relay.pub.process_entry(entry):
+        relay.emit(namespace, payload)
+    busy()
+
+
 def run(jsonl_path: str, intelligence_id: str, mqtt_url: str, from_start: bool = False,
         namespace_by_id: bool = False, *, bus=None, stop=None) -> int:
     """[SPEC:CXC-SOURCES-ON-BUS] slice 4 — publish-only, TRANSCRIPT-based.
@@ -555,108 +669,35 @@ def run(jsonl_path: str, intelligence_id: str, mqtt_url: str, from_start: bool =
     # SINGLETON ([SPEC:CXC-IC-SINGLETON]): per-<id> — one transcript relay per
     # Intelligence. Drop the PID suffix (the enabler that let two coexist); a
     # second instance from any launch path yields without connecting.
-    try:
-        from singleton import acquire_singleton
-    except ImportError:
-        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                        os.pardir, "publisher"))
-        from singleton import acquire_singleton
     _key = f"transcript-publisher-{intelligence_id}"
-    lock = acquire_singleton(_key)
+    lock = _acquire_relay_singleton(_key)
     if lock is None:
         sys.stderr.write(f"[transcript_publisher] another {_key} holds the singleton; yielding\n")
         return 0
 
     b = source_bus.acquire_bus(mqtt_url, label=_key, bus=bus)
-    pub = TranscriptPublisher()
-    _declared: set[str] = set()
-
-    #: DYNAMIC NAMESPACE SET, declared LAZILY ([CXC-SOB-DECLARE]) — see
-    #: `self_publisher` for the full reasoning. A transcript can legitimately
-    #: produce a namespace for the first time an hour into a session, so a
-    #: hardcoded startup list would be a lie that passes the SOB-C3 audit.
-    #: `manifest(only_if_grown=True)` logs a line the moment one first appears.
-    def emit(namespace: str, payload) -> None:
-        # [CXC-IH-5A] carried-identity rewrite (opt-in). `<family>/<rest>` -> `<family>/<id>/<rest>`
-        # for the self+thread families; a no-op in legacy mode so the live topics are byte-for-byte
-        # unchanged. The envelope `ns` and the MQTT topic BOTH carry the scoped name so a subscriber
-        # bound to `self/<id>/*` / `thread/<id>/*` receives it and the wire is self-describing.
-        if namespace_by_id:
-            namespace = scope_namespace(namespace, intelligence_id, _ID_FAMILIES)
-        if namespace not in _declared:
-            source_bus.declare(b, namespace, scope=Scope.GLOBAL, source=SRC)
-            _declared.add(namespace)
-            source_bus.manifest(SRC, only_if_grown=True)
-        b.publish_state(namespace, payload, source=SRC)
-
-    # [CXC-SOB-RETAINED-REASSERT-WITHIN-HORIZON] the avatar expression is published
-    # on a TRANSITION only, so on a steady expression the broker's retained copy
-    # would lapse after its horizon. The shared helper says when the unchanged
-    # value must be re-sent; every avatar publish restarts its timer.
-    _avatar_ns = (scope_namespace(NS_AVATAR, intelligence_id, _ID_FAMILIES)
-                  if namespace_by_id else NS_AVATAR)
-    reassert = source_bus.RetainedReassert(b, _avatar_ns, tick_s=AVATAR_POLL_S)
-    last_av: list = [None]
-
-    def emit_avatar(av) -> None:
-        emit(*av)
-        last_av[0] = av
-        reassert.sent()
-
-    _feeds = ("thread/narration, self/activity, self/subagents, self/avatar/expression"
-              if not namespace_by_id else
-              f"thread/{intelligence_id}/narration, self/{intelligence_id}/activity, "
-              f"self/{intelligence_id}/subagents, self/{intelligence_id}/avatar/expression")
+    relay = _Relay(b, TranscriptPublisher(), intelligence_id, namespace_by_id)
     sys.stderr.write(f"[publisher] tailing {jsonl_path}\n[publisher] -> "
-                     f"{{{_feeds}}}\n")
+                     f"{{{_feeds_text(intelligence_id, namespace_by_id)}}}\n")
     with open(jsonl_path, "r", encoding="utf-8", errors="replace") as fh:
         if not from_start:
             fh.seek(0, os.SEEK_END)  # only NEW turns — never re-publish the 57MB history
-        # Establish the avatar baseline immediately so the console leaves the frozen scene seed.
-        av = pub.avatar_event(time.time())
-        if av:
-            emit_avatar(av)
-        last_avatar = [time.time()]  # boxed so the idle callback can update it
+        relay.last_avatar = time.time()
+        _idle_guarded = source_bus.guarded_tick(relay.idle_tick, name=SRC, bus=b)
+        _busy_guarded = source_bus.guarded_tick(relay.busy_tick, name=SRC, bus=b)
 
-        def _idle() -> None:
-            # No new complete line: re-classify on a slow cadence so a finished burst of work
-            # decays focused -> contemplative -> grounded even though no new lines arrive.
-            # ALSO the stop check ([CXC-SOB-RUN-BLOCKS] leg 3): `follow_lines` is an
-            # infinite generator and this idle hook is the ONLY code that runs on a
-            # quiet transcript, so it is the only place a stop signal can be noticed
-            # without waiting for the next line — which may never come.
-            if stop is not None and stop.is_set():
-                raise _Stopped()
-            now = time.time()
-            if now - last_avatar[0] >= AVATAR_POLL_S:
-                last_avatar[0] = now
-                av = pub.avatar_event(now)
-                if av:
-                    emit_avatar(av)
-            if last_av[0] is not None and reassert.due():
-                emit_avatar(last_av[0])          # the unchanged value, renewed
+        # Establish the avatar baseline immediately so the console leaves the frozen scene seed.
+        # This is the FIRST tick of the service: it goes through the same guard, so one failure
+        # here is logged and the publisher still starts ([CXC-SOB-TICK-SURVIVES]).
+        _busy_guarded()
 
         # follow_lines yields only COMPLETE lines — a partial mid-write line (e.g. a large Agent
         # dispatch/completion still being flushed) is BUFFERED, never dropped as a fragment.
         try:
-            for line in follow_lines(fh, poll_s=0.5, on_idle=_idle):
+            for line in follow_lines(fh, poll_s=0.5, on_idle=_idle_hook(stop, _idle_guarded)):
                 if stop is not None and stop.is_set():
                     break
-                try:
-                    entry = json.loads(line)
-                except (json.JSONDecodeError, ValueError):
-                    continue
-                for namespace, payload in pub.process_entry(entry):
-                    emit(namespace, payload)
-                # New activity just landed — re-classify against it and publish on change.
-                now = time.time()
-                last_avatar[0] = now
-                av = pub.avatar_event(now)
-                if av:
-                    emit_avatar(av)
-                # R3: a transcript that never reaches EOF never runs `_idle`
-                if last_av[0] is not None and reassert.due():
-                    emit_avatar(last_av[0])
+                _relay_line(line, relay, _busy_guarded)
         except _Stopped:
             pass                       # the supervisor asked us to stand down
     return 0

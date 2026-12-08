@@ -496,6 +496,104 @@ def _parse_mqtt_url(url: str):
     return host or "localhost", int(port) if port else 1883
 
 
+def _acquire_lock():
+    """SINGLETON ([SPEC:CXC-IC-SINGLETON]): console-global; a second instance yields
+    (before seeding — an idempotent seed still shouldn't run from a loser). Returns the HELD
+    lock file object, which the caller must keep a reference to for the life of the source
+    (the lock is released when it is closed), or None."""
+    try:
+        from singleton import acquire_singleton
+    except ImportError:
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                        os.pardir, "publisher"))
+        from singleton import acquire_singleton
+    lock = acquire_singleton("away-watch-publisher")
+    if lock is None:
+        sys.stderr.write("[away_watch_publisher] another away-watch-publisher holds the singleton; yielding\n")
+    return lock
+
+
+def _seed_default() -> None:
+    try:
+        rid = _db().seed_default_away_watch()
+        sys.stderr.write(f"[away_watch_publisher] seeded overnight entry "
+                         f"id={rid}\n")
+    except Exception as exc:
+        sys.stderr.write(f"[away_watch_publisher] seed skipped: {exc!r}\n")
+
+
+def _declare_all(b) -> None:
+    # EXPLICIT scope, never Scope.AUTO ([CXC-SOB-DECLARE]). The two `_app/*`
+    # namespaces are declared even though this source only SUBSCRIBES them: a
+    # namespace left at AUTO with a LOCAL subscriber resolves to LOCAL, which is
+    # exactly the composer-send scope defect — the widget's intent would die
+    # in-process LOOKING SENT. `self/away_watches` is a `self/*` census-gated
+    # candidate; Stage A pins it GLOBAL, its current effective scope.
+    source_bus.declare(b, NS, scope=Scope.GLOBAL, source=SRC,
+                       label="away watch history")
+    for _ns in (INTENT_NS, BBOX_NS):
+        source_bus.declare(b, _ns, scope=Scope.GLOBAL, source=SRC,
+                           label="app intent")
+    source_bus.manifest(SRC)
+
+
+def _watch_for(intent):
+    try:
+        return find_watch(intent.get("session_id"), intent.get("label"))
+    except Exception as exc:
+        sys.stderr.write(f"[away_watch_publisher] watch lookup failed "
+                         f"(launching with scene default): {exc!r}\n")
+        return None
+
+
+def _open_for(intent, latest_bbox, windows) -> None:
+    # BOTH features on one launch: place the window beside the console
+    # AND thread the CLICKED entry's data through
+    # to it ([SPEC:CXC-RETRO §5c]) — look the watch up by its identity and
+    # seed the window with ITS values, so a relaunch shows the entry that
+    # was tapped (not the scene default), positioned beside the console.
+    origin = launch_origin(latest_bbox[0])
+    watch = _watch_for(intent)
+    # [SPEC:CXC-GRAPH-VIEWER] no decisions projection is built at click time
+    # any more (the embedded Decisions tab is gone); the seed carries the
+    # run's SCOPE instead ([CXC-GV-SCOPE]) — one cheap dict, no engine call
+    # on the launch path.
+    initials = nightwatch_initials(watch) if watch else None
+    # SUPERSEDE (§5c): reap any prior Night Watch window, spawn the
+    # replacement for the clicked entry — at most one nightwatch process
+    # ever alive.
+    proc, action = relaunch(windows, intent["scene_path"],
+                            origin=origin, initials=initials)
+    if proc is None:
+        sys.stderr.write(f"[away_watch_publisher] open refused (not a repo "
+                         f"scene): {intent['scene_path']!r}\n")
+        return
+    where = f" @({origin[0]},{origin[1]})" if origin else ""
+    tag = f" [{len(initials)} ns]" if initials else ""
+    sys.stderr.write(f"[away_watch_publisher] open -> {action} "
+                     f"(pid {proc.pid}){where}{tag}\n")
+
+
+def _on_app(ns: str, payload, latest_bbox, windows) -> None:
+    if ns == BBOX_NS:
+        bb = parse_bbox(payload)
+        if bb is not None:
+            latest_bbox[0] = bb
+        return
+    if ns != INTENT_NS:
+        return                         # another `_app/*` member; not ours
+    intent = parse_open_intent(payload)
+    if intent:
+        _open_for(intent, latest_bbox, windows)
+
+
+def _publish_tick(b) -> None:
+    payload = build_payload()
+    b.publish_state(NS, payload, source=SRC)
+    sys.stderr.write(f"[away_watch_publisher] published "
+                     f"{len(payload['watches'])} watch(es)\n")
+
+
 def run(mqtt_url: str, interval: float, seed: bool,
         _loops: Optional[int] = None, *, bus=None, stop=None) -> int:
     """[SPEC:CXC-SOURCES-ON-BUS] slice 5b — publish + subscribe through the bus.
@@ -510,40 +608,13 @@ def run(mqtt_url: str, interval: float, seed: bool,
     reclaim retry loop that reports nothing. ``park`` preserves the cadence
     exactly (publish now, then every ``interval``) and joins on ``stop``.
     """
-    # SINGLETON ([SPEC:CXC-IC-SINGLETON]): console-global; a second instance yields
-    # (before seeding — an idempotent seed still shouldn't run from a loser).
-    try:
-        from singleton import acquire_singleton
-    except ImportError:
-        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                        os.pardir, "publisher"))
-        from singleton import acquire_singleton
-    lock = acquire_singleton("away-watch-publisher")
+    lock = _acquire_lock()             # KEEP this reference: the lock is held while it lives
     if lock is None:
-        sys.stderr.write("[away_watch_publisher] another away-watch-publisher holds the singleton; yielding\n")
         return 0                       # the ONE legitimate early return
-
     if seed:
-        try:
-            rid = _db().seed_default_away_watch()
-            sys.stderr.write(f"[away_watch_publisher] seeded overnight entry "
-                             f"id={rid}\n")
-        except Exception as exc:
-            sys.stderr.write(f"[away_watch_publisher] seed skipped: {exc!r}\n")
-
+        _seed_default()
     b = source_bus.acquire_bus(mqtt_url, label=LABEL, bus=bus)
-    # EXPLICIT scope, never Scope.AUTO ([CXC-SOB-DECLARE]). The two `_app/*`
-    # namespaces are declared even though this source only SUBSCRIBES them: a
-    # namespace left at AUTO with a LOCAL subscriber resolves to LOCAL, which is
-    # exactly the composer-send scope defect — the widget's intent would die
-    # in-process LOOKING SENT. `self/away_watches` is a `self/*` census-gated
-    # candidate; Stage A pins it GLOBAL, its current effective scope.
-    source_bus.declare(b, NS, scope=Scope.GLOBAL, source=SRC,
-                       label="away watch history")
-    for _ns in (INTENT_NS, BBOX_NS):
-        source_bus.declare(b, _ns, scope=Scope.GLOBAL, source=SRC,
-                           label="app intent")
-    source_bus.manifest(SRC)
+    _declare_all(b)
 
     # Latest console bbox seen (updated by the bbox subscription); the launch
     # leg reads it to place the new window.
@@ -553,68 +624,21 @@ def run(mqtt_url: str, interval: float, seed: bool,
     # is long-lived and owns the spawn handle, so it is the natural reaper.
     windows = spawned_windows.SpawnedWindows(spawned_windows.SUPERSEDE)
 
-    def on_app(ns: str, payload, _old) -> None:
-        if ns == BBOX_NS:
-            bb = parse_bbox(payload)
-            if bb is not None:
-                latest_bbox[0] = bb
-            return
-        if ns != INTENT_NS:
-            return                     # another `_app/*` member; not ours
-        intent = parse_open_intent(payload)
-        if not intent:
-            return
-        # BOTH features on one launch: place the window beside the console
-        # AND thread the CLICKED entry's data through
-        # to it ([SPEC:CXC-RETRO §5c]) — look the watch up by its identity and
-        # seed the window with ITS values, so a relaunch shows the entry that
-        # was tapped (not the scene default), positioned beside the console.
-        origin = launch_origin(latest_bbox[0])
-        try:
-            watch = find_watch(intent.get("session_id"), intent.get("label"))
-        except Exception as exc:
-            watch = None
-            sys.stderr.write(f"[away_watch_publisher] watch lookup failed "
-                             f"(launching with scene default): {exc!r}\n")
-        # [SPEC:CXC-GRAPH-VIEWER] no decisions projection is built at click time
-        # any more (the embedded Decisions tab is gone); the seed carries the
-        # run's SCOPE instead ([CXC-GV-SCOPE]) — one cheap dict, no engine call
-        # on the launch path.
-        initials = nightwatch_initials(watch) if watch else None
-        # SUPERSEDE (§5c): reap any prior Night Watch window, spawn the
-        # replacement for the clicked entry — at most one nightwatch process
-        # ever alive.
-        proc, action = relaunch(windows, intent["scene_path"],
-                                origin=origin, initials=initials)
-        if proc is None:
-            sys.stderr.write(f"[away_watch_publisher] open refused (not a repo "
-                             f"scene): {intent['scene_path']!r}\n")
-        else:
-            where = f" @({origin[0]},{origin[1]})" if origin else ""
-            tag = f" [{len(initials)} ns]" if initials else ""
-            sys.stderr.write(f"[away_watch_publisher] open -> {action} "
-                             f"(pid {proc.pid}){where}{tag}\n")
-
     # PATTERN, not exact — repeat delivery is REQUIRED here; see the module
     # docstring. `_app/*` also covers BBOX_NS, so one subscription serves both
     # legs and the handler filters.
-    b.subscribe_pattern("_app/*", on_app)
+    b.subscribe_pattern("_app/*", lambda ns, payload, _old: _on_app(ns, payload, latest_bbox, windows))
     sys.stderr.write(f"[away_watch_publisher] listening _app/* "
                      f"(filtering {INTENT_NS} + {BBOX_NS})\n")
 
-    def _tick() -> None:
-        try:
-            payload = build_payload()
-            b.publish_state(NS, payload, source=SRC)
-            sys.stderr.write(f"[away_watch_publisher] published "
-                             f"{len(payload['watches'])} watch(es)\n")
-        except Exception as exc:      # a bad read must never kill the daemon
-            sys.stderr.write(f"[away_watch_publisher] read error "
-                             f"(continuing): {exc!r}\n")
+    def _tick_body() -> None:
+        _publish_tick(b)
+
+    _tick = source_bus.guarded_tick(_tick_body, name=SRC, bus=b)  # one failure: logged, then "failing"
 
     if _loops is None:
         _tick()                        # publish NOW, then park — see slice 2
-        source_bus.park(stop, poll_s=interval, on_tick=_tick)
+        source_bus.park(stop, poll_s=interval, on_tick=_tick, name=SRC, bus=b)
     else:
         for _i in range(_loops):       # bounded, for tests only
             _tick()

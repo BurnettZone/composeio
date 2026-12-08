@@ -67,6 +67,7 @@ from typing import Callable, Deque, Dict, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
+from composeio import source_bus
 from composeio.config_chunk import (
     ACK_BYTES, ACK_STATUS_NAMES, CAN_CONTENT_BYTES, UART_CONTENT_BYTES,
     TTL_SEED, ConfigAckError, ConfigChunkError, chunk_config, chunk_count,
@@ -877,19 +878,17 @@ class ConfigServer:
         15 s granularity on a 2 s deadline and make the timeout report arrive
         long after the operator had already gone looking.
         """
+        # Each half runs through the ONE guard ([CXC-SOB-TICK-SURVIVES]): an
+        # Exception in one is logged (thinned) and the loop goes on.
+        poll = source_bus.guarded_tick(self.poll_once, name="config-watch-poll")
+        check = source_bus.guarded_tick(self.check_timeouts, name="config-watch-deadline")
         next_poll = 0.0
         while not stop.is_set():
             now = self._clock()
             if now >= next_poll:
                 next_poll = now + self.poll_sec
-                try:
-                    self.poll_once()
-                except Exception:                   # noqa: BLE001
-                    log.exception("config watch poll failed")
-            try:
-                self.check_timeouts()
-            except Exception:                       # noqa: BLE001
-                log.exception("config ACK deadline check failed")
+                poll()
+            check()
             stop.wait(self.ack_check_sec)
 
 

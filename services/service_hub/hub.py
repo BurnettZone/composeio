@@ -885,6 +885,34 @@ class _ThreadingServer(ThreadingHTTPServer):
 # ---------------------------------------------------------------------------
 # ServiceHub — extended to manage both workloads and ComposeApps
 # ---------------------------------------------------------------------------
+def _survive(fn, what):
+    """``fn`` wrapped so ONE Exception in it never ends the loop that calls it.
+
+    The hub is stdlib-only and deployed as one file, so the shared guard
+    (``composeio.source_bus.guarded_tick``) is not importable here: this is the ONE
+    try/except of this file's own, behaving like the guard (the first failure of a run is
+    logged with its traceback, later ones at counts 2, 4, 8 ..., the next round runs).
+    ``BaseException`` is not caught."""
+    failures = [0]
+
+    def _round():
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001 - the isolation boundary of ONE round
+            failures[0] += 1
+            n = failures[0]
+            if n == 1:
+                logger.error("%s failed (continuing): %r", what, exc, exc_info=True)
+            elif n & (n - 1) == 0:
+                logger.error("%s has failed %d times in a row; last: %r", what, n, exc)
+            return
+        if failures[0]:
+            logger.warning("%s recovered after %d failure(s)", what, failures[0])
+            failures[0] = 0
+
+    return _round
+
+
 class ServiceHub:
     """Workload + ComposeApp supervisor — manages all processes and containers."""
 
@@ -1143,9 +1171,15 @@ class ServiceHub:
         logger.info(f"Hub API listening on port {HUB_PORT}")
 
     def supervise_loop(self):
-        """Main supervision loop — check workloads (2s) and apps (5s cycle)."""
+        """Main supervision loop — check workloads (2s) and apps (5s cycle).
+
+        One round runs through ``_survive``: an Exception in it (a workload's ``supervise``,
+        a Docker health check) is logged and the next round runs, so the hub is never left up
+        and supervising nothing."""
         app_check_counter = 0
-        while self._running:
+
+        def one_round():
+            nonlocal app_check_counter
             # Workload supervision — every 2 seconds (unchanged). Snapshot the
             # registry so a concurrent auto-discover insert can't break iteration.
             for _wid, wp in self._snapshot_workloads():
@@ -1177,6 +1211,9 @@ class ServiceHub:
                     if transitioned is True:
                         logger.info(f"[{app.app_id}] Container now running (Docker restart policy)")
 
+        supervise = _survive(one_round, "hub supervision round")
+        while self._running:
+            supervise()
             time.sleep(2)
 
     # ------------------------------------------------------------------

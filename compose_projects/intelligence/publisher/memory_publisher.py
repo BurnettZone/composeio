@@ -165,15 +165,12 @@ def run(memory_dir: str, mqtt_url: str, poll_s: float, ident: str,
     source_bus.manifest(SRC)
     sys.stderr.write(f"[memory_publisher] {memory_dir} -> {ns} every {poll_s}s\n")
 
-    def _tick() -> None:
-        try:
-            b.publish_state(ns, project(memory_dir), source=SRC)
-        except Exception as exc:   # a bad read must never kill the daemon
-            sys.stderr.write(f"[memory_publisher] read error "
-                             f"(continuing): {exc!r}\n")
+    def _tick_body() -> None:
+        b.publish_state(ns, project(memory_dir), source=SRC)
 
+    _tick = source_bus.guarded_tick(_tick_body, name=SRC, bus=b)  # one failure: logged, then "failing"
     _tick()                            # publish NOW, then park — see slice 2
-    source_bus.park(stop, poll_s=poll_s, on_tick=_tick)
+    source_bus.park(stop, poll_s=poll_s, on_tick=_tick, name=SRC, bus=b)
     return 0
 
 

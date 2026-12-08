@@ -210,6 +210,38 @@ def recover_ui_port(template: "list[str]", appended: "list[str]") -> int:
 HEALTH_POLL_S = 0.5
 
 
+def survive_poll(poll: "Callable[[], Any]", what: str) -> "Callable[[], None]":
+    """``poll`` wrapped so ONE Exception in it never ends the loop that calls it.
+
+    compose_plugins depends on composebus only, so the shared guard
+    (``composeio.source_bus.guarded_tick``) is not importable here. This is the ONE
+    try/except of this package's own: the in-process health poll and the child's health poll
+    both go through it. It behaves like the guard: the first failure of a run is logged with
+    its traceback, later ones at counts 2, 4, 8 ... (a persistent fault is not a line per
+    poll), the first good poll after a failure is logged once, and the next poll runs.
+    ``BaseException`` is not caught.
+    """
+    log = logging.getLogger(__name__)
+    failures = [0]
+
+    def _poll() -> None:
+        try:
+            poll()
+        except Exception as exc:  # noqa: BLE001 - the isolation boundary of ONE poll
+            failures[0] += 1
+            n = failures[0]
+            if n == 1:
+                log.error("%s failed (continuing): %r", what, exc, exc_info=True)
+            elif n & (n - 1) == 0:
+                log.error("%s has failed %d times in a row; last: %r", what, n, exc)
+            return
+        if failures[0]:
+            log.warning("%s recovered after %d failure(s)", what, failures[0])
+            failures[0] = 0
+
+    return _poll
+
+
 class _TrackingBus:
     """The bus as an in-process plug-in sees it: every call passes through, and
     every subscription is RECORDED so ``stop`` can remove them. composebus has
@@ -300,8 +332,11 @@ class InprocessPlugin:
         threading.Thread(target=self._poll, daemon=True, name="inprocess-health").start()
 
     def _poll(self) -> None:
+        # tick() already contains the health probe; what can still raise is on_status. The
+        # package's one guard (survive_poll) keeps one exception from ending this loop.
+        tick = survive_poll(self.tick, "in-process health poll")
         while not self._stop.wait(self.poll_s):
-            self.tick()
+            tick()
 
     def tick(self) -> None:
         with self._lock:

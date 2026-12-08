@@ -252,23 +252,20 @@ def run(mem_dir: Path, mqtt_url: str, budget_bytes: int, warn_threshold: float,
                      f"warn>={warn_threshold} bloated>={bloated_threshold}\n")
     sys.stderr.flush()
 
-    def _tick() -> None:
-        try:
-            payload = build_payload(mem_dir, budget_bytes, warn_threshold,
-                                    bloated_threshold)
-            _publish(b, payload, 0)
-            sys.stderr.write(f"[memory_monitor] {payload['status']}: "
-                             f"{payload['bytes']}B / {payload['budget_bytes']}B "
-                             f"({payload['pct']*100:.1f}%), {payload['files']} files, "
-                             f"{payload['entries']} entries\n")
-            sys.stderr.flush()
-        except Exception as exc:  # a bad read must never kill the daemon
-            sys.stderr.write(f"[memory_monitor] read error (continuing): {exc!r}\n")
-            sys.stderr.flush()
+    def _tick_body() -> None:
+        payload = build_payload(mem_dir, budget_bytes, warn_threshold,
+                                bloated_threshold)
+        _publish(b, payload, 0)
+        sys.stderr.write(f"[memory_monitor] {payload['status']}: "
+                         f"{payload['bytes']}B / {payload['budget_bytes']}B "
+                         f"({payload['pct']*100:.1f}%), {payload['files']} files, "
+                         f"{payload['entries']} entries\n")
+        sys.stderr.flush()
 
+    _tick = source_bus.guarded_tick(_tick_body, name=SRC, bus=b)  # one failure: logged, then "failing"
     if _loops is None:
         _tick()                        # publish NOW, then park — see slice 2
-        source_bus.park(stop, poll_s=interval, on_tick=_tick)
+        source_bus.park(stop, poll_s=interval, on_tick=_tick, name=SRC, bus=b)
     else:
         for _i in range(_loops):       # bounded, for tests only
             _tick()

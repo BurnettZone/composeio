@@ -328,15 +328,12 @@ class TestSubmitRoundTripAndDeafness:
         assert after == before, "the service must be deaf to a message on its OWN result namespace"
         assert not any(h.get("job_id") == "SHOULD-NOT-APPEAR" for h in after)
 
-    def test_self_echo_guard_prevents_a_second_local_delivery(self, broker):
-        """The platform mechanism `bus.py`'s docstring leans on ('our own publishes
-        are dropped by the bus's self-echo guard') — proven directly against the
-        real broker, independent of print_services' own (structural, subscription-
-        absence) deafness to `/result` above. A publisher that ALSO subscribes its
-        own outbound namespace gets exactly ONE local delivery, not two; traced
-        against the bus's own fingerprint check to show the echo was positively
-        matched and suppressed, not merely unlucky timing."""
-        client = BusClient(broker["url"], client_id="echo-test", source="echo-test-src")
+    @staticmethod
+    def _one_self_publish(broker, tag):
+        """Publish once on a namespace this client also subscribes. Returns
+        (transport, received values, own-echo checks the bus made, fallback
+        memory size after the publish)."""
+        client = BusClient(broker["url"], client_id=f"echo-{tag}", source=f"echo-{tag}-src")
         assert client.connect(connect_wait_s=8) is True
         bus = client._bus
         echo_checks = []
@@ -349,20 +346,48 @@ class TestSubmitRoundTripAndDeafness:
 
         bus._is_own_echo = traced
         received = []
-        client.subscribe("print_services/echo-test/loopback", lambda v, r: received.append(v))
+        ns = f"print_services/{tag}/loopback"
+        client.subscribe(ns, lambda v, r: received.append(v))
         time.sleep(0.3)
-        client.publish_state("print_services/echo-test/loopback", {"from": "self"})
+        client.publish_state(ns, {"from": "self"})
         time.sleep(1.5)
+        memory = len(bus._emitted_fingerprints)
+        transport = bus.global_transport
         client.disconnect()
+        return transport, received, echo_checks, memory
 
+    def test_self_publish_is_delivered_locally_exactly_once(self, broker):
+        """A publisher that ALSO subscribes its own outbound namespace gets exactly
+        ONE local delivery, not two. The test asserts the BEHAVIOUR; the mechanism
+        depends on the transport's `echoes_own_sends`: MQTT 5 noLocal (False) means
+        the broker sends no echo at all and the fallback memory stays empty; a
+        transport that loops back (True) has its echo matched and suppressed by the
+        bus's fingerprint memory."""
+        transport, received, echo_checks, memory = self._one_self_publish(broker, "echo-test")
         assert len(received) == 1, (
             "exactly ONE local delivery for a self-published, self-subscribed "
-            f"namespace (not two — that would mean the echo leaked through): got {received}"
+            f"namespace (not two, which would mean an echo leaked through): got {received}"
         )
-        assert True in echo_checks, (
-            "the bus's self-echo fingerprint check must have positively matched "
-            "the returning broker echo at least once"
-        )
+        if transport.echoes_own_sends:
+            assert True in echo_checks, (
+                "this transport loops back: the fingerprint memory must have matched "
+                "the returning echo")
+        else:
+            assert echo_checks == [], (
+                f"noLocal: no own echo may arrive at the bus, saw checks {echo_checks}")
+            assert memory == 0, "noLocal: the fallback fingerprint memory must stay empty"
+
+    def test_fallback_suppresses_the_echo_on_a_looping_back_transport(self, broker, monkeypatch):
+        """The old protection, still proven: with noLocal switched off the broker DOES
+        echo, the transport says so, and the fingerprint memory matches the echo and
+        suppresses it, leaving exactly one local delivery."""
+        from composeio.transport_mqtt import MQTTTransport
+        monkeypatch.setattr(MQTTTransport, "_subscribe_options", lambda self: None)
+        transport, received, echo_checks, memory = self._one_self_publish(broker, "echo-loop")
+        assert transport.echoes_own_sends is True
+        assert True in echo_checks, "the broker echo must have arrived and been matched"
+        assert len(received) == 1, f"the echo must not be delivered a second time: got {received}"
+        assert memory == 0, "the matched record is consumed"
 
 
 # --------------------------------------------------------------------------- #

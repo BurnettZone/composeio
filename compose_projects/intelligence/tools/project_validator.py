@@ -698,23 +698,20 @@ def run(registry_path: str, repo_root: Path, mqtt_url: str, interval: float,
                      f"{registry_path} -> {NS} every {interval}s\n")
     sys.stderr.flush()
 
-    def _tick() -> None:
-        try:
-            # re-read the registry each pass (David/the architect may edit it live)
-            cur_projects = parse_registry(registry_path) or projects
-            payload = validate(cur_projects, repo_root)
-            _publish(b, payload, 0)
-            n_ok = sum(1 for r in payload["projects"] if r["compliant"])
-            sys.stderr.write(f"[project_validator] {n_ok}/{len(payload['projects'])} "
-                             f"compliant\n")
-            sys.stderr.flush()
-        except Exception as exc:  # a bad read must never kill the daemon
-            sys.stderr.write(f"[project_validator] read error (continuing): {exc!r}\n")
-            sys.stderr.flush()
+    def _tick_body() -> None:
+        # re-read the registry each pass (David/the architect may edit it live)
+        cur_projects = parse_registry(registry_path) or projects
+        payload = validate(cur_projects, repo_root)
+        _publish(b, payload, 0)
+        n_ok = sum(1 for r in payload["projects"] if r["compliant"])
+        sys.stderr.write(f"[project_validator] {n_ok}/{len(payload['projects'])} "
+                         f"compliant\n")
+        sys.stderr.flush()
 
+    _tick = source_bus.guarded_tick(_tick_body, name=SRC, bus=b)  # one failure: logged, then "failing"
     if _loops is None:
         _tick()                        # publish NOW, then park — see slice 2
-        source_bus.park(stop, poll_s=interval, on_tick=_tick)
+        source_bus.park(stop, poll_s=interval, on_tick=_tick, name=SRC, bus=b)
     else:
         for _i in range(_loops):       # bounded, for tests only
             _tick()

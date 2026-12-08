@@ -1,11 +1,55 @@
 # Changelog
 
-## Unreleased
+## 0.1.3 (2026-12-08)
 
 ### Changed
 
-- composeio now requires `composebus==0.1.4` (was 0.1.3), and the `plugins` extra `compose-plugins==0.6.0` (was 0.5.2),
-  which requires the same composebus.
+- composeio now requires `composebus==0.1.5` (was 0.1.3), and the `plugins` extra `compose-plugins==0.6.0` (was 0.5.2),
+  which requires the same composebus. composebus 0.1.5 lets a namespace be declared a command (never retained, a retained
+  copy never acted on); see `python/composebus/CHANGELOG.md`.
+- A command no longer runs again at a restart. The print service's submit namespaces, the fingerprint casting commands, the
+  open-window and curation intents (the launchers, the opener, the curator, the console supervisor's lifecycle, the
+  widgets that publish them), the NFC driver's command namespace, the storage write request, the fingerprint enroll
+  commands and the device restart message are declared commands. `restart_message` sets `retain=False` on its message.
+  A copy the broker still holds from before is dropped by the receiver and counted. A command that must survive an absent
+  receiver is not built here.
+- The channel relay's composed-message namespace (`intelligence/<id>/compose`) is a command: a relay restart no longer sends
+  the human's last message to the Intelligence again.
+- The CAN bridge and the peer hub's hello index no longer hand a late joiner the last command. The WebSocket replay marks
+  a command `retained`, and a bus that declared it drops the copy.
+- `MQTTTransport` now subscribes with the MQTT 5 `noLocal` option on every `composeio/` subscription (`no_local=True`, the
+  default; was `False`): the broker no longer hands a client its own publishes back. This fixes a bus that exports and
+  imports one namespace ending a burst on an old value (1100 sends, final state 587). Pass `no_local=False` to get the
+  loopback back. Foreign channels are not changed. A broker that only speaks MQTT 3.1.1 still refuses this transport's
+  connection, as before; if paho cannot express `noLocal` the transport logs that once and the bus's own memory of what it
+  sent (see the composebus changelog) suppresses the echoes. A publisher that no longer waits on its own echoes can send
+  faster than before: a subscriber that reads slower than the burst can lose messages to the broker's own queue limit
+  (mosquitto `max_queued_messages`, 1000 by default).
+- A ComposeApp crossover now forwards EVERY state receipt across the membrane, a repeat as well as a change, in the three
+  directions (export, import, route). It subscribed to the change callback only, so a steady signal crossed once and then
+  went silent, and the far receiver read a healthy emitter as stale (one healthy emitter, the same state 20 times at 5 s:
+  crossed 1 time of 20, judged STALE at 95 s; now 20 of 20 and fresh). The loop guard is unchanged (source "crossover"); a
+  burst, a ring and a restarted publisher are bounded with exact counts. KNOWN limits, stated in the spec: the forwarded
+  source hides the real publisher, and an app does not re-export, through another export or route, anything it received
+  through an import, whatever the external names are (a relay is cut; the open item is a kernel `via` field, not built).
+  An import now tells every transport to subscribe the name whether `connect()` comes before or after `start()`.
+- A periodic source no longer ends on one exception. A tick that raised once ended its thread, the process stayed up and the
+  last good value was served with no sign (storage monitor, time service, the print server heartbeat, the deliverable
+  watcher, the fleet roster, `park` itself, the Composer MCP session heartbeat). `source_bus.guarded_tick` and
+  `start_tick_thread` run a tick so that one failure is logged (the first with its traceback, then at 2, 4, 8 ...) and the next
+  tick runs, and `park(on_tick=, name=, bus=)` says `failing`, `ok` or `stopped` as STATE on `_source/<name>/health`.
+  A source that dies is seen as stale from its declared cadence; no "dead" state is published. A period lengthened by a slow
+  tick is accepted. Two scans in the tests find the next unguarded `park` or thread loop. KNOWN and not closed: a receiver
+  learns a source's cadence only if it declares it itself. The same now holds for the loops that were found beside them: the
+  shared bus clock thread (a failure of its own loop is logged and the clock goes on; `BusClock.loop_failures` and
+  `last_loop_error` say so), a plug-in child's health poll, the service hub's supervision loop, the carousel kiosk's
+  self-heal poll, the NFC poller's loop and the peer link's reconnect loop (one failed session is logged and the link
+  tries again after its backoff).
+- `subscribe` and `subscribe_events` (the bus, a module, the plug-in bus proxy) now raise `ValueError` for a name with a `*`, a
+  `#` or a `+` in it, where they used to accept it, make a namespace of that name and never deliver (`subscribe("a/+", cb)`
+  never called back). For a family use `subscribe_pattern("a/*", cb)`. This is the one refusal of composebus 0.1.5.
+- A scene or composer file that names a namespace with a `*` anywhere but a trailing `/*` (or the whole name `*`) is refused
+  when it is loaded, naming the file, and no longer fails later while the widgets are wired.
 - The publication check now refuses any commit whose author or committer address is not a GitHub noreply address (GitHub's own
   merge committer on a merge is the one exception), whether or not the address is on a private list.
 

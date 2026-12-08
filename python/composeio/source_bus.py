@@ -73,6 +73,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from composeio.bus import ComposeIOBus
+from composeio.command_shape import is_command_shape
 from composeio.namespace import Scope
 
 logger = logging.getLogger("composeio.source_bus")
@@ -474,6 +475,13 @@ def declare(bus: ComposeIOBus, ns: str, *,
     how these sources ended up bypassing the bus in the first place.
 
     ``source`` is the source's log label; it is what ``manifest()`` reports.
+
+    A namespace that follows the intent convention (``composeio.command_shape``:
+    ``_app/<target>/open``, ``_app/<target>/curate``, ``_app/console/<id>/lifecycle``)
+    is declared a COMMAND here ([CXC-CBK-COMMAND-NAMESPACE]): published unretained, and
+    a retained copy of it is dropped and counted, never handed to a subscriber. So every
+    launcher, opener, curator and supervisor that declares its inbound namespace, and
+    every publisher of one, is covered by this call. Declare BEFORE subscribing.
     """
     if scope == Scope.AUTO:
         raise ValueError(
@@ -498,6 +506,8 @@ def declare(bus: ComposeIOBus, ns: str, *,
 
     namespace = bus.ensure_namespace(ns, engine_config=engine, label=label,
                                      scope=scope)
+    if is_command_shape(ns):
+        bus.declare_command(ns)
     with _DECLARED_LOCK:
         entries = _DECLARED.setdefault(source, [])
         if not any(n == ns for n, _ in entries):
@@ -560,8 +570,68 @@ def manifest(source: str, *, log=None, only_if_grown: bool = False) -> str:
 # --------------------------------------------------------------------------- #
 # park — the run()-must-block invariant
 # --------------------------------------------------------------------------- #
+#: A source's health, as STATE: one namespace per source name ([CXC-SOB-TICK-HEALTH]).
+HEALTH_NS_FORMAT = "_source/{name}/health"
+
+
+def health_ns(name: str) -> str:
+    return HEALTH_NS_FORMAT.format(name=name)
+
+
+def _publish_health(bus: Any, name: str, body: Dict[str, Any]) -> None:
+    """Say a source's health on the bus. Never raises: a failure to REPORT a failure
+    must not end the loop it reports on."""
+    try:
+        ns = health_ns(name)
+        declare(bus, ns, scope=Scope.GLOBAL, source=name, label=f"{name} tick health")
+        bus.publish_state(ns, body, source=name)
+    except Exception:  # noqa: BLE001
+        logger.debug("health publish for %s failed", name, exc_info=True)
+
+
+def guarded_tick(fn: Callable[[], Any], *, name: str = "", bus: Any = None) -> Callable[[], None]:
+    """Wrap one periodic tick so an ``Exception`` in it never ends the loop
+    ([CXC-SOB-TICK-SURVIVES]).
+
+    A failed tick is logged (the first with its traceback, then at failure counts 2, 4, 8 ...
+    so a persistent fault is not a line per tick) and the NEXT tick runs. Nothing is
+    published in place of the failed tick's value: the last good value is not re-sent as
+    if it were fresh.
+
+    With ``bus`` given, the wrapper also says so as STATE on ``_source/<name>/health``
+    ([CXC-SOB-TICK-HEALTH]): ``{"state": "failing", "error": <exception type>,
+    "failures": n}`` at the first failure and at counts 2, 4, 8 ...; ``{"state": "ok",
+    "failures": 0}`` at the first good tick after a failure. ``BaseException`` (a stop, a
+    ``KeyboardInterrupt``) is not caught.
+    """
+    st = {"n": 0}
+
+    def _tick() -> None:
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001 — the isolation boundary of ONE tick
+            st["n"] += 1
+            n = st["n"]
+            if n == 1:
+                logger.error("[%s] tick failed (continuing): %r", name or fn, exc, exc_info=True)
+            elif n & (n - 1) == 0:
+                logger.error("[%s] tick has failed %d times in a row; last: %r", name or fn, n, exc)
+            if bus is not None and name and n & (n - 1) == 0:
+                _publish_health(bus, name, {"state": "failing", "error": type(exc).__name__,
+                                            "failures": n})
+            return
+        if st["n"]:
+            logger.warning("[%s] tick recovered after %d failure(s)", name or fn, st["n"])
+            st["n"] = 0
+            if bus is not None and name:
+                _publish_health(bus, name, {"state": "ok", "error": None, "failures": 0})
+
+    return _tick
+
+
 def park(stop: Optional[threading.Event] = None, *, poll_s: float = 1.0,
-         on_tick: Optional[Callable[[], None]] = None) -> None:
+         on_tick: Optional[Callable[[], None]] = None,
+         name: str = "", bus: Any = None) -> None:
     """Block until ``stop`` is set. THE way a converted source stays alive.
 
     ``stop=None`` creates a private Event and parks forever — the standalone
@@ -573,19 +643,44 @@ def park(stop: Optional[threading.Event] = None, *, poll_s: float = 1.0,
     immediately.
 
     ``on_tick`` runs once per poll — for a source that has periodic work to do
-    but no blocking client to hang it off.
+    but no blocking client to hang it off. It runs through ``guarded_tick``
+    ([CXC-SOB-TICK-SURVIVES]): an ``Exception`` in it is logged and the loop goes on,
+    so no source needs its own try/except to stay alive. Give ``name`` and ``bus`` and
+    the source also says "failing", "ok" and, at a clean stop, "stopped" on
+    ``_source/<name>/health`` ([CXC-SOB-TICK-HEALTH]).
 
     DO NOT replace this with ``client.loop_forever()``. The bus's transport
     already runs its own paho loop; a second one conflicts, and the grep guard
     ([CXC-SOB-THESIS]) fails the build for it.
     """
     ev = stop if stop is not None else threading.Event()
+    tick = guarded_tick(on_tick, name=name, bus=bus) if on_tick is not None else None
+    stopped = False
     try:
-        while not ev.wait(poll_s):
-            if on_tick is not None:
-                on_tick()
+        while True:
+            stopped = bool(ev.wait(poll_s))     # `wait` is all a stop object must offer
+            if stopped:
+                break
+            if tick is not None:
+                tick()
     except KeyboardInterrupt:
         pass
+    finally:
+        if stopped and bus is not None and name:
+            _publish_health(bus, name, {"state": "stopped", "error": None, "failures": 0})
+
+
+def start_tick_thread(name: str, period_s: float, tick: Callable[[], None], *,
+                      stop: threading.Event, bus: Any = None) -> threading.Thread:
+    """Start the ONE kind of periodic-tick thread: a daemon thread that parks on ``stop``
+    and runs ``tick`` every ``period_s`` through ``guarded_tick``. The hand-written loops
+    of the services (storage_monitor, time_service) use this instead of their own
+    ``while not stop.wait(...)``, which ended on the first exception."""
+    t = threading.Thread(
+        target=lambda: park(stop, poll_s=period_s, on_tick=tick, name=name, bus=bus),
+        name=f"{name}-tick", daemon=True)
+    t.start()
+    return t
 
 
 # --------------------------------------------------------------------------- #

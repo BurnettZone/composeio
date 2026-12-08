@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -872,7 +873,7 @@ def test_real_a_fd_that_is_not_open_is_exit_1():
     assert cp.stderr.splitlines()[-1].startswith("OSError: [Errno 9]")
 
 
-def test_real_health_is_reported_on_change_only_and_a_raise_ends_the_poll(child, plugdir):
+def test_real_health_is_reported_on_change_only_and_a_raise_does_not_end_the_poll(child, plugdir):
     kit(plugdir)
     c = child()
     c.send(configure(plugdir), START)
@@ -885,16 +886,20 @@ def test_real_health_is_reported_on_change_only_and_a_raise_ends_the_poll(child,
     c.send(event("reason", {"to": None}))
     assert c.line() == RUNNING
     c.send(event("reason", {"to": "raise"}))
-    time.sleep(1.0)                       # the first raise ends the poll; the child lives on
+    time.sleep(1.0)                       # every poll raises: the first is logged, the poll goes on
     c.send(event("reason", {"to": "again"}), event("ping", {}))
     assert c.line() == echo("ping", {})
+    assert c.line() == {"_ctl": "degraded", "reason": "again"}, "the poll did not outlive the raises"
     time.sleep(0.5)
     c.send(STOP)
     assert c.end() == 0
-    assert c.line() is None, "no report after the poll ended"
-    assert c.err.startswith("Traceback (most recent call last):\n")
-    assert [x for x in c.err.splitlines() if x.startswith("RuntimeError")] == \
-        ["RuntimeError: health boom 1"]
+    assert c.line() is None
+    err = c.err.splitlines()
+    assert err[0] == "child health poll failed (continuing): RuntimeError('health boom 1')"
+    assert "Traceback (most recent call last):" in err
+    counts = [int(m.group(1)) for x in err for m in [re.search(r"has failed (\d+) times in a row", x)] if m]
+    assert counts and all(n & (n - 1) == 0 for n in counts), counts      # thinned: 2, 4, 8 ...
+    assert any("child health poll recovered after" in x for x in err)
     assert c.out.splitlines()[-1] == "stop"
 
 

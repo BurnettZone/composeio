@@ -24,7 +24,7 @@ from composebus.transport import BusMessage, MessageType
 
 from .derive import resolve_entry
 from .runner import (CTL_TO_CHILD, HOST_SOURCE, RunnerRefused, apply_to_bus, ctl_frame,
-                     frame_from_message, give, recover_ui_port)
+                     frame_from_message, give, recover_ui_port, survive_poll)
 
 HEALTH_POLL_S = 0.2
 
@@ -188,12 +188,11 @@ def _report_health(plugin, send: "Callable[[bytes], None]") -> threading.Event:
     report()
 
     def poll() -> None:
+        # one failed probe or send is logged and the next poll runs: the child's health is
+        # reported for the life of the child, not until the first failure
+        tick = survive_poll(report, "child health poll")
         while not stop.wait(HEALTH_POLL_S):
-            try:
-                report()
-            except Exception:
-                traceback.print_exc(file=sys.stderr)
-                stop.set()
+            tick()
 
     threading.Thread(target=poll, daemon=True).start()
     return stop
@@ -243,7 +242,11 @@ def main(argv: "list[str] | None" = None) -> int:
     plugin = _started(cfg, bus, ui_port)
     if plugin is None:
         return 3
-    return _serve(plugin, bus, link, _report_health(plugin, link.send))
+    health = _report_health(plugin, link.send)
+    try:
+        return _serve(plugin, bus, link, health)
+    finally:
+        health.set()     # the poll lives through a failed probe, so it must end with the serving
 
 
 if __name__ == "__main__":

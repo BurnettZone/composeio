@@ -152,18 +152,25 @@ MQTT5_ADOPTION: dict[str, dict] = {
                "every one of which arrives looking live.",
     },
     "no_local": {
-        "status": "deferred",
-        "why": "MEASURED WORKING against mqtt-broker.local 2026-08-15: "
-               "noLocal=True echoed a client's own publish back 0 times, without "
-               "it 1. It matters more now than yesterday — this transport "
-               "subscribes `composeio/+/_bus/#` and `_bus/time` has just become a "
-               "1 Hz publisher, so every master bus receives its own tick back "
-               "once a second forever and re-dispatches it as though a peer sent "
-               "it. Implemented behind `no_local=`, OFF by default: loopback is "
-               "observable behaviour this repo has never measured a dependency "
-               "on either way, and flipping it globally in the same change that "
-               "creates the echo would confound the two. One-line default flip "
-               "behind a live-fleet observation.",
+        "status": "adopted",
+        "why": "ON by default, on every composeio/ subscription this transport "
+               "makes. MEASURED WORKING 2026-08-15 against the live broker and "
+               "again against a localhost mosquitto 2.1.2: noLocal=True echoed "
+               "a client's own publish back 0 times, without it 1. It was "
+               "deferred while loopback was unmeasured behaviour; it is the fix "
+               "for the self-echo defect: a bus that exported and imported one "
+               "namespace over MQTT ended a burst on a STALE value, because its "
+               "own old echoes outran its bounded memory of what it had sent "
+               "and were dispatched over the newer state (1100 sent, 587 final). "
+               "A memory of what was sent always has an edge (a cap, a late "
+               "echo), so the echo is removed instead. Not applied to FOREIGN "
+               "channels: those are another protocol's topics, and never pass "
+               "through the bus's self-echo memory. Where noLocal cannot be used "
+               "the transport says so once and `echoes_own_sends` is True, so "
+               "the bus's fingerprint fallback carries it (with its counted, "
+               "logged limit). A 3.1.1-only broker refuses this transport's v5 "
+               "CONNECT outright (0x84, measured), so there is no quiet 3.1.1 "
+               "connection without noLocal.",
     },
     "retain_handling": {
         "status": "declined",
@@ -702,14 +709,14 @@ class MQTTTransport(Transport):
         password: str | None = None,
         topic_prefix: str = "composeio",
         refresh_intervals: dict[str, float] | None = None,
-        no_local: bool = False,
+        no_local: bool = True,
         will_namespace: str | None = None,
         will_value=None,
         will_delay_s: int = 0,
     ):
-        #: v5 NoLocal on every subscription this transport makes. See
-        #: MQTT5_ADOPTION["no_local"] — measured working, deliberately not the
-        #: default in the same change that created the echo it fixes.
+        #: v5 NoLocal on every composeio/ subscription this transport makes:
+        #: the broker never returns this client's own publishes. See
+        #: MQTT5_ADOPTION["no_local"]. ON by default; False restores loopback.
         self._no_local = no_local
         #: v5 Last Will. `will_delay_s` is the Will Delay Interval, which is
         #: v5-only and is what separates "this node died" from "this node's
@@ -1175,6 +1182,12 @@ class MQTTTransport(Transport):
         # `exp` in that envelope would invite a receiver to compute an age from
         # a number that was never counting down.
         retain = RETAIN_BY_TYPE.get(message.type, False)
+        # A COMMAND NAMESPACE is stamped retain=False by the bus
+        # ([CXC-CBK-COMMAND-NAMESPACE]): neither the broker nor this transport's
+        # reassert cache keeps it, so no late joiner and no reconnect replays it.
+        # `getattr` with True: a message from a composebus that predates the mark.
+        if not getattr(message, "retain", True):
+            retain = False
         body = message.to_json()
         props = None
         if retain:
@@ -1232,13 +1245,24 @@ class MQTTTransport(Transport):
         self._client.publish(topic, payload, qos=qos, retain=retain,
                              properties=props)
 
+    def do_not_retain(self, namespace: str) -> None:
+        """`namespace` was declared a COMMAND ([CXC-CBK-COMMAND-NAMESPACE]):
+        evict what the reconnect re-assert cache holds for it, so a declaration
+        made after a first publish also stops the repeat at the next CONNACK.
+        Later sends carry `retain = False` and are never cached."""
+        with self._pending_lock:
+            for topic in [t for t in self._retained_cache
+                          if self._namespace_from_topic(t)[0] == namespace]:
+                del self._retained_cache[topic]
+
     def subscribe(self, namespace: str, callback: Callable[[BusMessage], None]):
         """Subscribe to a namespace via MQTT."""
         with self._pending_lock:            # see `_on_connect_ok`
             self._subscribers[namespace].append(callback)
         if self._connected and self._client:
             # Subscribe to both global and local topics for this namespace
-            self._client.subscribe(f"{self._topic_prefix}/+/{namespace}", qos=1)
+            self._sub(self._client, f"{self._topic_prefix}/+/{namespace}",
+                      self._subscribe_options())
 
     def subscribe_all(self, callback: Callable[[BusMessage], None]):
         """Subscribe to ALL incoming messages (for bus-level dispatch)."""
@@ -1265,7 +1289,7 @@ class MQTTTransport(Transport):
                 return
             self._pattern_topics.add(topic)
         if self._connected and self._client:
-            self._client.subscribe(topic, qos=1)
+            self._sub(self._client, topic, self._subscribe_options())
 
     # ------------------------------------------------------------------ #
     # FOREIGN CHANNELS — see the block comment on `Transport.send_foreign`.
@@ -1454,20 +1478,45 @@ class MQTTTransport(Transport):
             retain=RETAIN_BY_TYPE.get(MessageType.HEARTBEAT, False),
             properties=props)
 
+    # Resolved at first use and rebound on the instance (so `__init__` is not
+    # touched): the options object, and whether it was resolved.
+    _sub_opts = None
+    _sub_opts_resolved = False
+
     def _subscribe_options(self):
-        """v5 SubscribeOptions for this transport, or None to take the default.
+        """v5 SubscribeOptions (noLocal) for this transport, or None to take the
+        default subscription.
 
         None rather than a default-valued SubscribeOptions on purpose: passing
         an options object changes paho's code path, and a transport that has
         opted into nothing should take the identical path it took yesterday.
+        When noLocal is wanted but paho cannot express it, say so ONCE: the
+        bus's fingerprint memory is then the only suppressor of this
+        transport's own echoes.
         """
-        if not self._no_local:
-            return None
-        try:
-            from paho.mqtt.subscribeoptions import SubscribeOptions
-        except ImportError:                                  # pragma: no cover
-            return None
-        return SubscribeOptions(qos=1, noLocal=True)
+        if self._sub_opts_resolved:
+            return self._sub_opts
+        opts = None
+        if self._no_local:
+            try:
+                from paho.mqtt.subscribeoptions import SubscribeOptions
+            except ImportError:
+                logger.warning(
+                    "MQTT noLocal is unavailable (this paho has no "
+                    "SubscribeOptions): the broker will hand this client's own "
+                    "publishes back, and the bus's fingerprint fallback "
+                    "suppresses them, with its counted limit "
+                    "(ComposeIOBus.self_echo_early_evictions).")
+            else:
+                opts = SubscribeOptions(qos=1, noLocal=True)
+        self._sub_opts, self._sub_opts_resolved = opts, True
+        return opts
+
+    @property
+    def echoes_own_sends(self) -> bool:
+        """False when every composeio/ subscription carries noLocal, so the bus
+        keeps no self-echo memory for this transport; True otherwise."""
+        return self._subscribe_options() is None
 
     def stop(self):
         """Disconnect from MQTT broker.
@@ -1871,25 +1920,39 @@ class MQTTTransport(Transport):
         connect flushes) or `stop()` is called. Each pass takes the queue lock
         and releases it before waiting, and its log lines are written after
         the release."""
+        from composeio.source_bus import guarded_tick       # late: source_bus imports this module's package
         me = threading.current_thread()
+        st = {"wait": None, "done": False}
+
+        def _pass() -> None:
+            # A failed pass waits one retry interval before the next, so a fault that repeats is
+            # a slow retry and not a spin. A pass that completes sets its own wait.
+            st["wait"] = self.FLUSH_RETRY_INTERVAL_S
+            with self._pending_lock:
+                if (stop_event.is_set() or self._stopped
+                        or not self._pending or not self._link_up()):
+                    if self._retry_active is me:
+                        self._retry_active = None
+                    st["done"] = True
+                    return
+                now = _monotonic()
+                if now >= self._next_attempt_at:
+                    st["wait"] = None
+                    self._drain(retry=True)
+                else:
+                    st["wait"] = self._next_attempt_at - now
+
+        # The retry publishes to the bus, so each pass runs through the ONE guard
+        # ([CXC-SOB-TICK-SURVIVES]): one Exception is logged (thinned) and the next pass runs.
+        # This transport has no bus of its own to say "failing" on, so the log is the signal.
+        tick = guarded_tick(_pass, name="mqtt-held-retry")
         try:
             while True:
-                wait = None
-                with self._pending_lock:
-                    if (stop_event.is_set() or self._stopped
-                            or not self._pending or not self._link_up()):
-                        if self._retry_active is me:
-                            self._retry_active = None
-                        return
-                    now = _monotonic()
-                    if now >= self._next_attempt_at:
-                        self._drain(retry=True)
-                    else:
-                        wait = self._next_attempt_at - now
-                if wait is not None:
-                    stop_event.wait(wait)
-        except Exception as e:                               # noqa: BLE001
-            logger.error(f"MQTT held-queue retry stopped: {type(e).__name__}")
+                tick()
+                if st["done"]:
+                    return
+                if st["wait"] is not None:
+                    stop_event.wait(st["wait"])
         finally:
             with self._pending_lock:
                 if self._retry_active is me:

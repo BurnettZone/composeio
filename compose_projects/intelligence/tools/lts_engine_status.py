@@ -339,7 +339,7 @@ def run(mqtt_url: str, interval: float = DEFAULT_INTERVAL,
     # parking without this would leave the launcher rail blank for a whole
     # interval on every boot — a visible regression from a scheduling detail.
     _tick()
-    source_bus.park(stop, poll_s=max(1.0, float(interval)), on_tick=_tick)
+    source_bus.park(stop, poll_s=max(1.0, float(interval)), on_tick=_tick, name=SRC, bus=b)
     return 0
 
 

@@ -110,6 +110,29 @@ def validate_pattern(pattern: str) -> None:
             f"are not bus semantics (see [CXC-FL-PATTERN])")
 
 
+def require_exact_name(name: str, call: str) -> None:
+    """Refuse a glob (``*``) or an MQTT wildcard (``#``, ``+``) handed to an EXACT subscribe call
+    ([CXC-PS-NO-SILENT-SUBSCRIBE]).
+
+    ``subscribe`` and ``subscribe_events`` used to accept ``"a/*"``, make a
+    namespace literally called ``a/*`` and never deliver to it: a subscription
+    that cannot deliver, accepted without a word. A family is asked for with
+    ``subscribe_pattern`` (states only, on every receipt, [CXC-PS-DELIVERY]).
+    """
+    if "#" in name or "+" in name:
+        raise ValueError(
+            f"{call}({name!r}): '#' and '+' are MQTT topic wildcards, not part "
+            f"of an exact namespace name, and this call would never deliver. "
+            f"For a family use subscribe_pattern('prefix/*', cb) or "
+            f"subscribe_pattern('*', cb) — see [CXC-PS-NO-SILENT-SUBSCRIBE]")
+    if "*" in name:
+        raise ValueError(
+            f"{call}({name!r}): a '*' is not part of an exact namespace name, "
+            f"and this call would never deliver. For a family use "
+            f"subscribe_pattern({name!r}, cb) (trailing glob 'prefix/*' or '*'; "
+            f"states only, called on every receipt) — see [CXC-PS-DELIVERY]")
+
+
 class ComposeIOBus:
     """The ComposeIO bus — namespace registry, pub/sub, scope resolution.
 
@@ -335,12 +358,38 @@ class ComposeIOBus:
 
     # --- Self-echo suppression ([SPEC:CXC-PATSUB] [CXC-PS-NO-SELF-ECHO]) ---
     #
-    # How many emissions we remember.  Bounded so the set cannot grow without
-    # limit on a busy bus; an echo that arrives after this many further sends
-    # simply is not suppressed, which degrades to the old duplicate rather than
-    # to a dropped message.  Every echo measured on the live broker came back
-    # within ~0.7 ms, i.e. within the next message or two.
-    SELF_ECHO_MEMORY = 512
+    # THE FIX IS NOT HERE.  A transport that can promise it never hands a bus's
+    # own sends back says so (`Transport.echoes_own_sends = False`; MQTT does,
+    # with the v5 `noLocal` subscription option) and this memory is not kept at
+    # all.  A memory of what was sent always has an edge, and a state delivered
+    # late from it is an OLD value written over a new one, so the stable fix
+    # removes the echo.
+    #
+    # THIS IS THE FALLBACK for a transport that still echoes.  A record is kept
+    # until its echo arrives or SELF_ECHO_WINDOW_S has passed, whichever is
+    # first.  Its two edges, both stated:
+    #   * an echo later than the window is not recognised: it is dispatched as a
+    #     peer message and, for a STATE, can regress the value (fails open);
+    #   * SELF_ECHO_MEMORY is the hard cap, far above any burst the window can
+    #     hold at the measured send rate; a record the cap evicts while it is
+    #     still younger than the window is COUNTED (`self_echo_early_evictions`)
+    #     and LOGGED, at most once per SELF_ECHO_LOG_INTERVAL_S, never silent.
+    SELF_ECHO_WINDOW_S = 30.0
+    SELF_ECHO_MEMORY = 16384
+    SELF_ECHO_LOG_INTERVAL_S = 60.0
+    _echo_clock = staticmethod(time.monotonic)
+    # Per-instance counters, defaulted here (an int or None) and rebound on the
+    # instance at first use, so `__init__` is not touched.  Guarded by
+    # `_emitted_lock`.
+    _early_evictions = 0
+    _early_evictions_reported = 0
+    _early_evictions_logged_at: "float | None" = None
+
+    @property
+    def self_echo_early_evictions(self) -> int:
+        """How many remembered sends the cap has evicted while still younger
+        than the window (each is an echo that may no longer be recognised)."""
+        return self._early_evictions
 
     @staticmethod
     def _echo_fingerprint(message: BusMessage) -> str:
@@ -357,14 +406,59 @@ class ComposeIOBus:
         return json.dumps(message.to_json(), sort_keys=True,
                           separators=(",", ":"))
 
+    def _external_may_echo(self) -> bool:
+        """True unless EVERY external connector promises not to echo."""
+        return any(getattr(c, "echoes_own_sends", True)
+                   for c in self._global_connectors + self._remote_connectors)
+
     def _remember_emitted(self, message: BusMessage):
         """Record an envelope this bus is handing to an EXTERNAL transport."""
+        if not self._external_may_echo():
+            return
         fp = self._echo_fingerprint(message)
         with self._emitted_lock:
-            fps = self._emitted_fingerprints
-            fps[fp] = None
-            while len(fps) > self.SELF_ECHO_MEMORY:
-                del fps[next(iter(fps))]
+            report = self._store_emitted(fp)
+        if report:
+            logger.warning(
+                "self-echo memory full: %d remembered send(s) younger than the "
+                "%.0f s window were evicted (self_echo_early_evictions=%d in "
+                "total). An echo of an evicted send is no longer recognised and "
+                "is dispatched as a peer message; for a state it can regress the "
+                "value to an older one. MQTT avoids this with noLocal; this "
+                "transport does not.",
+                report, self.SELF_ECHO_WINDOW_S, self._early_evictions)
+
+    def _store_emitted(self, fp: str) -> int:
+        """Remember `fp`, age out and cap the memory.  -> early evictions to
+        report now (0: none, or already reported within the log interval).
+        Called with `_emitted_lock` held."""
+        fps = self._emitted_fingerprints
+        now = self._echo_clock()
+        fps[fp] = now
+        horizon = now - self.SELF_ECHO_WINDOW_S
+        early = 0
+        while fps:
+            oldest = next(iter(fps))
+            if fps[oldest] >= horizon:
+                if len(fps) <= self.SELF_ECHO_MEMORY:
+                    break
+                early += 1
+            del fps[oldest]
+        if not early:
+            return 0
+        self._early_evictions += early
+        return self._eviction_report_due(now)
+
+    def _eviction_report_due(self, now: float) -> int:
+        """How many early evictions to log now, or 0 inside the log interval.
+        Called with `_emitted_lock` held."""
+        last = self._early_evictions_logged_at
+        if last is not None and now - last < self.SELF_ECHO_LOG_INTERVAL_S:
+            return 0
+        self._early_evictions_logged_at = now
+        due = self._early_evictions - self._early_evictions_reported
+        self._early_evictions_reported = self._early_evictions
+        return due
 
     def _is_own_echo(self, message: BusMessage) -> bool:
         """True if *message* is this bus's own emission coming back.
@@ -543,7 +637,11 @@ class ComposeIOBus:
                 # dropped, making discovery deaf ([CXC-FL-DISCOVERY] fix).
                 ns = self.ensure_namespace(msg.namespace,
                                            engine_config="json")
-            if msg.type == MessageType.STATE:
+            # A COMMAND IS NEVER ACTED ON FROM A RETAINED COPY, whichever
+            # transport handed it over: this function is the ONE place every
+            # external delivery passes before a subscriber ([CXC-CBK-COMMAND-
+            # NAMESPACE]). A dropped one falls through to the monitors below.
+            if msg.type == MessageType.STATE and not self._drops_retained_command(ns, msg):
                 old = ns.value
                 try:
                     ns.publish_state(msg.value, source=msg.source)
@@ -593,6 +691,8 @@ class ComposeIOBus:
         for connector in self._external_connectors:
             self._wire_transport_incoming(connector)
             connector.start()
+        self._tell_transports_not_to_retain(
+            [n for n, ns in self._namespaces.items() if ns.command])
         # Publish bus time on start.
         #
         # THE IMMEDIATE TICK SURVIVES THE UPGRADE TO A PERIODIC SIGNAL, and it
@@ -1025,6 +1125,35 @@ class ComposeIOBus:
             ns.scope = scope
         return ns
 
+    def declare_command(self, name: str, scope: Scope = Scope.AUTO) -> Namespace:
+        """Declare `name` a COMMAND: an instruction to act, not a fact to know
+        ([CXC-CBK-COMMAND-NAMESPACE]). Creates the namespace if need be (json
+        engine; an explicit `scope` pins it like `ensure_namespace`).
+
+        The kernel then carries the rule, once: every outgoing message of it is
+        stamped `retain = False` (`_resolve_send_marks`), a retained copy
+        arriving on it is dropped and counted before any subscriber
+        (`_drops_retained_command`), and every transport is told to forget what
+        it may already keep for replay (`Transport.do_not_retain`), so a
+        declaration made AFTER a first publish also stops the reconnect
+        re-assert. Idempotent. Declare it BEFORE subscribing: a consumer that
+        subscribes first is handed the retained copy before it declares.
+        A command is only ever declared, never un-declared."""
+        ns = self.ensure_namespace(name, scope=scope)
+        ns.command = True
+        self._tell_transports_not_to_retain((name,))
+        return ns
+
+    def _tell_transports_not_to_retain(self, names) -> None:
+        """`Transport.do_not_retain` for each of `names`, on every connector. Also
+        run by `start()` for every command declared so far, so a transport
+        attached AFTER the declaration is told too."""
+        for connector in (*self._local_connectors, *self._external_connectors):
+            forget = getattr(connector, "do_not_retain", None)
+            if forget is not None:
+                for name in names:
+                    forget(name)
+
     @property
     def namespaces(self) -> dict[str, Namespace]:
         """All registered namespaces."""
@@ -1164,7 +1293,12 @@ class ComposeIOBus:
         """Subscribe to state changes on a namespace.
 
         Callback signature: (namespace_name: str, new_value: Any, old_value: Any)
+
+        An EXACT name only, and called only when the value CHANGED
+        ([CXC-PS-DELIVERY]). A name with a ``*`` raises ``ValueError``
+        ([CXC-PS-NO-SILENT-SUBSCRIBE]): use ``subscribe_pattern``; so does a ``#`` or ``+``.
         """
+        require_exact_name(namespace, "subscribe")
         ns = self.ensure_namespace(namespace)
         ns.subscribe(callback)
         # Also subscribe on transports so they deliver messages for this namespace
@@ -1175,7 +1309,14 @@ class ComposeIOBus:
         """Subscribe to events on a namespace.
 
         Callback signature: (namespace_name: str, event_type: str, data: dict)
+
+        An EXACT name only; log entries of a log-mode namespace arrive here too
+        (event_type "log_entry"). A name with a ``*`` raises ``ValueError``
+        ([CXC-PS-NO-SILENT-SUBSCRIBE]). Events and log entries never reach a
+        pattern subscriber; a family of them is read through ``on_message``
+        ([CXC-PS-DELIVERY]).
         """
+        require_exact_name(namespace, "subscribe_events")
         ns = self.ensure_namespace(namespace)
         ns.subscribe_events(callback)
         # Subscribe on transports so they deliver messages for this namespace
@@ -1191,7 +1332,9 @@ class ComposeIOBus:
         — the actual matching namespace is passed, so a family subscriber
         knows which member spoke.  The callback fires on every matching
         publish (old may equal new: liveness, not just change — discovery
-        needs the pulse).
+        needs the pulse).  STATES ONLY: an event or a log entry never reaches
+        a pattern subscriber, and an exact name given here (no glob) keeps the
+        on-change contract of ``subscribe`` ([CXC-PS-DELIVERY]).
 
         Pattern language: 'prefix/*' (the prefix and its whole subtree) or
         '*' (everything).  Anything else raises ValueError — this is a
@@ -1459,14 +1602,14 @@ class ComposeIOBus:
         fingerprint is the message, not the connector), which is why a single
         echo is suppressed across all of them ([CXC-PS-NO-SELF-ECHO]).
 
-        THE DO-NOT-HOLD MARK is resolved HERE, once, from the namespace's
-        declaration: a namespace declared `hold=False` stamps `message.hold =
-        False`, and every transport with a hold queue drops such a message
-        while disconnected. A publisher's own `hold=False` on one message is
-        kept; a declaration never turns it back on."""
-        ns = self._namespaces.get(message.namespace)
-        if ns is not None and not ns.hold:
-            message.hold = False
+        THE DO-NOT-HOLD AND DO-NOT-RETAIN MARKS are resolved HERE, once, from
+        the namespace's declaration, for every connector class alike
+        (`_resolve_send_marks`): a namespace declared `hold=False` stamps
+        `message.hold = False`, and every transport with a hold queue drops such
+        a message while disconnected; a command namespace stamps `retain =
+        False`. A publisher's own mark on one message is kept; a declaration
+        never turns it back on."""
+        self._resolve_send_marks(message)
         # Always deliver locally
         for connector in self._local_connectors:
             connector.send(message)
@@ -1498,6 +1641,38 @@ class ComposeIOBus:
                 cb(message)
             except Exception as e:
                 logger.error(f"Message callback error: {e}")
+
+    def _resolve_send_marks(self, message: BusMessage) -> None:
+        """Stamp the delivery marks a namespace's declaration decides.
+
+        THE DO-NOT-HOLD MARK: `hold=False` on the namespace.
+        THE DO-NOT-RETAIN MARK: a command namespace is never kept for a late
+        joiner or reasserted ([CXC-CBK-COMMAND-NAMESPACE]). The ONE place every
+        outbound message passes, so no transport and no bridge carries a rule of
+        its own."""
+        ns = self._namespaces.get(message.namespace)
+        if ns is None:
+            return
+        if not ns.hold:
+            message.hold = False
+        if ns.command:
+            message.retain = False
+
+    def _drops_retained_command(self, ns: Namespace, msg: BusMessage) -> bool:
+        """True (and counted, and said once per namespace) when `msg` is a retained
+        copy on a command namespace: handed to us as a NEW message because we
+        subscribed late or restarted, and never acted on
+        ([CXC-CBK-COMMAND-NAMESPACE]). The ONE place every inbound delivery passes."""
+        if not (ns.command and msg.retained):
+            return False
+        ns.retained_dropped += 1
+        if ns.retained_dropped == 1:
+            logger.warning(
+                f"Retained copy of a command on '{msg.namespace}' dropped, not "
+                f"acted on (from '{msg.source}': a publisher that did not declare "
+                f"it a command, or a copy the broker still holds); further drops "
+                f"on this namespace are counted in Namespace.retained_dropped")
+        return True
 
     def _next_seq(self) -> int:
         """Get next sequence number (uint16 rollover)."""

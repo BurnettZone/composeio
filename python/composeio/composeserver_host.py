@@ -62,6 +62,7 @@ from pathlib import Path
 
 from composeio.composeserver import ComposeServer
 from composeio.composeserver_loader import LoaderResult, load_tenant_manifest
+from composeio.source_bus import guarded_tick
 
 logger = logging.getLogger("composeio.composeserver_host")
 
@@ -250,7 +251,7 @@ def run(manifest_path: "str | Path", *, strict: bool = True
     return srv, result
 
 
-def main(argv: "list[str] | None" = None) -> int:
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="composeio.composeserver_host",
         description="Run a ComposeServer tenant from a JSON manifest file.")
@@ -280,33 +281,31 @@ def main(argv: "list[str] | None" = None) -> int:
         help="do NOT fail-fast on a static manifest park; keep serving the "
              "healthy plugins (default is strict fail-fast).")
     parser.add_argument("--log-level", default="INFO")
-    args = parser.parse_args(argv)
+    return parser
 
-    if args.healthcheck:
-        if not args.health_file:
-            print(f"unhealthy: no health file configured (--health-file or "
-                  f"${HEALTH_FILE_ENV})")
-            return 2
-        try:
-            code, reason = check_health_file(args.health_file,
-                                             args.health_max_age)
-        except Exception as exc:  # noqa: BLE001 — never a traceback here
-            code, reason = _cannot_read(exc)
-        print(reason)
-        return code
-    if not args.manifest:
-        parser.error("the manifest argument is required")
 
-    logging.basicConfig(
-        level=getattr(logging, str(args.log_level).upper(), logging.INFO),
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+def _run_healthcheck(args) -> int:
+    """`--healthcheck`: print the verdict and return its exit code (0 iff healthy)."""
+    if not args.health_file:
+        print(f"unhealthy: no health file configured (--health-file or "
+              f"${HEALTH_FILE_ENV})")
+        return 2
+    try:
+        code, reason = check_health_file(args.health_file,
+                                         args.health_max_age)
+    except Exception as exc:  # noqa: BLE001 — never a traceback here
+        code, reason = _cannot_read(exc)
+    print(reason)
+    return code
 
-    # Install signal handlers BEFORE run() starts the plugins' HTTP faces. A
-    # `docker stop` (or a systemd stop) that arrives mid-startup must never fall
-    # through to the DEFAULT SIGTERM disposition (which terminates the process
-    # with exit 143 and leaves ports bound). The handler ONLY sets an event — the
-    # actual srv.stop() runs on the main thread after run() returns and the wait
-    # unblocks, so a signal during startup is remembered, not lost.
+
+def _install_stop_handlers() -> threading.Event:
+    """Install the signal handlers BEFORE run() starts the plugins' HTTP faces. A
+    `docker stop` (or a systemd stop) that arrives mid-startup must never fall
+    through to the DEFAULT SIGTERM disposition (which terminates the process
+    with exit 143 and leaves ports bound). The handler ONLY sets an event — the
+    actual srv.stop() runs on the main thread after run() returns and the wait
+    unblocks, so a signal during startup is remembered, not lost."""
     stop_event = threading.Event()
 
     def _handle(signum, _frame):
@@ -316,6 +315,45 @@ def main(argv: "list[str] | None" = None) -> int:
 
     signal.signal(signal.SIGTERM, _handle)
     signal.signal(signal.SIGINT, _handle)
+    return stop_event
+
+
+def _serve_until_stopped(srv, health_file: "str | None", stop_event: threading.Event) -> None:
+    """Block until `stop_event` is set, writing the connector health to `health_file` (when given) every
+    HEALTH_WRITE_INTERVAL_S; the health file is removed on the way out."""
+    if not health_file:
+        stop_event.wait()
+        return
+    logger.info("writing connector health to %s every %.0fs",
+                health_file, HEALTH_WRITE_INTERVAL_S)
+    # The periodic write runs through the ONE guard ([CXC-SOB-TICK-SURVIVES]): a write error
+    # is logged (thinned) and must not kill serving; the next write still runs.
+    write_tick = guarded_tick(lambda: write_health_file(srv, health_file),
+                              name="composeserver-health-file")
+    while True:
+        write_tick()
+        if stop_event.wait(HEALTH_WRITE_INTERVAL_S):
+            break
+    try:
+        os.remove(health_file)   # a stopped host is not healthy
+    except OSError:
+        pass
+
+
+def main(argv: "list[str] | None" = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    if args.healthcheck:
+        return _run_healthcheck(args)
+    if not args.manifest:
+        parser.error("the manifest argument is required")
+
+    logging.basicConfig(
+        level=getattr(logging, str(args.log_level).upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+    stop_event = _install_stop_handlers()
 
     try:
         srv, result = run(args.manifest, strict=args.strict)
@@ -337,22 +375,7 @@ def main(argv: "list[str] | None" = None) -> int:
     # A signal that arrived DURING run() already set stop_event; wait() then
     # returns at once. Either way the main thread does the single srv.stop().
     logger.info("ComposeServer host READY — blocking (SIGTERM/SIGINT to stop).")
-    if args.health_file:
-        logger.info("writing connector health to %s every %.0fs",
-                    args.health_file, HEALTH_WRITE_INTERVAL_S)
-        while True:
-            try:
-                write_health_file(srv, args.health_file)
-            except Exception as exc:  # noqa: BLE001 — a write error must not kill serving
-                logger.error("health file write failed: %s", exc)
-            if stop_event.wait(HEALTH_WRITE_INTERVAL_S):
-                break
-        try:
-            os.remove(args.health_file)   # a stopped host is not healthy
-        except OSError:
-            pass
-    else:
-        stop_event.wait()
+    _serve_until_stopped(srv, args.health_file, stop_event)
     srv.stop()
     logger.info("ComposeServer host stopped cleanly.")
     return 0

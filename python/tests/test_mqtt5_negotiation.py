@@ -296,41 +296,81 @@ def test_no_will_is_registered_when_none_is_declared(fake_paho):
 
 
 # --------------------------------------------------------------------------- #
-# 4. NO LOCAL — measured to work, deliberately NOT default
+# 4. NO LOCAL — ON by default: the broker never returns a client's own publish
 # --------------------------------------------------------------------------- #
 
-def test_no_local_is_available_and_off_by_default(fake_paho):
-    """v5's NoLocal subscription option stops the broker echoing a client's own
-    publishes back to it.  MEASURED against mqtt-broker.local 2026-08-15:
-    with `noLocal=True` a client's own publish came back 0 times; without it, 1.
-
-    THIS MATTERS MORE NOW THAN IT DID YESTERDAY.  `MQTTTransport` subscribes
-    `composeio/+/_bus/#`, and `_bus/time` has just become a 1 Hz publisher — so
-    every master bus now receives its OWN tick back, once a second, forever, and
-    re-dispatches it to every local subscriber as though a peer had sent it.
-
-    IT IS STILL OFF BY DEFAULT, and the reason is honest rather than timid:
-    loopback is currently observable behaviour that this repo has never measured
-    a dependency on either way, and flipping it globally in the same change that
-    creates the echo would confound the two.  The flag is here, tested, with the
-    measurement recorded; enabling it fleet-wide is a one-line default change
-    behind a live-fleet observation.
-    """
-    t = MQTTTransport(broker="broker.invalid", client_id="probe")
+def _connected(fake_paho, **kw):
+    t = MQTTTransport(broker="broker.invalid", client_id="probe", **kw)
     t.start()
-    t._on_connect(fake_paho.instances[-1], None, {}, 0, None)
-    for call in fake_paho.instances[-1].subscribe_calls:
-        assert call["options"] is None
-
-    t2 = MQTTTransport(broker="broker.invalid", client_id="probe2",
-                       no_local=True)
-    t2.start()
     inst = fake_paho.instances[-1]
-    t2._on_connect(inst, None, {}, 0, None)
+    t._on_connect(inst, None, {}, 0, None)
+    return t, inst
+
+
+def test_no_local_is_on_by_default_for_every_composeio_subscription(fake_paho):
+    """v5's NoLocal subscription option stops the broker echoing a client's own
+    publishes back to it.  MEASURED against a localhost mosquitto 2.1.2 and
+    earlier against the live broker: with `noLocal=True` a client's own publish
+    came back 0 times; without it, 1.
+
+    It is the fix for the self-echo defect (a burst outran the bus's memory of
+    what it had sent, and its own old echoes overwrote its newer state): a
+    memory of what was sent always has an edge, so the echo is removed instead.
+    """
+    t, inst = _connected(fake_paho)
     assert inst.subscribe_calls, "nothing was subscribed"
     for call in inst.subscribe_calls:
-        assert call["options"] is not None
-        assert call["options"].noLocal is True
+        assert call["options"] is not None, call["topic"]
+        assert call["options"].noLocal is True, call["topic"]
+    assert t.echoes_own_sends is False
+
+
+def test_no_local_is_on_for_subscriptions_made_after_the_connect_too(fake_paho):
+    t, inst = _connected(fake_paho)
+    inst.subscribe_calls.clear()
+    t.subscribe("late/ns", lambda m: None)
+    t.subscribe_pattern("late/*")
+    assert [c["topic"] for c in inst.subscribe_calls] == [
+        "composeio/+/late/ns", "composeio/+/late/#"]
+    for call in inst.subscribe_calls:
+        assert call["options"] is not None and call["options"].noLocal is True
+
+
+def test_no_local_can_be_switched_off_and_the_transport_then_says_it_echoes(
+        fake_paho):
+    t, inst = _connected(fake_paho, no_local=False)
+    for call in inst.subscribe_calls:
+        assert call["options"] is None
+    assert t.echoes_own_sends is True
+
+
+def test_a_foreign_channel_subscription_does_not_take_no_local(fake_paho):
+    """A foreign channel is another protocol's topic; suppressing our own echo
+    there would change that protocol's semantics, and a foreign frame never
+    passes through the bus's self-echo memory anyway."""
+    t, inst = _connected(fake_paho)
+    inst.subscribe_calls.clear()
+    t.subscribe_foreign("compose_projects/x/out", lambda topic, payload: None)
+    assert [c["options"] for c in inst.subscribe_calls] == [None]
+
+
+def test_without_subscribe_options_the_transport_says_so_once_and_echoes(
+        fake_paho, monkeypatch, caplog):
+    """If paho cannot express noLocal the fallback (the bus's fingerprint memory)
+    carries it, and the transport says so ONCE, not on every subscription."""
+    import logging
+
+    monkeypatch.setitem(sys.modules, "paho.mqtt.subscribeoptions", None)
+    with caplog.at_level(logging.WARNING):
+        t, inst = _connected(fake_paho)
+        t.subscribe("late/a", lambda m: None)
+        t.subscribe("late/b", lambda m: None)
+    for call in inst.subscribe_calls:
+        assert call["options"] is None
+    assert t.echoes_own_sends is True
+    said = [r for r in caplog.records if "noLocal" in r.getMessage()]
+    assert len(said) == 1, [r.getMessage() for r in said]
+    assert "fallback" in said[0].getMessage()
 
 
 # --------------------------------------------------------------------------- #
@@ -482,3 +522,24 @@ def test_a_transport_without_the_method_does_not_break_bus_start():
     bus = ComposeIOBus(bus_id="old", global_transport=OldTransport())
     bus.start(announce_time=False)
     bus.stop()
+
+
+def test_the_on_connect_resubscription_of_exact_namespaces_carries_no_local(fake_paho):
+    """An EXACT `subscribe` made before the connect is re-sent from `_on_connect`
+    on the first connect and on every reconnect.  Each of those re-subscriptions
+    must carry the same options (noLocal) as a subscription made after the
+    connect: dropping them there puts the broker's echo of this bus's own sends
+    back for every exact namespace, silently."""
+    t = MQTTTransport(broker="broker.invalid", client_id="probe")
+    t.subscribe("pre/exact", lambda m: None)          # before start: exact
+    t.subscribe_pattern("pre/*")                       # before start: pattern
+    t.start()
+    inst = fake_paho.instances[-1]
+    for connect in ("first connect", "reconnect"):
+        inst.subscribe_calls.clear()
+        t._on_connect(inst, None, {}, 0, None)
+        by_topic = {c["topic"]: c for c in inst.subscribe_calls}
+        assert "composeio/+/pre/exact" in by_topic, connect
+        for topic, call in by_topic.items():
+            assert call["options"] is not None, (connect, topic)
+            assert call["options"].noLocal is True, (connect, topic)

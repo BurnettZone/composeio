@@ -860,13 +860,25 @@ class HeadlessRuntime:
         """Production loop: feed advance_to from the wall clock until
         stop() (or *duration* logical seconds).  Same tick path as the
         goldens — the clock source is the only difference."""
+        from composeio.source_bus import guarded_tick
+
         self.start()
         self._running = True
         t0 = time.monotonic() - self.clock
+        at = [0.0]
+
+        def _round() -> None:
+            self.advance_to(at[0])
+
+        # One round is a periodic tick, so it runs through the ONE guard ([CXC-SOB-TICK-SURVIVES]):
+        # an Exception in the round's own work (control drain, a widget tick, the clock) is logged,
+        # the runtime says "failing" as state on its source health namespace, and the next round runs.
+        # It does not end the daemon, which would leave the process up and every widget frozen.
+        round_ = guarded_tick(_round, name=self.runtime_id, bus=self.bus)
         try:
             while self._running:
-                now = time.monotonic() - t0
-                self.advance_to(now)
+                at[0] = time.monotonic() - t0
+                round_()
                 if duration is not None and self.clock >= duration:
                     break
                 # sleep to the nearest scheduled tick, capped so trigger

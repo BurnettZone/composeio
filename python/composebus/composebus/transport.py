@@ -479,6 +479,18 @@ class BusMessage:
     #: content, so it never travels on the wire.
     hold: bool = True
 
+    # --- SEND-SIDE RETAIN HINT. Not serialised; see `to_json`. -------------
+    #: False = DO NOT RETAIN: a transport that keeps a last value for late
+    #: joiners (MQTT's broker retain, and the transport's own reassert cache
+    #: after a reconnect) must not keep this one. Set by the bus from the
+    #: namespace's declared `command` (`Namespace.command`) so a transport
+    #: needs to know nothing about namespaces. A COMMAND is not state: a late
+    #: joiner that is handed the last command ACTS on it again, which is one
+    #: print job printed twice ([CXC-CBK-COMMAND-NAMESPACE]). Like `hold`, it
+    #: describes delivery, not content, so it never travels on the wire; a
+    #: transport that predates it reads it with a default of True.
+    retain: bool = True
+
     def to_json(self) -> dict:
         """Serialize to JSON-compatible dict (MQTT/local/simulator transport).
 
@@ -531,6 +543,10 @@ class BusMessage:
             sequence=d.get("seq", 0),
             event_type=d.get("evt", ""),
             data=d.get("data", {}),
+            # A sender that REPLAYS a value says so on the wire (the WebSocket connector's replay
+            # sets `retained`); `to_json` never writes it, so a live message reads False. MQTT sets
+            # the field again from the broker's own flag after this call.
+            retained=bool(d.get("retained", False)),
         )
 
     def size_estimate(self) -> int:
@@ -551,7 +567,17 @@ class Transport(ABC):
     is generic: a transport never asks WHY a message is not to be held, and
     carries no heartbeat- or time-specific logic. A transport with no queue
     has nothing to honour.
+
+    SELF-ECHO ([CXC-PS-NO-SELF-ECHO]). `echoes_own_sends` is True unless a
+    transport PROMISES that a message the bus sends through it is never handed
+    back to that bus's own subscribers by the substrate (MQTT with the v5
+    `noLocal` subscription option). The default is True: a transport that says
+    nothing is assumed to loop back, and the bus keeps its bounded memory of
+    what it sent to recognise the echo. A transport sets False only when it can
+    guarantee it, and the bus then keeps no memory for it at all.
     """
+
+    echoes_own_sends: bool = True
 
     @abstractmethod
     def send(self, message: BusMessage):
@@ -585,6 +611,19 @@ class Transport(ABC):
         subscribers then see only namespaces this bus already exchanges).
         MQTT overrides with its native '#' wildcard.
         """
+        return None
+
+    def do_not_retain(self, namespace: str) -> None:
+        """Tell the transport that `namespace` is a COMMAND ([CXC-CBK-COMMAND-
+        NAMESPACE]) and must not be kept for replay: forget any last value it
+        holds for it (an MQTT reconnect re-assert cache, a CAN bridge's
+        synthesized retain) and keep none from now on. The bus calls this when
+        a namespace is declared a command, including when that happens AFTER
+        its first publish. `BusMessage.retain = False` covers every message sent
+        from then on; this covers what was kept before.
+
+        Default: no-op. A transport that keeps no last value has nothing to
+        forget, and ignoring the call is correct, not lossy."""
         return None
 
     def declare_refresh_intervals(self, intervals: dict[str, float]) -> None:

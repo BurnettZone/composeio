@@ -271,18 +271,12 @@ def run(mqtt_url: str, *, hosted_ids: Optional[List[str]] = None,
     _publish(force=True)
 
     # [CXC-SOB-RUN-BLOCKS]: `run` must BLOCK (a clean return makes the supervisor re-invoke
-    # this source every 5 s) AND must join promptly on `stop` (a source that blocks forever and
-    # cannot be stopped hangs console shutdown and leaves an orphan holding its flock across a
-    # bounce).  `stop.wait(publish_s)` is both: it is the expiry tick AND the stop check, so the
-    # loop never sleeps past a stop.
-    while True:
-        if stop is not None:
-            if stop.wait(publish_s):
-                break
-        else:
-            time.sleep(publish_s)
-        _publish()          # expiry tick: SILENCE is what removes an entry, and silence has
-                            # no event to fire on — only a clock can notice it
+    # this source every 5 s) AND must join promptly on `stop`. `park` is both: the stop Event is
+    # the expiry tick's timer AND the stop check. The tick runs through the guard of
+    # [CXC-SOB-TICK-SURVIVES]: one failed roster computation or publish is logged and the next
+    # tick runs. SILENCE is what removes an entry, and silence has no event to fire on - only a
+    # clock can notice it, so this tick must not end.
+    source_bus.park(stop, poll_s=publish_s, on_tick=_publish, name=SRC, bus=b)
     return 0
 
 

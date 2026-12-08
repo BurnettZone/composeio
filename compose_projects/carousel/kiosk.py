@@ -383,7 +383,9 @@ class KioskSupervisor:
         bus = ComposeIOBus(bus_id="carousel-kiosk", global_transport=transport)
         for t in INTENT_TARGETS:
             ns = f"_app/{t}/open"
-            bus.ensure_namespace(ns, engine_config="json")
+            # An intent STARTS a window: a command, never retained or replayed to a
+            # restarted kiosk ([CXC-CBK-COMMAND-NAMESPACE]); declared BEFORE subscribing.
+            bus.declare_command(ns)
             bus.subscribe(ns, self.on_intent)
         bus.start()
         self._bus = bus
@@ -406,11 +408,17 @@ class KioskSupervisor:
 
         if autostart:
             self._log(self.boot())
+        def heal() -> None:
+            if self.runner.current is not None and not self.runner.alive():
+                self._log("scene child died — relaunching current scene")
+                self._log(self.runner.show(self.runner.current, force=True))
+
+        # composeio is already a run-time dependency here (wire_bus imports the bus): the poll goes
+        # through the one guard, so a failed check or relaunch is logged and the next poll runs
+        # ([CXC-SOB-TICK-SURVIVES]), and a failing kiosk says so on its health namespace.
+        from composeio.source_bus import park
         try:
-            while not self._stop.wait(poll_s):
-                if self.runner.current is not None and not self.runner.alive():
-                    self._log("scene child died — relaunching current scene")
-                    self._log(self.runner.show(self.runner.current, force=True))
+            park(self._stop, poll_s=poll_s, on_tick=heal, name="carousel-kiosk", bus=bus)
         finally:
             self.runner.stop()
             try:

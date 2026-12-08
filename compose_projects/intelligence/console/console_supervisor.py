@@ -189,6 +189,36 @@ class ConsoleSupervisor:
         return json.dumps(self.state())                      # status
 
 
+def _load_acquire_singleton():
+    """`singleton.acquire_singleton`, importable from the publisher folder too."""
+    try:
+        from singleton import acquire_singleton
+    except ImportError:
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                        os.pardir, "publisher"))
+        from singleton import acquire_singleton
+    return acquire_singleton
+
+
+def _lifecycle_handler(sup, instance_id: str, life_ns: str, st_ns: str, publish):
+    """The bus callback for the lifecycle leg: one command in, the state published after."""
+    def on_lifecycle(ns: str, value, _old) -> None:
+        if ns != life_ns:
+            return                       # another `_app/console/*` member; not ours
+        cmd = parse_command(value, instance_id)
+        if cmd is None:
+            sys.stderr.write(f"[console_supervisor:{instance_id}] ignored malformed/misaddressed command\n")
+            return
+        try:
+            result = sup.handle(cmd)
+            sys.stderr.write(f"[console_supervisor:{instance_id}] {cmd} -> {result}\n")
+        except Exception as exc:            # a bad command must never kill the supervisor
+            sys.stderr.write(f"[console_supervisor:{instance_id}] {cmd} FAILED: {exc!r}\n")
+        publish(st_ns, sup.state())
+
+    return on_lifecycle
+
+
 def run(instance_id: str, scene: str, repo_root: str, mqtt_url: str,
         extra_args: List[str], autostart: bool, poll_s: float,
         *, bus=None, stop=None) -> int:
@@ -211,14 +241,8 @@ def run(instance_id: str, scene: str, repo_root: str, mqtt_url: str,
     # SINGLETON ([SPEC:CXC-IC-SINGLETON]): per-<instance_id> — one supervisor per
     # console instance. Drop the PID suffix; a second instance yields before it
     # spawns a rival console child.
-    try:
-        from singleton import acquire_singleton
-    except ImportError:
-        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                        os.pardir, "publisher"))
-        from singleton import acquire_singleton
     _key = f"console-supervisor-{instance_id}"
-    lock = acquire_singleton(_key)
+    lock = _load_acquire_singleton()(_key)
     if lock is None:
         sys.stderr.write(f"[console_supervisor:{instance_id}] another {_key} holds the singleton; yielding\n")
         return 0
@@ -236,20 +260,7 @@ def run(instance_id: str, scene: str, repo_root: str, mqtt_url: str,
     def publish(ns: str, val) -> None:
         b.publish_state(ns, val, source=SRC)
 
-    def on_lifecycle(ns: str, value, _old) -> None:
-        if ns != life_ns:
-            return                       # another `_app/console/*` member; not ours
-        cmd = parse_command(value, instance_id)
-        if cmd is None:
-            sys.stderr.write(f"[console_supervisor:{instance_id}] ignored malformed/misaddressed command\n")
-            return
-        try:
-            result = sup.handle(cmd)
-            sys.stderr.write(f"[console_supervisor:{instance_id}] {cmd} -> {result}\n")
-        except Exception as exc:            # a bad command must never kill the supervisor
-            sys.stderr.write(f"[console_supervisor:{instance_id}] {cmd} FAILED: {exc!r}\n")
-        publish(st_ns, sup.state())
-
+    on_lifecycle = _lifecycle_handler(sup, instance_id, life_ns, st_ns, publish)
     b.subscribe_pattern("_app/console/*", on_lifecycle)
     sys.stderr.write(f"[console_supervisor:{instance_id}] listening {life_ns}\n")
 
@@ -266,7 +277,7 @@ def run(instance_id: str, scene: str, repo_root: str, mqtt_url: str,
         # carries the heartbeat, and the stop Event makes shutdown prompt rather
         # than up to `poll_s` late — which matters here, because this process
         # OWNS the console child and a slow exit orphans a window.
-        source_bus.park(stop, poll_s=poll_s, on_tick=_beat)
+        source_bus.park(stop, poll_s=poll_s, on_tick=_beat, name=_key, bus=b)
     except KeyboardInterrupt:
         pass
     finally:

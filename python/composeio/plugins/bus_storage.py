@@ -335,7 +335,10 @@ class BusStoragePlugin(ComposePlugin):
     def start(self, bus) -> None:
         self._bus = bus
         self._store = _ConfigStore(self.config.data_dir)
-        # the WRITE face: a state publish onto the store-request namespace.
+        # the WRITE face: a state publish onto the store-request namespace. A
+        # replayed request would write an old config over a newer one: a COMMAND,
+        # declared BEFORE subscribing ([CXC-CBK-COMMAND-NAMESPACE]).
+        bus.declare_command(STORE_REQUEST_NS)
         bus.subscribe(STORE_REQUEST_NS, self._on_store_request)
         # the QUERY face: a raw message hook so the responder can read the
         # requester's {src} off the envelope ([CXC-BUS-QUERY-IDIOM]).
