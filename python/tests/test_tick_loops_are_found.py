@@ -52,12 +52,14 @@ Scan (a) sees only a ``park`` call spelled ``park(...)`` or ``<anything>.park(..
     functions included, and module level), whose body sleeps or waits (``sleep``, ``wait``,
     ``wait_for``, ``select``, a queue ``get`` with a timeout) must reach the guard (a call, in the loop,
     of ``guarded_tick`` / ``survive_poll`` / ``park`` / ``start_tick_thread`` / the hub's one try/except
-    ``_survive``, or of a local bound to one of them), or hold a keep-going ``except Exception`` (the
-    single try/except of the three exempt packages composebus, compose_plugins and service_hub, and a
-    hand-copy elsewhere), or be on ``LOOP_ALLOW`` with a reason. A Tk ``after`` chain (a function that
-    re-arms itself through ``after``, directly or through a cycle of such functions in its file) must
-    call the guard, hold a keep-going ``except Exception``, or re-arm inside a ``finally``; or be on
-    ``AFTER_ALLOW`` with a reason. An allow-list entry that matches no loop fails the test.
+    ``_survive``, or of a local bound to one of them, or of ``self.X`` where ``self.X = guarded_tick(...)``
+    is written in the same file), or hold a keep-going ``except Exception`` ONLY in a file of the three
+    exempt packages composebus, compose_plugins and service_hub (the one try/except of the guard itself; a
+    hand-copy anywhere else is reported), or be on ``LOOP_ALLOW`` with a reason. A Tk ``after`` chain (a
+    function that re-arms itself through ``after``, directly or through a cycle of such functions in its
+    file) must call the guard (a re-arm in a ``finally`` keeps the chain alive but is NOT a guard: Tk
+    prints a traceback per failed tick and nothing says ``failing``), or be on ``AFTER_ALLOW`` with a
+    reason. An allow-list entry that matches no loop fails the test.
 
 WHAT SCAN (c) CANNOT SEE (so a green run is not a proof; the repository's own review found more than one
 unguarded loop per round before this scan existed, so read this list):
@@ -68,8 +70,15 @@ unguarded loop per round before this scan existed, so read this list):
     re-create themselves: only ``while`` loops and Tk ``after`` chains are looked for;
   * an ``after`` chain through a callback the scan cannot name (a variable, a ``functools.partial``), or
     a chain between files, or two functions sharing a bare name in one file (matched by bare name);
-  * a guard is recognised by NAME and by the call written in the loop's own function: a guard held on
-    ``self`` or bound in an OUTER function is not seen (the loop is then reported: allow-list it);
+  * a guard is recognised by NAME, never by what it is: an UNRELATED call that happens to be named ``park``,
+    ``_survive``, ``guarded_tick``, ``survive_poll`` or ``start_tick_thread`` (``car.park()``), or a ``self.X``
+    that shares its name with a guard attribute written anywhere in the same file, counts as the guard;
+  * a guard bound in an OUTER function, or held on an object other than ``self``, is not seen (the loop is
+    then reported: allow-list it);
+  * an ALIASED wait: ``from time import sleep as nap`` ... ``nap(1)``, or ``s = time.sleep`` ... ``s(1)``: the
+    scan matches the call NAME (``sleep``, ``wait``, ``wait_for``, ``select``, a ``get`` with a timeout), so a
+    loop that waits only through an alias is not seen as a sleeping loop at all (none in the tree today);
+    aliases of ``park`` and ``guarded_tick`` are the same blind spot, as under (b);
   * what a keep-going ``except Exception`` DOES (``pass`` counts) and what it wraps: a ``try`` anywhere in
     the loop counts, even one around the sleep only; a handler that ends the loop under an ``if``;
   * one allow-list entry covers EVERY sleeping loop written directly in that function, so a second loop
@@ -207,9 +216,6 @@ THREAD_ALLOW = {
         "a test/demo generator: a failure is logged, clears _running and ends it on purpose",
     ("python/composeio/transport_replay.py", "ReplayTransport._playback_loop"):
         "a replay transport: a failure is logged, clears _running and ends it on purpose",
-    ("python/composeio/transport_mqtt.py", "MQTTTransport._retry_main"):
-        "held-queue retry: one try around the whole loop logs and ends it, and its finally clears "
-        "_retry_active so the next held send starts a new thread; not periodic",
     ("python/composeio/render/widgets/terminal.py", "TerminalWidget._read_loop"):
         "PTY reader: a read error ends the session by design and the widget shows 'disconnected'",
     ("python/compose_plugins/compose_plugins/runner.py", "_Writer.run"):
@@ -383,16 +389,20 @@ LOOP_ALLOW = {
     ("compose_projects/intelligence/launcher/launcher.py", "_proxy_harness.drain"):
         "drains a child's pipe with select until it closes; ends there, not a tick",
     ("compose_projects/intelligence/publisher/memory_monitor.py", "main"):
-        "a command-line monitor: the operator sees a failure on the console and re-runs it; --once exists",
+        "the loop it covers is the bounded (2 s) wait for the broker to connect in `--once`; it ends by "
+        "deadline. The monitor proper is `run()`, which parks and is guarded",
     ("compose_projects/intelligence/publisher/singleton.py", "acquire_singleton_reclaiming"):
         "bounded retry of one lock acquisition; ends by deadline",
     ("compose_projects/intelligence/publisher/singleton.py", "_supersede_verified"):
         "bounded wait for a predecessor to exit; ends by deadline",
     ("compose_projects/intelligence/publisher/tail_follow.py", "follow_lines"):
-        "the generator its caller drives: the tick work is the caller's idle hook, which is guarded "
-        "(CASES: transcript_publisher idle and busy)",
+        "the generator its callers drive: it only yields complete lines and calls the idle hook; the work "
+        "of each caller runs through the guard (transcript_publisher: idle and busy hooks; "
+        "deliverable_monitor: its per-line tick; CASES: transcript_publisher idle hook and busy path, "
+        "deliverable_monitor.run per-line work)",
     ("compose_projects/intelligence/tools/project_validator.py", "main"):
-        "a command-line watch loop: a failure ends it loudly on the console",
+        "the loop it covers is the bounded (2 s) wait for the broker to connect in `--once`; it ends by "
+        "deadline",
     ("compose_projects/intelligence/tools/terminal_census.py", "_drain"):
         "drains a pty with select until it closes; ends there, not a tick",
     ("docs/r503/impl-test/driver-fable-by-sonnet.py", "R503UartDriver._read_exact"):
@@ -414,8 +424,20 @@ LOOP_ALLOW = {
     ("python/composeio/decision_extractor/extractor.py", "tail"):
         "a command-line tail (`--tail`): one exception ends it LOUDLY on the console with a traceback and "
         "the operator re-runs it; no service depends on it",
+    ("python/composeio/transport_uart.py", "UARTTransport._read_loop"):
+        "a blocking serial read loop (a 256-byte read, not a periodic tick): every Exception while it "
+        "runs is logged at ERROR and the loop pauses 0.5 s before it reads again; it ends when `_running` is cleared",
+    ("services/can_mqtt_bridge/bridge.py", "CANMQTTBridge.run"):
+        "the CAN receive loop (a 0.1 s `read_frame` timeout is its pacing, not a periodic tick): every "
+        "Exception is logged at ERROR and the loop pauses 0.5 s before it reads again; it ends when "
+        "`_running` is cleared",
     ("python/composeio/fleet.py", "poll_fleet"):
-        "a command-line poll that prints the fleet each pass: a failure ends it loudly on the console",
+        "the loop it covers is the bounded wait (`connect_timeout`) for the transport to connect, before "
+        "the one report is built; it ends by deadline",
+    ("python/composeio/paho_compat.py", "NetworkLoop._run"):
+        "the supervisor of the paho network loop itself: it re-runs `loop_forever` after any Exception with "
+        "a backoff (min..max delay), logs each crash at ERROR, marks the link down and reconnects on a "
+        "fresh socket; it has no periodic work of its own and ends only when `stop()` is called",
     ("python/composeio/paho_compat.py", "NetworkLoop.stop"):
         "waits (bounded) for the network thread to end",
     ("python/composeio/peer/frame.py", "MuxConn._writer"):
@@ -432,9 +454,6 @@ LOOP_ALLOW = {
         "PTY reader: a read error ends the session by design and the widget shows 'disconnected'",
     ("python/composeio/transport_mcp.py", "MCPConnector._serve"):
         "keeps a stdio MCP session open until it closes; not a tick",
-    ("python/composeio/transport_mqtt.py", "MQTTTransport._retry_main"):
-        "held-queue retry: one try around the whole loop logs and ends it, and its finally clears "
-        "_retry_active so the next held send starts a new thread; not periodic",
     ("python/composeio/web.py", "WebBusModule._handle_sse"):
         "one HTTP request's event stream: a failure ends that request, the next request starts a new one",
     ("python/scripts/dradis_scenario.py", "run_scenario"):
@@ -497,7 +516,9 @@ def _calls_a_guard(nodes: Iterator[ast.AST], guards: set[str]) -> bool:
     """A call to a guard (``guarded_tick(...)``, ``park(...)``, ...) or to a local bound to one."""
     return any(isinstance(n, ast.Call)
                and (_call_name(n) in C_GUARD_CALLS
-                    or (isinstance(n.func, ast.Name) and n.func.id in guards))
+                    or (isinstance(n.func, ast.Name) and n.func.id in guards)
+                    or (isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name)
+                        and n.func.value.id == "self" and f"self.{n.func.attr}" in guards))
                for n in nodes)
 
 
@@ -508,34 +529,58 @@ def _bound_guards(fn: ast.AST) -> set[str]:
             for t in a.targets if isinstance(t, ast.Name)}
 
 
-def _keeps_going(nodes: Iterator[ast.AST]) -> bool:
-    return any(isinstance(n, ast.Try) and any(_handler_keeps_going(h) for h in n.handlers)
-               for n in nodes)
+def _self_guards(tree: ast.AST) -> set[str]:
+    """``self.X = guarded_tick(...)`` anywhere in the file: the guard held on ``self``, as ``self.X``. Matched
+    by the attribute NAME, so a ``self.X()`` call in a method of the same file counts."""
+    return {f"self.{t.attr}" for a in ast.walk(tree)
+            if isinstance(a, ast.Assign) and isinstance(a.value, ast.Call)
+            and _call_name(a.value) in C_GUARD_FACTORIES
+            for t in a.targets
+            if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self"}
 
 
-def sleeping_loops_unguarded(source: str) -> list[tuple[str, int]]:
-    """[(QUALIFIED function, while line)] of every ``while`` loop that sleeps or waits and neither
-    reaches a guard nor holds a keep-going ``except Exception``. A loop at module level is ``<module>``."""
+#: The three packages that cannot import the guard and so hold its ONE try/except themselves. Only a file
+#: under one of these may be handled by a keep-going ``except Exception``; anywhere else it is a hand-copy
+#: of the guard, which [CXC-SOB-TICK-SURVIVES] makes a review reject, and the loop is reported.
+EXEMPT_PREFIXES = ("python/composebus/", "python/compose_plugins/", "services/service_hub/")
+
+
+def _is_exempt(rel: str) -> bool:
+    return rel.startswith(EXEMPT_PREFIXES)
+
+
+def _keeps_going(nodes: Iterator[ast.AST], exempt: bool = False) -> bool:
+    """A keep-going ``except Exception`` counts only where ``exempt`` (the file is in an exempt package)."""
+    return exempt and any(isinstance(n, ast.Try) and any(_handler_keeps_going(h) for h in n.handlers)
+                          for n in nodes)
+
+
+def sleeping_loops_unguarded(source: str, exempt: bool = False) -> list[tuple[str, int]]:
+    """[(QUALIFIED function, while line)] of every ``while`` loop that sleeps or waits and does not reach a
+    guard (nor, in an ``exempt`` package only, hold a keep-going ``except Exception``). A loop at module
+    level is ``<module>``."""
     tree = ast.parse(source)
     qual = _qualified_names(tree)
     scopes: list[tuple[str, ast.AST]] = [("<module>", tree)] + [(q, f) for f, q in qual.items()]
     bad = []
+    held = _self_guards(tree)
     for name, scope in scopes:
-        guards = _bound_guards(scope)
+        guards = _bound_guards(scope) | held
         for loop in (n for n in _walk_no_defs(scope) if isinstance(n, ast.While)):
             body = list(_walk_no_defs(loop))
             if not any(isinstance(n, ast.Call) and _is_wait(n) for n in body):
                 continue
-            if _keeps_going(iter(body)) or _calls_a_guard(iter(body), guards):
+            if _keeps_going(iter(body), exempt) or _calls_a_guard(iter(body), guards):
                 continue
             bad.append((name, loop.lineno))
     return bad
 
 
-def after_chains_unguarded(source: str) -> list[tuple[str, int]]:
+def after_chains_unguarded(source: str, exempt: bool = False) -> list[tuple[str, int]]:
     """[(QUALIFIED function, line)] of every function that re-arms itself through a Tk ``after`` (directly, or
-    through a chain of such functions in the same file) and is not guarded: no guard call and no keep-going
-    ``except Exception`` in its own body, and its ``after`` call is not inside a ``finally``."""
+    through a chain of such functions in the same file) and does not call the guard (nor, in an ``exempt``
+    package only, hold a keep-going ``except Exception``). Re-arming in a ``finally`` is NOT a guard: the
+    chain survives, but Tk prints a traceback per failed tick and nothing says ``failing``."""
     tree = ast.parse(source)
     qual = _qualified_names(tree)
 
@@ -569,15 +614,12 @@ def after_chains_unguarded(source: str) -> list[tuple[str, int]]:
         return False
 
     bad = []
+    held = _self_guards(tree)
     for f, name in qual.items():
         if not edges[f] or not reaches_itself(f):
             continue
         own = list(_walk_no_defs(f))
-        if _calls_a_guard(iter(own), _bound_guards(f)) or _keeps_going(iter(own)):
-            continue
-        in_finally = {id(x) for t in own if isinstance(t, ast.Try) for s in t.finalbody
-                      for x in [s, *_walk_no_defs(s)]}
-        if any(id(c) in in_finally for c, _k in refs(f)):
+        if _calls_a_guard(iter(own), _bound_guards(f) | held) or _keeps_going(iter(own), exempt):
             continue
         bad.append((name, f.lineno))
     return bad
@@ -593,8 +635,9 @@ def _scan_c(root: Path = ROOT) -> tuple[int, int, list[str], set[tuple[str, str]
         if not any(w in text for w in ("while", "after(")):
             continue
         rel = path.relative_to(root).as_posix()
-        for kind, found, allow in (("while loop", sleeping_loops_unguarded(text), LOOP_ALLOW),
-                                   ("Tk after chain", after_chains_unguarded(text), AFTER_ALLOW)):
+        ex = _is_exempt(rel)
+        for kind, found, allow in (("while loop", sleeping_loops_unguarded(text, ex), LOOP_ALLOW),
+                                   ("Tk after chain", after_chains_unguarded(text, ex), AFTER_ALLOW)):
             for func, line in found:
                 if (rel, func) in allow:
                     used.add((rel, func))
@@ -819,12 +862,36 @@ def test_scan_c_flags_a_sleeping_loop_on_any_thread_and_lets_a_guarded_one_throu
         "    while not stop.wait(1):\n"
         "        tick()\n"                                         # a name no guard was bound to
     )
-    assert sorted(f for f, _line in sleeping_loops_unguarded(planted)) == sorted([
-        "bare", "main_thread_sleep", "coroutine", "queue_get", "queue_get_positional", "K.method",
-        "K.nested.inner", "<module>", "narrow", "not_bound"])
+    flagged = ["bare", "main_thread_sleep", "coroutine", "queue_get", "queue_get_positional", "K.method",
+               "K.nested.inner", "<module>", "narrow", "not_bound"]
+    # outside the exempt packages a hand-copied keep-going try/except is NOT handled (it is flagged) ...
+    assert sorted(f for f, _line in sleeping_loops_unguarded(planted)) == sorted(flagged + ["keeps_going"])
+    # ... and inside one of them (it holds the guard's own single try/except) it is
+    assert sorted(f for f, _line in sleeping_loops_unguarded(planted, exempt=True)) == sorted(flagged)
 
 
-def test_scan_c_flags_a_tk_after_chain_unless_it_is_guarded_or_re_arms_in_a_finally():
+def test_scan_c_counts_a_hand_copied_try_only_inside_the_three_exempt_packages(tmp_path):
+    """Through the REAL ``_scan_c``: the same hand-copied loop is flagged in services/ and passes in each exempt
+    package, so the scan enforces what [CXC-SOB-TICK-SURVIVES] says (the guard is not copied by hand)."""
+    copy = ("import time\n"
+            "def tick(work, stop):\n"
+            "    while not stop.wait(1):\n"
+            "        try:\n"
+            "            work()\n"
+            "        except Exception:\n"
+            "            pass\n")
+    for rel, expect_bad in (("services/x/loop.py", True), ("python/composeio/loop.py", True),
+                            ("python/composebus/composebus/loop.py", False),
+                            ("python/compose_plugins/compose_plugins/loop.py", False),
+                            ("services/service_hub/loop.py", False)):
+        root = tmp_path / rel.replace("/", "_")
+        (root / rel).parent.mkdir(parents=True)
+        (root / rel).write_text(copy, encoding="utf-8")
+        _l, _c, bad, _u = _scan_c(root)
+        assert bool(bad) is expect_bad, (rel, bad)
+
+
+def test_scan_c_flags_a_tk_after_chain_unless_it_calls_the_guard():
     planted = (
         "class W:\n"
         "    def bare(self):\n"
@@ -838,7 +905,7 @@ def test_scan_c_flags_a_tk_after_chain_unless_it_is_guarded_or_re_arms_in_a_fina
         "    def pong(self):\n"
         "        self.draw()\n"
         "        self.after(100, self.ping)\n"
-        "    def finally_re_arms(self):\n"
+        "    def finally_re_arms(self):\n"                      # survives, but nothing says `failing`
         "        try:\n"
         "            self.draw()\n"
         "        finally:\n"
@@ -846,6 +913,13 @@ def test_scan_c_flags_a_tk_after_chain_unless_it_is_guarded_or_re_arms_in_a_fina
         "    def guarded(self):\n"
         "        guarded_tick(self.draw, name='w')()\n"
         "        self.after(100, self.guarded)\n"
+        "    def held_guard_in_a_finally(self):\n"            # the real admin shape
+        "        try:\n"
+        "            self._g()\n"
+        "        finally:\n"
+        "            self.after(100, self.held_guard_in_a_finally)\n"
+        "    def __init__(self):\n"
+        "        self._g = guarded_tick(self.draw, name='w')\n"
         "    def keeps_going(self):\n"
         "        try:\n"
         "            self.draw()\n"
@@ -855,8 +929,12 @@ def test_scan_c_flags_a_tk_after_chain_unless_it_is_guarded_or_re_arms_in_a_fina
         "    def once(self):\n"
         "        self.after(100, self.draw)\n"                      # not a chain: draw does not re-arm
     )
+    # a hand-copied keep-going except and a re-arm in a finally are not guards (the real tree's shape of the
+    # last one, a guard held on self and called in the body, IS: `held_guard_in_a_finally`)
     assert sorted(f for f, _line in after_chains_unguarded(planted)) == [
-        "W.bare", "W.ping", "W.pong", "W.through_a_lambda"]
+        "W.bare", "W.finally_re_arms", "W.keeps_going", "W.ping", "W.pong", "W.through_a_lambda"]
+    assert sorted(f for f, _line in after_chains_unguarded(planted, exempt=True)) == [
+        "W.bare", "W.finally_re_arms", "W.ping", "W.pong", "W.through_a_lambda"]
 
 
 _PLANT_UNGUARDED = (

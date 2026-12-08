@@ -587,3 +587,29 @@ def test_the_warned_flag_is_cleared_when_the_front_message_leaves(monkeypatch):
         h.client.fail_once[topic_of("m2")] = [OSError("planted")]
         assert h.send(event("m2")) is None
         assert len(_warnings_with(cap, "stays at the front")) == 2, [r.getMessage() for r in cap.records]
+
+
+def test_one_exception_in_a_retry_pass_does_not_end_the_retry():
+    """[CXC-SOB-TICK-SURVIVES] The held-queue retry publishes to the bus, so one Exception in a pass is logged and
+    the next pass runs. Wrong implementation: one try around the whole loop ends the retry thread, and the message
+    stays held until another send or a connect starts a new one. Expected: the first retry pass raises, the next
+    delivers m1, and the queue drains."""
+    with running(limit=100, interval=0.05) as h:
+        h.link_up()
+        h.client.fail_once[topic_of("m1")] = [OSError("planted")]
+        real_drain = h.transport._drain
+        passes = []
+
+        def flaky_drain(*args, **kwargs):
+            if kwargs.get("retry"):
+                passes.append(1)
+                if len(passes) == 1:
+                    raise RuntimeError("planted: one bad retry pass")
+            return real_drain(*args, **kwargs)
+
+        h.transport._drain = flaky_drain
+        assert h.send(event("m1")) is None
+        assert wait_until(lambda: h.pending() == 0), (
+            f"the retry ended after one bad pass: pending={h.pending()}, retry passes={len(passes)}")
+        assert topic_of("m1") in h.wire_topics()
+        assert len(passes) >= 2

@@ -612,10 +612,6 @@ def run(jsonl_path: str, intelligence_id: str, mqtt_url: str, from_start: bool =
     with open(jsonl_path, "r", encoding="utf-8", errors="replace") as fh:
         if not from_start:
             fh.seek(0, os.SEEK_END)  # only NEW turns — never re-publish the 57MB history
-        # Establish the avatar baseline immediately so the console leaves the frozen scene seed.
-        av = pub.avatar_event(time.time())
-        if av:
-            emit_avatar(av)
         last_avatar = [time.time()]  # boxed so the idle callback can update it
 
         def _idle_tick() -> None:
@@ -649,6 +645,11 @@ def run(jsonl_path: str, intelligence_id: str, mqtt_url: str, from_start: bool =
                 emit_avatar(last_av[0])
 
         _busy_guarded = source_bus.guarded_tick(_busy_tick, name=SRC, bus=b)
+
+        # Establish the avatar baseline immediately so the console leaves the frozen scene seed.
+        # This is the FIRST tick of the service: it goes through the same guard, so one failure
+        # here is logged and the publisher still starts ([CXC-SOB-TICK-SURVIVES]).
+        _busy_guarded()
 
         def _idle() -> None:
             # The stop check ([CXC-SOB-RUN-BLOCKS] leg 3): `follow_lines` is an

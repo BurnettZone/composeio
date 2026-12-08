@@ -62,6 +62,7 @@ from pathlib import Path
 
 from composeio.composeserver import ComposeServer
 from composeio.composeserver_loader import LoaderResult, load_tenant_manifest
+from composeio.source_bus import guarded_tick
 
 logger = logging.getLogger("composeio.composeserver_host")
 
@@ -340,11 +341,12 @@ def main(argv: "list[str] | None" = None) -> int:
     if args.health_file:
         logger.info("writing connector health to %s every %.0fs",
                     args.health_file, HEALTH_WRITE_INTERVAL_S)
+        # The periodic write runs through the ONE guard ([CXC-SOB-TICK-SURVIVES]): a write error
+        # is logged (thinned) and must not kill serving; the next write still runs.
+        write_tick = guarded_tick(lambda: write_health_file(srv, args.health_file),
+                                  name="composeserver-health-file")
         while True:
-            try:
-                write_health_file(srv, args.health_file)
-            except Exception as exc:  # noqa: BLE001 — a write error must not kill serving
-                logger.error("health file write failed: %s", exc)
+            write_tick()
             if stop_event.wait(HEALTH_WRITE_INTERVAL_S):
                 break
         try:

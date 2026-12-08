@@ -236,26 +236,37 @@ def run(jsonl: str, ledger: str, repo_root: str, mqtt_url: str,
     # tool_use still being flushed) is BUFFERED and completed on a later poll, never dropped.
     with open(jsonl, encoding="utf-8", errors="replace") as f:
         f.seek(0, os.SEEK_END)
+        cur: list = [None]             # the line the guarded per-line tick works on
+
+        def _line_tick() -> None:
+            # The per-line work publishes `deliverable/*` to the bus, so it is a tick of a source:
+            # it runs through the ONE guard ([CXC-SOB-TICK-SURVIVES]). One malformed transcript
+            # line (a `message` that is not a dict, say) is logged and the NEXT line is read;
+            # it does not end `run()`.
+            try:
+                entry = json.loads(cur[0])
+            except json.JSONDecodeError:
+                return
+            for path in qualifying_writes(entry):
+                rel = _rel(repo_root, path)
+                if rel is None:
+                    continue
+                try:
+                    alert = _process_write(rel, ledger, repo_root, session, seen)
+                except Exception as exc:  # never let one write kill the tailer
+                    sys.stderr.write(f"[deliverable_monitor] sweep error (continuing): {exc!r}\n")
+                    continue
+                if alert and alert["change"] in ("new", "modified"):
+                    _emit(b, f"deliverable/{alert['change']}", alert)
+                    sys.stderr.write(f"[deliverable_monitor] {alert['change']}: {rel}\n")
+
+        _line_guarded = source_bus.guarded_tick(_line_tick, name=SRC, bus=b)
         try:
             for line in follow_lines(f, poll_s=poll_s, on_idle=_idle):
                 if stop is not None and stop.is_set():
                     break
-                try:
-                    entry = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                for path in qualifying_writes(entry):
-                    rel = _rel(repo_root, path)
-                    if rel is None:
-                        continue
-                    try:
-                        alert = _process_write(rel, ledger, repo_root, session, seen)
-                    except Exception as exc:  # never let one write kill the tailer
-                        sys.stderr.write(f"[deliverable_monitor] sweep error (continuing): {exc!r}\n")
-                        continue
-                    if alert and alert["change"] in ("new", "modified"):
-                        _emit(b, f"deliverable/{alert['change']}", alert)
-                        sys.stderr.write(f"[deliverable_monitor] {alert['change']}: {rel}\n")
+                cur[0] = line
+                _line_guarded()
         except _Stopped:
             pass                       # the supervisor asked us to stand down
     return 0

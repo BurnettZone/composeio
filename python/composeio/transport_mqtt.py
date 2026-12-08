@@ -1920,25 +1920,39 @@ class MQTTTransport(Transport):
         connect flushes) or `stop()` is called. Each pass takes the queue lock
         and releases it before waiting, and its log lines are written after
         the release."""
+        from composeio.source_bus import guarded_tick       # late: source_bus imports this module's package
         me = threading.current_thread()
+        st = {"wait": None, "done": False}
+
+        def _pass() -> None:
+            # A failed pass waits one retry interval before the next, so a fault that repeats is
+            # a slow retry and not a spin. A pass that completes sets its own wait.
+            st["wait"] = self.FLUSH_RETRY_INTERVAL_S
+            with self._pending_lock:
+                if (stop_event.is_set() or self._stopped
+                        or not self._pending or not self._link_up()):
+                    if self._retry_active is me:
+                        self._retry_active = None
+                    st["done"] = True
+                    return
+                now = _monotonic()
+                if now >= self._next_attempt_at:
+                    st["wait"] = None
+                    self._drain(retry=True)
+                else:
+                    st["wait"] = self._next_attempt_at - now
+
+        # The retry publishes to the bus, so each pass runs through the ONE guard
+        # ([CXC-SOB-TICK-SURVIVES]): one Exception is logged (thinned) and the next pass runs.
+        # This transport has no bus of its own to say "failing" on, so the log is the signal.
+        tick = guarded_tick(_pass, name="mqtt-held-retry")
         try:
             while True:
-                wait = None
-                with self._pending_lock:
-                    if (stop_event.is_set() or self._stopped
-                            or not self._pending or not self._link_up()):
-                        if self._retry_active is me:
-                            self._retry_active = None
-                        return
-                    now = _monotonic()
-                    if now >= self._next_attempt_at:
-                        self._drain(retry=True)
-                    else:
-                        wait = self._next_attempt_at - now
-                if wait is not None:
-                    stop_event.wait(wait)
-        except Exception as e:                               # noqa: BLE001
-            logger.error(f"MQTT held-queue retry stopped: {type(e).__name__}")
+                tick()
+                if st["done"]:
+                    return
+                if st["wait"] is not None:
+                    stop_event.wait(st["wait"])
         finally:
             with self._pending_lock:
                 if self._retry_active is me:

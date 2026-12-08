@@ -378,3 +378,45 @@ def test_a_planted_exception_fails_closed_through_the_cli(tmp_path,
     assert out.strip() == "unhealthy: cannot read health file (RuntimeError)"
     assert "Traceback" not in out + err
     assert "planted" not in out + err
+
+
+def test_the_health_file_writer_survives_one_failed_write(tmp_path, monkeypatch, caplog):
+    """The running host rewrites the health file every few seconds. One failed write is logged (through the
+    guard) and the next write still runs; the host stops only on the signal."""
+    import signal
+    import threading
+    import time
+
+    class _Srv:
+        def stop(self):
+            pass
+
+    class _Result:
+        config_parked = []
+
+    handlers = {}
+    monkeypatch.setattr(host.signal, "signal", lambda sig, fn: handlers.__setitem__(sig, fn))
+    monkeypatch.setattr(host, "run", lambda *_a, **_k: (_Srv(), _Result()))
+    monkeypatch.setattr(host, "HEALTH_WRITE_INTERVAL_S", 0.02)
+    calls = []
+
+    def flaky_write(_srv, _path):
+        calls.append(1)
+        if len(calls) == 2:
+            raise OSError("planted: one failed write")
+        return {}
+
+    monkeypatch.setattr(host, "write_health_file", flaky_write)
+
+    def _stop_when_it_lived():
+        end = time.monotonic() + 3.0
+        while len(calls) < 5 and time.monotonic() < end:
+            time.sleep(0.01)
+        handlers[signal.SIGTERM](signal.SIGTERM, None)
+
+    threading.Thread(target=_stop_when_it_lived, daemon=True).start()
+    with caplog.at_level("ERROR"):
+        assert host.main([str(tmp_path / "m.yaml"), "--health-file",
+                          str(tmp_path / "h.json")]) == 0
+    assert len(calls) >= 5, f"the writer stopped after one failed write ({len(calls)} calls)"
+    assert sum("tick failed" in r.getMessage() for r in caplog.records) == 1

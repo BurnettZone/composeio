@@ -501,6 +501,94 @@ def _drive_transcript_busy(flaky, monkeypatch, tmp_path):
     return _stop
 
 
+def _start_deliverable_monitor(monkeypatch, tmp_path, name):
+    """Run ``deliverable_monitor.run`` on a thread with a fast poll, no singleton lock and an in-process
+    bus. Returns (thread, transcript path, stop Event, errors list, module)."""
+    import singleton
+    import tail_follow
+    import deliverable_monitor as dm
+
+    monkeypatch.setattr(singleton, "acquire_singleton", lambda *a, **k: object())
+    real_follow = tail_follow.follow_lines
+    monkeypatch.setattr(tail_follow, "follow_lines",
+                        lambda fh, poll_s=0.5, on_idle=None: real_follow(fh, poll_s=PERIOD, on_idle=on_idle))
+    jsonl = tmp_path / f"{name}.jsonl"
+    jsonl.write_text("")
+    stop = threading.Event()
+    errors: list = []
+
+    def go():
+        try:
+            dm.run(str(jsonl), str(tmp_path / f"{name}-ledger.json"), str(tmp_path),
+                   "mqtt://127.0.0.1:1", None, PERIOD, bus=ComposeIOBus(), stop=stop)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t = threading.Thread(target=go, daemon=True)
+    t.start()
+    time.sleep(0.3)                    # past the seek-to-end, so the lines below are NEW lines
+    return t, jsonl, stop, errors, dm
+
+
+def _feed_lines(jsonl, stop, line):
+    def _feed():
+        with open(jsonl, "a", encoding="utf-8") as f:
+            while not stop.is_set():
+                f.write(line)
+                f.flush()
+                time.sleep(PERIOD)
+
+    feeder = threading.Thread(target=_feed, daemon=True)
+    feeder.start()
+    return feeder
+
+
+def _drive_deliverable_monitor(flaky, monkeypatch, tmp_path):
+    """``deliverable_monitor.run``: lines keep arriving and the per-line work (``qualifying_writes``)
+    raises on call 2. One bad line must not end the source: it publishes ``deliverable/*`` to the bus."""
+    import json
+
+    t, jsonl, stop, errors, dm = _start_deliverable_monitor(monkeypatch, tmp_path, "dm-case")
+    monkeypatch.setattr(dm, "qualifying_writes", lambda _entry: (flaky.hit(), [])[1])
+    feeder = _feed_lines(jsonl, stop, json.dumps({"type": "assistant", "message": {"content": []}}) + "\n")
+
+    def _stop():
+        stop.set()
+        feeder.join(3.0)
+        t.join(3.0)
+        assert not errors, f"deliverable_monitor.run raised: {errors!r}"
+
+    return _stop
+
+
+def test_deliverable_monitor_survives_a_malformed_transcript_line(monkeypatch, tmp_path):
+    """The real malformed shape (``message`` is a string): ``qualifying_writes`` raises
+    AttributeError on it. The monitor must read the next line."""
+    import json
+
+    t, jsonl, stop, errors, _dm = _start_deliverable_monitor(monkeypatch, tmp_path, "dm-bad")
+    try:
+        with open(jsonl, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "assistant", "message": "x"}) + "\n")
+        time.sleep(0.5)
+        assert t.is_alive(), f"one malformed line ended deliverable_monitor.run: {errors!r}"
+    finally:
+        stop.set()
+        t.join(3.0)
+
+
+def test_a_transcript_publisher_first_tick_that_raises_does_not_end_run(monkeypatch, tmp_path):
+    """The start-up avatar baseline is the FIRST tick: one failure there is logged and the publisher still
+    runs ([CXC-SOB-TICK-SURVIVES])."""
+    flaky = Flaky(bad=1)
+    stopper = _drive_transcript_busy(flaky, monkeypatch, tmp_path)
+    try:
+        assert _wait_for(lambda: flaky.n >= 4), (
+            f"run() ended after a failed first tick (calls so far: {flaky.n})")
+    finally:
+        stopper()
+
+
 class _FakeTk:
     """The part of Tk that re-arms a chain: ``after(ms, fn)`` queues ``fn``, one thread runs the queue
     (each callback ``PERIOD`` after the last) and, as Tk does, reports an exception and carries on with
@@ -659,6 +747,7 @@ CASES = {
     "uart_mqtt_bridge.ConfigServer.run_watch": _drive_config_watch,
     "render.headless.HeadlessRuntime.run": _drive_headless_run,
     "transcript_publisher.run busy path": _drive_transcript_busy,
+    "deliverable_monitor.run per-line work": _drive_deliverable_monitor,
     "admin.NamespaceInspectorTab._refresh_tick": _drive_admin_namespace_refresh,
     "admin.ServicesMonitorTab._refresh_tick": _drive_admin_services_refresh,
     "simulator.SimulatorApp._charge_tick": _drive_simulator_charge_tick,
