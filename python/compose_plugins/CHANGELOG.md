@@ -134,6 +134,9 @@ brings a new question. It needs `composebus==0.1.5` (0.5.4 needs 0.1.4).
   `InstallStore.put` now holds a lock from the reading to the writing. It covers the threads of one process, not two
   processes on one folder.
 
+- **The in-process health poll no longer ends on one exception.** A failing `on_status` in the host's callback ended the
+  poll thread; the failure is now logged and the next poll runs.
+
 ### Before you go back to 0.5
 
 Once the operator has agreed to a plug-in with `notices`, `tab` or `ui.home_network`, a 0.5 library can't read

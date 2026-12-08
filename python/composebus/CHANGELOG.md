@@ -2,10 +2,18 @@
 
 ## 0.1.5 (Unreleased)
 
-Minor, additive: a namespace can be declared a command. A bus that declares none behaves as before.
+Five fixes travel together in this release. Three are in this package (below). Two are in composeio and its services, and
+need nothing from you beyond this kernel: a ComposeApp crossover now forwards every state receipt and not only a change,
+and a periodic source keeps going after one failed tick and says so as state (both in `python/CHANGELOG.md`).
 
-**A command is never retained, and a retained copy of one is never acted on.** `ComposeIOBus.declare_command(name)` and
-`Namespace.command` declare an instruction to act, not a fact to know. Before this, a command published as a STATE value
+**This release contains one refusal.** `subscribe` and `subscribe_events` raise `ValueError` for a name with a `*` in it
+(second change below). The other two add names and fields (`declare_command`, `Namespace.command`, `BusMessage.retain`,
+`Transport.do_not_retain`, `Transport.echoes_own_sends`, `ComposeIOBus.self_echo_early_evictions`) and change what a bus
+does only for a declared command (first change) or for a transport that echoes its own sends (third).
+
+### 1. A command is never retained, and a retained copy of one is never acted on
+
+`ComposeIOBus.declare_command(name)` and `Namespace.command` declare an instruction to act, not a fact to know. Before this, a command published as a STATE value
 was kept by the broker, and every later subscriber (a service after its restart) and every reconnect of the publisher
 handed it over again as a new message, so the last command ran twice.
 
@@ -28,11 +36,9 @@ handed it over again as a new message, so the last command ran twice.
 
 A caller that uses `declare_command` needs composebus 0.1.5; composeio and compose-plugins pin it.
 
-## Unreleased (proposed 0.1.5; the version move is the architect's)
+### 2. An exact subscribe call that is handed a pattern now raises
 
-One behaviour change, in `subscribe` and `subscribe_events`. No other name, argument or message changes.
-
-**An exact subscribe call that is handed a pattern now raises.** `subscribe("a/*", cb)` and `subscribe_events("a/*", cb)`
+`subscribe("a/*", cb)` and `subscribe_events("a/*", cb)`
 accepted the name, made a namespace literally called `a/*`, and never called back: nothing was ever delivered and
 nothing said so. Any name with a `*` in it now raises `ValueError` at the call, before a namespace or a transport
 subscription is made, and the message names `subscribe_pattern`. `Module.subscribe` and the plug-in bus proxy go through
@@ -47,9 +53,9 @@ changed; `subscribe_pattern("a/*")` is called on every receipt, equal or not; ev
 `subscribe_events` of that exact name and `on_message`, never a pattern; `subscribe_pattern("a/x")` with no glob keeps the
 on-change behaviour of an exact name.
 
-## Unreleased
+### 3. A bus no longer re-dispatches its own old sends as new ones
 
-**A bus no longer re-dispatches its own old sends as new ones.** A bus that publishes a namespace it also imports got its
+A bus that publishes a namespace it also imports got its
 own sends back from a broadcast transport, and remembered only the last 512 of them to recognise the echoes. A burst of
 more than 512 sends outran that memory; the echoes of the early sends were then dispatched as peer messages, after the
 bus's own newer state, and the state ended on an old value (1100 sends over MQTT, final state 587). Two changes:
