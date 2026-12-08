@@ -212,15 +212,11 @@ class CriticalAckOrigin:
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop.clear()
-        self._thread = threading.Thread(target=self._pump_loop, name="crit-ack",
-                                        daemon=True)
-        self._thread.start()
+        # The shared guarded tick loop ([CXC-SOB-TICK-SURVIVES]): one exception in pump() is
+        # logged and the next pump runs; it must not end the retry/fault timers for good.
+        from composeio.source_bus import start_tick_thread
 
-    def _pump_loop(self) -> None:
-        while not self._stop.is_set():
-            self.pump()
-            if self._stop.wait(self._tick):
-                return
+        self._thread = start_tick_thread("crit-ack", self._tick, self.pump, stop=self._stop)
 
     def pump(self, now: float | None = None) -> None:
         """Advance retry/fault timers. Public so tests can drive deterministically

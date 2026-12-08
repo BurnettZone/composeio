@@ -1239,11 +1239,13 @@ class CANMQTTBridge:
         # PERIODIC, not on-change. A table published only when it changes is
         # indistinguishable from a dead bridge; here, a MISSING publication is
         # itself the signal.
-        while not self._status_stop.wait(STATUS_PERIOD_S):
-            try:
-                self.publish_status()
-            except Exception as e:
-                logger.error("status publication failed: %r", e)
+        # The shared guarded tick loop ([CXC-SOB-TICK-SURVIVES]): a failed publication is
+        # logged (thinned for a persistent fault) and the next one runs. This bridge holds a
+        # raw MQTT client, not a ComposeIO bus, so it cannot publish a health state itself.
+        from composeio.source_bus import park
+
+        park(self._status_stop, poll_s=STATUS_PERIOD_S, on_tick=self.publish_status,
+             name="can_mqtt_bridge")
 
     def status_blobs(self) -> dict[str, dict]:
         """The three published documents. Split out so a test can read them

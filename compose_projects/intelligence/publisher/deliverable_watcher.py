@@ -171,6 +171,56 @@ def _emit(bus, ns: str, val: dict, seq: int) -> None:
     bus.publish_state(ns, val, source=SRC)
 
 
+def _connect_real_bus(mqtt_url: str, interval: float, bus):
+    """The REAL bus path: take the singleton, connect, declare the alert namespaces and build
+    the re-asserting `emit` and `resend_due`. Returns ``(lock, bus, emit, resend_due)`` or None
+    when another instance holds the singleton (this one yields without connecting). The caller
+    must keep a reference to ``lock``: the singleton is held only while it is open."""
+    # SINGLETON ([SPEC:CXC-IC-SINGLETON]): console-global. Only the REAL
+    # bus path (emit is None) contends for the lock; an injected-emit test
+    # never touches it. A second instance yields without connecting.
+    try:
+        from singleton import acquire_singleton
+    except ImportError:
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                        os.pardir, "publisher"))
+        from singleton import acquire_singleton
+    lock = acquire_singleton(LABEL)
+    if lock is None:
+        sys.stderr.write("[deliverable_watcher] another deliverable-watcher holds the singleton; yielding\n")
+        return None
+    b = source_bus.acquire_bus(mqtt_url, label=LABEL, bus=bus)
+    for _ns in ALERT_NAMESPACES:
+        source_bus.declare(b, _ns, scope=Scope.GLOBAL, source=SRC,
+                           label="deliverable alert")
+    source_bus.manifest(SRC)
+
+    reasserts = {ns: source_bus.RetainedReassert(b, ns, tick_s=interval, source=SRC)
+                 for ns in ALERT_NAMESPACES}
+    last_alert: Dict[str, dict] = {}
+
+    def emit(ns, val, seq):  # noqa: E306
+        reasserts[ns].send(lambda: _emit(b, ns, val, seq))   # a NEW value of our own
+        last_alert[ns] = val
+
+    def resend_due() -> None:  # noqa: E306
+        for ns, val in list(last_alert.items()):
+            # the guard (another writer since our last alert) lives only in the
+            # helper: try_resend declines while it is quiet
+            reasserts[ns].try_resend(lambda ns=ns, val=val: _emit(b, ns, val, 0))
+
+    return lock, b, emit, resend_due
+
+
+def _persist_tolerantly(persist, ledger_path: str, session: Optional[str]) -> None:
+    try:
+        persist(ledger_path, session)
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write("[deliverable_watcher] persist error "
+                         f"(continuing): {exc!r}\n")
+        sys.stderr.flush()
+
+
 def run(ledger_path: str, mqtt_url: str, interval: float,
         emit: Optional[Callable] = None, _loops: Optional[int] = None,
         session: Optional[str] = None,
@@ -195,39 +245,12 @@ def run(ledger_path: str, mqtt_url: str, interval: float,
     def resend_due() -> None:
         return None
 
+    b = None                           # the real bus path sets it; an injected `emit` has none
     if emit is None:
-        # SINGLETON ([SPEC:CXC-IC-SINGLETON]): console-global. Only the REAL
-        # bus path (emit is None) contends for the lock; an injected-emit test
-        # never touches it. A second instance yields without connecting.
-        try:
-            from singleton import acquire_singleton
-        except ImportError:
-            sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                            os.pardir, "publisher"))
-            from singleton import acquire_singleton
-        lock = acquire_singleton(LABEL)
-        if lock is None:
-            sys.stderr.write("[deliverable_watcher] another deliverable-watcher holds the singleton; yielding\n")
+        wired = _connect_real_bus(mqtt_url, interval, bus)
+        if wired is None:
             return                     # the ONE legitimate early return
-        b = source_bus.acquire_bus(mqtt_url, label=LABEL, bus=bus)
-        for _ns in ALERT_NAMESPACES:
-            source_bus.declare(b, _ns, scope=Scope.GLOBAL, source=SRC,
-                               label="deliverable alert")
-        source_bus.manifest(SRC)
-
-        reasserts = {ns: source_bus.RetainedReassert(b, ns, tick_s=interval, source=SRC)
-                     for ns in ALERT_NAMESPACES}
-        last_alert: Dict[str, dict] = {}
-
-        def emit(ns, val, seq):  # noqa: E306
-            reasserts[ns].send(lambda: _emit(b, ns, val, seq))   # a NEW value of our own
-            last_alert[ns] = val
-
-        def resend_due() -> None:  # noqa: E306
-            for ns, val in list(last_alert.items()):
-                # the guard (another writer since our last alert) lives only in the
-                # helper: try_resend declines while it is quiet
-                reasserts[ns].try_resend(lambda ns=ns, val=val: _emit(b, ns, val, 0))
+        _lock, b, emit, resend_due = wired   # KEEP `_lock`: the singleton is held while it lives
 
     state = {"prev": prev, "seq": 0}
 
@@ -240,12 +263,7 @@ def run(ledger_path: str, mqtt_url: str, interval: float,
             # surfaces (rail card + tab) show it — not just the banner. One
             # sweep reconciles every change this poll saw. Tolerant: a sweep
             # error must not stall the loop or swallow the alert.
-            try:
-                persist(ledger_path, session)
-            except Exception as exc:  # noqa: BLE001
-                sys.stderr.write("[deliverable_watcher] persist error "
-                                 f"(continuing): {exc!r}\n")
-                sys.stderr.flush()
+            _persist_tolerantly(persist, ledger_path, session)
         for alert in alerts:
             state["seq"] += 1
             emit(f"deliverable/{alert['change']}", alert, state["seq"])
@@ -261,7 +279,7 @@ def run(ledger_path: str, mqtt_url: str, interval: float,
         # existing sleep-then-poll order exactly. (A tick before the first wait
         # would diff the snapshot against itself and emit nothing, so the order
         # is not load-bearing — but it is preserved deliberately, not by luck.)
-        source_bus.park(stop, poll_s=interval, on_tick=_cycle)
+        source_bus.park(stop, poll_s=interval, on_tick=_cycle, name=SRC, bus=b)
     else:
         for _ in range(_loops):        # bounded, for tests only
             time.sleep(interval)

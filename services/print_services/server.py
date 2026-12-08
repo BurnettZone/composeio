@@ -162,11 +162,18 @@ class PrintServices:
 
     def heartbeat_loop(self):
         """Republish the registry (age contract) and refresh status on a period."""
-        while not self._stop.wait(self.heartbeat_s):
+        from composeio.source_bus import park   # lazy, like bus.py: the kernel is a deploy dependency
+
+        def _beat() -> None:
             if not self.bus.connected:
-                continue
+                return
             self._publish_all_registry()
             self._publish_all_status()
+
+        # The shared guarded tick loop ([CXC-SOB-TICK-SURVIVES]): one failed beat is logged and
+        # the next runs; it used to end the heartbeat thread for good.
+        park(self._stop, poll_s=self.heartbeat_s, on_tick=_beat, name="print_services",
+             bus=self.bus)
 
     # -- shutdown ----------------------------------------------------------
 

@@ -188,18 +188,15 @@ def run(claude_dir: str, mqtt_url: str, poll_s: float, ident: str,
     sys.stderr.write(f"[agents_skills_publisher] {claude_dir} -> {agents_ns} + "
                      f"{skills_ns} every {poll_s}s\n")
 
-    def _tick() -> None:
-        try:
-            proj = project(claude_dir)
-            for ns, arr in ((agents_ns, proj["agents"]),
-                            (skills_ns, proj["skills"])):
-                b.publish_state(ns, arr, source=SRC)
-        except Exception as exc:   # a bad read must never kill the daemon
-            sys.stderr.write(f"[agents_skills_publisher] read error "
-                             f"(continuing): {exc!r}\n")
+    def _tick_body() -> None:
+        proj = project(claude_dir)
+        for ns, arr in ((agents_ns, proj["agents"]),
+                        (skills_ns, proj["skills"])):
+            b.publish_state(ns, arr, source=SRC)
 
+    _tick = source_bus.guarded_tick(_tick_body, name=SRC, bus=b)  # one failure: logged, then "failing"
     _tick()                            # publish NOW, then park — see slice 2
-    source_bus.park(stop, poll_s=poll_s, on_tick=_tick)
+    source_bus.park(stop, poll_s=poll_s, on_tick=_tick, name=SRC, bus=b)
     return 0
 
 

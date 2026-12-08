@@ -264,16 +264,20 @@ def gui(interval: float = 5.0) -> int:
     return 0
 
 
-def feed(bus, interval: float = 5.0) -> None:
+def feed(bus, interval: float = 5.0, stop: "threading.Event | None" = None) -> None:
     """ComposeUX-shell driver hook: poll the live soak and publish to the bus, forever.
     Lets the shell host this app's live data without app-specific wiring in the shell."""
-    while True:
-        try:
-            for k, v in poll().items():
-                bus.publish_state(k, v, source="hud")
-        except Exception:
-            pass
-        time.sleep(interval)
+    from composeio import source_bus
+
+    def _tick() -> None:
+        for k, v in poll().items():
+            bus.publish_state(k, v, source="hud")
+
+    # The shared guarded tick loop ([CXC-SOB-TICK-SURVIVES]): a failed poll is logged and the
+    # next one runs (it used to be swallowed silently). The first poll runs now; park waits.
+    tick = source_bus.guarded_tick(_tick, name="fleet-hud", bus=bus)
+    tick()
+    source_bus.park(stop, poll_s=interval, on_tick=tick, name="fleet-hud", bus=bus)
 
 
 def main() -> None:

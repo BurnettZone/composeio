@@ -550,7 +550,8 @@ def run(meta_path: str, mqtt_url: str, intelligence_id: str, poll_s: float,
                      f"{meta_path}; listening {len(namespaces)} namespace(s)\n")
 
     persister.reseed()                 # seed NOW, then park — the slice-2 shape
-    source_bus.park(stop, poll_s=poll_s, on_tick=persister.reseed)
+    source_bus.park(stop, poll_s=poll_s, on_tick=persister.reseed,
+                    name=SELF_SRC, bus=b)
     return 0
 
 

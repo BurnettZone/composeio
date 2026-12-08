@@ -384,10 +384,14 @@ class HarnessMonitor:
     # ── poll loop (production; a daemon thread runs this) ──
     def run_forever(self) -> None:
         """Poll ``tick()`` every ``poll_s`` until ``stop()``. The launcher runs this on a daemon
-        thread for the life of the session."""
-        while not self._stop.is_set():
-            self.tick()
-            self._stop.wait(self.poll_s)
+        thread for the life of the session. One exception in a cycle is logged and the next cycle
+        runs ([CXC-SOB-TICK-SURVIVES]): the shared guard, not a loop of its own."""
+        # lazy: the monitor's pure logic names no kernel class at import time
+        from composeio.source_bus import guarded_tick, park
+
+        tick = guarded_tick(self.tick, name="harness-monitor")
+        tick()                      # the first cycle runs now, as before; park waits first
+        park(self._stop, poll_s=self.poll_s, on_tick=tick)
 
     def start_thread(self) -> threading.Thread:
         t = threading.Thread(target=self.run_forever, name="harness-monitor", daemon=True)

@@ -566,6 +566,22 @@ def _publish(bus, payload: dict, seq: int) -> None:
 # --------------------------------------------------------------------------- #
 # run loop
 # --------------------------------------------------------------------------- #
+def _poll_tick(b, registry, probe_fn, tracker, sink) -> None:
+    now = time.time()
+    payload, events = build_liveness_map(
+        registry, probe_fn, tracker, sink, now, detail_of=_detail_of)
+    _publish(b, payload, 0)
+    s = payload["summary"]
+    extra = ""
+    if payload["canaries"]:
+        extra += f" CANARY={payload['canaries']}"
+    if payload["duplicates"]:
+        extra += f" DUPLICATE={payload['duplicates']}"
+    sys.stderr.write(f"[daemon_watch] up={s['up']} down={s['down']} "
+                     f"dup={s['duplicate']}{extra}\n")
+    sys.stderr.flush()
+
+
 def run(mqtt_url: str, *, ident: str, interval: float, threshold: float,
         graph_path: str, lock_dir: Optional[str] = None, file_registry: bool = True,
         storage_host: str = "mqtt-broker.local", _loops: Optional[int] = None,
@@ -599,28 +615,14 @@ def run(mqtt_url: str, *, ident: str, interval: float, threshold: float,
     def probe_fn(spec):
         return real_probe(spec, ident, lock_dir=lock_dir, self_pids=self_pids)
 
-    def _tick() -> None:
-        try:
-            now = time.time()
-            payload, events = build_liveness_map(
-                registry, probe_fn, tracker, sink, now, detail_of=_detail_of)
-            _publish(b, payload, 0)
-            s = payload["summary"]
-            extra = ""
-            if payload["canaries"]:
-                extra += f" CANARY={payload['canaries']}"
-            if payload["duplicates"]:
-                extra += f" DUPLICATE={payload['duplicates']}"
-            sys.stderr.write(f"[daemon_watch] up={s['up']} down={s['down']} "
-                             f"dup={s['duplicate']}{extra}\n")
-            sys.stderr.flush()
-        except Exception as exc:  # a bad poll must never kill the watcher
-            sys.stderr.write(f"[daemon_watch] poll error (continuing): {exc!r}\n")
-            sys.stderr.flush()
+    def _tick_body() -> None:
+        _poll_tick(b, registry, probe_fn, tracker, sink)
+
+    _tick = source_bus.guarded_tick(_tick_body, name=SRC, bus=b)  # one failure: logged, then "failing"
 
     if _loops is None:
         _tick()                        # publish NOW, then park — see slice 2
-        source_bus.park(stop, poll_s=interval, on_tick=_tick)
+        source_bus.park(stop, poll_s=interval, on_tick=_tick, name=SRC, bus=b)
     else:
         for _i in range(_loops):       # bounded, for tests only
             _tick()

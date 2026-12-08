@@ -78,7 +78,10 @@ class StorageMonitor:
         engine-mismatch hazard (an out-of-domain value on a strict engine SIGABRTs the
         whole process)."""
         self._bus = bus
-        bus.ensure_namespace(topics.FREE_BYTES, "json")
+        # DECLARE THE CADENCE ([CXC-SOB-TICK-HEALTH]): a periodic sensor that stops (its thread
+        # ended, its host hung) must read STALE at the consumer after 3 intervals, not serve
+        # its last value for ever as an undeclared namespace does.
+        bus.register_namespace(topics.FREE_BYTES, "json", refresh_interval=self.interval_s)
 
     # ---- ticking --------------------------------------------------------
 
@@ -98,18 +101,19 @@ class StorageMonitor:
             raise RuntimeError("attach(bus) before start()")
         # Immediate snapshot: a subscriber present at start must not wait a whole
         # (30 s) interval for the first value.
-        self.tick()
-        self._stop.clear()
-        self._thread = threading.Thread(
-            target=self._loop, name="storage_monitor-tick", daemon=True
-        )
-        self._thread.start()
+        # lazy: this module names no kernel class at import time (the services suites collect
+        # it before conftest seats python/ on sys.path)
+        from composeio.source_bus import guarded_tick, start_tick_thread
 
-    def _loop(self) -> None:
-        # `Event.wait(interval)` returns True only when stop() is signalled, so the loop
-        # ticks every interval and exits promptly on stop — no busy-wait.
-        while not self._stop.wait(self.interval_s):
-            self.tick()
+        # The FIRST tick is guarded too: one failed first measurement must not stop the
+        # service from starting ([CXC-SOB-TICK-SURVIVES]); the loop shares the same guard.
+        tick = guarded_tick(self.tick, name="storage_monitor", bus=self._bus)
+        tick()
+        self._stop.clear()
+        # The shared guarded tick loop ([CXC-SOB-TICK-SURVIVES]): one failed measurement is
+        # logged and the next tick runs; it no longer ends the thread.
+        self._thread = start_tick_thread(
+            "storage_monitor", self.interval_s, tick, stop=self._stop, bus=self._bus)
 
     def stop(self) -> None:
         """Signal the measurement loop to stop and join it."""

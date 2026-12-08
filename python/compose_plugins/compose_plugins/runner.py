@@ -300,8 +300,16 @@ class InprocessPlugin:
         threading.Thread(target=self._poll, daemon=True, name="inprocess-health").start()
 
     def _poll(self) -> None:
+        # compose_plugins depends on composebus only, so the shared guard
+        # (composeio.source_bus.guarded_tick) is not importable here: this loop keeps ONE
+        # exception from ending it. tick() already contains the health probe; what can still
+        # raise is on_status. A change of status calls it once, so a persistent fault is not
+        # a line per poll.
         while not self._stop.wait(self.poll_s):
-            self.tick()
+            try:
+                self.tick()
+            except Exception:  # noqa: BLE001 - the isolation boundary of ONE poll
+                logging.getLogger(__name__).exception("in-process health poll failed; continuing")
 
     def tick(self) -> None:
         with self._lock:
