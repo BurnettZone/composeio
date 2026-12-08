@@ -522,3 +522,24 @@ def test_a_transport_without_the_method_does_not_break_bus_start():
     bus = ComposeIOBus(bus_id="old", global_transport=OldTransport())
     bus.start(announce_time=False)
     bus.stop()
+
+
+def test_the_on_connect_resubscription_of_exact_namespaces_carries_no_local(fake_paho):
+    """An EXACT `subscribe` made before the connect is re-sent from `_on_connect`
+    on the first connect and on every reconnect.  Each of those re-subscriptions
+    must carry the same options (noLocal) as a subscription made after the
+    connect: dropping them there puts the broker's echo of this bus's own sends
+    back for every exact namespace, silently."""
+    t = MQTTTransport(broker="broker.invalid", client_id="probe")
+    t.subscribe("pre/exact", lambda m: None)          # before start: exact
+    t.subscribe_pattern("pre/*")                       # before start: pattern
+    t.start()
+    inst = fake_paho.instances[-1]
+    for connect in ("first connect", "reconnect"):
+        inst.subscribe_calls.clear()
+        t._on_connect(inst, None, {}, 0, None)
+        by_topic = {c["topic"]: c for c in inst.subscribe_calls}
+        assert "composeio/+/pre/exact" in by_topic, connect
+        for topic, call in by_topic.items():
+            assert call["options"] is not None, (connect, topic)
+            assert call["options"].noLocal is True, (connect, topic)

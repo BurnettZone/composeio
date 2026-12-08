@@ -192,3 +192,23 @@ def test_a_transport_that_never_echoes_keeps_no_memory_and_raises_no_alarm(caplo
     assert len(bus._emitted_fingerprints) == 0
     assert bus.self_echo_early_evictions == 0
     assert _eviction_warnings(caplog) == []
+
+
+def test_one_noecho_global_connector_does_not_hide_an_echoing_remote_one():
+    """`_external_may_echo` is True when ANY external connector may echo, remote
+    connectors included.  A bus with a no-echo global transport and a remote
+    transport that echoes keeps its memory, so the remote echo of a burst is
+    still suppressed and the newest state stands."""
+    bus = ComposeIOBus(bus_id="burst", global_transport=NoEchoTransport(),
+                       remote_transport=LaggingEchoTransport())
+    bus.start(announce_time=False)
+    bus.ensure_namespace("burst/r", scope=Scope.REMOTE)
+    remote = bus.remote_connector if hasattr(bus, "remote_connector") else bus._remote_connectors[0]
+    seen = []
+    bus.on_message(lambda m: seen.append(m.value))
+    for i in range(20):
+        bus.publish_state("burst/r", i, source="test")
+    assert len(seen) == 20
+    remote.release()   # the remote broker's echoes arrive after the burst
+    assert len(seen) == 20, f"{len(seen) - 20} remote echoes were re-dispatched"
+    assert bus.get_state("burst/r") == 19
