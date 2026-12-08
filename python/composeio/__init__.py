@@ -4,7 +4,7 @@ Bus-oriented composition model using namespace-based pub/sub.
 Behavior defined in YAML configuration, not firmware.
 """
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 
 # --- the host overlay: FIRST, before any submodule ---------------------------- #
 # [CXC-SCL-SCRUB-OVERLAY-PARITY]. Submodules read the environment at their own
