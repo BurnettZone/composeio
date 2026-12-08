@@ -135,7 +135,10 @@ brings a new question. It needs `composebus==0.1.5` (0.5.4 needs 0.1.4).
   processes on one folder.
 
 - **The in-process health poll no longer ends on one exception.** A failing `on_status` in the host's callback ended the
-  poll thread; the failure is now logged and the next poll runs.
+  poll thread; the failure is now logged and the next poll runs. The same holds for the health poll of a plug-in that runs
+  in its own process: one failed `health_reason` (or a failed send) used to end health reporting for the life of that
+  process, and now the failure is logged (the first with its traceback, then at 2, 4, 8 ... in a row) and the poll goes on.
+  `compose_plugins.runner.survive_poll` is the one guard of this package for both.
 
 ### Before you go back to 0.5
 

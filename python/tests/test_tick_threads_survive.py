@@ -264,6 +264,142 @@ def _drive_session_heartbeat(flaky, monkeypatch, tmp_path):
     return _stop
 
 
+def _tree_compose_plugins(monkeypatch):
+    """Take compose_plugins from THIS tree (it may also be installed); returns the restorer."""
+    def _is_cp(m):
+        return m == "compose_plugins" or m.startswith("compose_plugins.")
+
+    saved = {m: sys.modules[m] for m in list(sys.modules) if _is_cp(m)}
+    for mod in saved:
+        del sys.modules[mod]
+    monkeypatch.syspath_prepend(str(ROOT / "python" / "compose_plugins"))
+
+    def _restore():
+        for m in [m for m in sys.modules if _is_cp(m)]:
+            del sys.modules[m]
+        sys.modules.update(saved)
+
+    return _restore
+
+
+def _drive_child_health_poll(flaky, monkeypatch, tmp_path):
+    """The health poll of a plug-in CHILD process: ``health_reason`` raises on call 2."""
+    restore = _tree_compose_plugins(monkeypatch)
+    from compose_plugins import _child
+
+    assert Path(_child.__file__).is_relative_to(ROOT)
+    monkeypatch.setattr(_child, "HEALTH_POLL_S", PERIOD)
+
+    class Plugin:
+        def __init__(self):
+            self.n = 0
+
+        def health_reason(self):      # a different reason every poll: every poll sends
+            self.n += 1
+            flaky.hit()
+            return f"r{self.n}"
+
+    stop = _child._report_health(Plugin(), lambda _frame: None)
+
+    def _stop():
+        stop.set()
+        restore()
+
+    return _stop
+
+
+def _drive_bus_clock(flaky):
+    """The shared clock thread: the loop's own work (``_next_due``) raises on call 2."""
+    from composebus.bus_clock import BusClock
+
+    clock = BusClock()
+    clock.attach(lambda _now: None, interval=PERIOD)
+    real = clock._next_due
+    clock._next_due = lambda: (flaky.hit(), real())[1]
+    clock.start()
+    return clock.stop
+
+
+class _FastTime:
+    """``time`` as the service hub sees it, with a 2 s sleep made PERIOD long."""
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    @staticmethod
+    def sleep(_s):
+        time.sleep(PERIOD)
+
+
+def _drive_service_hub_supervise(flaky, monkeypatch, tmp_path):
+    """The hub's supervision tick (main thread in ``main()``): one workload's ``supervise`` raises."""
+    from service_hub import hub
+
+    monkeypatch.setattr(hub, "time", _FastTime())
+    fake = types.SimpleNamespace(
+        _running=True,
+        _snapshot_workloads=lambda: [("w", types.SimpleNamespace(supervise=flaky.hit))],
+        _snapshot_apps=lambda: [])
+    threading.Thread(target=lambda: hub.ServiceHub.supervise_loop(fake), daemon=True).start()
+    return lambda: setattr(fake, "_running", False)
+
+
+def _drive_kiosk_supervisor(flaky, monkeypatch, tmp_path):
+    """The kiosk's self-heal poll: ``runner.alive()`` raises on call 2 (and answers dead otherwise)."""
+    sys.path.insert(0, str(ROOT / "compose_projects" / "carousel"))
+    import kiosk
+
+    stop = threading.Event()
+    fake = types.SimpleNamespace(
+        _stop=stop, _log=lambda _m: None, boot=lambda: "booted",
+        wire_bus=lambda: ComposeIOBus(),
+        runner=types.SimpleNamespace(current="scene.yaml", alive=flaky.hit,
+                                     show=lambda *_a, **_k: "shown", stop=lambda: None))
+    threading.Thread(
+        target=lambda: kiosk.KioskSupervisor.run(fake, autostart=False, poll_s=PERIOD),
+        daemon=True).start()
+    return stop.set
+
+
+def _drive_nfc_poller(flaky):
+    """The NFC poll loop: the reader raises something other than PN532Error on call 2."""
+    from composeio.peripherals.nfc.poller import NfcPoller
+
+    reader = types.SimpleNamespace(read_passive_target_uid=lambda: (flaky.hit(), None)[1])
+    sink = types.SimpleNamespace(publish_state=lambda *_a, **_k: None)
+    poller = NfcPoller(reader, sink)
+    t = threading.Thread(target=lambda: poller.run(interval=PERIOD, iterations=8), daemon=True)
+    t.start()
+    return lambda: t.join(3.0)
+
+
+def _drive_peer_link_session(flaky, monkeypatch, tmp_path):
+    """The peer link's reconnect loop: building the session object raises on its 2nd attempt, a
+    kind of failure the loop's own OSError handler (the connect) does not cover."""
+    from composeio.peer import link as link_mod
+
+    class Conn:
+        def __init__(self, *_a, **_k):
+            flaky.hit()
+
+        def start(self):
+            pass
+
+        def send(self, _fr):
+            return True
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(link_mod, "socket", types.SimpleNamespace(
+        create_connection=lambda *_a, **_k: object()))
+    monkeypatch.setattr(link_mod, "F", types.SimpleNamespace(**{**vars(link_mod.F), "MuxConn": Conn}))
+    link = link_mod.PeerLink("127.0.0.1", 1, [], backoff_initial=0.005, backoff_max=0.01,
+                             jitter=0.0, connect_timeout=0.01)
+    link.start()
+    return link.stop
+
+
 CASES = {
     "storage_monitor": _drive_storage_monitor,
     "time_service": _drive_time_service,
@@ -278,6 +414,12 @@ CASES = {
     "fleet_hud.feed": _drive_fleet_hud_feed,
     "compose_plugins.runner in-process health poll": _drive_inprocess_health_poll,
     "composer_mcp.IntelligenceSession._heartbeat_loop": _drive_session_heartbeat,
+    "composebus.BusClock._run": _drive_bus_clock,
+    "compose_plugins._child health poll": _drive_child_health_poll,
+    "service_hub.ServiceHub.supervise_loop": _drive_service_hub_supervise,
+    "carousel.kiosk.KioskSupervisor.run": _drive_kiosk_supervisor,
+    "peripherals.nfc.NfcPoller.run": _drive_nfc_poller,
+    "peer.link.PeerLink._run": _drive_peer_link_session,
 }
 
 

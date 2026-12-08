@@ -6,10 +6,16 @@ Five fixes travel together in this release. Three are in this package (below). T
 need nothing from you beyond this kernel: a ComposeApp crossover now forwards every state receipt and not only a change,
 and a periodic source keeps going after one failed tick and says so as state (both in `python/CHANGELOG.md`).
 
-**This release contains one refusal.** `subscribe` and `subscribe_events` raise `ValueError` for a name with a `*` in it
-(second change below). The other two add names and fields (`declare_command`, `Namespace.command`, `BusMessage.retain`,
+**This release contains one refusal.** `subscribe` and `subscribe_events` raise `ValueError` for a name with a `*`, a `#` or
+a `+` in it (second change below). The other two add names and fields (`declare_command`, `Namespace.command`, `BusMessage.retain`,
 `Transport.do_not_retain`, `Transport.echoes_own_sends`, `ComposeIOBus.self_echo_early_evictions`) and change what a bus
 does only for a declared command (first change) or for a transport that echoes its own sends (third).
+
+The periodic-source fix (`python/CHANGELOG.md`) reaches this package once: the shared clock thread, `BusClock`, now survives a
+failure of its own loop (the due times and the sleep; a failing subscriber callback was already survived). The failure is
+logged (the first with its traceback, then at 2, 4, 8 ... in a row), the next round runs, and `BusClock.loop_failures` and
+`BusClock.last_loop_error` (the exception type name) say so as state. Before this, such a failure ended the clock thread, and
+with it `_bus/time` and every heartbeat.
 
 ### 1. A command is never retained, and a retained copy of one is never acted on
 
@@ -40,13 +46,14 @@ A caller that uses `declare_command` needs composebus 0.1.5; composeio and compo
 
 `subscribe("a/*", cb)` and `subscribe_events("a/*", cb)`
 accepted the name, made a namespace literally called `a/*`, and never called back: nothing was ever delivered and
-nothing said so. Any name with a `*` in it now raises `ValueError` at the call, before a namespace or a transport
-subscription is made, and the message names `subscribe_pattern`. `Module.subscribe` and the plug-in bus proxy go through
-these calls and raise the same way.
+nothing said so. The same held for the MQTT wildcards: `subscribe("a/+", cb)` and `subscribe("a/#", cb)` were accepted and
+never delivered. Any name with a `*`, a `#` or a `+` in it now raises `ValueError` at the call, before a namespace or a
+transport subscription is made, and the message names `subscribe_pattern`. `Module.subscribe` and the plug-in bus proxy go
+through these calls and raise the same way.
 
-**If you call `subscribe` or `subscribe_events`:** a name without a `*` is accepted as before. If your code passed a name
-with one, that subscription never delivered; change it to `subscribe_pattern("a/*", cb)` (states only, called on every
-publish, the matching namespace is passed to the callback).
+**If you call `subscribe` or `subscribe_events`:** a name without a `*`, `#` or `+` is accepted as before. If your code
+passed a name with one, that subscription never delivered; change it to `subscribe_pattern("a/*", cb)` (states only, called
+on every publish, the matching namespace is passed to the callback).
 
 What did not change, and is now written down (spec 21, `CXC-PS-DELIVERY`): an exact subscribe is called only when the value
 changed; `subscribe_pattern("a/*")` is called on every receipt, equal or not; events and log entries reach only

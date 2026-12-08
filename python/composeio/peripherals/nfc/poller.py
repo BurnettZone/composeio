@@ -159,9 +159,15 @@ class NfcPoller:
 
     def run(self, interval: float = 0.2, iterations: int | None = None) -> None:
         """Poll forever (or *iterations* times) at *interval* seconds."""
+        # One poll goes through the one guard ([CXC-SOB-TICK-SURVIVES]): an Exception that is not
+        # a PN532Error (a sink that raises, say) is logged and the next poll runs. Imported here
+        # so the driver module itself still imports no bus.
+        from composeio.source_bus import guarded_tick
+
+        poll = guarded_tick(self.poll_once, name=self.source, bus=self.sink)
         count = 0
         while iterations is None or count < iterations:
-            self.poll_once()
+            poll()
             count += 1
             if iterations is not None and count >= iterations:
                 break

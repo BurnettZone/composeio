@@ -40,7 +40,14 @@
   tick runs, and `park(on_tick=, name=, bus=)` says `failing`, `ok` or `stopped` as STATE on `_source/<name>/health`.
   A source that dies is seen as stale from its declared cadence; no "dead" state is published. A period lengthened by a slow
   tick is accepted. Two scans in the tests find the next unguarded `park` or thread loop. KNOWN and not closed: a receiver
-  learns a source's cadence only if it declares it itself.
+  learns a source's cadence only if it declares it itself. The same now holds for the loops that were found beside them: the
+  shared bus clock thread (a failure of its own loop is logged and the clock goes on; `BusClock.loop_failures` and
+  `last_loop_error` say so), a plug-in child's health poll, the service hub's supervision loop, the carousel kiosk's
+  self-heal poll, the NFC poller's loop and the peer link's reconnect loop (one failed session is logged and the link
+  tries again after its backoff).
+- `subscribe` and `subscribe_events` (the bus, a module, the plug-in bus proxy) now raise `ValueError` for a name with a `*`, a
+  `#` or a `+` in it, where they used to accept it, make a namespace of that name and never deliver (`subscribe("a/+", cb)`
+  never called back). For a family use `subscribe_pattern("a/*", cb)`. This is the one refusal of composebus 0.1.5.
 - A scene or composer file that names a namespace with a `*` anywhere but a trailing `/*` (or the whole name `*`) is refused
   when it is loaded, naming the file, and no longer fails later while the widgets are wired.
 - The publication check now refuses any commit whose author or committer address is not a GitHub noreply address (GitHub's own

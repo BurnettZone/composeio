@@ -92,6 +92,8 @@ class PeerLink(Transport):
         self._auth_rejected = False
         self._closed = threading.Event()
         self._runner: threading.Thread | None = None
+        self._delay = backoff_initial          # the reconnect loop's current backoff
+        self._give_up = False                  # set by an attempt that must end the loop
 
     # --- pull-initiated posture proof --------------------------------------
 
@@ -209,36 +211,51 @@ class PeerLink(Transport):
     # --- session loop ------------------------------------------------------
 
     def _run(self) -> None:
-        delay = self._backoff_initial
+        """The reconnect loop. Each attempt (one connect, one session) runs through the one guard
+        ([CXC-SOB-TICK-SURVIVES]): an Exception in it is logged and the link tries again after the
+        backoff, so no failure of one session ends the thread and leaves the link down with no sign."""
+        from composeio.source_bus import guarded_tick
+
+        self._delay = self._backoff_initial
+        attempt = guarded_tick(self._attempt, name="peer-link")
         while not self._stop.is_set():
-            try:
-                sock = socket.create_connection(
-                    (self._host, self._port), timeout=self._connect_timeout)
-            except OSError:
-                if not self._auto_reconnect or self._stop.is_set():
-                    return
-                self._sleep_backoff(delay)
-                delay = min(delay * 2, self._backoff_max)
-                continue
-            self._closed.clear()
-            self._ready.clear()
-            conn = F.MuxConn(sock, self._on_frame, self._on_close, name="link")
-            self._conn = conn
+            self._give_up = False
+            attempt()
+            if self._give_up:
+                return
+            self._sleep_backoff(self._delay)
+            self._delay = min(self._delay * 2, self._backoff_max)
+
+    def _attempt(self) -> None:
+        """One connect and, when it is made, the session until it drops. Sets ``_give_up`` where
+        the loop must end (stopped, auth rejected, no auto-reconnect)."""
+        try:
+            sock = socket.create_connection(
+                (self._host, self._port), timeout=self._connect_timeout)
+        except OSError:
+            self._give_up = not self._auto_reconnect or self._stop.is_set()
+            return
+        self._closed.clear()
+        self._ready.clear()
+        conn = F.MuxConn(sock, self._on_frame, self._on_close, name="link")
+        self._conn = conn
+        try:
             conn.start()
             conn.send({"ch": F.CH_HELLO, "token": self._auth_token,
                        "subs": self._subs, "peer_id": self.peer_id})
             # Wait for handshake result (hello_ok / hello_reject) or close.
             if self._ready.wait(self._connect_timeout) and self._connected:
-                delay = self._backoff_initial  # reset on a good session
-                self._closed.wait()            # block until this session drops
+                self._delay = self._backoff_initial  # reset on a good session
+                self._closed.wait()                  # block until this session drops
             else:
                 conn.close()
+        except Exception:
+            conn.close()                             # a half-made session is not left open
+            raise                                    # to the guard, which logs it
+        finally:
             self._connected = False
             self._conn = None
-            if self._auth_rejected or not self._auto_reconnect or self._stop.is_set():
-                return
-            self._sleep_backoff(delay)
-            delay = min(delay * 2, self._backoff_max)
+        self._give_up = self._auth_rejected or not self._auto_reconnect or self._stop.is_set()
 
     def _sleep_backoff(self, delay: float) -> None:
         jitter = 1.0 + random.uniform(-self._jitter, self._jitter)

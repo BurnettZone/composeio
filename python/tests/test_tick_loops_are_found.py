@@ -22,6 +22,9 @@ WHAT SCAN (b) CANNOT SEE (so a green run is not a proof):
   * what a handler DOES: any ``except Exception`` / ``BaseException`` / bare ``except`` that does
     not itself ``raise``, ``return`` or ``break`` counts as handling, even ``pass`` (silent), and a
     ``try`` that only catches a narrow type (``OSError``) does not;
+  * a guard is recognised by NAME: a local bound to ``guarded_tick(...)`` or ``survive_poll(...)`` in
+    the target's own body and called in the loop counts as handling, whatever it wraps; a guard
+    held on ``self`` or built elsewhere is not recognised;
   * a ``while`` loop whose protection is a ``try`` OUTSIDE the loop (one exception then ends the
     loop, which is the defect, so this IS flagged), or a guard applied by the caller;
   * code generated at run time and files outside the repository.
@@ -178,10 +181,6 @@ THREAD_ALLOW = {
         "_retry_active so the next held send starts a new thread; not periodic",
     ("python/composeio/render/widgets/terminal.py", "TerminalWidget._read_loop"):
         "PTY reader: a read error ends the session by design and the widget shows 'disconnected'",
-    ("python/composeio/peer/link.py", "PeerLink._run"):
-        "KNOWN GAP, NOT FIXED: the reconnect loop of one socket session handles OSError at "
-        "connect only; any other exception ends the thread and the link stays down with no "
-        "sign. This is the defect this file guards against; it is listed, not accepted",
     ("python/compose_plugins/compose_plugins/runner.py", "_Writer.run"):
         "the one writer of a plug-in's link: it blocks on its queue and writes what is there, not a "
         "periodic tick; a write error (OSError, a TimeoutError among them) ends it on purpose and "
@@ -192,10 +191,6 @@ THREAD_ALLOW = {
     ("python/composeio/peer/frame.py", "MuxConn._writer"):
         "blocks on a condition and writes queued frames, not a periodic tick; send errors are "
         "handled inside the loop and end the connection by design",
-    ("python/composebus/composebus/bus_clock.py", "BusClock._run"):
-        "the shared clock: tick_once() isolates each subscriber callback (log and survive). "
-        "KNOWN GAP, NOT FIXED: _sleep_s, _next_due and _steady in the loop body itself are "
-        "unguarded, so an exception there ends the clock that feeds every heartbeat",
     ("compose_projects/intelligence/console/data_sources.py", "DataSourceSupervisor._guarded"):
         "the supervisor of one source: it catches BaseException around src.run() on purpose, "
         "logs the crash once and does not restart it (CXC-SOB-RUN-BLOCKS)",
@@ -230,8 +225,24 @@ def _handler_keeps_going(h: ast.ExceptHandler) -> bool:
     return not any(isinstance(s, (ast.Raise, ast.Return, ast.Break)) for s in h.body)
 
 
-def _loop_is_handled(loop: ast.While) -> bool:
-    return any(isinstance(n, ast.Try) and any(_handler_keeps_going(h) for h in n.handlers)
+#: Functions whose RESULT is a guarded tick: ``source_bus.guarded_tick`` and the one guard of
+#: compose_plugins (``runner.survive_poll``), which cannot import the first.
+GUARD_FACTORIES = {"guarded_tick", "survive_poll"}
+
+
+def _guard_names(fn: ast.AST) -> set[str]:
+    """Local names bound to a guard: ``tick = guarded_tick(f, ...)`` in the function's own body."""
+    return {t.id for a in _walk_no_defs(fn)
+            if isinstance(a, ast.Assign) and isinstance(a.value, ast.Call)
+            and _call_name(a.value) in GUARD_FACTORIES
+            for t in a.targets if isinstance(t, ast.Name)}
+
+
+def _loop_is_handled(loop: ast.While, guards: set[str] = frozenset()) -> bool:
+    """A ``try`` with a keep-going ``except Exception`` in the loop, or a call, in the loop, of a
+    local name bound to a guard (``tick = guarded_tick(f)`` ... ``while ...: tick()``)."""
+    return any((isinstance(n, ast.Try) and any(_handler_keeps_going(h) for h in n.handlers))
+               or (isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in guards)
                for n in _walk_no_defs(loop))
 
 
@@ -274,26 +285,32 @@ def unguarded_thread_loops(source: str) -> tuple[list[tuple[int, str, str, int]]
         if not fns:
             unresolved += 1
         for fn in fns:
+            guards = _guard_names(fn)
             for loop in (n for n in _walk_no_defs(fn) if isinstance(n, ast.While)):
-                if not _loop_is_handled(loop):
+                if not _loop_is_handled(loop, guards):
                     bad.append((line, label, qual[fn], loop.lineno))
     return bad, unresolved
 
 
-def _scan_b() -> tuple[int, int, list[str], set[tuple[str, str]]]:
+def thread_loop_allowed(rel: str, func: str) -> bool:
+    """The allow-list lookup of scan (b): (path relative to the root, QUALIFIED function name)."""
+    return (rel, func) in THREAD_ALLOW
+
+
+def _scan_b(root: Path = ROOT) -> tuple[int, int, list[str], set[tuple[str, str]]]:
     targets = unresolved_total = 0
     bad: list[str] = []
     used: set[tuple[str, str]] = set()
-    for path in source_files():
+    for path in source_files(root):
         text = path.read_text(encoding="utf-8")
         if "Thread" not in text:
             continue
-        rel = path.relative_to(ROOT).as_posix()
+        rel = path.relative_to(root).as_posix()
         targets += len(thread_targets(ast.parse(text)))
         found, unresolved = unguarded_thread_loops(text)
         unresolved_total += unresolved
         for line, label, func, wline in found:
-            if (rel, func) in THREAD_ALLOW:
+            if thread_loop_allowed(rel, func):
                 used.add((rel, func))
             else:
                 bad.append(f"{rel}:{line} Thread({label}) -> {func}(), while at line {wline}")
@@ -376,6 +393,69 @@ def test_an_allow_listed_bare_name_in_a_new_class_is_not_covered():
     bad, _unresolved = unguarded_thread_loops(planted)
     assert [func for _l, _lab, func, _w in bad] == ["NewLink._run"]
     assert ("python/composeio/peer/link.py", "NewLink._run") not in THREAD_ALLOW
+
+
+_BARE_LOOP = (
+    "import threading\n"
+    "class {cls}:\n"
+    "    def start(self):\n"
+    "        threading.Thread(target=self._accept_loop).start()\n"
+    "    def _accept_loop(self):\n"
+    "        while True:\n"
+    "            self.work()\n"
+)
+
+
+def test_the_real_allow_list_lookup_is_by_qualified_name_not_bare_name(tmp_path):
+    """The shadow case, through the REAL lookup: ``PeerHub._accept_loop`` in peer/hub.py is allowed
+    by name; a NEW class in that same file whose loop is also called ``_accept_loop`` is a new,
+    unguarded loop and must stay red. Goes red if matching falls back to the bare function name.
+    The same file is read twice, first with the allowed class (the positive control: the scan
+    does let an allowed loop through, so a red below is the lookup's doing)."""
+    assert ("python/composeio/peer/hub.py", "PeerHub._accept_loop") in THREAD_ALLOW
+    rel = "python/composeio/peer/hub.py"
+    (tmp_path / "python/composeio/peer").mkdir(parents=True)
+    plant = tmp_path / rel
+
+    plant.write_text(_BARE_LOOP.format(cls="PeerHub"), encoding="utf-8")
+    _t, _u, bad, used = _scan_b(tmp_path)
+    assert bad == [] and used == {(rel, "PeerHub._accept_loop")}, (bad, used)
+
+    plant.write_text(_BARE_LOOP.format(cls="OtherHub"), encoding="utf-8")
+    _t, _u, bad, used = _scan_b(tmp_path)
+    assert len(bad) == 1 and "OtherHub._accept_loop" in bad[0], bad
+    assert used == set()
+
+
+def test_a_loop_that_calls_a_guard_bound_in_its_own_function_is_handled():
+    """``tick = guarded_tick(f)`` then ``while ...: tick()`` reaches the guard; a name that is not
+    bound to a guard in that function (a parameter, a global, a method) does not count."""
+    planted = (
+        "import threading\n"
+        "class S:\n"
+        "    def start(self):\n"
+        "        threading.Thread(target=self._guarded).start()\n"
+        "        threading.Thread(target=self._survived).start()\n"
+        "        threading.Thread(target=self._not_bound).start()\n"
+        "        threading.Thread(target=self._other_call).start()\n"
+        "    def _guarded(self):\n"
+        "        tick = guarded_tick(self.work, name='x')\n"
+        "        while not self.stop.wait(1):\n"
+        "            tick()\n"
+        "    def _survived(self):\n"
+        "        tick = runner.survive_poll(self.work, 'x')\n"
+        "        while not self.stop.wait(1):\n"
+        "            tick()\n"
+        "    def _not_bound(self):\n"
+        "        while not self.stop.wait(1):\n"
+        "            tick()\n"
+        "    def _other_call(self):\n"
+        "        tick = make_something(self.work)\n"
+        "        while not self.stop.wait(1):\n"
+        "            tick()\n"
+    )
+    bad, _unresolved = unguarded_thread_loops(planted)
+    assert sorted(f for _l, _lab, f, _w in bad) == ["S._not_bound", "S._other_call"]
 
 
 def test_the_scans_read_the_real_tree():

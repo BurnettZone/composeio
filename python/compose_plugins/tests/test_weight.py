@@ -5,11 +5,12 @@ bytes of a line, and ``too_heavy_unparsed`` the first check, on a line that is n
 numbers of the budget are written here, not read from the code."""
 from __future__ import annotations
 
-import gc
 import json
+import os
 import random
+import subprocess
 import sys
-import tracemalloc
+import threading
 
 import pytest
 
@@ -18,17 +19,67 @@ from compose_plugins import weight as W
 BUDGET = 64 * 1024
 
 
-def held(line: bytes) -> "tuple[int, object]":
-    """What ``json.loads`` of *line* holds, and the value."""
+#: ``tracemalloc`` counts the allocations of every thread of the process, so a number taken in the
+#: test process can include another test's daemon thread. The measures that need an exact number run
+#: in a child process with one thread: the line goes in on stdin, one integer comes out.
+_CHILD = """
+import gc, json, sys, tracemalloc
+from compose_plugins import weight as W
+mode = sys.argv[1]
+line = sys.stdin.buffer.read()
+gc.collect()
+tracemalloc.start()
+base = tracemalloc.get_traced_memory()[0]
+if mode == "held":
+    value = json.loads(line)
     gc.collect()
-    tracemalloc.start()
+    print(tracemalloc.get_traced_memory()[0] - base)
+else:
+    {"unparsed": W.too_heavy_unparsed, "digits": W.has_long_digit_run}[mode](line)
+    print(tracemalloc.get_traced_memory()[1] - base)
+"""
+
+
+def _traced(mode: str, line: bytes) -> int:
+    """The traced bytes of one operation on *line*, measured in a child with no other thread."""
+    import compose_plugins
+    import composebus
+    path = [os.path.dirname(os.path.dirname(os.path.abspath(m.__file__)))
+            for m in (compose_plugins, composebus)]
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(path + [os.environ.get("PYTHONPATH", "")]))
+    done = subprocess.run([sys.executable, "-c", _CHILD, mode], input=line, env=env,
+                          capture_output=True, timeout=120)
+    assert done.returncode == 0, done.stderr.decode()[-500:]
+    return int(done.stdout)
+
+
+def held(line: bytes) -> "tuple[int, object]":
+    """What ``json.loads`` of *line* holds (measured in a child), and the value (parsed here)."""
+    return _traced("held", line), json.loads(line)
+
+
+def test_a_measure_is_not_inflated_by_another_thread_that_allocates():
+    """``tracemalloc`` counts the allocations of EVERY thread of the process, and a whole-suite run has
+    other tests' daemon threads alive: a measure taken in this process can read the parse plus someone
+    else's bytes (once, 288 B over the weight, which sank a commit). So ``held`` measures in a child
+    that has no other thread. The same line, measured 12 times beside a thread that allocates and
+    frees as fast as it can, must read exactly what it reads alone."""
+    line = SHAPES["one text"]
+    alone = held(line)[0]
+    stop = threading.Event()
+
+    def churn():
+        while not stop.is_set():
+            [bytearray(64) for _ in range(50)]          # allocated, then freed at once
+
+    thread = threading.Thread(target=churn, daemon=True)
+    thread.start()
     try:
-        base = tracemalloc.get_traced_memory()[0]
-        value = json.loads(line)
-        gc.collect()
-        return tracemalloc.get_traced_memory()[0] - base, value
+        beside = [held(line)[0] for _ in range(12)]
     finally:
-        tracemalloc.stop()
+        stop.set()
+        thread.join(5)
+    assert beside == [alone] * 12, (alone, beside)
 
 
 def listed(item: bytes, size: int) -> bytes:
@@ -195,13 +246,7 @@ def test_the_unparsed_count_is_a_lower_bound_of_the_weight_so_it_never_refuses_a
 def test_a_line_of_16_mib_of_empty_lists_costs_a_count_not_a_parse():
     line = b'{"val":' + listed(b"[]", 16 * 1024 * 1024 - 20) + b"}"
     assert len(line) <= 16 * 1024 * 1024 and W.too_heavy_unparsed(line)
-    tracemalloc.start()
-    try:
-        base = tracemalloc.get_traced_memory()[0]
-        W.too_heavy_unparsed(line)
-        peak = tracemalloc.get_traced_memory()[1] - base
-    finally:
-        tracemalloc.stop()
+    peak = _traced("unparsed", line)
     assert peak < 64 * 1024, peak                 # a parse of it holds 358 MB
 
 
@@ -283,13 +328,8 @@ def test_a_run_of_digits_is_found_wherever_it_lies_in_a_line_even_across_a_chunk
 
 def test_the_scan_of_a_line_of_16_mib_holds_no_copy_of_it():
     line = b'{"val":"' + b"x" * (16 * 1024 * 1024 - 20) + b'"}'
-    tracemalloc.start()
-    try:
-        base = tracemalloc.get_traced_memory()[0]
-        assert not W.has_long_digit_run(line)
-        peak = tracemalloc.get_traced_memory()[1] - base
-    finally:
-        tracemalloc.stop()
+    assert not W.has_long_digit_run(line)
+    peak = _traced("digits", line)
     assert peak < 2 * 1024 * 1024, peak
 
 

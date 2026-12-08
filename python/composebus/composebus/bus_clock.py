@@ -197,6 +197,8 @@ class BusClock:
         #: stop, a tick given by hand), so it works out its sleep again.
         self._wake = threading.Event()
         self._autostart = autostart
+        self._loop_failures = 0
+        self._last_loop_error: str | None = None
         # Both clocks are taken ONCE, here.  The steady clock decides when; the
         # wall clock is only ever read for the value that is handed over.
         self._steady: Callable[[], float] = time.monotonic
@@ -385,19 +387,55 @@ class BusClock:
             return IDLE_PERIOD_S
         return min(MAX_SLEEP_S, max(MIN_PERIOD_S, due - self._steady()))
 
+    @property
+    def loop_failures(self) -> int:
+        """How many loop rounds in a row failed (0 when the last round was good).
+        The clock's own health, as state: a clock that is up but failing says so here."""
+        return self._loop_failures
+
+    @property
+    def last_loop_error(self) -> str | None:
+        """The exception TYPE name of the last failed loop round (never its message)."""
+        return self._last_loop_error
+
     def _run(self) -> None:
         while not self._stop.is_set():
-            # The sleep is worked out EVERY loop from the due times as they are
-            # now, and an attach cuts it short, so a new subscriber is served on
-            # its own interval without restarting the thread — which is what
-            # makes a second periodic namespace a one-line addition.
-            self._wake.wait(self._sleep_s())
-            self._wake.clear()
-            if self._stop.is_set():
-                return
-            due = self._next_due()
-            if due is not None and due <= self._steady():
-                self.tick_once()
+            try:
+                if self._round():
+                    return
+                if self._loop_failures:
+                    logger.warning("bus clock recovered after %d failed round(s)",
+                                   self._loop_failures)
+                    self._loop_failures = 0
+            # ONE try/except of this package's own, behaving like source_bus.guarded_tick
+            # (log thinned, survive, say so as state): composebus cannot import source_bus
+            # ([CXC-SOB-TICK-SURVIVES]). tick_once isolates each subscriber; this covers the
+            # loop's own work (the due times and the sleep), whose failure would otherwise
+            # end the clock that feeds every heartbeat and `_bus/time`.
+            except Exception as exc:                        # noqa: BLE001
+                self._loop_failures += 1
+                self._last_loop_error = type(exc).__name__
+                n = self._loop_failures
+                if n == 1:
+                    logger.error("bus clock round failed (continuing): %r", exc, exc_info=True)
+                elif n & (n - 1) == 0:
+                    logger.error("bus clock has failed %d rounds in a row; last: %r", n, exc)
+                self._stop.wait(MIN_PERIOD_S)               # a persistent fault must not spin
+
+    def _round(self) -> bool:
+        """One round of the loop. True when the clock was stopped."""
+        # The sleep is worked out EVERY loop from the due times as they are
+        # now, and an attach cuts it short, so a new subscriber is served on
+        # its own interval without restarting the thread — which is what
+        # makes a second periodic namespace a one-line addition.
+        self._wake.wait(self._sleep_s())
+        self._wake.clear()
+        if self._stop.is_set():
+            return True
+        due = self._next_due()
+        if due is not None and due <= self._steady():
+            self.tick_once()
+        return False
 
 
 # --------------------------------------------------------------------------- #
