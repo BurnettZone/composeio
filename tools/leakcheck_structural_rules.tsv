@@ -1,0 +1,21 @@
+# The structural rules of the leak check: shapes, not terms. They name nobody, so they live in the public tree and tools/leakcheck.py loads
+# them in EVERY mode, the merge gate included; the private vocabulary holds only private terms. One rule a line, fields separated by a tab:
+#   pattern <TAB> control <TAB> why <TAB> name       (the format of tools/publication_scan.py's terms files)
+# Absolute home paths of Linux and macOS come from tools/disclosure_guard.py's BUILTIN_RULES, which leakcheck.py loads as well.
+# A control is written with {u+XX} (the hex code of one character) wherever its own rule would otherwise match this very file:
+# leakcheck.py turns each token into its character before the rule meets its control. Do not write a whole address here.
+# Exempt by design: GitHub's noreply form and the git user of a forge host, reserved example domains, image names with a pixel-density suffix, version numbers. No line is exempt by
+# its shape: a file whose content a person has read is named, by exact path and blob id, in leakcheck_structural_exceptions.tsv.
+(?<![A-Za-z0-9._%+$-])(?!(?:no-?reply|git)@)[A-Za-z0-9._%+-]+@(?!(?:users\.noreply\.github\.com|(?:[A-Za-z0-9-]+\.)*(?:invalid|test|example|localhost|local)\b|(?:[A-Za-z0-9-]+\.)*example\.(?:com|org|net)\b))(?:[A-Za-z0-9-]+\.)+(?!(?:png|jpe?g|gif|webp|svg|ico|avif)\b)[A-Za-z]{2,}\b	contact jane{u+2e}roe{u+40}mail{u+2e}corp-test{u+2e}org	a whole email address names a person or an organisation; write test values in parts, and use a noreply address or an example domain in documentation	structural-email
+(?<![0-9.])10\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9]?[0-9])\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9]?[0-9])\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9]?[0-9])(?![0-9]|\.[0-9])	host 10{u+2e}20{u+2e}30{u+2e}40	a private IPv4 address (10/8) names one network; use a placeholder host name	structural-private-ip-10
+(?<![0-9.])172\.(?:1[6-9]|2[0-9]|3[01])\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9]?[0-9])\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9]?[0-9])(?![0-9]|\.[0-9])	host 172{u+2e}20{u+2e}30{u+2e}40	a private IPv4 address (172.16/12) names one network; use a placeholder host name	structural-private-ip-172
+(?<![0-9.])192\.168\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9]?[0-9])\.(?:25[0-5]|2[0-4][0-9]|[01]?[0-9]?[0-9])(?![0-9]|\.[0-9])	host 192{u+2e}168{u+2e}30{u+2e}40	a private IPv4 address (192.168/16) names one network; use a placeholder host name	structural-private-ip-192
+(?<![A-Za-z0-9])[A-Za-z]:\\{1,2}Users\\{1,2}(?!(?:you|user|username|youruser|me|public|default|all users)\\|<|%)[A-Za-z0-9_.-]+\\	C{u+3a}\Users\jdoe\x	an absolute path from one machine; use a relative path or an environment variable	structural-windows-home
+\b(?:AKIA|ASIA)[0-9A-Z]{16}\b	AKIAABCDEFGHIJKLMNO{u+50}	a cloud access key id shape	structural-aws-key
+\bgh[pousr]_[A-Za-z0-9]{36,}\b	ghp_abcdefghijklmnopqrstuvwxyz012345678{u+39}	a GitHub token shape	structural-github-token
+\bgithub_pat_[A-Za-z0-9_]{22,}	github_pat_ABCDEFGHIJKLMNOPQRSTU{u+56}	a GitHub fine-grained token shape	structural-github-pat
+\bxox[abprs]-[A-Za-z0-9-]{10,}	xoxb-123456789{u+30}	a Slack token shape	structural-slack-token
+\bAIza[0-9A-Za-z_-]{35}\b	AIzaAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA{u+41}	a Google API key shape	structural-google-key
+\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{32,}	sk-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa{u+61}	an API secret key shape	structural-api-secret-key
+\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}	eyJaaaaaaaaaa.eyJbbbbbbbbbb.ccccccccc{u+63}	a signed token (JWT) shape	structural-jwt
+-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----	-----BEGIN RSA PRIVATE KEY----{u+2d}	a private key header	structural-private-key

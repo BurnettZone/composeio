@@ -50,9 +50,17 @@ def load_guard():
     return mod
 
 
+def load_leakcheck():
+    spec = importlib.util.spec_from_file_location("_composeio_leakcheck", TOOLS / "leakcheck.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def rules_of(guard, pdir):
-    """-> [(name, control)] for every rule the guard will load: its builtins, then both private files."""
+    """-> [(name, control)] for every rule the gate will load: the guard's builtins, the public structural rules, then both private files."""
     out = [(r.name, r.control) for r in guard.BUILTIN_RULES]
+    out += [(name, control) for _pattern, control, _why, name in load_leakcheck().public_rules()]
     for fn in ("publish-vocabulary.tsv", "disclosure-denylist.tsv"):
         p = pdir / fn
         if not p.is_file():
@@ -345,7 +353,8 @@ def _noreply_variants_case(ctx):
     smuggled = raw_commit(repo, g(repo, "rev-parse", "HEAD"), committer=f"a<{outside}> <{OWN_ADDRESS}> 1700000000 +0000")
     shas["brackets in the name"] = smuggled
     rc, res, f, out, _doc = each_commit(repo, base, ctx.pdir, ctx.work, "red-each-not-noreply-variants", head=smuggled)
-    # only the identity rules' findings (not-noreply, malformed): a vocabulary may also match the text of such a commit (GitHub's address, a name), which is its own finding
+    # only the identity rules' findings (not-noreply, malformed): a vocabulary may also match the text of such a commit (GitHub's address, a name), and the
+    # public email rule may match a header that holds a lookalike address; each is its own finding
     counts = {k: sum(1 for x in f if x["commit"] == sha and x["rule"] in ("identity-not-noreply", "identity-malformed")) for k, sha in shas.items()}
     want = {k: (0 if k == "upper case" else 1) for k in shas}
     shown = any(part in out for part in ("outside-company", "someone", "example.org"))

@@ -1,0 +1,5 @@
+# Public exceptions of the structural rules (tools/leakcheck_structural_rules.tsv): exact path, blob id and reason, one a line, separated by
+# tabs: the format and the key of the gate's private publication-exceptions.tsv. tools/leakcheck.py loads it in every mode, for the structural
+# rules only (the rules named structural-*); identities, messages, file names, held paths and every private term still read these files.
+# The row is keyed by the blob, so ANY change of a listed file reads red again until a person reads the new version and writes its row.
+services/node-red-composeio/package-lock.json	442f7a8eb1c697d8ed82f80aa33113125bbf2c42	third-party npm deprecation notice; not our address

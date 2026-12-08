@@ -2,7 +2,7 @@
 """ComposeIO's leak check: a thin caller of the shared publication scan (tools/publication_scan.py) with this project's terms.
 
     leakcheck.py diff --base REF [--head REF] [--repo DIR] [--pr-text FILE] [--private-dir DIR] [--report FILE] [--neutrality-terms FILE]
-    leakcheck.py commits --base REF [--head REF] [--repo DIR] [--private-dir DIR] [--report FILE] [--max-commits N | --all-history]
+    leakcheck.py commits --base REF [--head REF] [--repo DIR] [--private-dir DIR | --structural-only] [--report FILE] [--max-commits N | --all-history]
     leakcheck.py tree [--rev REF] [--repo DIR] [--private-dir DIR] [--report FILE] [--neutrality-terms FILE]
         exit 0 green; 1 red or refused (never a pass); 2 the check could not start (a ref that names no commit)
 
@@ -42,6 +42,12 @@ An identity header passes only if its raw line holds exactly one `<` and one `>`
 (%ae, %ce) must pass as well: a name that holds angle brackets cannot make the rule judge another address than git does.
 This rule does not depend on the terms: it holds when the vocabulary lists no address at all.
 
+THE PUBLIC EXCEPTIONS OF THE STRUCTURAL RULES. tools/leakcheck_structural_exceptions.tsv has the format of the private exceptions file (exact path,
+blob id, reason, one a line, separated by tabs) and every mode loads it, but it exempts a file's content from the structural rules only
+(the rules named structural-*): identities, messages, file names, held paths and every private term still read it. It is keyed by blob, so the
+next change of an exempted file reads red again until a person reads the new version and writes its row. There is no exemption by the shape
+of a line.
+
 THE GUARD'S OWN FILE. tools/disclosure_guard.py holds the control lines of its structural rules, so a version of it is red
 unless the exceptions file names that exact version. A change that touches it always prints that a person must read it.
 No other file is exempt, and no file is exempt by its name alone.
@@ -54,6 +60,12 @@ merge base (the revision, for `tree`), each stood for by an empty marker with a 
 equals the stem of an `agents/<stem>.md` file does not apply in these modes (the scan writes no file under its own name).
 The environment never turns the rules on: FACTLATTICE_NEUTRALITY_TERMS, FACTLATTICE_NEUTRALITY_CONTEXTS and
 FACTLATTICE_CORPUS_CONFIG are removed from the guard's environment.
+
+THE STRUCTURAL RULES ARE PUBLIC, AND EVERY MODE LOADS THEM. tools/leakcheck_structural_rules.tsv holds the shapes (a whole email address, a
+private IPv4 address, an absolute Windows home path, credential shapes); the guard's own list adds the Linux and macOS home paths. They name
+nobody, so the private vocabulary holds only private terms. `commits --structural-only` loads NO private file (it refuses --private-dir, and
+the environment's folder is not read): the pre-push hook runs it, and says on every run that the private-term rules did NOT run.
+A change to tools/disclosure_guard.py reads red in that mode: the version that the private exceptions file names is not read there.
 
 TIME. git answers within $COMPOSEIO_LEAKCHECK_GIT_SECONDS (default 120) and the scan ends within
 $COMPOSEIO_LEAKCHECK_SCAN_SECONDS (default 600), or the run is refused. The scan also ends when this process does.
@@ -76,6 +88,8 @@ HERE = pathlib.Path(__file__).resolve().parent
 GUARD = HERE / "disclosure_guard.py"
 SCANNER = HERE / "publication_scan.py"
 VOCAB, DENY, EXCEPTIONS = "publish-vocabulary.tsv", "disclosure-denylist.tsv", "publication-exceptions.tsv"
+PUBLIC_RULES = HERE / "leakcheck_structural_rules.tsv"      # the structural rules (shapes, no term): one source for every mode
+PUBLIC_EXCEPTIONS = HERE / "leakcheck_structural_exceptions.tsv"      # exact path, blob id, reason: for the structural rules only, every mode
 EXCLUDE = "PUBLISH-EXCLUDE"
 EXCLUDE_RULE = "publish-exclude-path"
 GUARD_PATH = "tools/disclosure_guard.py"
@@ -93,6 +107,8 @@ UNSAFE_PATH = re.compile(r'["\\\x00-\x1f\x7f]')
 MAX_COMMITS = 200                        # `commits` refuses a longer range unless --max-commits or --all-history says otherwise
 SECONDS = {"git": ("COMPOSEIO_LEAKCHECK_GIT_SECONDS", 120), "scan": ("COMPOSEIO_LEAKCHECK_SCAN_SECONDS", 600)}
 WORK_PREFIX = "leakcheck-"
+STRUCTURAL_NOTE = ("[leakcheck] STRUCTURAL-ONLY: the private-term rules (vocabulary, denylist, exceptions) did NOT run and no private file was read; "
+                   "only the public structural rules, identities, messages, file names and held paths were checked: a green is not 'no private term present'")
 
 
 class CouldNotRun(Exception):
@@ -192,11 +208,33 @@ def excluded(rel, entries):
     return any(rel.startswith(e) if e.endswith("/") else rel == e for e in entries)
 
 
+def public_rules():
+    """-> [(pattern, control, why, name)] of the public structural rules file, each control with its `{u+XX}` tokens turned into the
+    character they stand for (the file never holds a whole address or key, so no scan finds one in it). Raises CouldNotRun for a file that
+    is missing or whose row is not four fields; the message names the line, never the row."""
+    try:
+        text = PUBLIC_RULES.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        raise CouldNotRun(f"the structural rules file {PUBLIC_RULES.name} cannot be read") from None
+    rows = []
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) != 4:
+            raise CouldNotRun(f"{PUBLIC_RULES.name}: line {n} is not pattern, control, why and name")
+        parts[1] = re.sub(r"\{u\+([0-9a-fA-F]{2,6})\}", lambda m: chr(int(m.group(1), 16)), parts[1])
+        rows.append(tuple(parts))
+    return rows
+
+
 def structural_terms(work):
-    """-> a terms file holding the guard's own structural rules (an absolute home path), written from its list at run time."""
+    """-> a terms file holding the structural rules: the guard's own (an absolute home path), written from its list at run time, and the
+    public rules file's (email addresses, private addresses, credential shapes). Every mode loads it."""
     rows = []
     for r in _load("disclosure_guard").BUILTIN_RULES:
         rows.append("\t".join(re.sub(r"[\t\r\n]+", " ", x) for x in (r.rx.pattern, r.control, r.why, r.name)))
+    rows += ["\t".join(row) for row in public_rules()]
     path = pathlib.Path(work) / "structural-terms.tsv"
     path.write_text("\n".join(rows) + "\n", encoding="utf-8")
     return path
@@ -246,17 +284,34 @@ def scan_command(a, pdir, work, what):
     """-> the command line of the shared scan for this run. `what` names the range or the tree (its own arguments; the revision
     under judgement is the one after --head or --tree). Raises READ.Refused when the private dir is part of that tree."""
     revision = what[what.index("--tree" if "--tree" in what else "--head") + 1]
-    reason = private_in_tree(a, pathlib.Path(a.repo).resolve(), pdir, revision)
+    reason = None if structural_only(a) else private_in_tree(a, pathlib.Path(a.repo).resolve(), pdir, revision)
     if reason:
         raise READ.Refused(reason)
-    cmd = [sys.executable, "-I", str(SCANNER), "--repo", str(pathlib.Path(a.repo).resolve()), "--work", str(pathlib.Path(work) / "scan"),
-           "--report", str(pathlib.Path(work) / "scan-report.json"), "--seconds", str(seconds("git")),
-           "--terms", str(pdir / VOCAB), "--terms", str(pdir / DENY), "--terms", str(structural_terms(work)),
-           "--held-paths-file", EXCLUDE, "--held-paths-rule", EXCLUDE_RULE, "--note-path", GUARD_PATH,
-           "--allow-merge-committer", MERGE_COMMITTER, "--end-with-stdin", *what]
+    return [sys.executable, "-I", str(SCANNER), "--repo", str(pathlib.Path(a.repo).resolve()), "--work", str(pathlib.Path(work) / "scan"),
+            "--report", str(pathlib.Path(work) / "scan-report.json"), "--seconds", str(seconds("git")), *terms_arguments(a, pdir, work),
+            "--held-paths-file", EXCLUDE, "--held-paths-rule", EXCLUDE_RULE, "--note-path", GUARD_PATH,
+            "--allow-merge-committer", MERGE_COMMITTER, "--end-with-stdin", *what]
+
+
+def structural_only(a):
+    """True when the run asked for the structural rules alone (`commits --structural-only`: no private file is read)."""
+    return bool(getattr(a, "structural_only", False))
+
+
+def terms_arguments(a, pdir, work):
+    """-> the scan's terms and exceptions arguments: the private files then the structural rules, or the structural rules alone."""
+    structural = ["--terms", str(structural_terms(work)), "--scoped-exceptions", str(PUBLIC_EXCEPTIONS), "--scoped-rule-prefix", "structural-"]
+    if structural_only(a):
+        return structural
+    out = ["--terms", str(pdir / VOCAB), "--terms", str(pdir / DENY), *structural]
     if (pdir / EXCEPTIONS).is_file():
-        cmd += ["--exceptions", str(pdir / EXCEPTIONS)]
-    return cmd
+        out += ["--exceptions", str(pdir / EXCEPTIONS)]
+    return out
+
+
+def private_state(a, pdir):
+    """What the scope line says of the private folder."""
+    return "not read (structural-only)" if structural_only(a) else ("present" if pdir.is_dir() else "MISSING")
 
 
 def identity_passes(header, name, address, parents):
@@ -377,7 +432,7 @@ def _checked(doc, rc, ranged):
 
 def _refusal(reason):
     return {"result": "refused", "findings_count": 0, "commits": [], "findings": [], "refusals": [reason], "kinds": {}, "read": {},
-            "exceptions_used": [], "noted_paths": {}}
+            "exceptions_used": [], "scoped_exceptions_used": [], "noted_paths": {}}
 
 
 # ---- neutrality terms: the guard, over the objects the scan wrote (module docstring) ----------------------------------------------
@@ -453,6 +508,8 @@ def _notes(doc):
         emit("[leakcheck] kinds read: " + ", ".join(f"{k} {n}" for k, n in sorted(doc["kinds"].items())))
     for used in doc.get("exceptions_used", []):
         emit(f"[leakcheck] exception used (its content was not matched; the exceptions file names this exact version): {used}")
+    for used in doc.get("scoped_exceptions_used", []):
+        emit(f"[leakcheck] public exception used (only the structural rules skipped its content; the exceptions file names this exact version): {used}")
     for path, where in doc.get("noted_paths", {}).items():
         emit(f"[leakcheck] NOTE: {path} is changed by {', '.join(sorted(set(where)))}: a person must read that change "
              "(the scan reads it like any file; its own control lines are findings unless the exceptions file names this version)")
@@ -483,7 +540,7 @@ def _check_commits(a, repo, pdir, work):
         limit = ["--max-commits", str(a.max_commits or MAX_COMMITS)]
         what = (["--head", head, "--all-history", "--max-commits", "1000000"] if a.all_history else ["--base", base, "--head", head, *limit])
         scope = f"commits {(base or 'the first commit')[:12]}..{head[:12]}"
-        emit(f"[leakcheck] {scope}: every commit, each read against each of its parents; private dir: {'present' if pdir.is_dir() else 'MISSING'}")
+        emit(f"[leakcheck] {scope}: every commit, each read against each of its parents; private dir: {private_state(a, pdir)}")
         doc = _scan(a, pdir, work, what)
     except CouldNotRun as e:
         emit(f"[leakcheck] COULD NOT RUN: {e}")
@@ -499,7 +556,7 @@ def _check_commits(a, repo, pdir, work):
     final = 0 if result == "green" else 1
     out = {"schema": "composeio-leakcheck-commits-report/2", "mode": "commits", "scope": scope, "result": result, "exit_code": final,
            "commits_in_range": None if doc.get("stopped") else len(doc["commits"]), "commits": doc["commits"], "findings": doc["findings"],
-           "refusals": doc["refusals"], "kinds": doc["kinds"], "read": doc["read"]}
+           "refusals": doc["refusals"], "kinds": doc["kinds"], "read": doc["read"], "structural_only": structural_only(a)}
     failed = _write_report(a.report, out)
     if failed:
         doc["refusals"].append(failed)
@@ -512,6 +569,70 @@ def _check_commits(a, repo, pdir, work):
         emit(f"[leakcheck] RESULT: {result.upper()}: {n} of {doc['read'].get('commits', 0)} commit(s) scanned ({scope}), {doc['findings_count']} finding(s) in "
              f"{sum(1 for c in doc['commits'] if c['findings'])} commit(s), {took}, exit {final}. The matched text is not printed.")
     return final
+
+
+def _commits(a, repo, pdir, work):
+    """`commits` with the structural-only note said before the scan and again beside the verdict, where it is read."""
+    if structural_only(a):
+        emit(STRUCTURAL_NOTE)
+    final = _check_commits(a, repo, pdir, work)
+    if structural_only(a):
+        emit(STRUCTURAL_NOTE)
+    return final
+
+
+def tag_objects(repo, obj):
+    """-> [raw text of each annotated tag object] from `obj` down through tags of tags (at most 8). Raises CouldNotRun for an object
+    that is not a tag."""
+    out = []
+    while len(out) < 8:
+        if git(repo, "cat-file", "-t", obj).strip() != "tag":
+            break
+        raw = git(repo, "cat-file", "tag", obj)
+        out.append(raw)
+        m = re.match(r"object ([0-9a-f]{40,64})\n", raw)
+        if not m:
+            break
+        obj = m.group(1)
+    if not out:
+        raise CouldNotRun("the object named by --object is not an annotated tag")
+    return out
+
+
+def tag_findings(raw, work):
+    """-> [(place, rule)] for one tag object's text: the structural rules over every reading of the whole object (the tagger line and
+    the message) and the identity rule for its tagger. A place names a line, never the text; a tag with no tagger line has no identity to judge."""
+    scan = _load("publication_scan")
+    rules, problems = scan.load_terms([structural_terms(work)])
+    if problems:
+        raise CouldNotRun("the structural rules cannot be loaded: " + "; ".join(problems))
+    content = scan.Content(rules, READ.Budget())
+    content.read(raw.encode("utf-8", errors="surrogateescape"))
+    if content.problems:
+        raise CouldNotRun("a tag object could not be read: " + "; ".join(content.problems))
+    found = [(f"line {n}" + (f" ({how})" if how else ""), rule) for n, rule, how in content.hits]
+    for line in raw.split("\n\n", 1)[0].split("\n"):
+        if line.startswith("tagger "):
+            m = IDENTITY_LINE.fullmatch("committer " + line[len("tagger "):])
+            found += [(w, r) for r, w in identity_problem("tagger", m, m.group(3) if m else "", 1)]
+    return found
+
+
+def _tag(a, repo, pdir, work):
+    """`tag`: the annotated tag object (and a tag of a tag) that a push publishes, read with the structural rules alone."""
+    emit(STRUCTURAL_NOTE)
+    try:
+        sha = a.object
+        if not re.fullmatch(r"[0-9a-f]{40,64}", sha):
+            raise CouldNotRun("--object must be a whole object id")
+        found = [(i, w, r) for i, raw in enumerate(tag_objects(repo, sha)) for w, r in tag_findings(raw, work)]
+    except CouldNotRun as e:
+        emit(f"[leakcheck] COULD NOT RUN: {e}")
+        return 2
+    for i, where, rule in found:
+        emit(f"        tag object {sha[:12]} (level {i + 1}): {where}  [{rule}]")
+    emit(f"[leakcheck] RESULT: {'RED' if found else 'GREEN'}: tag {sha[:12]}, {len(found)} finding(s), exit {1 if found else 0}. The matched text is not printed.")
+    return 1 if found else 0
 
 
 def _neutrality(a, repo, pdir, work, revision):
@@ -575,6 +696,13 @@ def _check(a, repo, pdir, work):
     return final
 
 
+def _check_arguments(ap, a):
+    if a.mode == "commits" and bool(a.base) == a.all_history:
+        ap.error("commits needs --base, or --all-history")
+    if structural_only(a) and a.private_dir:
+        ap.error("--structural-only cannot be combined with --private-dir: it reads no private file")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="mode", required=True)
@@ -589,7 +717,11 @@ def main(argv=None):
     c.add_argument("--head", default="HEAD")
     c.add_argument("--max-commits", type=int, help=f"refuse a longer range (default {MAX_COMMITS})")
     c.add_argument("--all-history", action="store_true", help="every commit of HEAD's history, with no limit (by hand, never in the queue)")
-    for s in (d, t, c):
+    c.add_argument("--structural-only", action="store_true",
+                   help="read no private file: only the public structural rules, identities, messages, file names and held paths (the pre-push hook)")
+    g = sub.add_parser("tag", help="an annotated tag object, structural rules only (the pre-push hook)")
+    g.add_argument("--object", required=True, help="the tag object's id")
+    for s in (d, t, c, g):
         s.add_argument("--repo", default=".")
         s.add_argument("--private-dir")
         s.add_argument("--report", help="write the JSON report here")
@@ -599,13 +731,12 @@ def main(argv=None):
                        help="ask for the neutrality rules: a freshly generated terms file (off otherwise; the environment never turns them on)")
         s.add_argument("--neutrality-contexts", metavar="FILE", help="its table of false-positive contexts (default: <private dir>/" + CONTEXTS_FILE + ")")
     a = ap.parse_args(argv)
-    if a.mode == "commits" and bool(a.base) == a.all_history:
-        ap.error("commits needs --base, or --all-history")
+    _check_arguments(ap, a)
     repo = pathlib.Path(a.repo).resolve()
     pdir = private_dir(repo, a.private_dir)
     # The work folder holds a copy of every object read (private-derived findings are not in it, the objects are): tools/workdir.py
     # removes it on every exit unless --keep or COMPOSEIO_KEEP_WORK=1 asks to keep it.
-    body = _check_commits if a.mode == "commits" else _check
+    body = {"commits": _commits, "tag": _tag}.get(a.mode, _check)
     return load_workdir().run_in_work_dir(WORK_PREFIX, "leakcheck", lambda w: body(a, repo, pdir, pathlib.Path(w)), keep=a.keep)
 
 
