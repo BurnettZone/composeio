@@ -618,15 +618,12 @@ def run(jsonl_path: str, intelligence_id: str, mqtt_url: str, from_start: bool =
             emit_avatar(av)
         last_avatar = [time.time()]  # boxed so the idle callback can update it
 
-        def _idle() -> None:
+        def _idle_tick() -> None:
             # No new complete line: re-classify on a slow cadence so a finished burst of work
             # decays focused -> contemplative -> grounded even though no new lines arrive.
-            # ALSO the stop check ([CXC-SOB-RUN-BLOCKS] leg 3): `follow_lines` is an
-            # infinite generator and this idle hook is the ONLY code that runs on a
-            # quiet transcript, so it is the only place a stop signal can be noticed
-            # without waiting for the next line — which may never come.
-            if stop is not None and stop.is_set():
-                raise _Stopped()
+            # This is a periodic tick, so it runs through the ONE guard
+            # ([CXC-SOB-TICK-SURVIVES]): an Exception in it is logged and the next idle
+            # call runs; it does not end `run()`.
             now = time.time()
             if now - last_avatar[0] >= AVATAR_POLL_S:
                 last_avatar[0] = now
@@ -635,6 +632,19 @@ def run(jsonl_path: str, intelligence_id: str, mqtt_url: str, from_start: bool =
                     emit_avatar(av)
             if last_av[0] is not None and reassert.due():
                 emit_avatar(last_av[0])          # the unchanged value, renewed
+
+        _idle_guarded = source_bus.guarded_tick(_idle_tick, name=SRC, bus=b)
+
+        def _idle() -> None:
+            # The stop check ([CXC-SOB-RUN-BLOCKS] leg 3): `follow_lines` is an
+            # infinite generator and this idle hook is the ONLY code that runs on a
+            # quiet transcript, so it is the only place a stop signal can be noticed
+            # without waiting for the next line — which may never come. It stays
+            # OUTSIDE the guard: `_Stopped` is an Exception and the guard would
+            # swallow it.
+            if stop is not None and stop.is_set():
+                raise _Stopped()
+            _idle_guarded()
 
         # follow_lines yields only COMPLETE lines — a partial mid-write line (e.g. a large Agent
         # dispatch/completion still being flushed) is BUFFERED, never dropped as a fragment.

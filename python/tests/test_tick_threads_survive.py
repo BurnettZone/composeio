@@ -400,6 +400,47 @@ def _drive_peer_link_session(flaky, monkeypatch, tmp_path):
     return link.stop
 
 
+def _drive_transcript_idle(flaky, monkeypatch, tmp_path):
+    """The transcript publisher's idle hook (the quiet-transcript tick of ``follow_lines``): the avatar
+    re-classification raises on call 2. The hook also raises ``_Stopped`` to stop the loop, which the
+    guard must not swallow (the stop is asserted by the thread ending)."""
+    import tail_follow
+    import transcript_publisher as tp
+
+    real_follow = tail_follow.follow_lines
+    monkeypatch.setattr(tail_follow, "follow_lines",
+                        lambda fh, poll_s=0.5, on_idle=None: real_follow(fh, poll_s=PERIOD, on_idle=on_idle))
+    monkeypatch.setattr(tp, "AVATAR_POLL_S", 0.0)
+    monkeypatch.setattr(tp.TranscriptPublisher, "avatar_event", lambda _self, _now: (flaky.hit(), None)[1])
+    jsonl = tmp_path / "session.jsonl"
+    jsonl.write_text("")
+    stop = threading.Event()
+    t = threading.Thread(
+        target=lambda: tp.run(str(jsonl), f"idle-guard-{id(flaky)}", "mqtt://127.0.0.1:1",
+                              bus=ComposeIOBus(), stop=stop), daemon=True)
+    t.start()
+
+    def _stop():
+        stop.set()
+        t.join(3.0)
+        assert not t.is_alive(), "the stop Event did not end run(): the guard swallowed _Stopped"
+
+    return _stop
+
+
+def _drive_config_watch(flaky, monkeypatch, tmp_path):
+    """The UART bridge's config watch loop: the ACK deadline check raises on call 2."""
+    from uart_mqtt_bridge.config_server import ConfigServer
+
+    srv = ConfigServer(lambda _m: None, lambda _d: b"x", [], pace_ms=0, poll_sec=PERIOD,
+                       ack_check_sec=PERIOD)
+    monkeypatch.setattr(srv, "check_timeouts", flaky.hit)
+    stop = threading.Event()
+    t = threading.Thread(target=srv.run_watch, args=(stop,), daemon=True)
+    t.start()
+    return lambda: (stop.set(), t.join(3.0))
+
+
 CASES = {
     "storage_monitor": _drive_storage_monitor,
     "time_service": _drive_time_service,
@@ -420,6 +461,8 @@ CASES = {
     "carousel.kiosk.KioskSupervisor.run": _drive_kiosk_supervisor,
     "peripherals.nfc.NfcPoller.run": _drive_nfc_poller,
     "peer.link.PeerLink._run": _drive_peer_link_session,
+    "transcript_publisher.run idle hook": _drive_transcript_idle,
+    "uart_mqtt_bridge.ConfigServer.run_watch": _drive_config_watch,
 }
 
 
@@ -434,6 +477,32 @@ def test_a_tick_that_raises_once_does_not_end_the_loop(name, monkeypatch, tmp_pa
             f"{name}: the loop stopped ticking after the exception (calls so far: {flaky.n})")
     finally:
         stopper()
+
+
+@pytest.mark.parametrize("which", ["poll_once", "check_timeouts"])
+def test_the_config_watch_failures_are_caught_by_the_guard_not_by_a_copy(which, monkeypatch, caplog):
+    """No source repeats the guard as its own try/except: a failure in either half of the config
+    watch loop is reported by the ONE guard (logger ``composeio.source_bus``), and the loop goes on.
+    A hand-copied try/except also survives, so the loop reaching a fifth call is not enough; the
+    guard's own record is the proof that the guard is what holds the loop."""
+    import logging
+    from uart_mqtt_bridge.config_server import ConfigServer
+
+    flaky = Flaky(bad=2)
+    srv = ConfigServer(lambda _m: None, lambda _d: b"x", [], pace_ms=0, poll_sec=PERIOD,
+                       ack_check_sec=PERIOD)
+    monkeypatch.setattr(srv, which, flaky.hit)
+    stop = threading.Event()
+    t = threading.Thread(target=srv.run_watch, args=(stop,), daemon=True)
+    with caplog.at_level(logging.ERROR):
+        t.start()
+        try:
+            assert _wait_for(lambda: flaky.n >= 5), f"the watch loop stopped ({flaky.n} calls)"
+        finally:
+            stop.set()
+            t.join(3.0)
+    guard = [r for r in caplog.records if r.name == "composeio.source_bus" and "tick failed" in r.getMessage()]
+    assert guard, f"the failure was not reported by the guard: {[(r.name, r.getMessage()) for r in caplog.records]}"
 
 
 # --------------------------------------------------------------------------- #
