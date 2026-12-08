@@ -314,7 +314,7 @@ def _run_healthcheck(path):
     import sys
     from pathlib import Path
     py_dir = str(Path(host.__file__).resolve().parents[1])
-    env = dict(os.environ, PYTHONPATH=py_dir)
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([py_dir, os.environ.get("PYTHONPATH", "")]))
     env.pop(host.HEALTH_FILE_ENV, None)
     return subprocess.run(
         [sys.executable, "-m", "composeio.composeserver_host", "--healthcheck",

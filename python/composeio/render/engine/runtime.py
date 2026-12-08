@@ -39,6 +39,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from composeio.bus import ComposeIOBus
+from composeio.command_shape import is_command_shape
 from composeio.namespace import Scope
 
 from ..canvas import Canvas
@@ -1406,6 +1407,11 @@ class RenderApp:
 
     def publish(self, namespace: str, value: Any, source: str = "render") -> None:
         self.bus.ensure_namespace(namespace, engine_config="json")
+        if is_command_shape(namespace):
+            # A widget that publishes an intent (`_app/<target>/open`) issues a COMMAND,
+            # never a fact for a late joiner ([CXC-CBK-COMMAND-NAMESPACE]). This is the
+            # one funnel every widget publish passes, so the declaration is made once.
+            self.bus.declare_command(namespace)
         # THE RENDER UI->BUS BOUNDARY ([CXC-IBUS-ENGINE-REJECT-UNIFORM], 0x70).
         # EVERY widget / gesture / interaction callback funnels through here
         # (EngineContext.publish delegates to this; _fire_gesture_publishes and

@@ -1,5 +1,33 @@
 # composebus changelog
 
+## 0.1.5 (Unreleased)
+
+Minor, additive: a namespace can be declared a command. A bus that declares none behaves as before.
+
+**A command is never retained, and a retained copy of one is never acted on.** `ComposeIOBus.declare_command(name)` and
+`Namespace.command` declare an instruction to act, not a fact to know. Before this, a command published as a STATE value
+was kept by the broker, and every later subscriber (a service after its restart) and every reconnect of the publisher
+handed it over again as a new message, so the last command ran twice.
+
+- The bus stamps `BusMessage.retain = False` (a new field, default `True`, never serialised) on every message of a
+  command namespace, in the one place every outgoing message passes (`_send_message`), for every connector. A transport
+  keeps no retained copy and no reconnect re-assert copy of it. `MQTTTransport` does.
+- A STATE delivery flagged `retained` on a command namespace is dropped before any subscriber and counted in
+  `Namespace.retained_dropped`, in the one place every incoming message passes, whichever transport delivered it. One
+  warning for the first drop on a namespace.
+- A message that a sender REPLAYS says so: `BusMessage.from_json` reads an optional `"retained"` key into the receive-side `retained` field (`to_json` still never writes it), so the WebSocket connector's replay reaches a declaring bus as a retained copy and is dropped by the same one place. The CAN bridge and the peer hub's hello index cannot carry the flag and keep their own closure.
+- `Transport.do_not_retain(namespace)` (new, default: nothing) tells a transport the namespace is a command, so one that
+  kept a last value for replay (the MQTT re-assert cache, the CAN bridge's re-broadcast)
+  forgets it, also when the declaration comes after the first publish.
+- `Namespace.to_dict()` adds `"command": true` for a command namespace only.
+- Declare a command BEFORE you subscribe to it: a consumer that subscribes first is handed the retained copy before it
+  declares.
+- A copy the broker already holds is not removed by this (a publish with retain off never clears one); the receiver's
+  drop is what protects against it.
+- No change to `register_namespace` or `ensure_namespace` (their argument lists are the same).
+
+A caller that uses `declare_command` needs composebus 0.1.5; composeio and compose-plugins pin it.
+
 ## Unreleased (proposed 0.1.5; the version move is the architect's)
 
 One behaviour change, in `subscribe` and `subscribe_events`. No other name, argument or message changes.

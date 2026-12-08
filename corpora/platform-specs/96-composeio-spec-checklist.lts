@@ -289,6 +289,16 @@ updated: 2026-12-02
 - provenance: architect-synthesis: rule text composed by corpus-editor (Sonnet) from composeux-architect's brief under ruling-one-text-author-per-spec-2026-11-26
 - part-of: [SPEC:CXC-SPEC-CHECKLIST]
 
+## Rule: Every source that acts on a message as an instruction declares its namespace a command, and the scan test says so [CXC-SCL-COMMAND-NAMESPACE-DECLARED]
+
+- rule: A source that STARTS something on a message (prints, opens a window, restarts, writes, enrolls) declares the namespace it acts on a command, through `bus.declare_command(name)` or, for the `_app/<target>/open`, `_app/<target>/curate` and `_app/console/<id>/lifecycle` convention, through `source_bus.declare` (which applies `composeio/command_shape.py`), BEFORE it subscribes; its publishers declare the same name. python/tests/test_command_namespace_scan.py scans BY NAMESPACE (not by file or verb): every subscribe or subscribe_pattern it can read names a namespace declared a command or listed as state with a reason, and a namespace it cannot read sits in a listed file. A new subscription adds its namespace to a declaration or to the scan's tables in the same change. A new replay path (anything that re-sends a last value: a bridge, a connector replay, a hello index) sets the `retained` flag where its wire can carry one, so the one receive-side drop catches it; where the wire cannot (CAN, a snapshot dict), it keeps its own closure, names the asymmetry in the spec node, and has a test that asks `Namespace.command` or implements `Transport.do_not_retain`. Rule of [CXC-CBK-COMMAND-NAMESPACE].
+- tell: a service that restarts runs its last command again (found 2026-12-04: one print job printed twice; a retained restart, a retained "open this window", a retained lifecycle "stop"); or a late CAN node, WebSocket peer or joining hub peer is handed the last command (found 2026-12-06 by independent QA, round 1 of the fix).
+- source: the retained-command defect, fix rounds 1 to 3, and independent QA's two reviews of it (round 2 found the composed-message path the verb list could not see).
+- status: proposed
+- status-detail: proposed: awaiting ratification by composeux-architect
+- provenance: written by the builder of the retained-command fix under the standing order to extend the checklist when the architecture is extended; ratification is the architect's
+- part-of: [SPEC:CXC-SPEC-CHECKLIST]
+
 ## Rule: Every copy of the publish vocabulary is listed with its sha256, and a change updates all copies and reads each hash back [CXC-SCL-VOCAB-COPIES-PINNED]
 
 - rule: Every copy of the private publish vocabulary and denylist is listed in one place: the build copy, the deploy overlay, the shared-workflow deploy repo, and each self-hosted runner's home, each with its expected sha256. A vocabulary change updates every listed copy in the same change and reads each copy's hash back at the object. The merge queue's leakcheck log line ("vocabulary: rules=N ... sha256=...") is compared with the expected hash on the first PR after a change.

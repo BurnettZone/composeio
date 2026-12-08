@@ -315,6 +315,9 @@ class Pn532Transactional:
             if ns:
                 ctx.register_ns(ns)
         if self.cmd_ns:
+            # A command STARTS a transaction: never retained, never replayed to a
+            # restarted driver ([CXC-CBK-COMMAND-NAMESPACE]); declared BEFORE subscribing.
+            ctx.bus.declare_command(self.cmd_ns)
             ctx.bus.subscribe(self.cmd_ns, self._on_cmd)
 
     def _on_cmd(self, namespace: str, new_value: Any, old_value: Any = None):

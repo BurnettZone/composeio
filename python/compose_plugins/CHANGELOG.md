@@ -3,7 +3,7 @@
 ## 0.6.0 (2026-12-05)
 
 Contract 0.6. Plug-ins of contract 0.1 to 0.5 run on as they are, and neither `resume` nor an update that asks for no more
-brings a new question. It needs the same `composebus==0.1.4` as 0.5.4.
+brings a new question. It needs `composebus==0.1.5` (0.5.4 needs 0.1.4).
 
 ### Added, for plug-in authors
 

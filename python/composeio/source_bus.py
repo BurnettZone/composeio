@@ -73,6 +73,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from composeio.bus import ComposeIOBus
+from composeio.command_shape import is_command_shape
 from composeio.namespace import Scope
 
 logger = logging.getLogger("composeio.source_bus")
@@ -474,6 +475,13 @@ def declare(bus: ComposeIOBus, ns: str, *,
     how these sources ended up bypassing the bus in the first place.
 
     ``source`` is the source's log label; it is what ``manifest()`` reports.
+
+    A namespace that follows the intent convention (``composeio.command_shape``:
+    ``_app/<target>/open``, ``_app/<target>/curate``, ``_app/console/<id>/lifecycle``)
+    is declared a COMMAND here ([CXC-CBK-COMMAND-NAMESPACE]): published unretained, and
+    a retained copy of it is dropped and counted, never handed to a subscriber. So every
+    launcher, opener, curator and supervisor that declares its inbound namespace, and
+    every publisher of one, is covered by this call. Declare BEFORE subscribing.
     """
     if scope == Scope.AUTO:
         raise ValueError(
@@ -498,6 +506,8 @@ def declare(bus: ComposeIOBus, ns: str, *,
 
     namespace = bus.ensure_namespace(ns, engine_config=engine, label=label,
                                      scope=scope)
+    if is_command_shape(ns):
+        bus.declare_command(ns)
     with _DECLARED_LOCK:
         entries = _DECLARED.setdefault(source, [])
         if not any(n == ns for n, _ in entries):

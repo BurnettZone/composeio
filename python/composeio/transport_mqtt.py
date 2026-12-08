@@ -1175,6 +1175,12 @@ class MQTTTransport(Transport):
         # `exp` in that envelope would invite a receiver to compute an age from
         # a number that was never counting down.
         retain = RETAIN_BY_TYPE.get(message.type, False)
+        # A COMMAND NAMESPACE is stamped retain=False by the bus
+        # ([CXC-CBK-COMMAND-NAMESPACE]): neither the broker nor this transport's
+        # reassert cache keeps it, so no late joiner and no reconnect replays it.
+        # `getattr` with True: a message from a composebus that predates the mark.
+        if not getattr(message, "retain", True):
+            retain = False
         body = message.to_json()
         props = None
         if retain:
@@ -1231,6 +1237,16 @@ class MQTTTransport(Transport):
             return
         self._client.publish(topic, payload, qos=qos, retain=retain,
                              properties=props)
+
+    def do_not_retain(self, namespace: str) -> None:
+        """`namespace` was declared a COMMAND ([CXC-CBK-COMMAND-NAMESPACE]):
+        evict what the reconnect re-assert cache holds for it, so a declaration
+        made after a first publish also stops the repeat at the next CONNACK.
+        Later sends carry `retain = False` and are never cached."""
+        with self._pending_lock:
+            for topic in [t for t in self._retained_cache
+                          if self._namespace_from_topic(t)[0] == namespace]:
+                del self._retained_cache[topic]
 
     def subscribe(self, namespace: str, callback: Callable[[BusMessage], None]):
         """Subscribe to a namespace via MQTT."""

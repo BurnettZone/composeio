@@ -217,7 +217,9 @@ def test_subprocess_sigterm_clean_exit_and_port_freed(tmp_path):
     port = _free_port()
     manifest = _write_manifest(tmp_path, bus_port=port, fp_dir=tmp_path / "fp")
     env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join([str(_PY), str(_SERVICES)])
+    # extend, never replace: the conftest put the tree's composebus and compose_plugins first, so the
+    # child proves THIS tree and not an installed (possibly older) distribution
+    env["PYTHONPATH"] = os.pathsep.join([str(_PY), str(_SERVICES), env.get("PYTHONPATH", "")])
     proc = subprocess.Popen(
         [sys.executable, "-m", "composeio.composeserver_host", str(manifest)],
         env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

@@ -35,7 +35,13 @@ def replay_retained(bus, patterns: list[str], deliver: Callable[[dict], None]) -
     does NOT serialise (it is set from MQTT's retain FLAG on receipt, not carried
     in JSON). For a non-broker substrate the flag has no transport of its own, so
     it is added EXPLICITLY to the wire dict here — additively, the envelope is
-    otherwise byte-identical to `to_json()`. `transport.py` is not touched.
+    otherwise byte-identical to `to_json()` — and `BusMessage.from_json` reads it
+    back, so a Python receiver sees a REPLAY as one.
+
+    A COMMAND namespace is replayed like any other, flagged: the receiving bus's own
+    dispatch drops a retained copy of a namespace it declared a command
+    ([CXC-CBK-COMMAND-NAMESPACE]), so this replay needs no rule of its own. A peer
+    that does not run a bus (a browser) is handed the flag and must not act on it.
     """
     replayed = 0
     for name, ns in bus.namespaces.items():

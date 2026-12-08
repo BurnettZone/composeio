@@ -158,7 +158,7 @@ class BusClient:
 
     # -- namespace declaration --------------------------------------------
 
-    def _declare(self, namespace: str) -> None:
+    def _declare(self, namespace: str, command: bool = False) -> None:
         """Declare `namespace` GLOBAL with the json engine, exactly once.
 
         GLOBAL (explicit, never AUTO) so the message leaves the process onto MQTT
@@ -166,6 +166,10 @@ class BusClient:
         json because these payloads are
         free-form dicts/None — a strict engine would reject them, and an empty /
         None value under `binary` is the engine-mismatch SIGABRT hazard.
+
+        `command=True` for the inbound `/submit` namespaces: a submit STARTS a
+        print, so it is never retained and a retained copy is never acted on
+        ([CXC-CBK-COMMAND-NAMESPACE]) — a restart used to print the last job again.
         """
         if self._bus is None or namespace in self._declared:
             return
@@ -173,6 +177,8 @@ class BusClient:
         from composeio.namespace import Scope
         declare(self._bus, namespace, scope=Scope.GLOBAL, engine="json",
                 source=self.source)
+        if command:
+            self._bus.declare_command(namespace)
         self._declared.add(namespace)
 
     # -- publish -----------------------------------------------------------
@@ -233,7 +239,8 @@ class BusClient:
         if self._bus is None:
             logger.warning("subscribe before connect, dropping %s", namespace)
             return
-        self._declare(namespace)
+        # `subscribe` here is the inbound `/submit` idiom: a command, not state.
+        self._declare(namespace, command=True)
 
         def _on_state(_name: str, new_value, _old_value):
             callback(new_value, {})

@@ -566,7 +566,11 @@ class ComposeIOBus:
                 # dropped, making discovery deaf ([CXC-FL-DISCOVERY] fix).
                 ns = self.ensure_namespace(msg.namespace,
                                            engine_config="json")
-            if msg.type == MessageType.STATE:
+            # A COMMAND IS NEVER ACTED ON FROM A RETAINED COPY, whichever
+            # transport handed it over: this function is the ONE place every
+            # external delivery passes before a subscriber ([CXC-CBK-COMMAND-
+            # NAMESPACE]). A dropped one falls through to the monitors below.
+            if msg.type == MessageType.STATE and not self._drops_retained_command(ns, msg):
                 old = ns.value
                 try:
                     ns.publish_state(msg.value, source=msg.source)
@@ -616,6 +620,8 @@ class ComposeIOBus:
         for connector in self._external_connectors:
             self._wire_transport_incoming(connector)
             connector.start()
+        self._tell_transports_not_to_retain(
+            [n for n, ns in self._namespaces.items() if ns.command])
         # Publish bus time on start.
         #
         # THE IMMEDIATE TICK SURVIVES THE UPGRADE TO A PERIODIC SIGNAL, and it
@@ -1047,6 +1053,35 @@ class ComposeIOBus:
         if scope != Scope.AUTO and ns.scope == Scope.AUTO:
             ns.scope = scope
         return ns
+
+    def declare_command(self, name: str, scope: Scope = Scope.AUTO) -> Namespace:
+        """Declare `name` a COMMAND: an instruction to act, not a fact to know
+        ([CXC-CBK-COMMAND-NAMESPACE]). Creates the namespace if need be (json
+        engine; an explicit `scope` pins it like `ensure_namespace`).
+
+        The kernel then carries the rule, once: every outgoing message of it is
+        stamped `retain = False` (`_resolve_send_marks`), a retained copy
+        arriving on it is dropped and counted before any subscriber
+        (`_drops_retained_command`), and every transport is told to forget what
+        it may already keep for replay (`Transport.do_not_retain`), so a
+        declaration made AFTER a first publish also stops the reconnect
+        re-assert. Idempotent. Declare it BEFORE subscribing: a consumer that
+        subscribes first is handed the retained copy before it declares.
+        A command is only ever declared, never un-declared."""
+        ns = self.ensure_namespace(name, scope=scope)
+        ns.command = True
+        self._tell_transports_not_to_retain((name,))
+        return ns
+
+    def _tell_transports_not_to_retain(self, names) -> None:
+        """`Transport.do_not_retain` for each of `names`, on every connector. Also
+        run by `start()` for every command declared so far, so a transport
+        attached AFTER the declaration is told too."""
+        for connector in (*self._local_connectors, *self._external_connectors):
+            forget = getattr(connector, "do_not_retain", None)
+            if forget is not None:
+                for name in names:
+                    forget(name)
 
     @property
     def namespaces(self) -> dict[str, Namespace]:
@@ -1496,14 +1531,14 @@ class ComposeIOBus:
         fingerprint is the message, not the connector), which is why a single
         echo is suppressed across all of them ([CXC-PS-NO-SELF-ECHO]).
 
-        THE DO-NOT-HOLD MARK is resolved HERE, once, from the namespace's
-        declaration: a namespace declared `hold=False` stamps `message.hold =
-        False`, and every transport with a hold queue drops such a message
-        while disconnected. A publisher's own `hold=False` on one message is
-        kept; a declaration never turns it back on."""
-        ns = self._namespaces.get(message.namespace)
-        if ns is not None and not ns.hold:
-            message.hold = False
+        THE DO-NOT-HOLD AND DO-NOT-RETAIN MARKS are resolved HERE, once, from
+        the namespace's declaration, for every connector class alike
+        (`_resolve_send_marks`): a namespace declared `hold=False` stamps
+        `message.hold = False`, and every transport with a hold queue drops such
+        a message while disconnected; a command namespace stamps `retain =
+        False`. A publisher's own mark on one message is kept; a declaration
+        never turns it back on."""
+        self._resolve_send_marks(message)
         # Always deliver locally
         for connector in self._local_connectors:
             connector.send(message)
@@ -1535,6 +1570,38 @@ class ComposeIOBus:
                 cb(message)
             except Exception as e:
                 logger.error(f"Message callback error: {e}")
+
+    def _resolve_send_marks(self, message: BusMessage) -> None:
+        """Stamp the delivery marks a namespace's declaration decides.
+
+        THE DO-NOT-HOLD MARK: `hold=False` on the namespace.
+        THE DO-NOT-RETAIN MARK: a command namespace is never kept for a late
+        joiner or reasserted ([CXC-CBK-COMMAND-NAMESPACE]). The ONE place every
+        outbound message passes, so no transport and no bridge carries a rule of
+        its own."""
+        ns = self._namespaces.get(message.namespace)
+        if ns is None:
+            return
+        if not ns.hold:
+            message.hold = False
+        if ns.command:
+            message.retain = False
+
+    def _drops_retained_command(self, ns: Namespace, msg: BusMessage) -> bool:
+        """True (and counted, and said once per namespace) when `msg` is a retained
+        copy on a command namespace: handed to us as a NEW message because we
+        subscribed late or restarted, and never acted on
+        ([CXC-CBK-COMMAND-NAMESPACE]). The ONE place every inbound delivery passes."""
+        if not (ns.command and msg.retained):
+            return False
+        ns.retained_dropped += 1
+        if ns.retained_dropped == 1:
+            logger.warning(
+                f"Retained copy of a command on '{msg.namespace}' dropped, not "
+                f"acted on (from '{msg.source}': a publisher that did not declare "
+                f"it a command, or a copy the broker still holds); further drops "
+                f"on this namespace are counted in Namespace.retained_dropped")
+        return True
 
     def _next_seq(self) -> int:
         """Get next sequence number (uint16 rollover)."""

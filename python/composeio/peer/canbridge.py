@@ -77,6 +77,9 @@ class CanBridge(Transport):
 
         self._all_subscribers: list[Callable[[BusMessage], None]] = []
         self._last_state: dict[str, Any] = {}
+        #: namespaces the bus declared a COMMAND ([CXC-CBK-COMMAND-NAMESPACE]):
+        #: never kept for the synthesized retain, in either direction.
+        self._unretained: set[str] = set()
         self._last_lock = threading.RLock()
 
         # Audit trails (test probes).
@@ -140,7 +143,8 @@ class CanBridge(Transport):
             return  # NEVER fabricate a CAN-ID ([BPR-B-CANMAP])
         payload = json.dumps(msg.value, separators=(",", ":")).encode("utf-8")
         with self._last_lock:
-            self._last_state[msg.namespace] = msg.value
+            if msg.retain and msg.namespace not in self._unretained:
+                self._last_state[msg.namespace] = msg.value
         hw = False
         for fr in fragment(payload, self.frame_size):
             self.egress_frames += 1
@@ -151,6 +155,13 @@ class CanBridge(Transport):
             # ack (if any) arrives as a type-8 frame in _on_can_frame; absent it,
             # the origin's ack-pending table degrades to _bus/fault.
             self.hw_acks.append((cid, hw))
+
+    def do_not_retain(self, namespace: str) -> None:
+        """A COMMAND namespace is never re-broadcast to a late CAN joiner
+        ([CXC-CBK-COMMAND-NAMESPACE]): forget the last value and keep none."""
+        with self._last_lock:
+            self._unretained.add(namespace)
+            self._last_state.pop(namespace, None)
 
     def subscribe(self, namespace: str, callback) -> None:
         return None
@@ -196,7 +207,8 @@ class CanBridge(Transport):
             self._emit_fault("decode_error", ns, direction="ingress")
             return
         with self._last_lock:
-            self._last_state[ns] = val
+            if ns not in self._unretained:
+                self._last_state[ns] = val
         self._dispatch_state(ns, val, self.registry.cid_of(can_id))
 
     def _handle_app_ack(self, can_id: int, data: bytes) -> None:

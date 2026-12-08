@@ -4,8 +4,19 @@
 
 ### Changed
 
-- composeio now requires `composebus==0.1.4` (was 0.1.3), and the `plugins` extra `compose-plugins==0.6.0` (was 0.5.2),
-  which requires the same composebus.
+- composeio now requires `composebus==0.1.5` (was 0.1.3), and the `plugins` extra `compose-plugins==0.6.0` (was 0.5.2),
+  which requires the same composebus. composebus 0.1.5 lets a namespace be declared a command (never retained, a retained
+  copy never acted on); see `python/composebus/CHANGELOG.md`.
+- A command no longer runs again at a restart. The print service's submit namespaces, the fingerprint casting commands, the
+  open-window and curation intents (the launchers, the opener, the curator, the console supervisor's lifecycle, the
+  widgets that publish them), the NFC driver's command namespace, the storage write request, the fingerprint enroll
+  commands and the device restart message are declared commands. `restart_message` sets `retain=False` on its message.
+  A copy the broker still holds from before is dropped by the receiver and counted. A command that must survive an absent
+  receiver is not built here.
+- The channel relay's composed-message namespace (`intelligence/<id>/compose`) is a command: a relay restart no longer sends
+  the human's last message to the Intelligence again.
+- The CAN bridge and the peer hub's hello index no longer hand a late joiner the last command. The WebSocket replay marks
+  a command `retained`, and a bus that declared it drops the copy.
 - The publication check now refuses any commit whose author or committer address is not a GitHub noreply address (GitHub's own
   merge committer on a merge is the one exception), whether or not the address is on a private list.
 
