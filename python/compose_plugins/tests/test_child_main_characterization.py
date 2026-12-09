@@ -729,12 +729,16 @@ def test_a_start_that_raises_names_the_port_when_there_is_one(inproc, plugdir, c
 def _default_sigint() -> None:
     """Runs in the child between fork and exec.  Whoever started this run may have SIGINT ignored (a job a script
     starts with ``&``), and an ignored signal stays ignored across exec; Python then installs no KeyboardInterrupt
-    handler.  The child the runner starts gets the default, as a host started from a terminal gives it."""
+    handler.  The runner does NOT do this (RISK-PC-RUNNER-SIGINT-INHERITED-IGNORED: runner.py starts the child with
+    no preexec_fn); this reset belongs to the test helper only, so the signal tests do not depend on how pytest was
+    started."""
     signal.signal(signal.SIGINT, signal.SIG_DFL)
 
 
 class Child:
-    """One real child, started the way the runner starts it (plus pipes for stdout, stderr)."""
+    """One real child, started like the runner starts it (plus pipes for stdout, stderr), with one difference: it adds
+    a SIGINT reset (``preexec_fn=_default_sigint``) that the runner does not do.  See
+    RISK-PC-RUNNER-SIGINT-INHERITED-IGNORED."""
 
     def __init__(self, words=()):
         self.host, child_end = socket.socketpair()
@@ -929,9 +933,11 @@ def test_real_signals_are_not_handled(child, plugdir, sig, code, last):
     assert [x.split()[0] for x in c.out.splitlines()] == ["import", "start"]
 
 
-def test_real_a_parent_that_ignores_sigint_does_not_make_the_child_ignore_it(child, plugdir):
-    """A job a script starts with ``&`` has SIGINT ignored, and a child inherits that across exec: Python then
-    installs no KeyboardInterrupt handler and the child never ends on a SIGINT.  The child must get the default."""
+def test_the_test_helper_resets_an_inherited_ignored_sigint(child, plugdir):
+    """Tests the TEST HELPER ``Child``, not the runner.  A job a script starts with ``&`` has SIGINT ignored, and a
+    child inherits that across exec: Python then installs no KeyboardInterrupt handler.  The helper resets SIGINT to
+    the default, so the signal tests above do not depend on how pytest was started.  The runner has no such reset
+    (RISK-PC-RUNNER-SIGINT-INHERITED-IGNORED), so this proves nothing about the product."""
     kit(plugdir)
     before = signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
@@ -942,7 +948,7 @@ def test_real_a_parent_that_ignores_sigint_does_not_make_the_child_ignore_it(chi
     assert c.lines(2) == [STATE_UP, RUNNING]
     time.sleep(SIGNAL_SETTLE_S)
     os.kill(c.proc.pid, signal.SIGINT)
-    assert c.end(timeout=10) == -signal.SIGINT
+    assert c.end(timeout=10) == -signal.SIGINT      # the helper's default SIGINT, not a runner behaviour
 
 
 def test_real_a_plugin_thread_keeps_the_process_until_it_ends(child, plugdir):
