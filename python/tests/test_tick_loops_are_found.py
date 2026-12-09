@@ -395,6 +395,8 @@ LOOP_ALLOW = {
         "bounded retry of one lock acquisition; ends by deadline",
     ("compose_projects/intelligence/publisher/singleton.py", "_supersede_verified"):
         "bounded wait for a predecessor to exit; ends by deadline",
+    ("compose_projects/intelligence/publisher/singleton.py", "_await_record"):
+        "bounded wait (min(grace, 2 s) plus one poll) for a holder's record to be written; ends by deadline",
     ("compose_projects/intelligence/publisher/tail_follow.py", "follow_lines"):
         "the generator its callers drive: it only yields complete lines and calls the idle hook; the work "
         "of each caller runs through the guard (transcript_publisher: idle and busy hooks; "

@@ -30,6 +30,7 @@ from compose_plugins import _child
 
 OPTIONS = "(the options are ['--fd'])"
 START = {"_ctl": "start"}
+SIGNAL_SETTLE_S = 0.25         # after ``running``: the child has parked in its read (see test_real_signals_are_not_handled)
 STOP = {"_ctl": "stop"}
 
 KIT = '''
@@ -725,8 +726,19 @@ def test_a_start_that_raises_names_the_port_when_there_is_one(inproc, plugdir, c
 # =========================================================================== #
 # REAL child processes
 # =========================================================================== #
+def _default_sigint() -> None:
+    """Runs in the child between fork and exec.  Whoever started this run may have SIGINT ignored (a job a script
+    starts with ``&``), and an ignored signal stays ignored across exec; Python then installs no KeyboardInterrupt
+    handler.  The runner does NOT do this (RISK-PC-RUNNER-SIGINT-INHERITED-IGNORED: runner.py starts the child with
+    no preexec_fn); this reset belongs to the test helper only, so the signal tests do not depend on how pytest was
+    started."""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+
 class Child:
-    """One real child, started the way the runner starts it (plus pipes for stdout, stderr)."""
+    """One real child, started like the runner starts it (plus pipes for stdout, stderr), with one difference: it adds
+    a SIGINT reset (``preexec_fn=_default_sigint``) that the runner does not do.  See
+    RISK-PC-RUNNER-SIGINT-INHERITED-IGNORED."""
 
     def __init__(self, words=()):
         self.host, child_end = socket.socketpair()
@@ -735,7 +747,7 @@ class Child:
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "compose_plugins._child", "--fd", str(self.fd), *words],
             pass_fds=(self.fd,), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, close_fds=True)
+            stderr=subprocess.PIPE, close_fds=True, preexec_fn=_default_sigint)
         child_end.close()
         self.host.settimeout(30)
         self.rfile = self.host.makefile("rb")
@@ -910,10 +922,33 @@ def test_real_signals_are_not_handled(child, plugdir, sig, code, last):
     c = child()
     c.send(configure(plugdir), START)
     assert c.lines(2) == [STATE_UP, RUNNING]
+    # ``running`` is sent BEFORE the child starts its health thread and parks in its read.  A SIGINT sent the
+    # instant it is read can arrive in that start-up window, where the child may not end at all or may end with
+    # exit 1 ([CXC-PC-RUNNER-SIGNALS]).  Measured: 13 of 700 children (quiet machine), 0 of 600 with the signal
+    # 1 ms or later, 0 of 250 at 100 ms under load.  So the test lets the child settle, as its neighbours do.
+    time.sleep(SIGNAL_SETTLE_S)
     os.kill(c.proc.pid, sig)
     assert c.end() == code
     assert (c.err.splitlines() or [None])[-1] == last
     assert [x.split()[0] for x in c.out.splitlines()] == ["import", "start"]
+
+
+def test_the_test_helper_resets_an_inherited_ignored_sigint(child, plugdir):
+    """Tests the TEST HELPER ``Child``, not the runner.  A job a script starts with ``&`` has SIGINT ignored, and a
+    child inherits that across exec: Python then installs no KeyboardInterrupt handler.  The helper resets SIGINT to
+    the default, so the signal tests above do not depend on how pytest was started.  The runner has no such reset
+    (RISK-PC-RUNNER-SIGINT-INHERITED-IGNORED), so this proves nothing about the product."""
+    kit(plugdir)
+    before = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        c = child()
+    finally:
+        signal.signal(signal.SIGINT, before)
+    c.send(configure(plugdir), START)
+    assert c.lines(2) == [STATE_UP, RUNNING]
+    time.sleep(SIGNAL_SETTLE_S)
+    os.kill(c.proc.pid, signal.SIGINT)
+    assert c.end(timeout=10) == -signal.SIGINT      # the helper's default SIGINT, not a runner behaviour
 
 
 def test_real_a_plugin_thread_keeps_the_process_until_it_ends(child, plugdir):
