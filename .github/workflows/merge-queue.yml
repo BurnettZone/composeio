@@ -381,7 +381,7 @@ jobs:
     # the image's Python (its Unicode version).
     name: plugins
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
     env:

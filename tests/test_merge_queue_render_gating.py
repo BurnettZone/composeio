@@ -675,7 +675,7 @@ JOB_FAULTS = [
     ("macos", "the render tests are left out", "no:cacheprovider tests \\\n", "no:cacheprovider tests --ignore=tests/render \\\n", "job macos runs"),
     ("macos", "the plug-in suite only after a green first one", "PYTHONPATH as in `plugins`.\n        if: ${{ !cancelled() }}\n", "x\n        if: ${{ success() }}\n", "it runs only if"),
     ("macos", "one suite may pass no test", '|| { echo "macos: no test of python/compose_plugins/tests passed"; exit 1; }', "|| true", "green when macos-out/plugins-suite.txt says"),
-    ("plugins", "no limit for the job", "    timeout-minutes: 30\n", "", "job plugins has no timeout-minutes"),
+    ("plugins", "no limit for the job", "    timeout-minutes: 45\n", "", "job plugins has no timeout-minutes"),
     ("macos", "the old limit of an hour for the two suites", "    timeout-minutes: 90\n", "    timeout-minutes: 60\n", "job macos may run 60 minutes"),
     ("limits", "it can be skipped", "    name: limits\n", f"    name: limits\n    if: {ON_PR}\n", "job limits does not run on both events"),
     ("limits", "its failure reads as success", "    name: limits\n", "    name: limits\n    continue-on-error: true\n", "continue-on-error"),
