@@ -26,10 +26,11 @@ artifact-readiness: educational
 
 ### [DX-STATE-ON-BUS] Semantic STATE on the bus; temporal BEHAVIOR in the widget
 - edge-question: "is this a fact others share, or a presentation only this leaf owns?" — fact→bus, presentation→leaf.
-- rule: publish the semantic state ONCE (RED ALERT = true); each leaf owns how it renders that over time (blink rate, easing). Frames NEVER stream over the bus. The edge is between the shared fact and the local animation of it.
-- tell: you're serializing pixels/frames onto a namespace.
+- rule: publish the semantic state ONCE (RED ALERT = true); each leaf owns how it renders that over time (blink rate, easing). Presentation frames NEVER ride the bus. Media content that a leaf cannot produce itself (a camera's video, frames rendered for a display that cannot render them) may cross, on its own media lane announced by a descriptor on the bus (CXC-RM-MEDIA-LANE), never on the control lane. The edge is between the shared fact and the local animation of it.
+- tell: you're serializing presentation frames (a blink, an animation, a rendering any leaf could draw itself) onto a namespace, or putting media frames on the control lane instead of a media lane.
 - re-derive-via: [FIXTURE-registration-protocol-P4]
 - part-of: [DOC-DX]
+- refined: 2026-12-11: "presentation frames never ride the bus; media content may, on its own lane" (the owner's words); media is content the leaf cannot produce, so the cheapest node that can own it is its producer.
 
 ### [DX-COLLAPSE-TRANSPORT] Collapse the TRANSPORT, never the SEAM
 - edge-question: "when two things merge or delivery changes, what is the CONTRACT that must survive?" — the bus namespaces. Change only how they're delivered.
