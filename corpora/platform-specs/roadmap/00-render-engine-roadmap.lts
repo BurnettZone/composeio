@@ -586,6 +586,24 @@ artifact-readiness: system-design
 - workspace: composeio
 - project-name: composeio
 
+## Captured — Media lane: video and rendered frames announced on the bus, carried on their own lane [CXC-RM-MEDIA-LANE]
+
+- goal: media content (a camera's video; frames rendered on a capable machine, such as a 3-D model, for a display that cannot render it) reaches any ComposeBus subscriber that can use it, without ever riding the control lane. Presentation frames still never ride the bus; media content may, on its own lane (the refinement of the state-on-the-bus principle, 2026-12-11).
+- design-descriptor: the bus carries the stream's DESCRIPTION, not its pixels: a state namespace (for example camera/porch/stream) holding the available variants (resolution, codec, frame rate), where each is served, and liveness. Large payloads are referenced, never inlined; subscribers discover and bind (announce-then-bind).
+- design-lane: frames travel on a media lane: either an existing media transport the descriptor points to (RTSP, WebRTC, MJPEG over HTTP), or, where the substrate can carry it (Ethernet, a scheduled time-slotted link), a ComposeBus-managed bulk lane in the lowest priority tier, so control traffic never waits behind a frame.
+- design-kind: media is its own message kind: latest frame wins, stale frames are dropped and never queued, never replayed, lowest priority, and a bridge forwards it only over a link whose declaration lists media among the kinds it carries (never onto CAN or LoRa). composebus 0.1.6 reserves the kind in the link declaration; nothing else is built there.
+- design-variants: a subscriber binds to the variant it can realize: a small display without a video decoder binds to a small JPEG variant; a relay can offer such a variant of an RTSP camera. The stream is semantic; each device realizes the variant it can handle.
+- design-reuse: the bridge's route rate control decimates a stream for a slow link (one in every N); the link declaration decides where media may go; the bridge's liveness check tells a display the camera has died instead of freezing on the last frame.
+- acceptance: (1) a front-porch camera's RTSP feed shown on several small ESP32 displays through a shared relay variant; (2) a 3-D model rendered in real time on a desktop and shown on a small display subscribed to a matching-size variant; (3) a media route refused over a link that does not declare media.
+- status: captured 2026-12-11; design largely set in the console discussion that produced it; a design session settles the descriptor schema, the variant negotiation and the bulk lane before a spec.
+- stage: concept
+- stage-source: set by composeux-architect at capture, 2026-12-11
+- workspace: composeio
+- project-name: composeio
+- see-also: [CXC-RM-AUDIO]
+- part-of: [PROJECT:CXC-ROADMAP]
+- part-of: [CIO-ROADMAP]
+
 ---
 
 ## Relationships
