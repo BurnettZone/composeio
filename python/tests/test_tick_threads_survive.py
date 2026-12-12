@@ -137,15 +137,6 @@ def _drive_harness_monitor(flaky):
     return mon.stop
 
 
-def _drive_critical_pump(flaky):
-    from composeio.peer.critical import CriticalAckOrigin
-
-    origin = CriticalAckOrigin(ComposeIOBus(), tick_ms=int(PERIOD * 1000))
-    origin.pump = flaky.hit
-    origin._ensure_thread()
-    return origin.close
-
-
 def _drive_print_plugin_heartbeat(flaky):
     from print_services.plugin import PrintServicesPlugin
 
@@ -371,33 +362,6 @@ def _drive_nfc_poller(flaky):
     t = threading.Thread(target=lambda: poller.run(interval=PERIOD, iterations=8), daemon=True)
     t.start()
     return lambda: t.join(3.0)
-
-
-def _drive_peer_link_session(flaky, monkeypatch, tmp_path):
-    """The peer link's reconnect loop: building the session object raises on its 2nd attempt, a
-    kind of failure the loop's own OSError handler (the connect) does not cover."""
-    from composeio.peer import link as link_mod
-
-    class Conn:
-        def __init__(self, *_a, **_k):
-            flaky.hit()
-
-        def start(self):
-            pass
-
-        def send(self, _fr):
-            return True
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(link_mod, "socket", types.SimpleNamespace(
-        create_connection=lambda *_a, **_k: object()))
-    monkeypatch.setattr(link_mod, "F", types.SimpleNamespace(**{**vars(link_mod.F), "MuxConn": Conn}))
-    link = link_mod.PeerLink("127.0.0.1", 1, [], backoff_initial=0.005, backoff_max=0.01,
-                             jitter=0.0, connect_timeout=0.01)
-    link.start()
-    return link.stop
 
 
 def _drive_transcript_idle(flaky, monkeypatch, tmp_path):
@@ -731,7 +695,6 @@ CASES = {
     "fleet_roster.run": _drive_fleet_roster,
     "source_bus.park(on_tick=)": _drive_park,
     "launcher.monitor.HarnessMonitor.run_forever": _drive_harness_monitor,
-    "peer.critical.CriticalAckOrigin pump loop": _drive_critical_pump,
     "print_services.plugin heartbeat": _drive_print_plugin_heartbeat,
     "can_mqtt_bridge._status_loop": _drive_can_bridge_status,
     "fleet_hud.feed": _drive_fleet_hud_feed,
@@ -742,7 +705,6 @@ CASES = {
     "service_hub.ServiceHub.supervise_loop": _drive_service_hub_supervise,
     "carousel.kiosk.KioskSupervisor.run": _drive_kiosk_supervisor,
     "peripherals.nfc.NfcPoller.run": _drive_nfc_poller,
-    "peer.link.PeerLink._run": _drive_peer_link_session,
     "transcript_publisher.run idle hook": _drive_transcript_idle,
     "uart_mqtt_bridge.ConfigServer.run_watch": _drive_config_watch,
     "render.headless.HeadlessRuntime.run": _drive_headless_run,
@@ -770,7 +732,8 @@ def test_a_tick_that_raises_once_does_not_end_the_loop(name, monkeypatch, tmp_pa
 @pytest.mark.parametrize("which", ["poll_once", "check_timeouts"])
 def test_the_config_watch_failures_are_caught_by_the_guard_not_by_a_copy(which, monkeypatch, caplog):
     """No source repeats the guard as its own try/except: a failure in either half of the config
-    watch loop is reported by the ONE guard (logger ``composeio.source_bus``), and the loop goes on.
+    watch loop is reported by the ONE guard (logger ``composebus.tick``, the home of
+    ``source_bus.guarded_tick`` since composebus 0.1.6), and the loop goes on.
     A hand-copied try/except also survives, so the loop reaching a fifth call is not enough; the
     guard's own record is the proof that the guard is what holds the loop."""
     import logging
@@ -789,7 +752,7 @@ def test_the_config_watch_failures_are_caught_by_the_guard_not_by_a_copy(which, 
         finally:
             stop.set()
             t.join(3.0)
-    guard = [r for r in caplog.records if r.name == "composeio.source_bus" and "tick failed" in r.getMessage()]
+    guard = [r for r in caplog.records if r.name == "composebus.tick" and "tick failed" in r.getMessage()]
     assert guard, f"the failure was not reported by the guard: {[(r.name, r.getMessage()) for r in caplog.records]}"
 
 
@@ -1104,28 +1067,5 @@ def test_run_keeps_its_singleton_while_it_parks(hold, monkeypatch, tmp_path):
         t.join(3.0)
 
 
-def test_a_peer_link_without_auto_reconnect_ends_after_a_failed_session(monkeypatch):
-    """``auto_reconnect=False`` means ONE session, then the link ends, however the session ended. A
-    session that FAILS (an exception the guard swallows) must not turn into a reconnect: that was the
-    regression of putting the attempt under the guard."""
-    from composeio.peer import link as link_mod
-
-    attempts = []
-
-    class Conn:
-        def __init__(self, *_a, **_k):
-            attempts.append(1)
-            raise RuntimeError("injected: the session object cannot be built")
-
-    monkeypatch.setattr(link_mod, "socket", types.SimpleNamespace(
-        create_connection=lambda *_a, **_k: object()))
-    monkeypatch.setattr(link_mod, "F", types.SimpleNamespace(**{**vars(link_mod.F), "MuxConn": Conn}))
-    link = link_mod.PeerLink("127.0.0.1", 1, [], backoff_initial=0.005, backoff_max=0.01,
-                             jitter=0.0, connect_timeout=0.01, auto_reconnect=False)
-    link.start()
-    try:
-        assert _wait_for(lambda: not link._runner.is_alive(), timeout=3.0), (
-            f"the link went on after a failed session with auto_reconnect=False ({len(attempts)} attempts)")
-        assert len(attempts) == 1
-    finally:
-        link.stop()
+# The peer link's and the critical-ack pump's cases moved with the peer transport to composebus
+# (python/composebus/tests/peer/test_peer_tick_and_hold.py).

@@ -831,6 +831,7 @@ Reusable library modules in the composeio package (composeio 0.1.0): the transpo
 - maturity: built-tested
 - evidence: python/tests/render/test_source_bus_seam.py 21 passed.
 - source: python/composeio/source_bus.py
+- source: python/composebus/composebus/tick.py
 - spec: CXC-SOURCES-ON-BUS
 - depends-on-blocks: BLOCK-BUS-KERNEL, BLOCK-TRANSPORT-REGISTRY
 - bus-identity: n/a - library; the bus_id is the source's label supplied by the caller (CXC-SOURCES-ON-BUS)
@@ -1281,17 +1282,17 @@ Blocks that carry the bus across a medium or into another system.
 - publishes: _bus/fault (critical-ack degrade); relays _bus/time; mirrors the subscribed set
 - subscribes: NONE
 - runs-in: as the _global Transport leg of a bus in any process
-- ships-in: composeio 0.1.0 (composeio/peer/)
+- ships-in: composeio 0.1.0 (composeio/peer/); composebus 0.1.6 (composebus/peer/, re-exported by composeio.peer)
 - config: constructor arguments only
 - maturity: built-tested
 - evidence: tests/peer/ test_backpressure.py 1, test_channel_pull.py 3, test_critical_ack.py 4, test_linkdown.py 1, test_mirror.py 2, test_negatives.py 2, test_provenance.py 2, test_transport_contract.py 11 passed. No production caller found outside the package and its tests.
-- source: python/composeio/peer/hub.py
-- source: python/composeio/peer/link.py
-- source: python/composeio/peer/frame.py
-- source: python/composeio/peer/buffer.py
-- source: python/composeio/peer/mirror.py
-- source: python/composeio/peer/critical.py
-- source: python/composeio/peer/provenance.py
+- source: python/composebus/composebus/peer/hub.py
+- source: python/composebus/composebus/peer/link.py
+- source: python/composebus/composebus/peer/frame.py
+- source: python/composebus/composebus/peer/buffer.py
+- source: python/composebus/composebus/peer/mirror.py
+- source: python/composebus/composebus/peer/critical.py
+- source: python/composebus/composebus/peer/provenance.py
 - spec: SPEC:CIO-BUS-PEER in docs/composeplatform/bus-peer-relay.lts (NOT in a registered corpus root, so not queryable by lts_find)
 - depends-on-blocks: BLOCK-TRANSPORT-CONTRACT, BLOCK-TRANSPORT-WAIST, BLOCK-TRANSPORT-REPLAY
 - bus-identity: n/a (NOT ASSESSED: constructor-argument library; the inventory does not record a peer identity)

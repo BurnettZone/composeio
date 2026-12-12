@@ -1,5 +1,7 @@
-"""[CXC-CBK-PKG-CONTENTS] — the package holds exactly the 13 named top-level
-modules (+ ``__init__.py``) and the 6 ``plugins/`` files, and nothing else.
+"""[CXC-CBK-PKG-CONTENTS] — the package holds exactly the 14 named top-level
+modules (+ ``__init__.py``), the 6 ``plugins/`` files and the 8 ``peer/`` files
+(composebus 0.1.6: ``tick.py``, REQ-PEER-TICK-HELPER, and the peer transport,
+REQ-PEER-MODULE-HOME), and nothing else.
 
 Lists the .py files of the package as imported (the INSTALLED copy in a consumer
 venv). Run directly to print the raw listing; exit 0 iff the sets match.
@@ -13,12 +15,17 @@ TOP_LEVEL = {
     "bus.py", "bus_clock.py", "bus_envelope.py", "freshness.py", "module.py",
     "namespace.py", "selector.py", "state_engine.py", "transport.py",
     "transport_contract.py", "transport_local.py", "plugin.py", "transforms.py",
+    "tick.py",
 }
 PLUGINS = {
     "plugins/__init__.py", "plugins/state_manager.py", "plugins/discovery.py",
     "plugins/time.py", "plugins/liveness.py", "plugins/log.py",
 }
-EXPECTED = TOP_LEVEL | PLUGINS | {"__init__.py"}
+PEER = {
+    "peer/__init__.py", "peer/buffer.py", "peer/critical.py", "peer/frame.py",
+    "peer/hub.py", "peer/link.py", "peer/mirror.py", "peer/provenance.py",
+}
+EXPECTED = TOP_LEVEL | PLUGINS | PEER | {"__init__.py"}
 
 
 def listing() -> tuple[pathlib.Path, set[str]]:
@@ -28,7 +35,7 @@ def listing() -> tuple[pathlib.Path, set[str]]:
 
 
 def test_package_contents_are_exactly_the_named_modules():
-    assert len(TOP_LEVEL) == 13 and len(PLUGINS) == 6
+    assert len(TOP_LEVEL) == 14 and len(PLUGINS) == 6 and len(PEER) == 8
     _, found = listing()
     assert found, "listed ZERO files — the instrument is blind"
     assert found == EXPECTED, {"missing": sorted(EXPECTED - found),

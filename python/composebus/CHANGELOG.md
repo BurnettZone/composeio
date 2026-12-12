@@ -3,8 +3,8 @@
 ## 0.1.6 (Unreleased)
 
 The kernel half of the general bus bridge ([SPEC:BUS-BRIDGE] r4, [SPEC:PEER-TRANSPORT] r3,
-[SPEC:BUS-GATEWAY-IDENTITY] r3); this release is its kernel component (CMP-COMPOSEBUS-KERNEL). The bridge, the peer transport and
-ComposeApp's use of them come in later releases; this release gives them the kernel they build on.
+[SPEC:BUS-GATEWAY-IDENTITY] r3); this release is its kernel component (CMP-COMPOSEBUS-KERNEL) and its peer transport (CMP-PEER-TRANSPORT,
+below). The bridge and ComposeApp's use of it come in later releases; this release gives them the kernel they build on.
 
 **What can break you.**
 - **A transport_id is unique per bus.** Every transport has one: `Transport.transport_id`, read-only, defaulting to the
@@ -73,6 +73,62 @@ ComposeApp's use of them come in later releases; this release gives them the ker
   `set_actuation_allow`, `allows`), and a warning at attach for a wildcard of it that covers a protected name.
   `ActuationAllowMixin` gives the same table to another transport: its constructor takes the keyword `actuation_allow`
   and hands every other keyword on to `Transport`, so a subclass can carry both base keywords through `**kwargs`.
+
+### The peer transport and the tick helpers (component CMP-PEER-TRANSPORT)
+
+The peer transport moves from composeio into this package as `composebus.peer` (`PeerHub`, `PeerLink`, the frame and
+`MuxConn`, the outage buffers, `MirrorIndex` and `Resolution`, `CriticalAckOrigin` and `CriticalAcker`, `ActuationGuard`
+and `Consent`), with the tick helpers in `composebus.tick`. Neither imports composeio. `composeio.peer` and its seven
+moved submodules are now aliases of these modules (the same objects), and `composeio.source_bus` re-exports
+`guarded_tick`, `park` and `start_tick_thread`.
+
+**What can break you.**
+- **A peer segment upgrades together.** `hello` and `hello_ok` carry the sender's composebus version (`version`); a
+  0.1.6 hub refuses an edge that sends none or one older than 0.1.6, and a 0.1.6 edge refuses such a hub, with reason
+  `peer-version-mismatch`. Each side counts it in `version_refused` and keeps the last in `last_version_refusal`.
+- **A message crosses as it was published.** The frame carries the whole envelope (source, seq, gw, ttl_ms,
+  present_at, every data key), and the far bus stamps `arrived_via`: `<link peer_id>` at an edge,
+  `<hub peer_id>:<session peer_id>` at a hub. The transport no longer writes `data["relayed"]`, `data["peer"]` or the
+  `peer:<id>/` source prefix, and no longer refuses to forward a relayed message. `CriticalAckOrigin` matches an ack on
+  its unchanged source.
+- **`ActuationGuard` decides by route.** Input that entered through a transport is accepted when that transport is
+  attached and its operator table (`actuation_allow`, `allows(name, peer_id)`) allows the name; input with a `gw` when
+  an attached bridge allows it; the legacy relayed mark is refused; a local publish is native. `opt_in` is removed (a
+  call raises `AttributeError`). `refused` is now the last 256 records (namespace, source, arrived_via, gw, reason)
+  rather than (namespace, source) tuples; `refused_counts` counts per reason; the first refusal of each (namespace,
+  reason) is logged and published once as a `_bus/fault` event with reason `actuation-refused`. `protect` returns the
+  consents that allow the name, as `Consent(kind, id, peer_id, pattern)`, and warns for each wildcard among them.
+- **A command or a critical write is never held across an outage.** While the link is down, `send` returns False, the
+  sender's bus gets a `_bus/fault` event with reason `link-down` (and the cid of a critical write), and
+  `refused_while_down` rises; `CriticalAckOrigin` resolves such a write as `link-down` at once. State written while down
+  is sent once, its latest value, on reconnect; events are held (at most `event_buffer_cap`, default 1024, the oldest
+  dropped) and replayed after the state with `data["replayed"] = True`, unless older than the smaller of their
+  namespace's `event_max_age_s` and the transport's.
+- **A hub session's peer_id is unique.** A hello whose peer_id is a live session's is refused (`peer-id-in-use`); a
+  peer_id containing `:` raises `ValueError`. `PeerHub.is_connected` is True while a session is live.
+- **Only the first five constructor parameters are positional.** `PeerLink(host, port, subscriptions, auth_token,
+  peer_id)` and `PeerHub(auth_token, resolver, host, port, peer_id)`; every other option (`backoff_initial`,
+  `backoff_max`, `jitter`, `connect_timeout`, `auto_reconnect` and those below) is a keyword. An unknown keyword raises
+  `TypeError`, and a `transport_id` other than the peer_id raises `ValueError`.
+- `guarded_tick` logs its failures through the `composebus.tick` logger, and a recovery at info rather than warning.
+- `LinkDeclaration.max_payload_bytes` must be an int: a float raises `ValueError`.
+
+**Added.**
+- Keyword options on `PeerLink` (`up_patterns=None`, `clock_shared=None`, `actuation_allow=None`,
+  `event_buffer_cap=1024`, `event_max_age_s=60`, `max_send_msgs_per_s=1000`, `max_receive_msgs_per_s=1000`) and the
+  same on `PeerHub` but `up_patterns` (its `actuation_allow` maps a session peer_id to its patterns); events cross on the
+  `evt` channel, hub to edge within the session's scope and edge to hub only for names matching `up_patterns` (none by
+  default).
+- `profile.link`, the peer link's declaration (65536-byte payloads, 1000 messages a second each way unless configured,
+  ordered, lossy, retains state, carries identity, source, seq, gw and present_at, replays events, `max_hold_s` the
+  event age limit, `clock_shared` as given); present_at is removed on arrival, and counted in `present_at_degraded`,
+  unless `clock_shared` is True.
+- Read-only counts on both: `malformed`, `present_at_degraded`, `version_refused`, `last_version_refusal`,
+  `session_failures`, `events_dropped`, `events_age_refused`; on `PeerLink` also `reconnect_count`,
+  `refused_while_down` and `tick_failures`; on `PeerHub` `session_count` and `has_session(peer_id)`.
+- `PeerLink.subscribe_pattern` widens the scope of a live session on the hub before it returns.
+- `composebus.tick`: `guarded_tick` (returns a `GuardedTick` with a read-only `failures` count), `park`,
+  `start_tick_thread`, `health_ns`.
 
 ## 0.1.5 (Unreleased)
 

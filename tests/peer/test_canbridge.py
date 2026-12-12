@@ -216,7 +216,7 @@ def test_can_ingress_is_provenance_stamped_and_does_not_actuate_without_optin(ha
     # The CAN-sourced state reached the bus but is quarantined (relayed, no opt-in).
     assert _wait(lambda: len(guard.refused) >= 1)
     assert fired == []
-    assert any(ns == "jumpdrive/arm" for ns, _src in guard.refused)
+    assert any(r.namespace == "jumpdrive/arm" for r in guard.refused)
     guard.close()
 
 

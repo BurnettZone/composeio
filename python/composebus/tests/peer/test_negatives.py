@@ -6,8 +6,8 @@ connect into the edge is refused.
 import socket
 import time
 
-from composeio.bus import ComposeIOBus
-from composeio.peer import PeerHub, PeerLink
+from composebus.bus import ComposeIOBus
+from composebus.peer import PeerHub, PeerLink
 
 
 def _wait(pred, timeout=3.0, interval=0.005):
