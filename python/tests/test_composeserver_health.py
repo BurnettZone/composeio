@@ -261,6 +261,7 @@ def test_healthcheck_help_documents_the_future_tolerance(capsys):
 def test_one_declared_plus_one_extra_both_up_is_healthy(tmp_path, make_server):
     srv, _ = make_server(connected=True)
     extra = FakeConnector(True)
+    extra.transport_id = "extra"  # composebus 0.1.6 REQ-TRANSPORT-ID: a transport_id is unique per bus.
     srv.tenant_bus("t").attach_connector(extra, "remote")
     path = tmp_path / "health.json"
     data = host.write_health_file(srv, path)
@@ -272,7 +273,9 @@ def test_one_declared_plus_one_extra_both_up_is_healthy(tmp_path, make_server):
 def test_an_extra_connector_that_is_down_is_unhealthy(tmp_path, make_server,
                                                       capsys):
     srv, _ = make_server(connected=True)
-    srv.tenant_bus("t").attach_connector(FakeConnector(False), "remote")
+    extra = FakeConnector(False)
+    extra.transport_id = "extra"  # composebus 0.1.6 REQ-TRANSPORT-ID: a transport_id is unique per bus.
+    srv.tenant_bus("t").attach_connector(extra, "remote")
     path = tmp_path / "health.json"
     host.write_health_file(srv, path)
     assert host.main(["--healthcheck", "--health-file", str(path)]) == 1

@@ -75,7 +75,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable, ClassVar, Iterable, Iterator
 
-from composebus.transport import BusMessage, MessageType
+from composebus.transport import BusMessage, MessageType, Transport
 
 from .errors import PluginContractRefusal
 from .manifest import is_notice, notice_covers
@@ -128,8 +128,95 @@ def ctl_frame(value: str, **payload: Any) -> bytes:
     return (json.dumps({"_ctl": value, **payload}, separators=(",", ":")) + "\n").encode()
 
 
+PLUGIN_SOURCE_PREFIX = "plugin:"
+
+
+class PluginTransport(Transport):
+    """The entry through which one plug-in's child frames reach the host bus
+    (composebus 0.1.6, [REQ-BUS-PUBLISH-ENTRY]).
+
+    It carries nothing itself: the host puts each child frame on its bus with
+    ``bus.publish_entry(frame, transport_id)``, which runs the full local publish
+    path and stamps every local delivery ``arrived_via = "plugin-<name>"``. This
+    class exists so that id is a registered transport on the bus, which an
+    actuation guard reads. Its ``allows`` is the base's: False for every name,
+    since a plug-in gives no actuation consent."""
+
+    kind = "plugin"
+
+    def __init__(self, name: str) -> None:
+        super().__init__(transport_id=plugin_transport_id(name))
+        self.plugin_name = name
+
+    def send(self, message: BusMessage) -> None:
+        """Nothing: the host's local publishes do not travel to the child this way
+        (the runner's link carries them)."""
+
+    def subscribe(self, namespace, callback) -> None:
+        pass
+
+    def subscribe_all(self, callback) -> None:
+        pass
+
+    def unsubscribe(self, namespace, callback) -> None:
+        pass
+
+    def start(self) -> None:
+        pass
+
+    def stop(self) -> None:
+        pass
+
+    @property
+    def is_connected(self) -> bool:
+        return True
+
+
+def plugin_transport_id(name: str) -> str:
+    """The transport_id of plug-in ``name``'s entry on a host bus: ``plugin-<name>``."""
+    return f"plugin-{name}"
+
+
+def plugin_transport(bus, name: str) -> PluginTransport:
+    """The ``plugin`` transport of plug-in ``name`` on ``bus``: the one attached,
+    else a new one attached as a local connector. An id ``plugin-<name>`` held by
+    a transport of another class raises ValueError (as the bus's attach does)."""
+    tid = plugin_transport_id(name)
+    for t in bus.connectors("local"):
+        if getattr(t, "transport_id", None) == tid:
+            if not isinstance(t, PluginTransport):
+                raise ValueError(f"transport_id {tid!r} is held on the host bus by a "
+                                 f"{type(t).__name__}, not a plug-in's entry")
+            return t
+    t = PluginTransport(name)
+    bus.attach_connector(t, "local")
+    return t
+
+
 def apply_to_bus(bus, msg: BusMessage, source: str) -> None:
-    """Replay a bus frame onto ``bus`` with ``source``."""
+    """Put a plug-in child's frame on the host ``bus`` with ``source``
+    (``plugin:<name>``), through the plug-in's entry: ``bus.publish_entry``, so
+    the frame takes the full local publish path (whitelist, hooks, message log,
+    every connector) and every local delivery is stamped ``arrived_via
+    "plugin-<name>"`` (composebus 0.1.6, [REQ-BUS-PUBLISH-ENTRY]). The entry is
+    attached here if the host has not attached it yet."""
+    if not source.startswith(PLUGIN_SOURCE_PREFIX) or len(source) == len(PLUGIN_SOURCE_PREFIX):
+        raise ValueError(f"apply_to_bus: source {source!r} is not 'plugin:<name>'")
+    if msg.type is MessageType.STATE:
+        frame = BusMessage(namespace=msg.namespace, type=MessageType.STATE, value=msg.value,
+                           source=source)
+    elif msg.type is MessageType.EVENT:
+        frame = BusMessage(namespace=msg.namespace, type=MessageType.EVENT,
+                           event_type=msg.event_type, data=dict(msg.data or {}), source=source)
+    else:
+        return
+    entry = plugin_transport(bus, source[len(PLUGIN_SOURCE_PREFIX):])
+    bus.publish_entry(frame, entry.transport_id)
+
+
+def replay_in_child(bus, msg: BusMessage, source: str) -> None:
+    """Replay a frame of the HOST onto the child's own bus with ``source``: a plain
+    local publish, as before 0.1.6 (the child's bus is the plug-in's own)."""
     if msg.type is MessageType.STATE:
         bus.publish_state(msg.namespace, msg.value, source=source)
     elif msg.type is MessageType.EVENT:
@@ -645,6 +732,11 @@ class SubprocessPlugin:
     # ---- lifecycle -------------------------------------------------------- #
     def start(self) -> None:
         self._stopping, self.status = False, "stopped"
+        if self.bus is not None:
+            # (composebus 0.1.6, [REQ-BUS-PUBLISH-ENTRY]) the host attaches this
+            # plug-in's entry, ``plugin-<domain>``, before any child frame can
+            # arrive: each frame goes on the bus through ``publish_entry`` under it.
+            plugin_transport(self.bus, self.domain)
         host_end, child_end = self.socketpair()   # refuses unless AF_UNIX
         if host_end.family != socket.AF_UNIX:      # belt and braces
             raise RunnerRefused("subprocess runner REFUSES TO START: link is not AF_UNIX")

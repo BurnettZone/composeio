@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Needs `composebus==0.1.6`.
+- **A plug-in child's frames enter the host bus stamped.** The host attaches one transport per plug-in in its own process,
+  `PluginTransport` (kind `plugin`, id `plugin-<domain>`, no actuation consent), and puts each frame of the child on the
+  bus with composebus's `publish_entry` under that id: the frame takes the whole local publish path as before (publish
+  whitelist, post-publish hooks, message log, global connectors), and every local delivery reads `arrived_via
+  "plugin-<domain>"`, so an actuation guard does not take it for the host's own. `apply_to_bus` now takes only a
+  `plugin:<name>` source; the child replays the host's frames with `replay_in_child`.
+
 ## 0.6.0 (2026-12-05)
 
 Contract 0.6. Plug-ins of contract 0.1 to 0.5 run on as they are, and neither `resume` nor an update that asks for no more

@@ -96,6 +96,10 @@ BOUND = "BOUND"
 
 
 class WSPeer:
+    #: Its kind, and so its default transport id where it is attached
+    #: ([REQ-ARRIVED-VIA-ANNOTATION], composebus 0.1.6).
+    kind = "ws"
+
     def __init__(
         self,
         peer_id: str,
@@ -307,6 +311,11 @@ class WSPeer:
 # `peers` collection and an accept loop instead of send/subscribe.
 # --------------------------------------------------------------------------- #
 class WSConnector:
+    #: composebus 0.1.6: its kind, and so its default transport_id where it is
+    #: attached to a bus ([REQ-TRANSPORT-ID]). It is not a
+    #: composebus Transport: `transport_id` is a plain attribute, None for the kind.
+    kind = "ws"
+
     def __init__(
         self,
         host: str = "127.0.0.1",
@@ -314,7 +323,9 @@ class WSConnector:
         registry: Optional[TenantRegistry] = None,
         *,
         deeplink_parser: Optional[Callable[[str], Optional[str]]] = None,
+        transport_id: Optional[str] = None,
     ):
+        self.transport_id = transport_id
         self.host = host
         self.port = port
         self._registry = registry
@@ -550,6 +561,7 @@ def _ws(spec: dict, app_id: str) -> WSConnector:
         port=int(spec.get("port", 8430)),
         registry=spec.get("registry"),
         deeplink_parser=spec.get("deeplink_parser"),
+        transport_id=spec.get("transport_id"),
     )
 
 

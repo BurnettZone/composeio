@@ -508,17 +508,13 @@ def _apply_module_config(bus: ComposeIOBus, config: dict):
 # --- Binary Compilation (for edge MCU flash) ---
 
 def namespace_hash(name: str) -> int:
-    """Compute 16-bit namespace hash (CRC-16/CCITT-FALSE)."""
-    crc = 0xFFFF
-    for byte in name.encode("ascii"):
-        crc ^= byte << 8
-        for _ in range(8):
-            if crc & 0x8000:
-                crc = (crc << 1) ^ 0x1021
-            else:
-                crc = crc << 1
-            crc &= 0xFFFF
-    return crc
+    """Compute 16-bit namespace hash (CRC-16/CCITT-FALSE).
+
+    The one implementation is composebus's (`composebus.transport.
+    namespace_hash`, composebus 0.1.6): a namespace's hash must be one function
+    wherever it is computed."""
+    from composebus.transport import namespace_hash as _namespace_hash
+    return _namespace_hash(name)
 
 
 _INPUT_TYPE_IDS = {

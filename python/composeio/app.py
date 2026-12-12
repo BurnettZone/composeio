@@ -712,7 +712,10 @@ class ComposeApp:
 
         self._transports[name] = transport
         if self._started:
-            self._external_bus._wire_transport_incoming(transport)
+            # The incoming dispatch (arrival stamp included) was wired by the
+            # kernel itself when the slot assignment above attached the
+            # transport to the started external bus (composebus 0.1.6,
+            # [REQ-BUS-ARRIVAL-STAMP]), so the app no longer wires it here.
             # Re-subscribe the transport to all namespaces that have bus-level
             # subscribers (imports, exports). Without this, MQTT won't receive
             # messages for namespaces that were wired before the transport existed.

@@ -358,16 +358,24 @@ def test_a_later_live_write_by_another_publisher_drops_the_cache_entry(world):
 
 
 def test_the_replay_does_not_advance_the_bus_sequence(monkeypatch):
+    """The replay is the TRANSPORT's: it draws nothing from the bus. composebus 0.1.6 numbers
+    each (source, namespace) on its own counter, so one key's seq no longer shows a draw made
+    for another key; the bus-wide publish ordinal ([REQ-SEQ-FIELD-AT-BRIDGE]) does, and it is the
+    check here. Every publish on the bus, whatever its key, takes the next ordinal."""
     w = World(monkeypatch)
     bus = ComposeIOBus(bus_id="console", global_transport=w.t)
     w.connect()
     bus.publish_state("fleet/roster", [{"id": "a"}], source="fleet-roster")
-    first = json.loads(_first_payload(w))["seq"]
+    first = bus.message_log[-1].publish_ordinal
+    assert first is not None
     w.outage_and_restart()
     assert w.broker.read(TOPIC) is not None
+    assert bus._publish_ordinal == first, "the replay drew a publish ordinal from the bus"
     bus.publish_state("fleet/roster", [{"id": "b"}], source="fleet-roster")
-    last = json.loads([x for x in w.broker.wire if x["topic"] == TOPIC][-1]["payload"])["seq"]
-    assert last == first + 1, "a replay drew a sequence number"
+    assert bus.message_log[-1].publish_ordinal == first + 1, "a replay drew from the bus"
+    # the wire seq of the key still counts on (and is not the check any more)
+    seqs = [json.loads(x["payload"])["seq"] for x in w.broker.wire if x["topic"] == TOPIC]
+    assert seqs[-1] == seqs[0] + 1
 
 
 def test_health_reports_cached_and_replayed_counts(world):

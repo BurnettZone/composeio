@@ -7,18 +7,31 @@ for single-process applications (DP-CIO-5 local scope).
 from __future__ import annotations
 from collections import defaultdict
 from typing import Callable
-from composebus.transport import Transport, BusMessage
+from composebus.transport import ActuationAllowMixin, Transport, BusMessage
+from composebus.transport_contract import (
+    FarSide, LINK_IN_PROCESS, TransportProfile)
 
 
-class LocalTransport(Transport):
+class LocalTransport(ActuationAllowMixin, Transport):
     """In-process transport via direct callback dispatch.
 
     Messages are delivered synchronously — send() calls subscriber callbacks
     immediately in the same thread. This is the simplest and fastest transport,
     used for the simulator, tests, and local-loop resolution.
+
+    composebus 0.1.6: its kind, and so its default transport_id, is `inproc`
+    ([REQ-TRANSPORT-ID]); it takes the operator's `actuation_allow` table
+    ([REQ-TRANSPORT-ACTUATION-ALLOW]) and declares the in-process link
+    ([LINK-IN-PROCESS]).
     """
 
-    def __init__(self):
+    kind = "inproc"
+    profile = TransportProfile.bridge(FarSide.FULL_PEER, link=LINK_IN_PROCESS)
+
+    def __init__(self, *, transport_id: str | None = None,
+                 actuation_allow=()):
+        super().__init__(transport_id=transport_id)
+        self._init_actuation_allow(actuation_allow)
         self._subscribers: dict[str, list[Callable[[BusMessage], None]]] = defaultdict(list)
         self._wildcard_subscribers: list[Callable[[BusMessage], None]] = []
         self._running = False

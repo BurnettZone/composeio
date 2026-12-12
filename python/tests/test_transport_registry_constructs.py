@@ -24,6 +24,7 @@ WHY THIS EXISTS (2026-08-12)
 """
 from __future__ import annotations
 
+import importlib
 import inspect
 
 import pytest
@@ -88,18 +89,85 @@ def test_factory_does_not_raise_typeerror(type_name: str):
         pass  # environment, not our concern here
 
 
+#: Where each factory finds its constructor: (module, class name). The factory
+#: imports the class from its module when it runs, so replacing the module's
+#: attribute lets the check below see exactly the call the factory makes.
+CONSTRUCTORS: dict[str, tuple[str, str]] = {
+    "mqtt": ("composeio.transport_mqtt", "MQTTTransport"),
+    "uart": ("composeio.transport_uart", "UARTTransport"),
+    "can": ("composeio.transport_can", "CANTransport"),
+    "synthetic": ("composeio.transport_synthetic", "SyntheticTransport"),
+    "replay": ("composeio.transport_replay", "ReplayTransport"),
+    "ws": ("composeio.transport_ws", "WSConnector"),
+    "mcp": ("composeio.transport_mcp", "MCPConnector"),
+}
+
+#: Keys added to each spec so every optional keyword a factory forwards is
+#: exercised: the connector id, and the MQTT credentials its factory passes only
+#: when a spec carries them.
+EXTRA_KEYS: dict[str, dict] = {
+    "mqtt": {"transport_id": "mqtt-x", "username": "u", "password": "p"},
+}
+
+_NAMED = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+
+
+def _declared_keywords(cls) -> tuple[set[str], bool]:
+    """The keywords `cls(...)` declares, and whether one it does not declare is
+    swallowed. A constructor that takes `**kwargs` is followed along the MRO to
+    the next `__init__`, which is where a transport hands the base keywords
+    (`transport_id`, `actuation_allow`) on to: ActuationAllowMixin and Transport
+    declare them. The walk ends at the first `__init__` without `**kwargs`; one
+    that never ends swallows an undeclared keyword."""
+    names: set[str] = set()
+    for klass in cls.__mro__:
+        init = klass.__dict__.get("__init__")
+        if init is None:
+            continue
+        params = list(inspect.signature(init).parameters.values())[1:]  # self
+        names |= {p.name for p in params if p.kind in _NAMED}
+        if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params):
+            return names, False
+    return names, True
+
+
 @pytest.mark.parametrize("type_name", sorted(SPECS))
-def test_factory_kwargs_match_constructor_signature(type_name: str):
+def test_factory_kwargs_match_constructor_signature(type_name: str, monkeypatch):
     """Static cross-check: catches the defect even where a ctor is permissive.
 
     A constructor taking **kwargs would swallow a wrong keyword rather than
     raising, so the runtime check above could pass while the value is silently
     dropped — a baud rate ignored is worse than a baud rate rejected.
+
+    So the factory's call is recorded, with every optional key of the spec
+    set (a factory that forwards `**kwargs` included), and each keyword it
+    passes must be DECLARED by the constructor or by a base it hands
+    `**kwargs` on to (`_declared_keywords`), and no keyword may be swallowed.
     """
-    factory = registry._FACTORIES[type_name]
-    src = inspect.getsource(factory)
-    if "**" in src:
-        pytest.skip("factory forwards **kwargs; runtime check is authoritative")
-    # Nothing to assert structurally beyond the runtime call for these simple
-    # factories; the guard above is the enforcement. This test documents the
-    # gap so a future **kwargs factory is a conscious decision.
+    module_name, class_name = CONSTRUCTORS[type_name]
+    module = importlib.import_module(module_name)
+    cls = getattr(module, class_name)
+    calls: list[tuple[tuple, dict]] = []
+
+    def _record(*args, **kwargs):
+        calls.append((args, kwargs))
+        return object()
+
+    monkeypatch.setattr(module, class_name, _record)
+    spec = {**SPECS[type_name], "transport_id": f"{type_name}-x",
+            **EXTRA_KEYS.get(type_name, {})}
+    registry._FACTORIES[type_name](spec, "test-app")
+
+    assert len(calls) == 1, f"_{type_name} made {len(calls)} constructor calls"
+    args, kwargs = calls[0]
+    declared, swallows = _declared_keywords(cls)
+    assert not swallows, (
+        f"{class_name} takes **kwargs that no base declares: a wrong keyword "
+        "would be dropped silently")
+    undeclared = sorted(set(kwargs) - declared)
+    assert not undeclared, (
+        f"_{type_name} passes {undeclared}, which {class_name} and its bases "
+        f"do not declare ({sorted(declared)})")
+    inspect.signature(cls).bind_partial(*args)  # positional count
+    assert kwargs.get("transport_id") == f"{type_name}-x", (
+        f"_{type_name} does not pass the spec's transport_id")

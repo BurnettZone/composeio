@@ -35,7 +35,7 @@ import time
 import pytest
 
 from composebus.transport import BusMessage, MessageType, Transport
-from composeio.app import ComposeApp
+from composeio.app import CROSSOVER_SOURCE, ComposeApp
 
 CAP = 400            # sends, over all buses of one test, before a cycle is declared runaway
 BURST_CAP_PER_PUBLISH = 12
@@ -467,21 +467,46 @@ def test_the_far_end_of_a_burst_is_the_last_value(world, mode):
     _no_runaway(w)
 
 
+def _force_pair(w, app: str, source: str, ns: str, seq: int):
+    """Make the next publish of `ns` by `source` on `app` carry `seq` on BOTH legs of its
+    crossing: the internal bus's (source, ns) counter and the external bus's
+    (crossover, ns) counter (the export republishes as "crossover"). composebus 0.1.6
+    numbers each (source, namespace) on its own counter, so this, not the old bus-wide
+    `_sequence`, is what repeats a (source, seq) pair ([REQ-SEQ-FIELD-AT-BRIDGE]). Returns a
+    check that both legs took the number."""
+    a = w.apps[app]
+    legs = [(a.internal_bus, (source, w.n(ns))), (a.external_bus, (CROSSOVER_SOURCE, w.n(ns)))]
+    for bus, key in legs:
+        bus._seq_counters[key] = seq - 1
+
+    def took() -> bool:
+        return all(bus._seq_counters.get(key) == seq for bus, key in legs)
+    return took
+
+
 # --------------------------------------------------------------------------- #
 # the review's own scripts, as tests: the seq-0 ring, the burst, a restart
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("seq", [65535, 0], ids=["clock-wraps-to-0", "unnumbered-from-the-start"])
+@pytest.mark.parametrize("seq", [(1 << 32) - 1, 0], ids=["clock-wraps", "unnumbered-from-the-start"])
 def test_a_ring_message_numbered_zero_still_ends(world, mode, seq):
-    """The review's seq-0 ring: the bus counter wraps to 0 every 65536 messages, and a bridge
-    that does not number its frames sends 0.  An identity guard had no identity for them; this
-    guard never looked at the number."""
+    """The review's seq-0 ring: a bridge that does not number its frames sends 0, and an identity guard
+    had no identity for them; this guard never looked at the number.  The kernel itself no longer
+    emits 0 ([REQ-SEQ-FIELD-AT-BRIDGE]: its (source, namespace) counter goes from 2^32-1 to 1), so both
+    cases now check that a publish at the counter's wrap, and one at its start, crosses once and
+    the ring ends."""
     w = world(mode)
     w.app("A", exports=[("X", "P")], imports=[("R", "X")])
     w.app("B", imports=[("P", "Q")], exports=[("Q", "R")])
     w.run()
-    w.apps["A"].internal_bus._sequence = seq
+    bus, key = w.apps["A"].internal_bus, (w.apps["A"]._app_id, w.n("X"))
+    bus._seq_counters[key] = seq                     # composebus 0.1.6: one counter per (source, namespace)
     w.publish("A", "X")
+    # The publish took the next number. The kernel never emits 0 ([REQ-SEQ-FIELD-AT-BRIDGE]): after
+    # 2^32-1 the counter goes to 1, so a kernel-numbered message is never 0 and the "0" this
+    # test once forced through the counter now reaches the guard only from a bridge that does
+    # not number its frames, which this guard never looks at either.
+    assert bus._seq_counters[key] == (seq + 1 if seq + 1 < (1 << 32) else 1)
     assert (w.got("A", "X"), w.got("B", "Q")) == (1, 1)
     _no_runaway(w)
 
@@ -513,8 +538,9 @@ def test_a_publisher_that_restarts_is_never_swallowed(world, mode):
     w.app("sub", imports=[("X", "Y")])
     w.run()
     for _ in range(3):
-        w.apps["pub"].internal_bus._sequence = 41          # the "restarted" counter, same source, same number
+        took = _force_pair(w, "pub", w.apps["pub"]._app_id, "X", 41)   # the "restarted" counter
         w.publish("pub", "X")
+        assert took(), "the publish did not carry the repeated (source, 41) pair"
     assert w.got("sub", "Y") == 3
     _no_runaway(w)
 
@@ -528,8 +554,9 @@ def test_two_publishers_with_one_source_name_both_cross(world, mode):
     w.app("C", imports=[("X", "Y")])
     w.run()
     for name in ("A", "B"):
-        w.apps[name].internal_bus._sequence = 7
+        took = _force_pair(w, name, "sensor", "X", 7)      # both send (sensor, X, 7), and both cross as 7
         w.apps[name].publish(w.n("X"), "on", source="sensor")
+        assert took()
         w.settle(1.2)
     assert w.got("C", "Y") == 2
 
@@ -540,16 +567,18 @@ def test_a_retained_replay_at_subscribe_does_not_hide_a_fresh_message(world):
     w = world("mqtt")
     w.app("pub", exports=[("X", "X")])
     w.run()
-    w.apps["pub"].internal_bus._sequence = 9
+    took = _force_pair(w, "pub", w.apps["pub"]._app_id, "X", 9)   # v1 goes out as seq 9
     w.apps["pub"].publish(w.n("X"), "v1")
+    assert took()
     w.settle(1.2)
     w.app("sub", imports=[("X", "Y")])
     w.connect(w.apps["sub"], "sub")
     w.apps["sub"].start()
     w.settle(1.5)
     replayed = w.got("sub", "Y")                         # a retained v1 may or may not be replayed: the broker decides
-    w.apps["pub"].internal_bus._sequence = 9
+    took = _force_pair(w, "pub", w.apps["pub"]._app_id, "X", 9)   # the restarted publisher: v2 is seq 9 too
     w.apps["pub"].publish(w.n("X"), "v2")
+    assert took()
     w.settle(1.2)
     assert w.got("sub", "Y") == replayed + 1
     assert w.apps["sub"].get_state(w.n("Y")) == "v2"

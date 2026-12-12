@@ -66,6 +66,7 @@ class LaggingEchoTransport(Transport):
 class NoEchoTransport(LaggingEchoTransport):
     """A transport that guarantees it never hands a bus's own sends back."""
     echoes_own_sends = False
+    kind = "noecho"  # composebus 0.1.6 REQ-TRANSPORT-ID: a transport_id is unique per bus.
 
 
 def _bus(transport_cls=LaggingEchoTransport):
