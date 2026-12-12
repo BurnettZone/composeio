@@ -67,6 +67,11 @@ STALENESS_MULTIPLIER = 3.0
 STALENESS_FLOOR_MARGIN_S = 0.1
 
 
+#: A namespace's event_max_age_s when none is declared
+#: ([REQ-BRIDGE-NAMESPACE-EVENT-MAX-AGE]).
+DEFAULT_EVENT_MAX_AGE_S = 60
+
+
 def check_positive_seconds(value, what: str):
     """A positive, finite number of seconds (not a bool), or ValueError naming
     `what` (event_max_age_s, expiry_s)."""
@@ -101,7 +106,6 @@ class Namespace:
         quiet_by_construction: bool = False,
         clock: Callable[[], float] | None = None,
         hold: bool = True,
-        event_max_age_s: float = 60,
     ):
         # THE RECEIVER'S CLOCK IS MONOTONIC AND INJECTABLE  [D4].
         #
@@ -205,9 +209,9 @@ class Namespace:
         self.expiry_s: float | None = None
         #: composebus 0.1.6: the age limit, in seconds, a bridge's event queue
         #: applies to this namespace's events; a route can only tighten it
-        #: ([REQ-BRIDGE-NAMESPACE-EVENT-MAX-AGE]). Default 60.
-        self.event_max_age_s = check_positive_seconds(
-            event_max_age_s, "event_max_age_s")
+        #: ([REQ-BRIDGE-NAMESPACE-EVENT-MAX-AGE]). Default 60; the bus's
+        #: `register_namespace(..., event_max_age_s=...)` sets another.
+        self.event_max_age_s = DEFAULT_EVENT_MAX_AGE_S
 
         self.name = name
         self.label = label  # DP-CIO-2: human-readable display name (machine contract vs human contract)

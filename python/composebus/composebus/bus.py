@@ -22,7 +22,8 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Callable, Iterable, Mapping
-from composebus.namespace import Namespace, Scope, Authority, Cadence
+from composebus.namespace import (
+    Namespace, Scope, Authority, Cadence, check_positive_seconds)
 from composebus.freshness import (
     UNKNOWN, FreshnessClass, Verdict, is_unknown,
 )
@@ -175,6 +176,22 @@ def _allows_nothing(name: str, peer_id: str | None = None) -> bool:
     return False
 
 
+def _declared_event_max_age(declared: dict) -> "float | None":
+    """`register_namespace`'s keyword-only `event_max_age_s` from its
+    `**declared`: None when absent, else checked by check_positive_seconds
+    (ValueError). Any other keyword raises TypeError, as an undeclared
+    parameter would."""
+    unknown = sorted(set(declared) - {"event_max_age_s"})
+    if unknown:
+        raise TypeError(
+            f"register_namespace() got an unexpected keyword argument "
+            f"{unknown[0]!r}")
+    event_max_age_s = declared.get("event_max_age_s")
+    if event_max_age_s is not None:
+        check_positive_seconds(event_max_age_s, "event_max_age_s")
+    return event_max_age_s
+
+
 #: How many (source, namespace) pairs `late_present_at` holds at most.
 LATE_PRESENT_AT_CAPACITY = 1024
 #: The kernel seq is one 32-bit counter per (bus, source, namespace).
@@ -205,20 +222,7 @@ class ComposeIOBus:
         `publish_log` needs log, `publish_heartbeat`/`beat_for` and the
         heartbeat receiver need liveness)."""
         self.bus_id = bus_id
-        if default_plugins is None:
-            chosen = frozenset(DEFAULT_PLUGINS)
-        else:
-            if isinstance(default_plugins, str):
-                # A bare string would iterate as characters and fail on 's'.
-                raise TypeError(
-                    "default_plugins takes a collection of plug-in names, "
-                    f"not a single string ({default_plugins!r})")
-            chosen = frozenset(default_plugins)
-            unknown = sorted(chosen - frozenset(DEFAULT_PLUGINS))
-            if unknown:
-                raise ValueError(
-                    f"unknown default plug-in(s) {unknown}; the defaults are "
-                    f"{list(DEFAULT_PLUGINS)}")
+        chosen = self._chosen_default_plugins(default_plugins)
         #: The default plug-ins this bus installed, in install order.
         self.default_plugins: tuple[str, ...] = tuple(
             n for n in DEFAULT_PLUGINS if n in chosen)
@@ -239,49 +243,7 @@ class ComposeIOBus:
         self._freshness_classes: dict[str, FreshnessClass] = {}
         self._namespaces: dict[str, Namespace] = {}
         self._modules: dict[str, Module] = {}
-        # THE KERNEL SEQ, composebus 0.1.6 ([REQ-SEQ-FIELD-AT-BRIDGE]): one
-        # 32-bit counter per (source, namespace) on this bus, so two publishers
-        # on one namespace count independently and a receiver can check each
-        # pair (SeqChecker). 0.1.5 kept one 16-bit counter per bus. Locked:
-        # the counter is load-bearing now, so two threads must never be handed
-        # the same number.
-        self._seq_counters: dict[tuple[str, str], int] = {}
-        self._seq_lock = threading.Lock()
-        #: The last `_bus/time` tick this bus published (the time plugin sets
-        #: it). `bus_time()` is the bus time itself.
-        self._bus_time: float = time.time()
-        #: The last value `bus_time()` returned: it never returns less
-        #: ([REQ-PRESENT-AT-LATE]).
-        self._bus_time_returned: "float | None" = None
-        self._bus_time_lock = threading.Lock()
-        # THE PUBLISH ORDINAL ([REQ-SEQ-FIELD-AT-BRIDGE]): one bus-wide monotonic
-        # counter, a Python int that never wraps, set on every local publish.
-        self._publish_ordinal = 0
-        self._ordinal_lock = threading.Lock()
-        # INCOMING WIRING ([REQ-BUS-ARRIVAL-STAMP]): True between start() and stop().
-        # A connector attached while it is True is wired by the kernel at
-        # attach. `_wired_incoming` holds every transport whose incoming
-        # dispatch this bus has registered, so wiring is idempotent.
-        self._started = False
-        self._wired_incoming: list = []
-        # THE ATTACHMENT REGISTRY ([REQ-BUS-ATTACHMENT-REGISTRY]): copy-on-
-        # write; writers hold the lock, readers read `_attachments` with none.
-        self._registry_lock = threading.RLock()
-        self._attachments = Attachments()
-        self._bridge_entries: dict[str, tuple] = {}
-        # THE LOOPBACK TOKEN ([REQ-BUS-ARRIVAL-STAMP]): written on this bus's
-        # own local publish, so its incoming dispatch on a local connector
-        # recognises its own loopback by identity, never by content. Private.
-        self._loopback_token = object()
-        # LATE present_at ([REQ-PRESENT-AT-LATE]): (source, namespace) ->
-        # (count, last lateness in s), at most LATE_PRESENT_AT_CAPACITY pairs.
-        self._late_present_at: "OrderedDict[tuple[str, str], tuple[int, float]]" = OrderedDict()
-        self._late_present_at_evicted = 0
-        self._late_lock = threading.Lock()
-        # THE BUS'S OWN TABLE OF PRIORITY TIERS ([REQ-BUS-PRIORITY-TIER-TABLE]),
-        # empty at construction; the module table is never touched by it.
-        self._priority_table: dict[str, int] = {}
-        self._priority_lock = threading.Lock()
+        self._init_kernel_state()
 
         # Transport CONNECTORS, MULTI-ATTACH per scope-class ([CXC-CBK-STANDUP]
         # multi-attach: the bus root holds a LIST of connectors per scope-class,
@@ -400,6 +362,83 @@ class ComposeIOBus:
         # countdown (`CountdownService._claims_for`), created lazily on the bus
         # object, so the kernel no longer carries a subsystem's private table.
 
+        self._install_default_plugins(chosen)
+
+        # Register the connectors given to the constructor, now that the bus is
+        # whole, so each one's on_attach sees a complete bus. A duplicate
+        # transport_id among them raises ValueError here.
+        self._commit_connectors({})
+
+    @staticmethod
+    def _chosen_default_plugins(default_plugins) -> frozenset:
+        """The default plug-ins `__init__` installs: all of DEFAULT_PLUGINS for
+        None; a bare string raises TypeError, an unknown name ValueError."""
+        if default_plugins is None:
+            return frozenset(DEFAULT_PLUGINS)
+        if isinstance(default_plugins, str):
+            # A bare string would iterate as characters and fail on 's'.
+            raise TypeError(
+                "default_plugins takes a collection of plug-in names, "
+                f"not a single string ({default_plugins!r})")
+        chosen = frozenset(default_plugins)
+        unknown = sorted(chosen - frozenset(DEFAULT_PLUGINS))
+        if unknown:
+            raise ValueError(
+                f"unknown default plug-in(s) {unknown}; the defaults are "
+                f"{list(DEFAULT_PLUGINS)}")
+        return chosen
+
+    def _init_kernel_state(self) -> None:
+        """The kernel's seq and publish counters, bus-time state, attachment
+        registry and tables, set by `__init__` before any connector or
+        plug-in."""
+        # THE KERNEL SEQ, composebus 0.1.6 ([REQ-SEQ-FIELD-AT-BRIDGE]): one
+        # 32-bit counter per (source, namespace) on this bus, so two publishers
+        # on one namespace count independently and a receiver can check each
+        # pair (SeqChecker). 0.1.5 kept one 16-bit counter per bus. Locked:
+        # the counter is load-bearing now, so two threads must never be handed
+        # the same number.
+        self._seq_counters: dict[tuple[str, str], int] = {}
+        self._seq_lock = threading.Lock()
+        #: The last `_bus/time` tick this bus published (the time plugin sets
+        #: it). `bus_time()` is the bus time itself.
+        self._bus_time: float = time.time()
+        #: The last value `bus_time()` returned: it never returns less
+        #: ([REQ-PRESENT-AT-LATE]).
+        self._bus_time_returned: "float | None" = None
+        self._bus_time_lock = threading.Lock()
+        # THE PUBLISH ORDINAL ([REQ-SEQ-FIELD-AT-BRIDGE]): one bus-wide monotonic
+        # counter, a Python int that never wraps, set on every local publish.
+        self._publish_ordinal = 0
+        self._ordinal_lock = threading.Lock()
+        # INCOMING WIRING ([REQ-BUS-ARRIVAL-STAMP]): True between start() and stop().
+        # A connector attached while it is True is wired by the kernel at
+        # attach. `_wired_incoming` holds every transport whose incoming
+        # dispatch this bus has registered, so wiring is idempotent.
+        self._started = False
+        self._wired_incoming: list = []
+        # THE ATTACHMENT REGISTRY ([REQ-BUS-ATTACHMENT-REGISTRY]): copy-on-
+        # write; writers hold the lock, readers read `_attachments` with none.
+        self._registry_lock = threading.RLock()
+        self._attachments = Attachments()
+        self._bridge_entries: dict[str, tuple] = {}
+        # THE LOOPBACK TOKEN ([REQ-BUS-ARRIVAL-STAMP]): written on this bus's
+        # own local publish, so its incoming dispatch on a local connector
+        # recognises its own loopback by identity, never by content. Private.
+        self._loopback_token = object()
+        # LATE present_at ([REQ-PRESENT-AT-LATE]): (source, namespace) ->
+        # (count, last lateness in s), at most LATE_PRESENT_AT_CAPACITY pairs.
+        self._late_present_at: "OrderedDict[tuple[str, str], tuple[int, float]]" = OrderedDict()
+        self._late_present_at_evicted = 0
+        self._late_lock = threading.Lock()
+        # THE BUS'S OWN TABLE OF PRIORITY TIERS ([REQ-BUS-PRIORITY-TIER-TABLE]),
+        # empty at construction; the module table is never touched by it.
+        self._priority_table: dict[str, int] = {}
+        self._priority_lock = threading.Lock()
+
+    def _install_default_plugins(self, chosen: frozenset) -> None:
+        """Install the default plug-ins named in `chosen`, in DEFAULT_PLUGINS'
+        order; called once by `__init__`, after the infrastructure namespaces."""
         # DEFAULT PLUGIN: the reactive BINDINGS ENGINE (state_manager) is
         # installed by default so a bare `ComposeIOBus()` keeps `add_binding`
         # working exactly as before — but the engine CODE lives in
@@ -450,11 +489,6 @@ class ComposeIOBus:
         if "log" in chosen:
             from composebus.plugins.log import install_default as _log_install
             _log_install(self)
-
-        # Register the connectors given to the constructor, now that the bus is
-        # whole, so each one's on_attach sees a complete bus. A duplicate
-        # transport_id among them raises ValueError here.
-        self._commit_connectors({})
 
     # --- Self-echo suppression ([SPEC:CXC-PATSUB] [CXC-PS-NO-SELF-ECHO]) ---
     #
@@ -644,21 +678,7 @@ class ComposeIOBus:
             lists = {k: list(getattr(self, k, []))
                      for k in self._CONNECTOR_LISTS.values()}
             lists.update({k: list(v) for k, v in changes.items()})
-            entries: dict[str, Any] = {}
-            for key in ("_local_connectors", "_global_connectors",
-                        "_remote_connectors"):
-                for t in lists[key]:
-                    if t is self._private_local:
-                        continue
-                    tid = _transport_id_of(t)
-                    _check_transport_id(tid)
-                    held = entries.get(tid)
-                    if held is not None and held is not t:
-                        raise ValueError(
-                            f"transport_id {tid!r} is already attached to bus "
-                            f"{self.bus_id!r}; give the second transport its own "
-                            f"id (transport_id=...)")
-                    entries[tid] = t
+            entries = self._validated_entries(lists)
             before = {id(t) for t in self._registered_transports()}
             for key, value in lists.items():
                 self.__dict__[key] = value
@@ -673,6 +693,33 @@ class ComposeIOBus:
                         "_remote_connectors"):
                 for t in lists[key]:
                     self._wire_transport_incoming(t)
+        self._call_on_attach(entries, before)
+
+    def _validated_entries(self, lists: dict) -> "dict[str, Any]":
+        """transport_id -> transport over the connector lists in `lists`, the
+        bus's private local connector left out. A transport_id that contains
+        ':' or is held by another transport raises ValueError."""
+        entries: dict[str, Any] = {}
+        for key in ("_local_connectors", "_global_connectors",
+                    "_remote_connectors"):
+            for t in lists[key]:
+                if t is self._private_local:
+                    continue
+                tid = _transport_id_of(t)
+                _check_transport_id(tid)
+                held = entries.get(tid)
+                if held is not None and held is not t:
+                    raise ValueError(
+                        f"transport_id {tid!r} is already attached to bus "
+                        f"{self.bus_id!r}; give the second transport its own "
+                        f"id (transport_id=...)")
+                entries[tid] = t
+        return entries
+
+    def _call_on_attach(self, entries: dict, before: set) -> None:
+        """`on_attach(bus)` on each transport of `entries` whose id() is not
+        in `before`; an exception it raises is logged and does not undo the
+        attach."""
         for t in entries.values():
             if id(t) in before:
                 continue
@@ -844,69 +891,81 @@ class ComposeIOBus:
         is_local = any(c is transport for c in self._local_connectors)
 
         def _dispatch_incoming(msg: BusMessage):
-            if is_local:
-                if getattr(msg, "loopback_token", None) is self._loopback_token:
-                    return
-            # [CXC-PS-NO-SELF-ECHO]: our OWN publish, handed back by a
-            # broadcast transport.  MQTT 3.1.1 has no `noLocal`, so a broker
-            # delivers to every matching subscription INCLUDING the publisher's
-            # own — and `subscribe_pattern` makes a bus that publishes a
-            # namespace it also watches a subscriber to itself.  We already
-            # dispatched this message locally at publish time; dispatching it
-            # again is the second delivery David saw in his console channel.
-            elif self._is_own_echo(msg):
-                return
-            # THE ARRIVAL STAMP, on a COPY: the delivering side may hand one
-            # object to several buses ([REQ-BUS-ARRIVAL-STAMP]).
-            msg = self._stamp_arrival(msg, transport)
-            self._note_present_at(msg)
-            # THE FRESHNESS RECEIVER SEES EVERY INBOUND MESSAGE, and it sees it
-            # FIRST — before any engine validation can reject the payload and
-            # `return` out of this function. A peer whose value violates our
-            # engine is still a peer that is ALIVE, and losing its heartbeat
-            # attribution because its data was malformed would condemn it for
-            # the wrong reason. ⛔ HEARTBEAT messages reach neither branch below
-            # (they are neither STATE nor EVENT), so before this line a beat
-            # arrived at the bus and was counted by nothing at all.
-            self._dispatch_freshness(msg)
-            ns = self._namespaces.get(msg.namespace)
-            if ns is None:
-                # An UNKNOWN external namespace has an unknown value shape:
-                # auto-create with the permissive json engine, not the
-                # binary default — otherwise any non-binary outside signal
-                # (e.g. tri_level 'charging') raised and was silently
-                # dropped, making discovery deaf ([CXC-FL-DISCOVERY] fix).
-                ns = self.ensure_namespace(msg.namespace,
-                                           engine_config="json")
-            # A COMMAND IS NEVER ACTED ON FROM A RETAINED COPY, whichever
-            # transport handed it over: this function is the ONE place every
-            # external delivery passes before a subscriber ([CXC-CBK-COMMAND-
-            # NAMESPACE]). A dropped one falls through to the monitors below.
-            if msg.type == MessageType.STATE and not self._drops_retained_command(ns, msg):
-                old = ns.value
-                try:
-                    ns.publish_state(msg.value, source=msg.source)
-                except ValueError as e:
-                    # a REGISTERED engine rejecting an external value is a
-                    # peer contract violation — log, don't crash dispatch
-                    logger.warning(
-                        f"External value rejected on '{msg.namespace}': {e}")
-                    return
-                self._notify_pattern_subs(msg.namespace, ns.value, old)
-            elif msg.type == MessageType.EVENT:
-                ns.publish_event(msg.event_type, data=msg.data, source=msg.source)
-            # Bus monitors ([CXC-FL-DISCOVERY] fix): externally-received
-            # traffic is bus traffic — without this, on_message() monitors
-            # were deaf to the outside world (they only saw local sends).
-            # A COPY of the list, taken as the walk starts
-            # ([REQ-BUS-MESSAGE-CALLBACK-WALK]).
-            for cb in list(self._on_message_callbacks):
-                try:
-                    cb(msg)
-                except Exception as e:
-                    logger.error(f"Message callback error: {e}")
+            self._dispatch_incoming_message(msg, transport, is_local)
 
         transport.subscribe_all(_dispatch_incoming)
+
+    def _is_own_return(self, msg: BusMessage, is_local: bool) -> bool:
+        """True for this bus's own message coming back to it: on a local
+        connector, its own publish carrying its loopback token; on any other,
+        its own echo."""
+        if is_local:
+            return getattr(msg, "loopback_token", None) is self._loopback_token
+        # [CXC-PS-NO-SELF-ECHO]: our OWN publish, handed back by a
+        # broadcast transport.  MQTT 3.1.1 has no `noLocal`, so a broker
+        # delivers to every matching subscription INCLUDING the publisher's
+        # own — and `subscribe_pattern` makes a bus that publishes a
+        # namespace it also watches a subscriber to itself.  We already
+        # dispatched this message locally at publish time; dispatching it
+        # again is the second delivery David saw in his console channel.
+        return self._is_own_echo(msg)
+
+    def _dispatch_incoming_message(self, msg: BusMessage, transport,
+                                   is_local: bool) -> None:
+        """One message a wired transport delivered: dropped when it is this
+        bus's own (`_is_own_return`), else stamped and dispatched to the
+        namespace objects and the message callbacks."""
+        if self._is_own_return(msg, is_local):
+            return
+        # THE ARRIVAL STAMP, on a COPY: the delivering side may hand one
+        # object to several buses ([REQ-BUS-ARRIVAL-STAMP]).
+        msg = self._stamp_arrival(msg, transport)
+        self._note_present_at(msg)
+        # THE FRESHNESS RECEIVER SEES EVERY INBOUND MESSAGE, and it sees it
+        # FIRST — before any engine validation can reject the payload and
+        # `return` out of this function. A peer whose value violates our
+        # engine is still a peer that is ALIVE, and losing its heartbeat
+        # attribution because its data was malformed would condemn it for
+        # the wrong reason. ⛔ HEARTBEAT messages reach neither branch below
+        # (they are neither STATE nor EVENT), so before this line a beat
+        # arrived at the bus and was counted by nothing at all.
+        self._dispatch_freshness(msg)
+        ns = self._namespaces.get(msg.namespace)
+        if ns is None:
+            # An UNKNOWN external namespace has an unknown value shape:
+            # auto-create with the permissive json engine, not the
+            # binary default — otherwise any non-binary outside signal
+            # (e.g. tri_level 'charging') raised and was silently
+            # dropped, making discovery deaf ([CXC-FL-DISCOVERY] fix).
+            ns = self.ensure_namespace(msg.namespace,
+                                       engine_config="json")
+        # A COMMAND IS NEVER ACTED ON FROM A RETAINED COPY, whichever
+        # transport handed it over: this function is the ONE place every
+        # external delivery passes before a subscriber ([CXC-CBK-COMMAND-
+        # NAMESPACE]). A dropped one falls through to the monitors below.
+        if msg.type == MessageType.STATE and not self._drops_retained_command(ns, msg):
+            old = ns.value
+            try:
+                ns.publish_state(msg.value, source=msg.source)
+            except ValueError as e:
+                # a REGISTERED engine rejecting an external value is a
+                # peer contract violation — log, don't crash dispatch
+                logger.warning(
+                    f"External value rejected on '{msg.namespace}': {e}")
+                return
+            self._notify_pattern_subs(msg.namespace, ns.value, old)
+        elif msg.type == MessageType.EVENT:
+            ns.publish_event(msg.event_type, data=msg.data, source=msg.source)
+        # Bus monitors ([CXC-FL-DISCOVERY] fix): externally-received
+        # traffic is bus traffic — without this, on_message() monitors
+        # were deaf to the outside world (they only saw local sends).
+        # A COPY of the list, taken as the walk starts
+        # ([REQ-BUS-MESSAGE-CALLBACK-WALK]).
+        for cb in list(self._on_message_callbacks):
+            try:
+                cb(msg)
+            except Exception as e:
+                logger.error(f"Message callback error: {e}")
 
     def _stamp_arrival(self, msg: BusMessage, transport) -> BusMessage:
         """A copy of `msg` with arrived_via set from the connector's
@@ -1091,7 +1150,7 @@ class ComposeIOBus:
         timeout: float | None = None,
         quiet_by_construction: bool = False,
         hold: bool | None = None,
-        event_max_age_s: float | None = None,
+        **declared,
     ) -> Namespace:
         """Register a namespace on the bus. Creates state engine from config.
 
@@ -1106,11 +1165,11 @@ class ComposeIOBus:
         AGE]) is the age limit a bridge's event queue applies to the
         namespace's events: a positive number of seconds, default 60; zero, a
         negative number or a non-number raises ValueError. None = not declared
-        here (60 for a new namespace; unchanged on a re-registration).
+        here (60 for a new namespace; unchanged on a re-registration). It is
+        keyword-only, taken from `**declared`; any other keyword there raises
+        TypeError.
         """
-        if event_max_age_s is not None:
-            from composebus.namespace import check_positive_seconds
-            check_positive_seconds(event_max_age_s, "event_max_age_s")
+        event_max_age_s = _declared_event_max_age(declared)
         if name in self._namespaces:
             ns = self._namespaces[name]
             if label and not ns.label:
@@ -1146,13 +1205,14 @@ class ComposeIOBus:
             refresh_interval=refresh_interval, timeout=timeout,
             quiet_by_construction=quiet_by_construction,
             hold=True if hold is None else bool(hold),
-            event_max_age_s=60 if event_max_age_s is None else event_max_age_s,
             # THE BUS'S monotonic clock, not the namespace's own default: every
             # age on this bus must be measured against ONE clock, or two
             # namespaces in the same freshness class could disagree about how
             # much time passed between them.
             clock=self._mono,
         )
+        if event_max_age_s is not None:
+            ns.event_max_age_s = event_max_age_s
         # A quiet-by-construction namespace is judged by its NODE, so wire it to
         # the heartbeat receiver now; the probe resolves the publisher lazily
         # because the node is not known until the first message arrives.

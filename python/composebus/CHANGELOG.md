@@ -71,6 +71,8 @@ ComposeApp's use of them come in later releases; this release gives them the ker
   `GATEWAY_NODE_ID_MIN`/`MAX`, `require_gateway_node_id`, `prefixes_allowed` and `check_state_size`.
 - `LocalTransport(transport_id=None, actuation_allow=())`: the operator's actuation table (`actuation_allow`,
   `set_actuation_allow`, `allows`), and a warning at attach for a wildcard of it that covers a protected name.
+  `ActuationAllowMixin` gives the same table to another transport: its constructor takes the keyword `actuation_allow`
+  and hands every other keyword on to `Transport`, so a subclass can carry both base keywords through `**kwargs`.
 
 ## 0.1.5 (Unreleased)
 

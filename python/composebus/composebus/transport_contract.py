@@ -135,6 +135,50 @@ def _is_finite_number(value) -> bool:
     return math.isfinite(value)
 
 
+def _check_payload_field(mpb) -> None:
+    """max_payload_bytes: None, or a finite number (not a bool) of at least 1;
+    else ValueError naming the field."""
+    if mpb is None:
+        return
+    if not _is_finite_number(mpb):
+        raise ValueError(
+            f"max_payload_bytes must be a finite number (not a bool), "
+            f"got {mpb!r}")
+    if mpb < 1:
+        raise ValueError(
+            f"max_payload_bytes must be at least 1, got {mpb!r}")
+
+
+def _check_rate_field(name: str, v) -> None:
+    """A rate, latency or hold field: None, or a finite number (not a bool)
+    that is not negative; else ValueError naming the field."""
+    if v is None:
+        return
+    if not _is_finite_number(v):
+        raise ValueError(
+            f"{name} must be a finite number (not a bool), got {v!r}")
+    if v < 0:
+        raise ValueError(f"{name} must not be negative, got {v!r}")
+
+
+def _kind_set_field(name: str, v) -> frozenset:
+    """A kind-set field given as a set, frozenset, list or tuple of kinds,
+    as a frozenset; anything else, or a name that is not in LINK_KINDS, raises
+    ValueError naming the field."""
+    if isinstance(v, str) or not isinstance(
+            v, (set, frozenset, list, tuple)):
+        raise ValueError(
+            f"{name} must be a set of kinds {sorted(LINK_KINDS)}, "
+            f"got {v!r}")
+    kinds = frozenset(v)
+    bad = sorted(str(k) for k in kinds if k not in LINK_KINDS)
+    if bad:
+        raise ValueError(
+            f"{name} holds {bad}, which is not a kind; the kinds are "
+            f"{sorted(LINK_KINDS)}")
+    return kinds
+
+
 @dataclass(frozen=True)
 class LinkDeclaration:
     """What a link carries, from the declaring transport's view
@@ -166,24 +210,9 @@ class LinkDeclaration:
     clock_shared: Optional[bool] = None
 
     def __post_init__(self) -> None:
-        mpb = self.max_payload_bytes
-        if mpb is not None:
-            if not _is_finite_number(mpb):
-                raise ValueError(
-                    f"max_payload_bytes must be a finite number (not a bool), "
-                    f"got {mpb!r}")
-            if mpb < 1:
-                raise ValueError(
-                    f"max_payload_bytes must be at least 1, got {mpb!r}")
+        _check_payload_field(self.max_payload_bytes)
         for name in _LINK_RATE_FIELDS:
-            v = getattr(self, name)
-            if v is None:
-                continue
-            if not _is_finite_number(v):
-                raise ValueError(
-                    f"{name} must be a finite number (not a bool), got {v!r}")
-            if v < 0:
-                raise ValueError(f"{name} must not be negative, got {v!r}")
+            _check_rate_field(name, getattr(self, name))
         for name in _LINK_FLAG_FIELDS:
             v = getattr(self, name)
             if v is not None and not isinstance(v, bool):
@@ -191,20 +220,8 @@ class LinkDeclaration:
                     f"{name} must be True, False or None (unknown), got {v!r}")
         for name in _LINK_KIND_FIELDS:
             v = getattr(self, name)
-            if v is None:
-                continue
-            if isinstance(v, str) or not isinstance(
-                    v, (set, frozenset, list, tuple)):
-                raise ValueError(
-                    f"{name} must be a set of kinds {sorted(LINK_KINDS)}, "
-                    f"got {v!r}")
-            kinds = frozenset(v)
-            bad = sorted(str(k) for k in kinds if k not in LINK_KINDS)
-            if bad:
-                raise ValueError(
-                    f"{name} holds {bad}, which is not a kind; the kinds are "
-                    f"{sorted(LINK_KINDS)}")
-            object.__setattr__(self, name, kinds)
+            if v is not None:
+                object.__setattr__(self, name, _kind_set_field(name, v))
 
     def unknown_fields(self) -> tuple:
         """The names of the fields that are None (unknown), in field order."""

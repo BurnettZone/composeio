@@ -1140,6 +1140,15 @@ class ActuationAllowMixin:
 
     _actuation_allow: tuple = ()
 
+    def __init__(self, *, actuation_allow=(), **kwargs) -> None:
+        """Takes the table as the keyword `actuation_allow` (empty by default)
+        and hands every other keyword on to the next base, so a transport can
+        carry the base keywords (`transport_id`, `actuation_allow`) through its
+        own `**kwargs` and declare only its own parameters. `transport_id` is
+        checked first, then the table."""
+        super().__init__(**kwargs)
+        self._init_actuation_allow(actuation_allow)
+
     @staticmethod
     def _normalise_actuation_allow(patterns) -> tuple:
         if patterns is None:
