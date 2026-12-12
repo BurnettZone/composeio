@@ -42,10 +42,11 @@ class ReplayTransport(Transport):
         loop: bool = False,
         start_offset_ms: int = 0,
         src_prefix: str = "",
-        *,
-        transport_id: str | None = None,
+        **kwargs,
     ):
-        super().__init__(transport_id=transport_id)
+        """`transport_id` is the Transport base's keyword, passed on through
+        `**kwargs`; any other keyword raises TypeError there."""
+        super().__init__(**kwargs)
         self._file = Path(file)
         self._speed = speed
         self._loop = loop

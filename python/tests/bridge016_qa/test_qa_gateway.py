@@ -95,10 +95,15 @@ def test_table_not_aliased_to_callers_list():
 
 
 def test_canbridge_has_the_table():
-    import inspect
-    sig = inspect.signature(CanBridge.__init__)
-    assert "actuation_allow" in sig.parameters
-    assert "transport_id" in sig.parameters
+    # Both keywords belong to the bases (ActuationAllowMixin, Transport), and
+    # CanBridge hands them on through **kwargs, so they are checked by building
+    # one rather than by reading CanBridge's own signature.
+    from composeio.peer import CanIdRegistry, MockCanBus
+    bridge = CanBridge(CanIdRegistry(), MockCanBus(),
+                       transport_id="cb-x", actuation_allow=[NAME])
+    assert bridge.transport_id == "cb-x"
+    assert bridge.actuation_allow == (NAME,)
+    assert bridge.allows(NAME) is True
     assert CanBridge.kind == "canbridge"
 
 

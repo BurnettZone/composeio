@@ -58,10 +58,11 @@ class HttpRelayTransport(Transport):
         filter_namespaces: list[str] | None = None,
         batch_interval_ms: int = 0,
         timeout: float = 5.0,
-        *,
-        transport_id: str | None = None,
+        **kwargs,
     ):
-        super().__init__(transport_id=transport_id)
+        """`transport_id` is the Transport base's keyword, passed on through
+        `**kwargs`; any other keyword raises TypeError there."""
+        super().__init__(**kwargs)
         self._endpoint = endpoint
         self._channel = channel
         self._direction = direction

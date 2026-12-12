@@ -388,12 +388,14 @@ class CANTransport(ActuationAllowMixin, Transport):
 
     def __init__(self, channel: str = "loopback", bitrate=_BITRATE_UNSET,
                  backend: Optional[str] = None, app_id: str = "composeio",
-                 node_id: Optional[int] = None, *,
-                 gateway: bool = False,
-                 transport_id: Optional[str] = None,
-                 actuation_allow=()) -> None:
-        super().__init__(transport_id=transport_id)
-        self._init_actuation_allow(actuation_allow)
+                 node_id: Optional[int] = None, **kwargs) -> None:
+        """Keyword-only, besides the parameters above: `gateway` (False by
+        default), taken here; and the base keywords `transport_id` and
+        `actuation_allow`, which go on to the bases that declare them
+        (ActuationAllowMixin, Transport). Any other keyword raises TypeError
+        there."""
+        gateway = kwargs.pop("gateway", False)
+        super().__init__(**kwargs)
         self.channel = channel
         explicit_bitrate = bitrate is not _BITRATE_UNSET and bitrate is not None
         self.bitrate = bitrate if explicit_bitrate else DEFAULT_BACKEND_BITRATE

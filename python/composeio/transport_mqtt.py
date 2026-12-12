@@ -730,14 +730,17 @@ class MQTTTransport(ActuationAllowMixin, Transport):
         will_namespace: str | None = None,
         will_value=None,
         will_delay_s: int = 0,
-        *,
-        transport_id: str | None = None,
-        actuation_allow=(),
-        max_send_msgs_per_s: float | None = None,
-        max_payload_bytes: int | None = None,
+        **kwargs,
     ):
-        super().__init__(transport_id=transport_id)
-        self._init_actuation_allow(actuation_allow)
+        """Keyword-only, besides the parameters above: `max_send_msgs_per_s`
+        and `max_payload_bytes` (None by default), the link's configured send
+        rate and payload size, taken here; and the base keywords
+        `transport_id` and `actuation_allow`, which go on to the bases that
+        declare them (ActuationAllowMixin, Transport). Any other keyword
+        raises TypeError there."""
+        max_send_msgs_per_s = kwargs.pop("max_send_msgs_per_s", None)
+        max_payload_bytes = kwargs.pop("max_payload_bytes", None)
+        super().__init__(**kwargs)
         payload_cap = (MQTT_MAX_PAYLOAD_BYTES if max_payload_bytes is None
                        else min(MQTT_MAX_PAYLOAD_BYTES, max_payload_bytes))
         self.profile = TransportProfile.bridge(

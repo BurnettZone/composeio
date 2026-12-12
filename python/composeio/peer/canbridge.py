@@ -67,12 +67,12 @@ class CanBridge(ActuationAllowMixin, Transport):
         frame_size: int = 8,
         reassembly_timeout: float = 1.0,
         now: Callable[[], float] = time.monotonic,
-        *,
-        transport_id: str | None = None,
-        actuation_allow=(),
+        **kwargs,
     ):
-        super().__init__(transport_id=transport_id)
-        self._init_actuation_allow(actuation_allow)
+        # `transport_id` and `actuation_allow` are keywords of the bases that
+        # declare them (ActuationAllowMixin, Transport), passed on through
+        # `**kwargs`; any other keyword raises TypeError there.
+        super().__init__(**kwargs)
         #: Envelopes dropped as malformed ([REQ-TRANSPORT-MALFORMED-ENVELOPE]).
         self.malformed = 0
         # The FAT / BRIDGE pole, far side = a MAPPED DEVICE BUS

@@ -153,8 +153,9 @@ def _with_id(spec: dict, **kwargs: Any) -> dict:
     ``_mqtt`` only, which already forwards conditional kwargs: its factory is
     routinely handed a test double's constructor, and a keyword the double never
     takes must not reach it on the common path. The other factories name
-    ``transport_id=`` explicitly, so the registry's signature cross-check
-    (test_factory_kwargs_match_constructor_signature) still reads them."""
+    ``transport_id=`` explicitly. The registry's signature cross-check
+    (test_factory_kwargs_match_constructor_signature) records each factory's
+    call, so it checks this forwarded keyword too."""
     if spec.get("transport_id") is not None:
         kwargs["transport_id"] = spec["transport_id"]
     return kwargs

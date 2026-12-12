@@ -354,12 +354,13 @@ class UARTTransport(ActuationAllowMixin, Transport):
         baud: int = 115200,
         timeout: float = 0.1,
         *,
-        transport_id: str | None = None,
-        actuation_allow=(),
         max_payload_bytes: int | None = None,
+        **kwargs,
     ):
-        super().__init__(transport_id=transport_id)
-        self._init_actuation_allow(actuation_allow)
+        """`transport_id` and `actuation_allow` are keywords of the bases that
+        declare them (ActuationAllowMixin, Transport), passed on through
+        `**kwargs`; any other keyword raises TypeError there."""
+        super().__init__(**kwargs)
         self.profile = TransportProfile.bridge(
             FarSide.MAPPED_DEVICE_BUS,
             link=LinkDeclaration(
