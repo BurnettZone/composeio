@@ -332,6 +332,7 @@ def test_horizon_reader_returns_the_smallest_global_horizon(monkeypatch):
     class T:
         def __init__(self, h):
             self.h = h
+            self.transport_id = f"t-{h}"  # composebus 0.1.6 REQ-TRANSPORT-ID: a transport_id is unique per bus.
 
         def retain_horizon_s(self, ns):
             return self.h

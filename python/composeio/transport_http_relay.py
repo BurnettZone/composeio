@@ -45,6 +45,11 @@ class HttpRelayTransport(Transport):
     machine-readable rather than implicit.
     """
 
+    #: composebus 0.1.6: its kind, and so its default transport_id on a bus
+    #: ([REQ-TRANSPORT-ID]); without one it fell back to the base kind
+    #: `transport` ([REQ-CONFIG-BUILT-TRANSPORT-IDS]).
+    kind = "http-relay"
+
     def __init__(
         self,
         endpoint: str = "http://localhost:8422/messages",
@@ -53,7 +58,11 @@ class HttpRelayTransport(Transport):
         filter_namespaces: list[str] | None = None,
         batch_interval_ms: int = 0,
         timeout: float = 5.0,
+        **kwargs,
     ):
+        """`transport_id` is the Transport base's keyword, passed on through
+        `**kwargs`; any other keyword raises TypeError there."""
+        super().__init__(**kwargs)
         self._endpoint = endpoint
         self._channel = channel
         self._direction = direction

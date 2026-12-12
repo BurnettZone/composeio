@@ -60,7 +60,7 @@ class LogEngine:
             value=value,
             source=source,
             scope=bus._resolve_scope(ns),
-            sequence=bus._next_seq(),
+            sequence=bus._next_seq(source, namespace),
         ))
 
 

@@ -64,7 +64,7 @@ class Client:
 
 def _transport(clock, horizon, cid, cadences=None):
     b = Broker(clock)
-    t = MQTTTransport(broker="test.invalid", client_id=cid)
+    t = MQTTTransport(broker="test.invalid", client_id=cid, transport_id=f"mqtt-{cid}")  # composebus 0.1.6 REQ-TRANSPORT-ID: a transport_id is unique per bus.
     t.RETAIN_EXPIRY_DEFAULT_S = horizon            # instance: per-transport horizon
     if cadences:
         t.declare_refresh_intervals(cadences)

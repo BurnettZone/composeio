@@ -30,7 +30,9 @@ from composeio.transport import Transport, BusMessage, MessageType
 class RecordingTransport(Transport):
     """A global transport that records what the bus handed it."""
 
-    def __init__(self, connected: bool = True):
+    def __init__(self, connected: bool = True, transport_id: str | None = None):
+        # composebus 0.1.6 REQ-TRANSPORT-ID: two of these on one bus take distinct ids.
+        super().__init__(transport_id=transport_id)
         self.sent: list[BusMessage] = []
         self._connected = connected
 
@@ -155,7 +157,7 @@ def test_remote_is_never_auto_resolved():
     """spec/01 §3.2 step 3: remote requires explicit declaration, so that
     auto-resolution can never produce accidental cross-network traffic."""
     glob = RecordingTransport()
-    remote = RecordingTransport()
+    remote = RecordingTransport(transport_id="remote")
     bus = ComposeIOBus(bus_id="t", global_transport=glob,
                        remote_transport=remote)
     bus.register_namespace("office_lights", "binary", scope=Scope.AUTO)

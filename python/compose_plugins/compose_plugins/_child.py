@@ -23,8 +23,9 @@ from typing import Any, Callable
 from composebus.transport import BusMessage, MessageType
 
 from .derive import resolve_entry
-from .runner import (CTL_TO_CHILD, HOST_SOURCE, RunnerRefused, apply_to_bus, ctl_frame,
-                     frame_from_message, give, recover_ui_port, survive_poll)
+from .runner import (CTL_TO_CHILD, HOST_SOURCE, RunnerRefused, ctl_frame,
+                     frame_from_message, give, recover_ui_port, replay_in_child,
+                     survive_poll)
 
 HEALTH_POLL_S = 0.2
 
@@ -208,7 +209,7 @@ def _serve(plugin, bus, link: _Link, stop: threading.Event) -> int:
             return 0
         if "_ctl" in obj:
             continue   # configure/start again: ignored
-        apply_to_bus(bus, BusMessage.from_json(obj), HOST_SOURCE)
+        replay_in_child(bus, BusMessage.from_json(obj), HOST_SOURCE)
 
 
 def main(argv: "list[str] | None" = None) -> int:

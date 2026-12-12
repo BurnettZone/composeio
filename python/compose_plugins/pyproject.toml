@@ -14,7 +14,7 @@ license = {text = "MIT"}
 # ([CXC-PC-RULE-BUS-OPTIONAL], [CXC-PC-NO-PLUGGY]). Test tools are NOT declared
 # as an extra, so the wheel's Requires-Dist stays exactly composebus; they live
 # in tests/requirements.txt.
-dependencies = ["composebus==0.1.5"]
+dependencies = ["composebus==0.1.6"]
 
 [project.scripts]
 compose-plugin = "compose_plugins.derive:main"

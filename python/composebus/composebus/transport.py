@@ -8,8 +8,17 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
+import copy as _copy
+import hashlib
+import json as _json
+import logging
+import math
+import re
+import threading
 import time
+
+_log = logging.getLogger("composeio.transport")
 
 
 class MessageType(Enum):
@@ -423,12 +432,66 @@ def _assert_json_serialisable(value, field: str, namespace: str,
         f"same refusal without naming the message.")
 
 
+# ---------------------------------------------------------------------------
+# composebus 0.1.6: the gateway identity and the envelope field rules
+# ([SPEC:BUS-GATEWAY-IDENTITY], IF-BUS-KERNEL-EXTENSIONS, IF-GATEWAY-IDENTITY)
+# ---------------------------------------------------------------------------
+
+#: The gw rule: 1 to 8 characters from [a-z0-9-] ([REQ-GW-FIELD-FORMAT]).
+GW_MAX_LEN = 8
+_GW_RULE = re.compile(r"[a-z0-9-]{1,%d}" % GW_MAX_LEN)
+_GW_RULE_TEXT = f"1 to {GW_MAX_LEN} characters from [a-z0-9-]"
+
+
+def check_gateway_id(gw) -> str:
+    """Return `gw` when it obeys the gw rule, else raise ValueError naming the
+    rule (1 to 8 characters from `[a-z0-9-]`). "" is refused: an unset gw is
+    not a gateway id ([REQ-GW-FIELD-FORMAT])."""
+    if not isinstance(gw, str) or _GW_RULE.fullmatch(gw) is None:
+        raise ValueError(
+            f"gateway id {gw!r} breaks the gw rule: {_GW_RULE_TEXT}")
+    return gw
+
+
+def _is_number(value) -> bool:
+    """An int or a float, not a bool, and finite."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(value)
+
+
+def _check_envelope_fields(gw, ttl_ms, present_at) -> None:
+    """The kernel's refusal of a malformed gw, ttl_ms or present_at
+    ([REQ-GW-FIELD-FORMAT], [REQ-ENVELOPE-TTL-MS], [REQ-ENVELOPE-PRESENT-AT]).
+    Raises ValueError naming the field."""
+    if not isinstance(gw, str):
+        raise ValueError(
+            f"gw must be a str ({_GW_RULE_TEXT}, or \"\" when unset), "
+            f"got {type(gw).__name__} {gw!r}")
+    if gw and _GW_RULE.fullmatch(gw) is None:
+        raise ValueError(f"gw {gw!r} breaks the gw rule: {_GW_RULE_TEXT}")
+    if ttl_ms is not None and (
+            isinstance(ttl_ms, bool) or not isinstance(ttl_ms, int)
+            or ttl_ms < 0):
+        raise ValueError(
+            f"ttl_ms must be a non-negative int or absent, got {ttl_ms!r}")
+    if present_at is not None and not _is_number(present_at):
+        raise ValueError(
+            f"present_at must be a finite number (not a bool) or absent, "
+            f"got {present_at!r}")
+
+
 @dataclass
 class BusMessage:
     """A message on the ComposeIO bus.
 
-    DP-CIO-18: Must be <256 bytes when serialized.
-    Large payloads referenced by URL, never inline.
+    DP-CIO-18: 256 bytes is a GUIDELINE for the serialized JSON envelope, not a
+    contract. The hard limit is each link's `max_payload_bytes`
+    (`composebus.transport_contract.LinkDeclaration`), which a sender checks
+    against the message's size in that link's own encoding
+    (`Transport.encoded_size`). A gw of 8 characters adds 18 bytes to the JSON
+    envelope ([REQ-GW-ENVELOPE-LENGTH]). Large payloads are referenced by URL,
+    never inline.
     """
     namespace: str
     type: MessageType
@@ -491,6 +554,44 @@ class BusMessage:
     #: transport that predates it reads it with a default of True.
     retain: bool = True
 
+    # --- composebus 0.1.6 ENVELOPE FIELDS (serialised only when set) -------
+    #: The id of the BusBridge that last forwarded this message: "" when unset,
+    #: otherwise 1 to 8 characters from [a-z0-9-] ([REQ-GW-FIELD-FORMAT]).
+    #: Replaced per hop, never appended (`with_gateway`).
+    gw: str = ""
+    #: A command's remaining lifetime in milliseconds, None when absent
+    #: ([REQ-ENVELOPE-TTL-MS]). A non-negative int.
+    ttl_ms: int | None = None
+    #: The bus time (the `_bus/time` base, unix seconds) at which the message
+    #: should take effect, None when absent = now ([REQ-ENVELOPE-PRESENT-AT]).
+    #: 0.1.6 reserves the field and does not schedule.
+    present_at: float | None = None
+
+    # --- composebus 0.1.6 LOCAL ARRIVAL FIELDS. Never serialised. ----------
+    #: `<transport_id>` or `<transport_id>:<detail>`, written by the RECEIVING
+    #: bus from the connector the message entered through, "" on a local
+    #: publish ([REQ-BUS-MESSAGE-ARRIVAL-FIELDS], [REQ-BUS-ARRIVAL-STAMP]).
+    arrived_via: str = ""
+    #: True when the receiving transport heard the frame from a gateway node id
+    #: (the CAN transport, ids 12 to 15). `is_relayed` reads it.
+    via_gateway: bool = False
+    #: The publishing bus's private loopback token, set by that bus on its own
+    #: local publish so it can recognise the copy its own local connector hands
+    #: back ([REQ-BUS-ARRIVAL-STAMP]). Opaque, local, never serialised.
+    loopback_token: Any = field(default=None, compare=False, repr=False)
+    #: The publishing bus's bus-wide publish order: set by that bus at every
+    #: local publish (forward included) from one monotonic counter, a Python
+    #: int that never wraps; None on a message no bus here published. LOCAL,
+    #: like loopback_token: never serialised, never read from the wire, and
+    #: cleared on arrival at another bus. Unlike seq, which is per (source,
+    #: namespace), it orders ALL of one bus's publishes, which is what
+    #: composeio's RetainedReassert needs to tell "newer" inside its own-publish
+    #: window ([REQ-SEQ-FIELD-AT-BRIDGE]; a ripple of [REQ-SEQ-FIELD-AT-BRIDGE]).
+    publish_ordinal: int | None = field(default=None, compare=False)
+
+    def __post_init__(self) -> None:
+        _check_envelope_fields(self.gw, self.ttl_ms, self.present_at)
+
     def to_json(self) -> dict:
         """Serialize to JSON-compatible dict (MQTT/local/simulator transport).
 
@@ -517,6 +618,12 @@ class BusMessage:
             msg["evt"] = self.event_type
         if self.data:
             msg["data"] = self.data
+        if self.gw:
+            msg["gw"] = self.gw
+        if self.ttl_ms is not None:
+            msg["ttl_ms"] = self.ttl_ms
+        if self.present_at is not None:
+            msg["present_at"] = self.present_at
         return msg
 
     @staticmethod
@@ -547,12 +654,194 @@ class BusMessage:
             # sets `retained`); `to_json` never writes it, so a live message reads False. MQTT sets
             # the field again from the broker's own flag after this call.
             retained=bool(d.get("retained", False)),
+            # 0.1.6 envelope fields. An absent key reads as unset; a value that
+            # breaks its rule raises ValueError naming the field (from
+            # `__post_init__`), which every receiving transport counts as
+            # malformed ([REQ-TRANSPORT-MALFORMED-ENVELOPE]).
+            gw=d.get("gw", ""),
+            ttl_ms=d.get("ttl_ms"),
+            present_at=d.get("present_at"),
         )
 
     def size_estimate(self) -> int:
         """Rough estimate of serialized size in bytes."""
         import json
         return len(json.dumps(self.to_json()))
+
+
+def with_gateway(msg: BusMessage, gw: str) -> BusMessage:
+    """A new BusMessage equal to `msg` in every field except `gw`, which is set
+    after `check_gateway_id`; its data dict is copied one level deep. A second
+    call REPLACES the value, never appends: the field is of constant size, not
+    a path ([REQ-GW-FIELD-REPLACED-PER-HOP]). source, sequence, ttl_ms and
+    present_at are carried unchanged ([REQ-SOURCE-FIELD-OF-FORWARDED],
+    [REQ-WITH-GATEWAY-SEQUENCE])."""
+    gw = check_gateway_id(gw)
+    out = _copy.copy(msg)
+    out.gw = gw
+    out.data = dict(msg.data) if msg.data else {}
+    return out
+
+
+def is_relayed(msg) -> bool:
+    """True when `msg` was relayed: its gw is set, the receiving transport set
+    `via_gateway` (a CAN frame from a gateway node id), or its data holds the
+    legacy mark `relayed` True, which a 0.1.5 or third-party writer may still
+    set. It never parses a transport id ([REQ-RELAYED-DETERMINATION]). The one
+    predicate; composeio.peer re-exports it."""
+    if getattr(msg, "gw", ""):
+        return True
+    if getattr(msg, "via_gateway", False) is True:
+        return True
+    data = getattr(msg, "data", None)
+    return isinstance(data, dict) and bool(data.get("relayed"))
+
+
+def gateway_id_for_app(app_id: str) -> str:
+    """A ComposeApp's bridge id, derived from its app id: the one place the
+    derivation lives ([REQ-GW-ID-FROM-APP-ID]).
+
+    Lowercase; map each `_` to `-`; drop every other character outside
+    `[a-z0-9-]`. 8 characters or fewer is the id. Longer: its first 5
+    characters then the first 3 lowercase hex digits of the SHA-256 of the
+    ORIGINAL app id's UTF-8 bytes. An app id that maps to "" raises ValueError.
+    """
+    if not isinstance(app_id, str):
+        raise ValueError(f"app id must be a str, got {app_id!r}")
+    mapped = "".join(
+        c for c in app_id.lower().replace("_", "-")
+        if c in "abcdefghijklmnopqrstuvwxyz0123456789-")
+    if not mapped:
+        raise ValueError(
+            f"app id {app_id!r} maps to an empty bridge id: it holds no "
+            f"character of [a-z0-9_-] after lowercasing")
+    if len(mapped) > GW_MAX_LEN:
+        digest = hashlib.sha256(app_id.encode("utf-8")).hexdigest()
+        mapped = mapped[:5] + digest[:3]
+    return check_gateway_id(mapped)
+
+
+def namespace_hash(name: str) -> int:
+    """The 16-bit namespace hash, CRC-16/CCITT-FALSE: a pure function, the one
+    the CAN id, the UART frame and the CAN bridge share
+    ([REQ-CAN-HASH-COLLISION-SEND]). `fx/882` and `fx/5460` both give 0xd6cb."""
+    crc = 0xFFFF
+    for byte in name.encode("ascii"):
+        crc ^= byte << 8
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = (crc << 1) ^ 0x1021
+            else:
+                crc = crc << 1
+            crc &= 0xFFFF
+    return crc
+
+
+def claim_namespace_hash(table: dict, name: str) -> str:
+    """Claim `name`'s 16-bit hash in `table` (hash -> name).
+
+    Returns "new" (recorded), "known" (already this name's) or "collision"
+    (held by another name: the table is NOT changed, the incumbent keeps the
+    hash). Never raises for a collision ([REQ-CAN-HASH-COLLISION-SEND],
+    [REQ-CAN-HASH-COLLISION-SUBSCRIBE]). The caller counts and logs it."""
+    h = namespace_hash(name)
+    incumbent = table.get(h)
+    if incumbent is None:
+        table[h] = name
+        return "new"
+    if incumbent == name:
+        return "known"
+    return "collision"
+
+
+#: The verdicts of a receiver's sequence check ([REQ-SEQ-RECEIVER-CHECK]).
+SEQ_VERDICTS = ("unchecked", "first", "ok", "gap", "duplicate", "reordered",
+                "restart")
+_SEQ_MOD = 1 << 32
+_SEQ_HALF = 1 << 31
+
+
+class SeqChecker:
+    """The receiver's check of the kernel seq, per (source, namespace)
+    ([REQ-SEQ-RECEIVER-CHECK]).
+
+    `observe(source, namespace, seq, kind="event") -> (verdict, missing)`.
+    Only events and commands are checked (`kind` "event" or "command"; a
+    command is a message on a namespace declared with `declare_command`);
+    any other kind, and any seq 0 (no sequence), is "unchecked". Seqs compare
+    as PLAIN unsigned 32-bit values, not by modular distance: a step forward of
+    1 is "ok", a larger step forward a "gap" of step - 1, the same seq
+    "duplicate", a step backward of at most 2^31 "reordered" and a larger one
+    "restart" (so a 32-bit wrap reads as one restart). `missing` is 0 for
+    every verdict but "gap". Two pairs never affect each other. Never raises.
+    """
+
+    CHECKED_KINDS = frozenset({"event", "command"})
+
+    def __init__(self) -> None:
+        self._last: dict[tuple[str, str], int] = {}
+        self._lock = threading.Lock()
+
+    def observe(self, source: str, namespace: str, seq: int,
+                kind: str = "event") -> tuple[str, int]:
+        kind_name = getattr(kind, "value", kind)
+        if kind_name not in self.CHECKED_KINDS:
+            return ("unchecked", 0)
+        try:
+            seq = int(seq) % _SEQ_MOD
+        except (TypeError, ValueError):
+            return ("unchecked", 0)
+        if seq == 0:
+            return ("unchecked", 0)
+        key = (source, namespace)
+        with self._lock:
+            last = self._last.get(key)
+            if last is None:
+                self._last[key] = seq
+                return ("first", 0)
+            if seq == last:
+                return ("duplicate", 0)
+            if seq > last:
+                self._last[key] = seq
+                step = seq - last
+                return ("ok", 0) if step == 1 else ("gap", step - 1)
+            back = last - seq
+            if back <= _SEQ_HALF:
+                return ("reordered", 0)
+            self._last[key] = seq
+            return ("restart", 0)
+
+    def forget(self, source: str, namespace: str) -> None:
+        with self._lock:
+            self._last.pop((source, namespace), None)
+
+
+def pattern_matches(pattern: str, namespace: str) -> bool:
+    """Trailing-glob match: 'p/*' matches 'p' and 'p/...'; '*' matches all.
+    An exact (non-pattern) *pattern* matches only itself. The bus's one
+    pattern grammar ([CXC-FL-PATTERN]); `composebus.bus` re-exports it."""
+    if pattern == "*":
+        return True
+    if pattern.endswith("/*"):
+        prefix = pattern[:-2]
+        return namespace == prefix or namespace.startswith(prefix + "/")
+    return namespace == pattern
+
+
+def _is_wildcard(pattern: str) -> bool:
+    return pattern == "*" or pattern.endswith("/*")
+
+
+def _check_transport_id(tid, what: str = "transport_id") -> str:
+    """A transport_id or bridge_id: a non-empty str with no `:`, since the
+    actuation guard splits arrived_via at the first `:` ([REQ-TRANSPORT-ID])."""
+    if not isinstance(tid, str) or not tid:
+        raise ValueError(f"{what} must be a non-empty str, got {tid!r}")
+    if ":" in tid:
+        raise ValueError(
+            f"{what} {tid!r} contains ':', which arrived_via reserves as the "
+            f"separator between a transport id and its detail")
+    return tid
 
 
 class Transport(ABC):
@@ -578,6 +867,51 @@ class Transport(ABC):
     """
 
     echoes_own_sends: bool = True
+
+    #: The class's kind, from which `transport_id` defaults
+    #: ([REQ-TRANSPORT-ID]). `transport` on the base; each transport's owner
+    #: states its own (`inproc` for LocalTransport).
+    kind: str = "transport"
+
+    def __init__(self, *, transport_id: str | None = None) -> None:
+        """`transport_id` sets this transport's id on its bus; the default is
+        the class's `kind`. An id containing `:` raises ValueError. A subclass
+        that does not call this keeps the default id."""
+        if transport_id is not None:
+            self._transport_id = _check_transport_id(transport_id)
+
+    @property
+    def transport_id(self) -> str:
+        """This transport's id on its bus, read-only, unique among the
+        transports attached to one bus: the `<transport_id>` of arrived_via and
+        the id the actuation guard matches ([REQ-TRANSPORT-ID])."""
+        tid = self.__dict__.get("_transport_id")
+        return tid if tid is not None else type(self).kind
+
+    def allows(self, name: str, peer_id: str | None = None) -> bool:
+        """This transport's consent to drive the actuator `name` on its bus.
+        The base allows nothing: unknown is never read as safe. A transport
+        that gives consent overrides this from its own table, which the bus
+        never reads ([REQ-BUS-ATTACHMENT-REGISTRY])."""
+        return False
+
+    def has_session(self, peer_id: str | None) -> bool:
+        """True on the base; a transport with sessions (PeerHub) overrides it
+        so a guard can tell a session that has gone."""
+        return True
+
+    def on_attach(self, bus) -> None:
+        """Called by a bus once each time it registers this transport, after
+        the attachment snapshot that holds it is in place. The base does
+        nothing. It is how a transport learns the bus it is attached to; an
+        exception it raises is logged by the bus and does not undo the attach."""
+        return None
+
+    def encoded_size(self, message: BusMessage) -> int:
+        """The message's size in this transport's own encoding: on the base,
+        the length of its serialised JSON bytes. A transport with its own
+        encoding (CAN) overrides it ([REQ-CAN-OVERSIZE-STATE])."""
+        return len(_json.dumps(message.to_json()).encode("utf-8"))
 
     @abstractmethod
     def send(self, message: BusMessage):
@@ -791,3 +1125,81 @@ class Transport(ABC):
                 "hands them an always-truthy bound object and a DEAD link "
                 "reports CONNECTED. If answering requires I/O, add a separate "
                 "check_connection() method instead.")
+
+
+class ActuationAllowMixin:
+    """The operator's actuation table of a built-in transport
+    ([REQ-TRANSPORT-ACTUATION-ALLOW], [REQ-ACTUATION-ALLOW-AT-ATTACH]).
+
+    A sequence of namespace patterns in the bus's pattern grammar (an exact
+    name, `p/*` or `*`), empty by default: the transport operator's consent for
+    the actuators of the bus the transport is attached to. Never read from the
+    transport's subscriptions, its filters or anything a far peer sends.
+    Mixed in before `Transport` so its `allows` and `on_attach` win.
+    """
+
+    _actuation_allow: tuple = ()
+
+    def __init__(self, *, actuation_allow=(), **kwargs) -> None:
+        """Takes the table as the keyword `actuation_allow` (empty by default)
+        and hands every other keyword on to the next base, so a transport can
+        carry the base keywords (`transport_id`, `actuation_allow`) through its
+        own `**kwargs` and declare only its own parameters. `transport_id` is
+        checked first, then the table."""
+        super().__init__(**kwargs)
+        self._init_actuation_allow(actuation_allow)
+
+    @staticmethod
+    def _normalise_actuation_allow(patterns) -> tuple:
+        if patterns is None:
+            return ()
+        if isinstance(patterns, str):
+            raise TypeError(
+                "actuation_allow takes a sequence of namespace patterns, not a "
+                f"single string ({patterns!r})")
+        out = []
+        for p in patterns:
+            if not isinstance(p, str) or not p:
+                raise ValueError(
+                    f"actuation_allow pattern must be a non-empty str, got {p!r}")
+            if "*" in p and not _is_wildcard(p):
+                raise ValueError(
+                    f"actuation_allow pattern {p!r}: only an exact name, "
+                    f"'prefix/*' or '*' is defined ([CXC-FL-PATTERN])")
+            out.append(p)
+        return tuple(out)
+
+    def _init_actuation_allow(self, patterns) -> None:
+        self._actuation_allow = self._normalise_actuation_allow(patterns)
+
+    @property
+    def actuation_allow(self) -> tuple:
+        """The table, read-only."""
+        return self._actuation_allow
+
+    def set_actuation_allow(self, patterns) -> None:
+        """Replace the whole table in one step (the operator API). Takes effect
+        at the next call of `allows`."""
+        self._actuation_allow = self._normalise_actuation_allow(patterns)
+
+    def allows(self, name: str, peer_id: str | None = None) -> bool:
+        """True exactly when a pattern of the table current at the call
+        matches `name`. `peer_id` is ignored: one link."""
+        return any(pattern_matches(p, name) for p in self._actuation_allow)
+
+    def on_attach(self, bus) -> None:
+        """Read the bus's attachment snapshot once and warn for each WILDCARD
+        pattern of the table that matches a protected name in it. Reads the
+        snapshot and the table, and changes nothing."""
+        snapshot = bus.attachments()
+        tid = self.transport_id
+        for pattern in self._actuation_allow:
+            if not _is_wildcard(pattern):
+                continue
+            for name in sorted(snapshot.protected):
+                if pattern_matches(pattern, name):
+                    _log.warning(
+                        "transport %r: actuation_allow wildcard %r covers the "
+                        "protected name %r on bus %r; every name under it is "
+                        "consented for actuation through this transport",
+                        tid, pattern, name, getattr(bus, "bus_id", "?"))

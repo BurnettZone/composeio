@@ -590,6 +590,11 @@ def _validate_bind_host(host: str) -> str:
 
 
 class MCPConnector:
+    #: composebus 0.1.6: its kind, and so its default transport_id where it is
+    #: attached to a bus ([REQ-TRANSPORT-ID]). It is not a
+    #: composebus Transport: `transport_id` is a plain attribute, None for the kind.
+    kind = "mcp"
+
     def __init__(
         self,
         host: str = "127.0.0.1",
@@ -597,7 +602,9 @@ class MCPConnector:
         registry: Optional[ServerRegistry] = None,
         *,
         wire: str = "streamable-http",
+        transport_id: Optional[str] = None,
     ):
+        self.transport_id = transport_id
         # bind guard is load-bearing (no auth in v1) — refuse a world bind up
         # front, at construction, so a mis-declared spec fails LOUDLY.
         self.host = _validate_bind_host(host)
@@ -936,6 +943,7 @@ def _mcp(spec: dict, app_id: str) -> MCPConnector:
         port=int(spec.get("port", 8431)),
         registry=spec.get("registry"),
         wire=str(spec.get("wire", "streamable-http")),
+        transport_id=spec.get("transport_id"),
     )
 
 

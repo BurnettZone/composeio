@@ -6,6 +6,7 @@ A namespace carries a state engine, current value, scope, and subscriber list.
 
 from __future__ import annotations
 import collections
+import math
 import time
 from enum import Enum
 from typing import Any, Callable
@@ -64,6 +65,21 @@ STALENESS_MULTIPLIER = 3.0
 
 #: Floor, so a fast cadence cannot produce a timeout inside its own jitter.
 STALENESS_FLOOR_MARGIN_S = 0.1
+
+
+#: A namespace's event_max_age_s when none is declared
+#: ([REQ-BRIDGE-NAMESPACE-EVENT-MAX-AGE]).
+DEFAULT_EVENT_MAX_AGE_S = 60
+
+
+def check_positive_seconds(value, what: str):
+    """A positive, finite number of seconds (not a bool), or ValueError naming
+    `what` (event_max_age_s, expiry_s)."""
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or value <= 0):
+        raise ValueError(
+            f"{what} must be a positive number of seconds, got {value!r}")
+    return value
 
 
 class Namespace:
@@ -186,6 +202,16 @@ class Namespace:
         # receiver is a different thing (a future kernel envelope), not retain.
         self.command = False
         self.retained_dropped = 0
+        #: composebus 0.1.6: a command's expiry in seconds, from
+        #: `declare_command(..., expiry_s=...)`; None = never expires by age.
+        #: The kernel's command publish stamps the first ttl_ms from it
+        #: ([REQ-BRIDGE-DECLARE-COMMAND-EXPIRY]).
+        self.expiry_s: float | None = None
+        #: composebus 0.1.6: the age limit, in seconds, a bridge's event queue
+        #: applies to this namespace's events; a route can only tighten it
+        #: ([REQ-BRIDGE-NAMESPACE-EVENT-MAX-AGE]). Default 60; the bus's
+        #: `register_namespace(..., event_max_age_s=...)` sets another.
+        self.event_max_age_s = DEFAULT_EVENT_MAX_AGE_S
 
         self.name = name
         self.label = label  # DP-CIO-2: human-readable display name (machine contract vs human contract)
