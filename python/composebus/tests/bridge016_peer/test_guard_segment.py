@@ -1,4 +1,4 @@
-"""Acceptance tests, CMP-PEER-TRANSPORT: the actuation guard with input over a real peer segment.
+"""Acceptance tests for the peer transport: the actuation guard with input over a real peer segment.
 
 A PeerHub on the master bus and PeerLinks on edge buses carry the messages, so arrived_via is
 stamped by the bus from the session (`edge`, `hub:edge-a`). Covers REQ-PEER-ACTUATION-GUARD-
@@ -48,7 +48,7 @@ def test_scen_guard_gw_and_arrived_via_both_set(lab):
     A copy with gw "br1" (attached and allowing other/relay) and arrived_via "edge" is refused
     not-allowed, since the link's table does not allow other/relay and br1 is not consulted.
 
-    The view gives this link subscriptions ["jumpdrive/*"]; the second message must cross the
+    The spec gives this link subscriptions ["jumpdrive/*"]; the second message must cross the
     link, so the scope here is ["jumpdrive/*", "other/*"]. The scope is data scope and does not
     change the decision (REQ-PEER-EVENT-SUBSCRIPTION-SCOPE)."""
     from composebus.peer.provenance import ActuationGuard

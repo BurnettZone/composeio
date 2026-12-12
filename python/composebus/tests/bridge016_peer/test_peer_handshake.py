@@ -1,4 +1,4 @@
-"""Acceptance tests, CMP-PEER-TRANSPORT: the handshake, the declaration, the session failures and
+"""Acceptance tests for the peer transport: the handshake, the declaration, the session failures and
 the package's imports.
 
 Covers REQ-PEER-LINK-DECLARATION, REQ-PEER-VERSION-IN-HANDSHAKE, REQ-PEER-HUB-SESSION-PEER-ID,
@@ -36,8 +36,8 @@ def test_scen_declaration_reads_back(lab, link_peer_json):
     three knobs of TransportProfile.bridge(FarSide.FULL_PEER) and the LINK-PEER-JSON declaration
     (max_hold_s 60 by default). replays_after_outage holds event and not state.
 
-    UNTESTABLE-AS-WRITTEN: the scenario sets the PeerLink's event age limit to 120 s and expects
-    max_hold_s 120. The view names the age limit's constructor parameter nowhere, so that
+    Not testable as the scenario is written: it sets the PeerLink's event age limit to 120 s and expects
+    max_hold_s 120. The spec names the age limit's constructor parameter nowhere, so that
     clause cannot be set up; the default-60 clauses are tested."""
     master, hub = lab.master()
     edge, link = lab.edge(hub.port, ["jumpdrive/*"])
@@ -182,7 +182,7 @@ def test_scen_session_failure_in_one_of_two_sessions(lab, monkeypatch, caplog):
     1, the hub stays connected, and edge2's value reaches the hub's bus.
 
     The hook is a one-shot replacement of the hub's frame dispatch (`_dispatch_incoming`), which
-    is the call the session makes for each state frame. The view names no hook for this."""
+    is the call the session makes for each state frame. The spec names no hook for this."""
     master, hub = lab.master()
     e1_bus, e1 = lab.edge(hub.port, ["jumpdrive/s1"], link_kw={"peer_id": "edge1"},
                           bus_id="edge1")
@@ -291,12 +291,12 @@ def test_scen_import_with_composeio_absent():
 
 
 def test_scen_moved_tests_pass_alone(tmp_path):
-    """SCEN-PEER-MOVED-TESTS-PASS-ALONE: with composeio not importable, the moved test files of
-    this lane run and every test passes.
+    """SCEN-PEER-MOVED-TESTS-PASS-ALONE: with composeio not importable, the moved test files
+    run and every test passes.
 
-    UNTESTABLE-AS-WRITTEN: the clause about the diff of each moved file against composeio
-    8b41951, and the commit message that names each change, exist only after lane B's build and
-    outside the test folders of this lane. This test checks the first clause: the lane's own
+    Not testable as the scenario is written: the clause about the diff of each moved file against composeio
+    8b41951, and the commit message that names each change, exist only after the move and
+    outside these test folders. This test checks the first clause: these
     tests, run with composeio blocked, all pass. It runs this folder with this test deselected,
     so it does not recurse."""
     code = _BLOCK_COMPOSEIO + (

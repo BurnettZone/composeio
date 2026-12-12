@@ -3,8 +3,7 @@
 ## 0.1.6 (Unreleased)
 
 The kernel half of the general bus bridge ([SPEC:BUS-BRIDGE] r4, [SPEC:PEER-TRANSPORT] r3,
-[SPEC:BUS-GATEWAY-IDENTITY] r3); this release is its kernel component (CMP-COMPOSEBUS-KERNEL) and its peer transport (CMP-PEER-TRANSPORT,
-below). The bridge and ComposeApp's use of it come in later releases; this release gives them the kernel they build on.
+[SPEC:BUS-GATEWAY-IDENTITY] r3); this release is its kernel and its peer transport (below). The bridge and ComposeApp's use of it come in later releases; this release gives them the kernel they build on.
 
 **What can break you.**
 - **A transport_id is unique per bus.** Every transport has one: `Transport.transport_id`, read-only, defaulting to the
@@ -74,7 +73,7 @@ below). The bridge and ComposeApp's use of it come in later releases; this relea
   `ActuationAllowMixin` gives the same table to another transport: its constructor takes the keyword `actuation_allow`
   and hands every other keyword on to `Transport`, so a subclass can carry both base keywords through `**kwargs`.
 
-### The peer transport and the tick helpers (component CMP-PEER-TRANSPORT)
+### The peer transport and the tick helpers
 
 The peer transport moves from composeio into this package as `composebus.peer` (`PeerHub`, `PeerLink`, the frame and
 `MuxConn`, the outage buffers, `MirrorIndex` and `Resolution`, `CriticalAckOrigin` and `CriticalAcker`, `ActuationGuard`
@@ -93,17 +92,44 @@ moved submodules are now aliases of these modules (the same objects), and `compo
   its unchanged source.
 - **`ActuationGuard` decides by route.** Input that entered through a transport is accepted when that transport is
   attached and its operator table (`actuation_allow`, `allows(name, peer_id)`) allows the name; input with a `gw` when
-  an attached bridge allows it; the legacy relayed mark is refused; a local publish is native. `opt_in` is removed (a
+  an attached bridge allows it; the legacy relayed mark is refused; a local publish is native. A transport table or bridge predicate that raises while the
+  guard asks it is refused with reason `allows-error` (the guard fails closed). `opt_in` is removed (a
   call raises `AttributeError`). `refused` is now the last 256 records (namespace, source, arrived_via, gw, reason)
   rather than (namespace, source) tuples; `refused_counts` counts per reason; the first refusal of each (namespace,
   reason) is logged and published once as a `_bus/fault` event with reason `actuation-refused`. `protect` returns the
   consents that allow the name, as `Consent(kind, id, peer_id, pattern)`, and warns for each wildcard among them.
-- **A command or a critical write is never held across an outage.** While the link is down, `send` returns False, the
-  sender's bus gets a `_bus/fault` event with reason `link-down` (and the cid of a critical write), and
-  `refused_while_down` rises; `CriticalAckOrigin` resolves such a write as `link-down` at once. State written while down
-  is sent once, its latest value, on reconnect; events are held (at most `event_buffer_cap`, default 1024, the oldest
-  dropped) and replayed after the state with `data["replayed"] = True`, unless older than the smaller of their
-  namespace's `event_max_age_s` and the transport's.
+- **A command or a critical write is never held across an outage.** On a `PeerLink` (one hub), while the link is down
+  `send` returns False, the sender's bus gets a `_bus/fault` event with reason `link-down` (and the cid of a critical
+  write), and `refused_while_down` rises; `CriticalAckOrigin` resolves such a write as `link-down` at once. A `PeerHub`
+  has several edges, so its rule is by route: a name is routed when the scope of at least one known edge (live, or down
+  and not yet forgotten) covers it. For a name no known edge covers, the hub is not a route: `send` returns True and
+  does nothing. For a routed name, the hub fails a command or critical write fast only when it is carried by none of the
+  edges in scope: `send` returns False, one `link-down` fault is delivered (naming the edge when exactly one is in
+  scope), and `refused_while_down` rises. When a live edge in scope carries it, an in-scope edge that is down gets no
+  fault and no hold (a fault would report a write that did actuate, and a caller that retried on it would actuate
+  twice); each such edge is counted in `dropped_while_down`. State written while down is sent once, its latest value, on
+  reconnect; events are held (at most `event_buffer_cap`, default 1024, the oldest dropped) and replayed after the state
+  with `data["replayed"] = True`, unless older than the smaller of their namespace's `event_max_age_s` and the
+  transport's.
+- **Frame limits are by kind.** A data frame (state, write, critical, ack, event) is limited to the declared
+  `max_payload_bytes` (65536 unless configured). A control frame that carries the join index or a fetch result
+  (`hello_ok`, `subs_ok`, `fetch_res`) is limited on receive to the new `max_control_frame_bytes` option on `PeerLink`
+  and `PeerHub` (16 MiB unless configured); every other frame is limited to `max_payload_bytes`. A sender refuses a data
+  frame over `max_payload_bytes` before it is sent or held (`send` returns False), and so a held event that its replay
+  mark takes over the limit; a received frame over its limit closes the session. Each case rises `oversize_refused`. A
+  hub applies the data limit to a frame before the handshake too.
+- **Hub refusals at the handshake.** A hello whose peer_id is not a valid id (empty, or containing `:`) is refused with
+  reason `bad-peer-id`, as one whose peer_id is a live session's is refused with `peer-id-in-use`.
+- **A transport's own fault is marked `<transport_id>:`.** The `link-down` fault a peer transport delivers about itself
+  reaches the bus stamped `arrived_via = "<transport_id>:"`, with an EMPTY detail. `CriticalAckOrigin` accepts a
+  `link-down` fault only with exactly that stamp, a `transport` in its data that matches, and that transport attached to
+  its bus; a fault that crossed a link carries that link's own stamp and never counts. The rule for a transport author:
+  if your transport writes an arrival detail (`<transport_id>:<detail>`), the detail must be NON-EMPTY, or the arrival
+  reads as the transport's own fault.
+- **CanBridge acks with its plain acker id.** The ack `CanBridge` delivers for a critical write now has the designated
+  acker's module id as its source, where 0.1.5 wrote `peer:<node>/<acker>`. An origin sees that source, and a
+  `CriticalAckOrigin` expecting the acker matches it unchanged. Code that matched the `peer:` form must match the plain
+  id.
 - **A hub session's peer_id is unique.** A hello whose peer_id is a live session's is refused (`peer-id-in-use`); a
   peer_id containing `:` raises `ValueError`. `PeerHub.is_connected` is True while a session is live.
 - **Only the first five constructor parameters are positional.** `PeerLink(host, port, subscriptions, auth_token,
@@ -124,8 +150,9 @@ moved submodules are now aliases of these modules (the same objects), and `compo
   event age limit, `clock_shared` as given); present_at is removed on arrival, and counted in `present_at_degraded`,
   unless `clock_shared` is True.
 - Read-only counts on both: `malformed`, `present_at_degraded`, `version_refused`, `last_version_refusal`,
-  `session_failures`, `events_dropped`, `events_age_refused`; on `PeerLink` also `reconnect_count`,
-  `refused_while_down` and `tick_failures`; on `PeerHub` `session_count` and `has_session(peer_id)`.
+  `session_failures`, `events_dropped`, `events_age_refused`, `oversize_refused`; on `PeerLink` also `reconnect_count`,
+  `refused_while_down` and `tick_failures`; on `PeerHub` `refused_while_down`, `dropped_while_down`, `session_count` and
+  `has_session(peer_id)`. Both have a read-only `max_control_frame_bytes`.
 - `PeerLink.subscribe_pattern` widens the scope of a live session on the hub before it returns.
 - `composebus.tick`: `guarded_tick` (returns a `GuardedTick` with a read-only `failures` count), `park`,
   `start_tick_thread`, `health_ns`.

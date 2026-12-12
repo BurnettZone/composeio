@@ -1,4 +1,4 @@
-"""Acceptance test, CMP-PEER-TRANSPORT: the actuation guard's warn-once and publish-once memory
+"""Acceptance test for the peer transport: the actuation guard's warn-once and publish-once memory
 belongs to the guard instance (REQ-PEER-GUARD-REFUSAL-RECORD, REQ-PEER-GUARD-FAULT-EVENT).
 
 No module is reloaded here: a second guard on the same bus, in the same process, starts clean,

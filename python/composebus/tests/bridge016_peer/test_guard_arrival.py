@@ -1,8 +1,8 @@
-"""Acceptance tests, CMP-PEER-TRANSPORT: the actuation guard on a bus, without sockets.
+"""Acceptance tests for the peer transport: the actuation guard on a bus, without sockets.
 
 Covers REQ-PEER-ACTUATION-GUARD-READS-RELAYED, REQ-PEER-ACTUATION-GUARD-CROSS-HOST,
 REQ-PEER-GUARD-REFUSAL-RECORD, REQ-PEER-GUARD-CONSENT-REPORT and REQ-PEER-GUARD-FAULT-EVENT
-(IF-ACTUATION-GUARD). Scenario ids are quoted in each docstring. Names lane B builds are
+(IF-ACTUATION-GUARD). Scenario ids are quoted in each docstring. Names the peer transport adds are
 imported inside each test body.
 """
 

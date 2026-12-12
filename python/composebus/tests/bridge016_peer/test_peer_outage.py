@@ -1,4 +1,4 @@
-"""Acceptance tests, CMP-PEER-TRANSPORT: the peer link through an outage and a reconnect.
+"""Acceptance tests for the peer transport: the peer link through an outage and a reconnect.
 
 Covers REQ-PEER-COMMAND-FAILS-FAST, REQ-PEER-CRITICAL-DURING-OUTAGE, REQ-PEER-EVENT-REPLAY,
 REQ-PEER-EVENT-BUFFER-BOUND, REQ-PEER-EVENT-AGE-LIMIT, REQ-PEER-STATE-SNAPSHOT-ON-RECONNECT,
@@ -190,7 +190,7 @@ def test_scen_event_buffer_overflow_drops_oldest(lab):
     """SCEN-PEER-EVENT-BUFFER-OVERFLOW-DROPS-OLDEST: past the buffer cap the oldest event is the
     one lost. The cap clause of the scenario (cap 3, events e1 to e5) is not written here.
 
-    UNTESTABLE-AS-WRITTEN: the view gives the event buffer cap as a constructor parameter ("the
+    Not testable as the scenario is written: the spec gives the event buffer cap as a constructor parameter ("the
     event buffer cap, default 1024") without naming it, so a cap of 3 cannot be set. This test
     runs the same rule at the default cap: 1025 events are published while the link is down, so
     the first is dropped, the master receives e2 to e1025 in order, and events_dropped is 1."""
@@ -241,7 +241,7 @@ def test_scen_consumer_limit_tighter_wins(lab):
     limit of 10 s is the smaller and applies at the sender, so an event held 3 s is replayed and
     delivered.
 
-    UNTESTABLE-AS-WRITTEN: the view gives the consumer event age limit as a PeerLink constructor
+    Not testable as the scenario is written: the spec gives the consumer event age limit as a PeerLink constructor
     parameter without naming it, so the 1 s clause ("with 1 s the event is refused at the edge
     and never sent") cannot be set up. This test covers the delivery clause with no consumer
     limit set, which is the same as a consumer limit above the namespace's."""

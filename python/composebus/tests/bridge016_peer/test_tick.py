@@ -1,4 +1,4 @@
-"""Acceptance test, CMP-PEER-TRANSPORT: the tick helper of composebus.tick (REQ-PEER-TICK-HELPER).
+"""Acceptance test for the peer transport: the tick helper of composebus.tick (REQ-PEER-TICK-HELPER).
 Scenario id quoted in the docstring. The name is imported inside the body.
 """
 
@@ -15,7 +15,7 @@ def test_scen_tick_survives_a_raise(caplog):
     first failure and one later line at count 2. The third call runs its body. A tick that
     raises KeyboardInterrupt propagates it.
 
-    UNTESTABLE-AS-WRITTEN: the scenario says the failure count is 2. guarded_tick returns a plain
+    Not testable as the scenario is written: it says the failure count is 2. guarded_tick returns a plain
     callable and the spec gives it no read-only count (the owner publishes the count, as
     PeerLink's tick_failures). The count is checked through the log line at count 2 instead."""
     from composebus.tick import guarded_tick

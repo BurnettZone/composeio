@@ -1285,7 +1285,7 @@ Blocks that carry the bus across a medium or into another system.
 - ships-in: composeio 0.1.0 (composeio/peer/); composebus 0.1.6 (composebus/peer/, re-exported by composeio.peer)
 - config: constructor arguments only
 - maturity: built-tested
-- evidence: tests/peer/ test_backpressure.py 1, test_channel_pull.py 3, test_critical_ack.py 4, test_linkdown.py 1, test_mirror.py 2, test_negatives.py 2, test_provenance.py 2, test_transport_contract.py 11 passed. No production caller found outside the package and its tests.
+- evidence: python/composebus/tests/peer/ test_backpressure.py 1, test_channel_pull.py 3, test_critical_ack.py 4, test_linkdown.py 1, test_mirror.py 2, test_negatives.py 2, test_provenance.py 2, test_peer_hub_outage_and_ttl.py 3, test_peer_named_limits.py 3, test_peer_tick_and_hold.py 4 passed; tests/peer/test_transport_contract.py 11 passed. No production caller found outside the package and its tests.
 - source: python/composebus/composebus/peer/hub.py
 - source: python/composebus/composebus/peer/link.py
 - source: python/composebus/composebus/peer/frame.py

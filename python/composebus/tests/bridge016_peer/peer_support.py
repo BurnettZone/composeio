@@ -1,8 +1,8 @@
-"""Stub transports, arrival helpers and a loopback segment lab for the CMP-PEER-TRANSPORT
-acceptance tests (composebus 0.1.6, lane B).
+"""Stub transports, arrival helpers and a loopback segment lab for the peer transport
+acceptance tests (composebus 0.1.6).
 
-Only composebus names that lane C has built are imported at module level. Every name lane B
-builds (PeerHub, PeerLink, ActuationGuard, Consent, CriticalAckOrigin, guarded_tick, ...) is
+Only composebus names that already exist before the peer transport are imported at module level. Every name the
+peer transport adds (PeerHub, PeerLink, ActuationGuard, Consent, CriticalAckOrigin, guarded_tick, ...) is
 imported inside the test body that uses it, so a missing name fails one test, not the module.
 
 Test convention (annex PROPKEY-CIO-COMPONENT): a message that "arrives with arrived_via X" is
@@ -27,7 +27,7 @@ from composebus.transport import (ActuationAllowMixin, BusMessage, MessageType,
                                   Transport)
 from composebus.transport_contract import FarSide, TransportProfile
 
-#: ASSUMPTION (not named in the view): the key that carries the composebus version in
+#: Assumption (the spec does not name it): the key that carries the composebus version in
 #: hello and hello_ok. Every wire test below that sends or reads a version uses this name.
 VERSION_KEY = "version"
 #: The composebus version of this build.
@@ -200,7 +200,7 @@ def wait_until(predicate, timeout=8.0, step=0.02):
 
 def mention(value, *parts):
     """True when the text of `value` (a str, tuple, dict or record) contains each part. The
-    view does not fix the shape of last_version_refusal, so this checks its content only."""
+    spec does not fix the shape of last_version_refusal, so this checks its content only."""
     text = repr(value)
     return all(part in text for part in parts)
 
@@ -395,7 +395,7 @@ class RawHub:
 
 
 def wire_frame_of(msg, ch="state", **overrides):
-    """A frame whose envelope is the one to_json gives for `msg` (the ASSUMPTION: the envelope
+    """A frame whose envelope is the one to_json gives for `msg` (assumed: the envelope
     keys sit beside `ch`), with `overrides` replacing envelope keys."""
     frame = {"ch": ch}
     frame.update(msg.to_json())

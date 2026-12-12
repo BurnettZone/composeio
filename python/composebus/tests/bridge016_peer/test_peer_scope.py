@@ -1,4 +1,4 @@
-"""Acceptance tests, CMP-PEER-TRANSPORT: what crosses a peer session, and what the far bus sees.
+"""Acceptance tests for the peer transport: what crosses a peer session, and what the far bus sees.
 
 Covers REQ-PEER-EVENT-CARRIAGE, REQ-PEER-EVENT-SUBSCRIPTION-SCOPE, REQ-PEER-FORWARDED-TYPES,
 REQ-PEER-INGRESS-GW, REQ-PEER-NO-ECHO-ACROSS-SESSION, REQ-PEER-SESSION-STAYS-INSIDE,

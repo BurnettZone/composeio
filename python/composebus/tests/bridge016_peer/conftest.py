@@ -1,8 +1,8 @@
-"""Fixtures for the CMP-PEER-TRANSPORT acceptance tests (composebus 0.1.6, lane B).
+"""Fixtures for the peer transport acceptance tests (composebus 0.1.6).
 
-The NS- and LINK- fixtures are plain test data with the values the lane-B view gives them. A
-value the view leaves open is absent from the dict, never guessed. The view names no ROUTE-
-fixture for this lane.
+The NS- and LINK- fixtures are plain test data with the values the peer transport spec gives
+them. A value the spec leaves open is absent from the dict, never guessed. The spec names no
+ROUTE- fixture for these tests.
 """
 
 import os
@@ -17,7 +17,7 @@ from peer_support import Lab
 
 @pytest.fixture
 def ns():
-    """The NS- fixtures this lane's scenarios name, keyed by their view id."""
+    """The NS- fixtures the peer transport scenarios name, keyed by their spec id."""
     return {
         "NS-JUMPDRIVE-PRINT": {
             "name": "jumpdrive/print", "scope": "auto", "type": "command",
@@ -48,7 +48,7 @@ def ns():
 
 @pytest.fixture
 def link_peer_json():
-    """LINK-PEER-JSON: the declaration the view states for the peer transport. `None` is unknown."""
+    """LINK-PEER-JSON: the declaration the spec states for the peer transport. `None` is unknown."""
     return {
         "max_payload_bytes": 65536,
         "max_send_msgs_per_s": 1000,
