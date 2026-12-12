@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import pytest
 
+from composebus.transport import Transport
 from composeio.transport_mqtt import MQTTTransport
 from composeio.transport_uart import UARTTransport
 
@@ -162,6 +163,82 @@ def test_scen_carries_identity_replaces_provenance(link_for):
     assert not hasattr(uart_link, "provenance")
 
 
+class _ClockReceivingStub(Transport):
+    """Hands each arrival to its bus, after the link's time relation is applied."""
+
+    def __init__(self, link):
+        super().__init__()
+        self.link_decl = link
+        self.present_at_degraded = 0
+        self._callbacks: list = []
+
+    def send(self, message):
+        return None
+
+    def subscribe(self, namespace, callback):
+        return None
+
+    def subscribe_all(self, callback):
+        self._callbacks.append(callback)
+
+    def unsubscribe(self, namespace, callback):
+        return None
+
+    def start(self):
+        return None
+
+    def stop(self):
+        return None
+
+    @property
+    def is_connected(self) -> bool:
+        return True
+
+    def deliver(self, msg):
+        from composebus.transport_contract import apply_link_time_relation
+
+        msg, degraded = apply_link_time_relation(msg, self.link_decl)
+        if degraded:
+            self.present_at_degraded += 1
+        for cb in list(self._callbacks):
+            cb(msg)
+
+
+def _clock_envelope(ns, **kw) -> BusMessage:
+    from composebus.transport import BusMessage, MessageType
+
+    base = dict(namespace=ns.throttle_left, type=MessageType.STATE, value=1,
+                source="fx-node", timestamp=1765500000.123456, scope="global",
+                sequence=1)
+    base.update(kw)
+    return BusMessage(**base)
+
+
+def _clock_run(ns, clock_shared):
+    """SCEN-CLOCK-SHARED-AT-A-RECEIVING-TRANSPORT's run for one clock_shared:
+    the messages delivered on throttle/left, and the stub's present_at_degraded."""
+    from composebus.bus import ComposeIOBus
+    from composebus.transport_contract import LinkDeclaration
+
+    bus = ComposeIOBus(bus_id=f"gw-clock-{clock_shared}", clock=lambda: 1000.0)
+    stub = _ClockReceivingStub(LinkDeclaration(clock_shared=clock_shared))
+    bus.attach_connector(stub, "global")
+    delivered: list = []
+
+    def _record(msg):
+        if msg.namespace == ns.throttle_left:
+            delivered.append(msg)
+
+    bus.on_message(_record)
+    bus.start(announce_time=False)
+    try:
+        stub.deliver(_clock_envelope(ns, present_at=1000.5))
+        stub.deliver(_clock_envelope(ns))
+    finally:
+        bus.stop()
+    return delivered, stub.present_at_degraded
+
+
 def test_scen_clock_shared_at_a_receiving_transport(ns):
     """SCEN-CLOCK-SHARED-AT-A-RECEIVING-TRANSPORT.
 
@@ -174,83 +251,16 @@ def test_scen_clock_shared_at_a_receiving_transport(ns):
     had no present_at is counted by none; TIME_RELATIONS reads ("shared",
     "independent"). [REQ-LINK-DECLARATION-CLOCK-SHARED]: the stub calls apply_link_time_relation on arrival.
     """
-    from composebus.bus import ComposeIOBus
-    from composebus.transport import BusMessage, MessageType, Transport
-    from composebus.transport_contract import (
-        TIME_RELATIONS, LinkDeclaration, apply_link_time_relation)
+    from composebus.transport_contract import TIME_RELATIONS
 
-    class _ReceivingStub(Transport):
-        """Hands each arrival to its bus, after the link's time relation is applied."""
-
-        def __init__(self, link):
-            super().__init__()
-            self.link_decl = link
-            self.present_at_degraded = 0
-            self._callbacks: list = []
-
-        def send(self, message):
-            return None
-
-        def subscribe(self, namespace, callback):
-            return None
-
-        def subscribe_all(self, callback):
-            self._callbacks.append(callback)
-
-        def unsubscribe(self, namespace, callback):
-            return None
-
-        def start(self):
-            return None
-
-        def stop(self):
-            return None
-
-        @property
-        def is_connected(self) -> bool:
-            return True
-
-        def deliver(self, msg):
-            msg, degraded = apply_link_time_relation(msg, self.link_decl)
-            if degraded:
-                self.present_at_degraded += 1
-            for cb in list(self._callbacks):
-                cb(msg)
-
-    def _envelope(**kw) -> BusMessage:
-        base = dict(namespace=ns.throttle_left, type=MessageType.STATE, value=1,
-                    source="fx-node", timestamp=1765500000.123456, scope="global",
-                    sequence=1)
-        base.update(kw)
-        return BusMessage(**base)
-
-    def _run(clock_shared):
-        bus = ComposeIOBus(bus_id=f"gw-clock-{clock_shared}", clock=lambda: 1000.0)
-        stub = _ReceivingStub(LinkDeclaration(clock_shared=clock_shared))
-        bus.attach_connector(stub, "global")
-        delivered: list = []
-
-        def _record(msg):
-            if msg.namespace == ns.throttle_left:
-                delivered.append(msg)
-
-        bus.on_message(_record)
-        bus.start(announce_time=False)
-        try:
-            stub.deliver(_envelope(present_at=1000.5))
-            stub.deliver(_envelope())
-        finally:
-            bus.stop()
-        return delivered, stub.present_at_degraded
-
-    kept, degraded_true = _run(True)
+    kept, degraded_true = _clock_run(ns, True)
     assert len(kept) == 2
     assert kept[0].present_at == 1000.5
     assert kept[1].present_at is None
     assert degraded_true == 0
 
     for clock_shared in (False, None):
-        got, degraded = _run(clock_shared)
+        got, degraded = _clock_run(ns, clock_shared)
         assert len(got) == 2
         assert got[0].present_at is None
         assert got[1].present_at is None
