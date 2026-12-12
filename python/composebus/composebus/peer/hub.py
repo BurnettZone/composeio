@@ -22,15 +22,29 @@ While a known edge has no live session, the hub holds the events in its scope
 when the edge comes back. An edge with no session for longer than the hold
 limit is forgotten.
 
+The hub acts only on names it routes: a name is routed when the scope of at
+least one KNOWN edge (live, or down and not yet forgotten) covers it. For a
+name no known edge covers (no edge known, out of every scope, or the edges
+forgotten) the hub is not a route and does nothing; ``send`` returns True, and
+a critical write's origin resolves it by its local acker or its own timeout.
+
 A command or a critical write is never held. With several edges, "sent while
-the link is down" means that no live session whose scope covers the name can
-carry it: only then does the hub fail it fast (``send`` returns False, one
-``_bus/fault`` event of reason ``link-down``, ``refused_while_down`` rises),
-whether the edges in scope are down, forgotten or were never connected
-(REQ-PEER-CRITICAL-DURING-OUTAGE, REQ-PEER-COMMAND-FAILS-FAST). When a live
+the link is down" means that known edges in scope exist and none of them
+carried it: only then does the hub fail it fast (``send`` returns False, one
+``_bus/fault`` event of reason ``link-down``, ``refused_while_down`` rises;
+REQ-PEER-CRITICAL-DURING-OUTAGE, REQ-PEER-COMMAND-FAILS-FAST). When a live
 session in scope carries it, an edge in scope that is down gets no fault and
 no hold, and is counted in ``dropped_while_down``: a fault there would report
 a write that did actuate, and a caller retrying on it would actuate twice.
+The hub delivers the fault as its own (``frame.own_fault_stamp``), so the bus
+stamps it ``<hub peer_id>:`` with an empty detail.
+
+A data frame over the declared ``max_payload_bytes`` is refused before it is
+sent or held (``send`` returns False, ``oversize_refused`` rises), and so is a
+held event that its replay mark takes over the limit. The hub takes, on
+receive, only frames limited to ``max_payload_bytes`` (the hello, data frames,
+``subs`` and ``fetch_req``), so a longer frame is refused from its length, before
+the handshake too, and closes the session.
 
 The hub forwards critical traffic transparently: it fans the ``crit`` frame down
 and the returning ``ack`` back, and never synthesizes an ``ok``. ``inject_drop``
@@ -103,7 +117,9 @@ class _HubSession:
         self.hub = hub
         self.conn = F.MuxConn(sock, self._on_frame, self._on_close, name="hub-sess",
                               on_error=hub._on_session_error)
-        # The declared payload limit holds on receive, before the handshake too.
+        # The hub takes only a hello before the handshake, and after it only data
+        # frames, subs and fetch_req: each limited to the declared payload limit,
+        # so every frame is held to it from its length, before it is read.
         self.conn.set_receive_limit(hub.profile.link.max_payload_bytes, hub._on_oversize)
         self.authed = False
         self.peer_id: str | None = None
@@ -178,8 +194,8 @@ class PeerHub(Transport):
         """``PeerHub(auth_token="", resolver=None, host="127.0.0.1", port=0,
         peer_id="hub", *, clock_shared=None, actuation_allow=None,
         event_buffer_cap=1024, event_max_age_s=60, max_send_msgs_per_s=1000,
-        max_receive_msgs_per_s=1000)``. The options are keywords; any other keyword
-        goes to the Transport base, which refuses one it does not know."""
+        max_receive_msgs_per_s=1000, max_control_frame_bytes=16 MiB)``. The options
+        are keywords; any other keyword goes to the Transport base, which refuses one it does not know."""
         # A peer transport's transport_id is its peer_id, in full (REQ-PEER-INGRESS-GW).
         F.check_peer_id(peer_id)
         opts = F.take_options(kwargs, F.COMMON_OPTIONS, peer_id)
@@ -203,6 +219,8 @@ class PeerHub(Transport):
         self._event_max_age_s = _check_positive(opts["event_max_age_s"], "event_max_age_s")
         self._event_buffer_cap = OutageBuffer(opts["event_buffer_cap"]).cap   # validated
         self._actuation_allow = _normalise_hub_table(opts["actuation_allow"])
+        self._max_control_frame_bytes = F.check_frame_limit(
+            opts["max_control_frame_bytes"], "max_control_frame_bytes")
         self.profile = TransportProfile.bridge(
             far_side=FarSide.FULL_PEER,
             link=F.peer_link_declaration(
@@ -250,6 +268,12 @@ class PeerHub(Transport):
     @property
     def event_max_age_s(self) -> float:
         return self._event_max_age_s
+
+    @property
+    def max_control_frame_bytes(self) -> int:
+        """The receive limit of a control frame that carries the join index or a
+        fetch result. The hub receives none of them; an edge reads it."""
+        return self._max_control_frame_bytes
 
     @property
     def actuation_allow(self) -> Mapping[str, tuple]:
@@ -361,8 +385,9 @@ class PeerHub(Transport):
 
     @property
     def oversize_refused(self) -> int:
-        """Frames refused on receive for a length over the declared
-        max_payload_bytes; each closed its session."""
+        """Frames refused for their length: on receive, over the declared
+        max_payload_bytes (each closed its session), and on send, a data frame
+        over it (never sent)."""
         return self._oversize_refused
 
     def _bump(self, name: str, by: int = 1) -> None:
@@ -419,12 +444,20 @@ class PeerHub(Transport):
                 self._bump("_events_dropped", len(young))
                 del self._peers[peer_id]
 
+    def encoded_size(self, message: BusMessage) -> int:
+        """The message's size in this link's encoding: the length of the body
+        of the frame it rides (REQ-PEER-LINK-DECLARATION)."""
+        fr = F.msg_to_frame(message)
+        return super().encoded_size(message) if fr is None else F.frame_size(fr)
+
     def send(self, msg: BusMessage) -> bool:
         """Fan `msg` down to each live session whose scope matches it. For an edge
         in scope with no live session, hold an event; a command or a critical
-        write is never held, and fails fast with a `link-down` fault when no live
-        session in scope carried it. Returns False for a fail-fast, otherwise True
-        when every live session in scope took it and every event was held."""
+        write is never held, and fails fast with a `link-down` fault when no edge
+        in scope carried it. A name no known edge covers is not routed here:
+        nothing is done and this returns True. Returns False for a fail-fast or
+        a data frame over max_payload_bytes, otherwise True when every live
+        session in scope took it and every event was held."""
         # Never back across a session the message arrived on, nor to another
         # session of this hub (REQ-PEER-NO-ECHO-ACROSS-SESSION).
         arrived = msg.arrived_via or ""
@@ -433,21 +466,34 @@ class PeerHub(Transport):
         fr = F.msg_to_frame(msg)
         if fr is None or self._dropping(fr.get("ch")):
             return False  # not carried, or lost on the hop (fault injection)
-        fault = None
         with self._sess_lock:
-            live, carried, ok = self._fan_out(fr, msg.namespace)
             self._forget_stale_peers(time.monotonic())
-            if fr["ch"] == F.CH_CRIT or F.is_command(msg):
-                fault = self._fail_fast_unless_carried(msg, fr, live, carried)
-            else:
-                ok = self._hold_for_down_peers(msg, fr, live) and ok
+            if not self._routes(msg.namespace):
+                return True   # not a route for this name: the hub does nothing
+            if self._refuse_oversize_send(fr, msg.namespace):
+                return False
+            fault, ok = self._carry(msg, fr)
         if fault is None:
             return ok
-        logger.info("peer hub %r: no live session in scope of %r; %s refused, not held",
+        logger.info("peer hub %r: no edge in scope of %r carried it; %s refused, not held",
                     self.transport_id, msg.namespace,
                     "critical write" if "cid" in fault.data else "command")
         self._deliver_local(fault)
         return False
+
+    def _routes(self, namespace: str) -> bool:
+        """True when the scope of a known edge (live, or down and not yet
+        forgotten) covers `namespace`. Lock held."""
+        return any(rec.matches(namespace) for rec in self._peers.values())
+
+    def _carry(self, msg: BusMessage, fr: dict) -> tuple[BusMessage | None, bool]:
+        """Fan `fr` out, then apply the outage rule for its type. Returns (the
+        link-down fault to deliver, or None; whether every send and hold was
+        taken). Lock held."""
+        live, carried, ok = self._fan_out(fr, msg.namespace)
+        if fr["ch"] == F.CH_CRIT or F.is_command(msg):
+            return self._fail_fast_unless_carried(msg, fr, live, carried), ok
+        return None, self._hold_for_down_peers(msg, fr, live) and ok
 
     def _fan_out(self, fr: dict, namespace: str) -> tuple[set, int, bool]:
         """Send `fr` to each live session in scope. Returns (the live peer_ids,
@@ -456,7 +502,9 @@ class PeerHub(Transport):
         carried = 0
         ok = True
         for s in self._sessions:
-            if not s.authed:
+            # Live as has_session and session_count read it: a session whose
+            # connection has closed is down, even before it is removed.
+            if not s.authed or not s.conn.alive:
                 continue
             live.add(s.peer_id)
             if not s.matches(namespace):
@@ -475,11 +523,12 @@ class PeerHub(Transport):
 
     def _fail_fast_unless_carried(self, msg: BusMessage, fr: dict, live: set,
                                   carried: int) -> BusMessage | None:
-        """The outage rule for a command or a critical write. Carried by a live
-        session in scope: each down edge in scope is counted in
-        dropped_while_down, and nothing is faulted or held. Carried by none: the
-        one link-down fault to deliver (naming the down edge when exactly one is
-        in scope), and refused_while_down rises. Lock held."""
+        """The outage rule for a command or a critical write on a routed name
+        (a known edge's scope covers it). Carried by a live session in scope:
+        each down edge in scope is counted in dropped_while_down, and nothing is
+        faulted or held. Carried by none of the edges in scope: the one
+        link-down fault to deliver (naming the down edge when exactly one is in
+        scope), and refused_while_down rises. Lock held."""
         down = self._down_in_scope(msg.namespace, live)
         if carried:
             self._bump("_dropped_while_down", len(down))
@@ -617,13 +666,33 @@ class PeerHub(Transport):
             # so no send interleaves.
             sess.conn.send({"ch": F.CH_HELLO_OK, "index": self._scoped_index(sess.subs),
                             F.VERSION_KEY: F.PEER_VERSION, "peer_id": self.transport_id})
-            _, events, refused = rec.buffer.take()
-            for frame in events:
-                if sess.matches(frame.get("ns", "")):
-                    sess.conn.send(frame)
+            refused = self._replay_held(sess, rec)
             sess.authed = True
         self._bump("_events_age_refused", refused)
         logger.info(f"hub: peer {peer_id!r} authed, scope={sess.subs}")
+
+    def _replay_held(self, sess: _HubSession, rec: _PeerRecord) -> int:
+        """Send the events held for this edge, marked replayed, in capture order;
+        one its mark takes over max_payload_bytes is refused, not sent. Returns
+        how many were refused for their age. Lock held."""
+        _, events, refused = rec.buffer.take()
+        for frame in events:
+            namespace = frame.get("ns", "")
+            if sess.matches(namespace) and not self._refuse_oversize_send(frame, namespace):
+                sess.conn.send(frame)
+        return refused
+
+    def _refuse_oversize_send(self, fr: dict, namespace: str) -> bool:
+        """True (counted and logged) when `fr` is a data frame over the declared
+        max_payload_bytes: it is never sent to be cut off at the far end."""
+        size = F.data_frame_over(fr, self.profile.link.max_payload_bytes)
+        if size is None:
+            return False
+        self._bump("_oversize_refused")
+        logger.warning("peer hub %r: a %s frame of %d bytes on %r is over max_payload_bytes "
+                       "%d; refused, not sent", self.transport_id, fr.get("ch"), size,
+                       namespace, self.profile.link.max_payload_bytes)
+        return True
 
     def _handle_subs(self, sess: _HubSession, fr: dict) -> None:
         """An edge widened its scope (`PeerLink.subscribe_pattern`): apply it to
@@ -648,13 +717,12 @@ class PeerHub(Transport):
                 if rec is not None:
                     rec.down_since = time.monotonic()
 
-    def _on_oversize(self, conn, length: int) -> None:
-        """A session sent a frame longer than the declared max_payload_bytes: it
-        was refused unread, and the session closes."""
+    def _on_oversize(self, conn, length: int, limit: int) -> None:
+        """A session sent a frame longer than its receive limit (the declared
+        max_payload_bytes): it was refused unread, and the session closes."""
         self._bump("_oversize_refused")
-        logger.warning("peer hub %r: a frame of %d bytes is over max_payload_bytes %d; "
-                       "the session is closed", self.transport_id, length,
-                       self.profile.link.max_payload_bytes)
+        logger.warning("peer hub %r: a received frame of %d bytes is over the limit of %d; "
+                       "the session is closed", self.transport_id, length, limit)
 
     def _on_session_error(self, conn, exc: BaseException) -> None:
         """A failure inside one session: logged with its traceback and counted;

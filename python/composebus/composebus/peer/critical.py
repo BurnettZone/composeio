@@ -22,11 +22,16 @@ A critical write sent while its link is down is never held: the transport fails
 it fast and delivers a ``_bus/fault`` event with reason ``link-down`` and the
 write's cid to the origin's bus (REQ-PEER-CRITICAL-DURING-OUTAGE). The origin
 resolves the entry as ``link-down`` on that event, at once, with no retry, but
-only for a fault its own bus's transport delivered: the fault came in through a
-transport's incoming path (its arrival stamp is set), the stamp's transport id
-is the one the fault names in ``data["transport"]``, and that transport is
-attached to the origin's bus. A link-down fault that crossed a link from
-another bus, or one published on the bus itself, resolves nothing.
+only for a fault its own bus's transport delivered about itself. That is told
+structurally, never from the fault's data: a peer transport marks its own fault
+with an EMPTY arrival detail, so the bus stamps it ``<transport_id>:``, a form
+no wire arrival has (a link's arrival is ``<transport_id>``, a hub session's
+``<transport_id>:<peer_id>``). The origin matches a fault whose arrival stamp is
+exactly ``<transport_id>:``, where ``<transport_id>`` is the one the fault names
+in ``data["transport"]`` and that transport is attached to the origin's bus. A
+link-down fault that crossed a link from another bus carries that link's own
+stamp, so it resolves nothing whatever its data says; nor does one published on
+the bus itself.
 
 An ack crosses a peer link with its source unchanged (REQ-PEER-INGRESS-GW), so
 the ack-pending table matches it on the designated acker's own module id.
@@ -41,6 +46,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from composebus.peer.frame import own_fault_stamp
 from composebus.tick import start_tick_thread
 from composebus.transport import BusMessage, MessageType
 
@@ -227,11 +233,15 @@ class CriticalAckOrigin:
 
     def _from_own_transport(self, msg, data: dict) -> bool:
         """True when the link-down fault `msg` was delivered by a transport of
-        this origin's bus about itself: it came in through a transport's
-        incoming path (arrived_via set), the transport id of its stamp equals
-        `data["transport"]`, and that transport is attached to the bus."""
-        transport_id = (msg.arrived_via or "").partition(":")[0]
-        if not transport_id or transport_id != data.get("transport"):
+        this origin's bus about itself: its arrival stamp is exactly the
+        own-fault form `<transport_id>:` (an empty detail), where
+        `<transport_id>` is `data["transport"]`, and that transport is attached
+        to the bus. A fault that crossed a link carries that link's stamp and
+        never matches."""
+        transport_id = data.get("transport")
+        if not isinstance(transport_id, str) or not transport_id:
+            return False
+        if (msg.arrived_via or "") != own_fault_stamp(transport_id):
             return False
         attachments = getattr(self._bus, "attachments", None)
         if attachments is None:

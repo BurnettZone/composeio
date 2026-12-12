@@ -7,10 +7,18 @@ backpressured: one writer thread drains a HIGH-priority queue (handshake,
 critical writes, acks) before a LOW-priority queue (state, events, fetch
 bodies), so a large ``fetch_res`` body cannot starve a ``crit`` frame.
 
-Framing is a 4-byte big-endian length followed by a JSON body. A reader given
-a receive limit (the link's declared ``max_payload_bytes``) refuses a frame
-whose length is over it from the length alone, before it reads or allocates
-the body, and closes the session. A frame that
+Framing is a 4-byte big-endian length followed by a JSON body. The receive
+limit depends on the frame's kind. A DATA frame (``state``, ``evt``,
+``write``, ``crit``, ``ack``) is limited to the link's declared
+``max_payload_bytes``; a CONTROL frame that carries the join index or a fetch
+result (``hello_ok``, ``subs_ok``, ``fetch_res``) to ``max_control_frame_bytes``
+(16 MiB unless configured); any other frame, the ``hello`` included, to
+``max_payload_bytes``. A reader refuses a frame whose length is over the
+largest limit of the kinds it takes from the length alone, before it reads or
+allocates the body; a frame read whole that is over its own kind's limit is
+refused too. Either way the frame is counted and the session closes. A sender
+refuses a data frame over ``max_payload_bytes`` before it is queued, so no
+frame is sent to be cut off at the far end. A frame that
 carries a bus message holds the message's envelope beside ``ch``: the keys
 ``BusMessage.to_json`` writes (``ns``, ``type``, ``src``, ``ts``, ``scope``,
 ``seq``, ``val``, ``evt``, ``data``, ``gw``, ``ttl_ms``, ``present_at``), and
@@ -53,8 +61,14 @@ CH_FETCH_RES = "fetch_res"
 CH_SUBS = "subs"
 CH_SUBS_OK = "subs_ok"
 
-#: The channels that carry a bus message.
+#: The channels that carry a bus message: the DATA frames, limited to the
+#: declared max_payload_bytes on send and on receive.
 MESSAGE_CHANNELS = frozenset({CH_STATE, CH_WRITE, CH_CRIT, CH_ACK, CH_EVT})
+#: The CONTROL frames that carry the join index or a fetch result, limited on
+#: receive to max_control_frame_bytes.
+LARGE_CONTROL_CHANNELS = frozenset({CH_HELLO_OK, CH_SUBS_OK, CH_FETCH_RES})
+#: The default max_control_frame_bytes: 16 MiB.
+DEFAULT_MAX_CONTROL_FRAME_BYTES = 16 * 1024 * 1024
 
 _HIGH = {CH_HELLO, CH_HELLO_OK, CH_HELLO_REJECT, CH_CRIT, CH_ACK}
 
@@ -148,7 +162,25 @@ COMMON_OPTIONS = {
     "event_max_age_s": 60.0,
     "max_send_msgs_per_s": 1000,
     "max_receive_msgs_per_s": 1000,
+    "max_control_frame_bytes": DEFAULT_MAX_CONTROL_FRAME_BYTES,
 }
+
+
+def check_frame_limit(value, what: str) -> int:
+    """A frame size limit: a positive int of bytes. Raises ValueError naming it."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{what} must be a positive int of bytes, got {value!r}")
+    return value
+
+
+def receive_limit(ch, max_payload_bytes: int, max_control_frame_bytes: int) -> int:
+    """The receive limit of a frame of kind `ch`: max_control_frame_bytes for a
+    control frame that carries the join index or a fetch result, and
+    max_payload_bytes for every other frame (a data frame, a hello, any other
+    control frame)."""
+    if ch in LARGE_CONTROL_CHANNELS:
+        return max_control_frame_bytes
+    return max_payload_bytes
 
 
 def take_options(kwargs: dict, defaults: dict, peer_id: str) -> dict:
@@ -194,13 +226,23 @@ def peer_link_declaration(*, clock_shared=None, max_hold_s=60.0,
     )
 
 
+def own_fault_stamp(transport_id: str) -> str:
+    """The arrival stamp of a fault a transport delivers about ITSELF:
+    ``<transport_id>:`` with an EMPTY detail. No wire arrival has this form: a
+    link's arrival is stamped ``<transport_id>``, and a hub session's
+    ``<transport_id>:<peer_id>`` with a non-empty peer_id. So a fault that
+    crossed a link never carries it, whatever its data says."""
+    return f"{transport_id}:"
+
+
 def link_down_fault(msg: BusMessage, transport_id: str, *, peer_id: str | None = None,
                     cid=None) -> BusMessage:
     """The `_bus/fault` event a peer transport delivers to its own bus when it
     refuses a command or a critical write because the link is down
     (REQ-PEER-COMMAND-FAILS-FAST): reason link-down, the namespace, the
     publisher's source, the transport, the far peer when known, and the cid of
-    a critical write."""
+    a critical write. It is marked as the transport's own fault: it supplies
+    ``:`` with an empty detail, so the bus stamps it ``own_fault_stamp``."""
     data = {"reason": "link-down", "namespace": msg.namespace, "source": msg.source,
             "transport": transport_id}
     if peer_id is not None:
@@ -208,7 +250,8 @@ def link_down_fault(msg: BusMessage, transport_id: str, *, peer_id: str | None =
     if cid is not None:
         data["cid"] = cid
     return BusMessage(namespace="_bus/fault", type=MessageType.EVENT, event_type="fault",
-                      source=transport_id, data=data)
+                      source=transport_id, data=data,
+                      arrived_via=own_fault_stamp(transport_id))
 
 
 def b64(data: bytes | None) -> str | None:
@@ -286,8 +329,28 @@ def _recvall(sock, n: int) -> bytes:
     return bytes(buf)
 
 
+def _encode(obj: dict) -> bytes:
+    """A frame's body as the wire carries it: compact JSON, UTF-8."""
+    return json.dumps(obj, separators=(",", ":")).encode("utf-8")
+
+
+def frame_size(frame: dict) -> int:
+    """The length of `frame`'s body on the wire, which the far reader's limit
+    measures."""
+    return len(_encode(frame))
+
+
+def data_frame_over(frame: dict, max_payload_bytes: int | None) -> int | None:
+    """The size of a DATA frame that is over `max_payload_bytes`, which its
+    sender must refuse; None for a frame within it or a control frame."""
+    if max_payload_bytes is None or frame.get("ch") not in MESSAGE_CHANNELS:
+        return None
+    size = frame_size(frame)
+    return size if size > max_payload_bytes else None
+
+
 def _send_frame(sock, obj: dict) -> None:
-    body = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    body = _encode(obj)
     sock.sendall(struct.pack(">I", len(body)) + body)
 
 
@@ -300,14 +363,22 @@ class OversizeFrame(Exception):
         self.limit = limit
 
 
-def _recv_frames(sock, limit: int | None = None):
+def _recv_frames(sock, limit: int | None = None,
+                 limit_for: Callable[[object], int] | None = None):
+    """Read frames. One longer than `limit` is refused from its length, before
+    its body is read; one read whole that is longer than `limit_for(its ch)` is
+    refused after. Either raises OversizeFrame."""
     while True:
         hdr = _recvall(sock, 4)
         (ln,) = struct.unpack(">I", hdr)
         if limit is not None and ln > limit:
             raise OversizeFrame(ln, limit)    # refused before the body is read
-        body = _recvall(sock, ln)
-        yield json.loads(body.decode("utf-8"))
+        frame = json.loads(_recvall(sock, ln).decode("utf-8"))
+        if limit_for is not None:
+            kind_limit = limit_for(frame.get("ch") if isinstance(frame, dict) else None)
+            if ln > kind_limit:
+                raise OversizeFrame(ln, kind_limit)
+        yield frame
 
 
 def _age_ttl(frame: dict, enqueued: float) -> dict:
@@ -356,7 +427,8 @@ class MuxConn:
         self._alive = True
         self._close_when_drained = False
         self._receive_limit: int | None = None
-        self._on_oversize: Callable[["MuxConn", int], None] | None = None
+        self._limit_for: Callable[[object], int] | None = None
+        self._on_oversize: Callable[["MuxConn", int, int], None] | None = None
         self._wt = threading.Thread(target=self._writer, name=f"{name}-w", daemon=True)
         self._rt = threading.Thread(target=self._reader, name=f"{name}-r", daemon=True)
 
@@ -365,12 +437,15 @@ class MuxConn:
         self._rt.start()
 
     def set_receive_limit(self, max_bytes: int | None,
-                          on_oversize: Callable[["MuxConn", int], None] | None = None) -> None:
-        """Refuse any received frame longer than `max_bytes` (None: no limit).
-        Such a frame is refused from its length, before its body is read:
-        `on_oversize(conn, length)` is called and the session closes. Set it
-        before `start`, so it covers the first frame (the handshake too)."""
+                          on_oversize: Callable[["MuxConn", int, int], None] | None = None,
+                          limit_for: Callable[[object], int] | None = None) -> None:
+        """Refuse any received frame longer than `max_bytes` (None: no limit)
+        from its length, before its body is read, and, when `limit_for` is
+        given, any frame read whole that is longer than `limit_for(its ch)`:
+        `on_oversize(conn, length, limit)` is called and the session closes.
+        Set it before `start`, so it covers the first frame (the handshake too)."""
         self._receive_limit = max_bytes
+        self._limit_for = limit_for
         self._on_oversize = on_oversize
 
     @property
@@ -427,7 +502,7 @@ class MuxConn:
 
     def _reader(self) -> None:
         try:
-            for frame in _recv_frames(self._sock, self._receive_limit):
+            for frame in _recv_frames(self._sock, self._receive_limit, self._limit_for):
                 if not self._alive:
                     break
                 self._handle(frame)
@@ -444,7 +519,7 @@ class MuxConn:
         if self._on_oversize is None:
             return
         try:
-            self._on_oversize(self, exc.length)
+            self._on_oversize(self, exc.length, exc.limit)
         except Exception:  # noqa: BLE001 - reporting must not keep the session open
             logger.exception("[%s] on_oversize raised", self._name)
 

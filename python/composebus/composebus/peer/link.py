@@ -14,6 +14,17 @@ both ride the one edge-initiated session.
     and a command or a critical write is refused at once: ``send`` returns
     False, a ``_bus/fault`` event with reason ``link-down`` is delivered to the
     edge bus, and ``refused_while_down`` rises (REQ-PEER-COMMAND-FAILS-FAST).
+    The link delivers the fault as its own (``frame.own_fault_stamp``), so the
+    bus stamps it ``<link peer_id>:`` with an empty detail, a form no frame from
+    the hub has.
+  * A data frame over the declared ``max_payload_bytes`` is refused before it
+    is sent or kept (``send`` returns False, ``oversize_refused`` rises), and so
+    is a held event that its replay mark takes over the limit at the reconnect.
+  * On receive, a data frame is limited to ``max_payload_bytes`` and a control
+    frame carrying the join index or a fetch result (``hello_ok``, ``subs_ok``,
+    ``fetch_res``) to ``max_control_frame_bytes`` (16 MiB unless configured); a
+    frame over its limit is counted in ``oversize_refused`` and closes the
+    session.
   * On (re)connect: the handshake (auth, scope, version), the hub's scoped
     mirror index, then the state snapshot, then the held events in capture
     order marked ``data["replayed"] = True``, then live traffic.
@@ -102,8 +113,8 @@ class PeerLink(ActuationAllowMixin, Transport):
         up_patterns=None, backoff_initial=1.0, backoff_max=30.0, jitter=0.2,
         connect_timeout=2.0, auto_reconnect=True, clock_shared=None,
         actuation_allow=None, event_buffer_cap=1024, event_max_age_s=60,
-        max_send_msgs_per_s=1000, max_receive_msgs_per_s=1000)``. The options are
-        keywords; any other keyword goes to the Transport base, which refuses one
+        max_send_msgs_per_s=1000, max_receive_msgs_per_s=1000,
+        max_control_frame_bytes=16 MiB)``. The options are keywords; any other keyword goes to the Transport base, which refuses one
         it does not know."""
         # A peer transport's transport_id is its peer_id, in full
         # (REQ-PEER-INGRESS-GW); one holding ':' is refused (REQ-PEER-HUB-SESSION-PEER-ID).
@@ -133,6 +144,8 @@ class PeerLink(ActuationAllowMixin, Transport):
         self._connect_timeout = opts["connect_timeout"]
         self._auto_reconnect = opts["auto_reconnect"]
         self._buffer = OutageBuffer(opts["event_buffer_cap"])
+        self._max_control_frame_bytes = F.check_frame_limit(
+            opts["max_control_frame_bytes"], "max_control_frame_bytes")
         self.profile = TransportProfile.bridge(
             far_side=FarSide.FULL_PEER,
             link=F.peer_link_declaration(
@@ -188,6 +201,12 @@ class PeerLink(ActuationAllowMixin, Transport):
     @property
     def clock_shared(self) -> bool | None:
         return self._clock_shared
+
+    @property
+    def max_control_frame_bytes(self) -> int:
+        """The receive limit of a control frame that carries the join index or a
+        fetch result (hello_ok, subs_ok, fetch_res)."""
+        return self._max_control_frame_bytes
 
     @property
     def event_max_age_s(self) -> float:
@@ -254,8 +273,9 @@ class PeerLink(ActuationAllowMixin, Transport):
 
     @property
     def oversize_refused(self) -> int:
-        """Frames refused on receive for a length over the declared
-        max_payload_bytes; each closed the session."""
+        """Frames refused for their length: on receive, over the limit of their
+        kind (each closed the session), and on send, a data frame over the
+        declared max_payload_bytes (never sent)."""
         return self._oversize_refused
 
     @property
@@ -301,7 +321,7 @@ class PeerLink(ActuationAllowMixin, Transport):
         (a type or name that does not cross, a message that came over this
         link, or one refused or dropped while the link is down)."""
         fr = self._frame_for(msg)
-        if fr is None:
+        if fr is None or self._refuse_oversize_send(fr, msg.namespace):
             return False
         with self._send_lock:
             conn = self._conn
@@ -314,6 +334,24 @@ class PeerLink(ActuationAllowMixin, Transport):
                         is not None else "command", msg.namespace)
             self._deliver_local(fault)
         return kept
+
+    def encoded_size(self, message: BusMessage) -> int:
+        """The message's size in this link's encoding: the length of the body
+        of the frame it rides (REQ-PEER-LINK-DECLARATION)."""
+        fr = F.msg_to_frame(message)
+        return super().encoded_size(message) if fr is None else F.frame_size(fr)
+
+    def _refuse_oversize_send(self, fr: dict, namespace: str) -> bool:
+        """True (counted and logged) when `fr` is a data frame over the declared
+        max_payload_bytes: it is never sent, nor kept, to be cut off at the hub."""
+        size = F.data_frame_over(fr, self.profile.link.max_payload_bytes)
+        if size is None:
+            return False
+        self._bump("_oversize_refused")
+        logger.warning("peer link %r: a %s frame of %d bytes on %r is over max_payload_bytes "
+                       "%d; refused, not sent", self.transport_id, fr.get("ch"), size,
+                       namespace, self.profile.link.max_payload_bytes)
+        return True
 
     def _frame_for(self, msg: BusMessage) -> dict | None:
         """The frame `msg` rides up the session, or None when it does not cross:
@@ -489,7 +527,12 @@ class PeerLink(ActuationAllowMixin, Transport):
         self._ready.clear()
         conn = F.MuxConn(sock, self._on_frame, self._on_close, name="link",
                          on_error=self._on_session_error)
-        conn.set_receive_limit(self.profile.link.max_payload_bytes, self._on_oversize)
+        # Limits by frame kind: the hub's hello_ok, subs_ok and fetch_res may carry
+        # up to max_control_frame_bytes; every other frame max_payload_bytes.
+        payload = self.profile.link.max_payload_bytes
+        control = self._max_control_frame_bytes
+        conn.set_receive_limit(max(payload, control), self._on_oversize,
+                               lambda ch: F.receive_limit(ch, payload, control))
         self._conn = conn
         try:
             conn.start()
@@ -517,13 +560,12 @@ class PeerLink(ActuationAllowMixin, Transport):
         jitter = 1.0 + random.uniform(-self._jitter, self._jitter)
         self._stop.wait(max(0.0, delay * jitter))
 
-    def _on_oversize(self, conn, length: int) -> None:
-        """The hub sent a frame longer than the declared max_payload_bytes: it
-        was refused unread, and the session closes (the loop reconnects)."""
+    def _on_oversize(self, conn, length: int, limit: int) -> None:
+        """The hub sent a frame longer than the limit of its kind: it was
+        refused, and the session closes (the loop reconnects)."""
         self._bump("_oversize_refused")
-        logger.warning("peer link %r: a frame of %d bytes is over max_payload_bytes %d; "
-                       "the session is closed", self.transport_id, length,
-                       self.profile.link.max_payload_bytes)
+        logger.warning("peer link %r: a received frame of %d bytes is over the limit of %d; "
+                       "the session is closed", self.transport_id, length, limit)
 
     def _on_session_error(self, conn, exc: BaseException) -> None:
         """A failure inside the session: logged with its traceback and counted;
@@ -584,10 +626,10 @@ class PeerLink(ActuationAllowMixin, Transport):
             # The state snapshot, then the held events in capture order, then
             # live traffic (REQ-PEER-STATE-SNAPSHOT-ON-RECONNECT).
             states, events, refused = self._buffer.take()
-            for frame in states:
-                conn.send(frame)
-            for frame in events:
-                conn.send(frame)
+            for frame in states + events:
+                # A replay mark can take a held event over the limit.
+                if not self._refuse_oversize_send(frame, frame.get("ns", "")):
+                    conn.send(frame)
             self._connected = True
             with self._count_lock:
                 self._sessions_made += 1
