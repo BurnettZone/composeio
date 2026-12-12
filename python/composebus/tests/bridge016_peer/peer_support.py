@@ -126,16 +126,35 @@ class Tape:
 # Message builders.
 # --------------------------------------------------------------------------- #
 
-def state(namespace, value, source="panel", *, gw="", arrived_via="", data=None,
-          present_at=None, ttl_ms=None):
+_STATE_FIELDS = {"source": "panel", "gw": "", "arrived_via": "", "data": None,
+                 "present_at": None, "ttl_ms": None}
+_EVENT_FIELDS = {"data": None, "source": "panel", "gw": "", "arrived_via": ""}
+
+
+def _with_defaults(builder, fields, defaults):
+    """`fields` over `defaults`. An unknown field is a TypeError, as for a keyword argument."""
+    unknown = sorted(set(fields) - set(defaults))
+    if unknown:
+        raise TypeError(f"{builder}() got unexpected keyword argument(s): {', '.join(unknown)}")
+    return {**defaults, **fields}
+
+
+def state(namespace, value, **fields):
+    """A STATE. Optional fields, by keyword: source ("panel"), gw, arrived_via, data,
+    present_at, ttl_ms."""
+    f = _with_defaults("state", fields, _STATE_FIELDS)
     return BusMessage(namespace=namespace, type=MessageType.STATE, value=value,
-                      source=source, gw=gw, arrived_via=arrived_via,
-                      data=dict(data or {}), present_at=present_at, ttl_ms=ttl_ms)
+                      source=f["source"], gw=f["gw"], arrived_via=f["arrived_via"],
+                      data=dict(f["data"] or {}), present_at=f["present_at"],
+                      ttl_ms=f["ttl_ms"])
 
 
-def event(namespace, event_type, data=None, source="panel", *, gw="", arrived_via=""):
+def event(namespace, event_type, **fields):
+    """An EVENT. Optional fields, by keyword: data, source ("panel"), gw, arrived_via."""
+    f = _with_defaults("event", fields, _EVENT_FIELDS)
     return BusMessage(namespace=namespace, type=MessageType.EVENT, event_type=event_type,
-                      data=dict(data or {}), source=source, gw=gw, arrived_via=arrived_via)
+                      data=dict(f["data"] or {}), source=f["source"], gw=f["gw"],
+                      arrived_via=f["arrived_via"])
 
 
 def legacy_marked(namespace, value, source="panel"):

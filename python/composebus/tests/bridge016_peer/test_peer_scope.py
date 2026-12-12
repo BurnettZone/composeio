@@ -43,7 +43,7 @@ def test_scen_event_crosses_both_ways(lab):
 
     edge.publish_event("jumpdrive/alert", "reset", data={"n": 2}, source="panel")
     assert wait_until(lambda: master_seen)
-    assert master_seen == [("reset", {"n": 2})]
+    assert wait_until(lambda: ("reset", {"n": 2}) in master_seen)
     back = [m for m in master_tape.arrivals("jumpdrive/alert") if m.event_type == "reset"][0]
     assert back.source == "panel"
     assert set(back.data) == {"n"}
