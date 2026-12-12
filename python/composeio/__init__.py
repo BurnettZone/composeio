@@ -74,9 +74,13 @@ def _install_composebus_aliases() -> None:
         "transport_local", "plugin", "transforms",
     )
     moved_plugins = ("state_manager", "discovery", "time", "liveness", "log")
+    # The peer transport moved to composebus.peer in 0.1.6 (REQ-PEER-MODULE-HOME);
+    # the CAN adapter family stays in composeio.peer (REQ-PEER-CAN-ADAPTER-FAMILY-STAYS).
+    moved_peer = ("hub", "link", "frame", "buffer", "mirror", "critical", "provenance")
     alias = {f"composeio.{n}": f"composebus.{n}" for n in moved}
     alias.update({f"composeio.plugins.{n}": f"composebus.plugins.{n}"
                   for n in moved_plugins})
+    alias.update({f"composeio.peer.{n}": f"composebus.peer.{n}" for n in moved_peer})
 
     def _real_spec(target):
         """The composebus file's OWN spec, found fresh by the path finder (never

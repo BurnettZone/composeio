@@ -136,13 +136,14 @@ def _is_finite_number(value) -> bool:
 
 
 def _check_payload_field(mpb) -> None:
-    """max_payload_bytes: None, or a finite number (not a bool) of at least 1;
-    else ValueError naming the field."""
+    """max_payload_bytes: None, or an int (not a bool, not a float, even a
+    whole one) of at least 1; else ValueError naming the field
+    (REQ-LINK-DECLARATION-VALUE-RANGE)."""
     if mpb is None:
         return
-    if not _is_finite_number(mpb):
+    if isinstance(mpb, bool) or not isinstance(mpb, int):
         raise ValueError(
-            f"max_payload_bytes must be a finite number (not a bool), "
+            f"max_payload_bytes must be an int (not a bool or a float), "
             f"got {mpb!r}")
     if mpb < 1:
         raise ValueError(
@@ -185,7 +186,7 @@ class LinkDeclaration:
     ([REQ-LINK-DECLARATION-FIELDS]). 17 fields, each None (unknown) by default.
 
     Refused at construction with ValueError naming the field
-    ([REQ-LINK-DECLARATION-VALUE-RANGE]): a max_payload_bytes below 1; a
+    ([REQ-LINK-DECLARATION-VALUE-RANGE]): a max_payload_bytes that is not an int or is below 1; a
     negative rate, latency or hold; a bool, NaN or infinity in a numeric field;
     a flag that is neither None nor a bool; a kind set holding a name that is
     not a kind. A rate of 0 is allowed (that direction is unsupported).

@@ -16,7 +16,7 @@ import threading
 from dataclasses import dataclass
 from typing import Any
 
-from composeio.bus import pattern_matches, is_pattern
+from composebus.bus import pattern_matches, is_pattern  # noqa: F401  (is_pattern: re-exported as before)
 
 
 @dataclass

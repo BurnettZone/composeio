@@ -238,9 +238,12 @@ class CanBridge(ActuationAllowMixin, Transport):
         status = decode_ack_status(data)
         self.app_acks_in.append((ns, cid, status))
         stamped = P.stamp({"_cid": cid}, self.node_id)
+        # The ack names the designated acker by its plain module id, with no
+        # ``peer:`` prefix: the origin's ack-pending table matches the source
+        # unchanged and strips nothing (REQ-PEER-TESTS-MOVE-AND-ADAPT).
         msg = BusMessage(
             namespace=ns, type=MessageType.ACK, value=status,
-            source=P.prefixed_source(self.node_id, self.acker_id),
+            source=self.acker_id,
             scope="global", data=stamped,
         )
         self._dispatch(msg)

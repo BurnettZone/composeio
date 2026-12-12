@@ -207,9 +207,9 @@ def _scan_a() -> tuple[int, list[str]]:
 #: A short list; every entry has a reason, and an entry that admits a known gap names the gap (KNOWN GAP).
 #: Adding to it is a decision, and an entry that no longer matches fails the test.
 THREAD_ALLOW = {
-    ("python/composeio/source_bus.py", "park"):
+    ("python/composebus/composebus/tick.py", "park"):
         "park IS the guard: the loop calls the guarded tick wrapper (the lambda in "
-        "start_tick_thread resolves to it)",
+        "start_tick_thread resolves to it); moved from composeio.source_bus, which re-exports it",
     ("tools/publication_scan.py", "_end_with_stdin"):
         "waits for standard input to close, then ends the process; not a tick",
     ("python/composeio/transport_synthetic.py", "SyntheticTransport._generation_loop"):
@@ -223,9 +223,9 @@ THREAD_ALLOW = {
         "periodic tick; a write error (OSError, a TimeoutError among them) ends it on purpose and "
         "is reported as the plug-in's status by `_broken` (found when this scan met the host's "
         "queue-and-writer change)",
-    ("python/composeio/peer/hub.py", "PeerHub._accept_loop"):
+    ("python/composebus/composebus/peer/hub.py", "PeerHub._accept_loop"):
         "socket accept loop: ends when the listening socket closes (OSError), by design",
-    ("python/composeio/peer/frame.py", "MuxConn._writer"):
+    ("python/composebus/composebus/peer/frame.py", "MuxConn._writer"):
         "blocks on a condition and writes queued frames, not a periodic tick; send errors are "
         "handled inside the loop and end the connection by design",
     ("compose_projects/intelligence/console/data_sources.py", "DataSourceSupervisor._guarded"):
@@ -371,7 +371,7 @@ C_GUARD_CALLS = {"guarded_tick", "survive_poll", "_survive", "park", "start_tick
 LOOP_ALLOW = {
     # -- the guard itself and the package exemptions that hold their own single try/except are NOT here:
     #    they are recognised by their keep-going ``except Exception`` (composebus, compose_plugins, service_hub).
-    ("python/composeio/source_bus.py", "park"):
+    ("python/composebus/composebus/tick.py", "park"):
         "park IS the guard: its loop calls the guarded tick wrapper",
     # -- waits for a state, then ends: not a periodic tick
     ("compose_projects/carousel/kiosk.py", "SceneRunner._kill_locked"):
@@ -442,7 +442,7 @@ LOOP_ALLOW = {
         "fresh socket; it has no periodic work of its own and ends only when `stop()` is called",
     ("python/composeio/paho_compat.py", "NetworkLoop.stop"):
         "waits (bounded) for the network thread to end",
-    ("python/composeio/peer/frame.py", "MuxConn._writer"):
+    ("python/composebus/composebus/peer/frame.py", "MuxConn._writer"):
         "blocks on a condition and writes queued frames, not a periodic tick; a send error ends the "
         "connection by design",
     ("python/composeio/ptycore.py", "PtyChild.shutdown"):
@@ -740,7 +740,7 @@ def test_an_allow_listed_bare_name_in_a_new_class_is_not_covered():
     )
     bad, _unresolved = unguarded_thread_loops(planted)
     assert [func for _l, _lab, func, _w in bad] == ["NewLink._run"]
-    assert ("python/composeio/peer/link.py", "NewLink._run") not in THREAD_ALLOW
+    assert ("python/composebus/composebus/peer/link.py", "NewLink._run") not in THREAD_ALLOW
 
 
 _BARE_LOOP = (
@@ -760,9 +760,9 @@ def test_the_real_allow_list_lookup_is_by_qualified_name_not_bare_name(tmp_path)
     unguarded loop and must stay red. Goes red if matching falls back to the bare function name.
     The same file is read twice, first with the allowed class (the positive control: the scan
     does let an allowed loop through, so a red below is the lookup's doing)."""
-    assert ("python/composeio/peer/hub.py", "PeerHub._accept_loop") in THREAD_ALLOW
-    rel = "python/composeio/peer/hub.py"
-    (tmp_path / "python/composeio/peer").mkdir(parents=True)
+    assert ("python/composebus/composebus/peer/hub.py", "PeerHub._accept_loop") in THREAD_ALLOW
+    rel = "python/composebus/composebus/peer/hub.py"
+    (tmp_path / "python/composebus/composebus/peer").mkdir(parents=True)
     plant = tmp_path / rel
 
     plant.write_text(_BARE_LOOP.format(cls="PeerHub"), encoding="utf-8")

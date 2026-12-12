@@ -8,7 +8,7 @@ import struct
 import threading
 import time
 
-from composeio.peer.frame import MuxConn
+from composebus.peer.frame import MuxConn
 
 
 class BlockingSock:

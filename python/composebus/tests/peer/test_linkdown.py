@@ -1,14 +1,15 @@
 """[BPR-LINK-DOWN] / [SCEN-BPR-LINKDOWN-CONVERGE] — tolerate the boundary being
-down; sever/restore converges with zero lost critical-acks.
+down; sever/restore converges with zero silently cleared critical writes.
 
-Capture-replay applied to the link ([AMEND:BP-CAPTURE-REPLAY] reuse): outbound
-writes buffered during the outage replay in capture order on reconnect; the
-buffered critical retains its cid so it resolves as ack-or-fault, never dropped.
+State written during the outage converges on reconnect. A critical write sent
+while down is never held (composebus 0.1.6, REQ-PEER-CRITICAL-DURING-OUTAGE):
+it resolves at its origin as a fault before the reconnect, with one
+`_bus/fault` event of reason link-down, and the master's acker never sees it.
 """
 
 import time
 
-from composeio.peer import CriticalAckOrigin, CriticalAcker
+from composebus.peer import CriticalAckOrigin, CriticalAcker
 
 
 def _wait(pred, timeout=5.0, interval=0.005):
@@ -35,6 +36,9 @@ def test_sever_and_restore_converges_without_lost_critical_acks(segment_factory)
     got = {}
     for ns in ("jumpdrive/s1", "jumpdrive/s2", "jumpdrive/s3"):
         seg.master.subscribe(ns, lambda n, new, old: got.__setitem__(n, new))
+    link_down = []
+    seg.edge.subscribe_events("_bus/fault", lambda n, evt, data: link_down.append(data)
+                              if data.get("reason") == "link-down" else None)
 
     # --- SEVER the boundary ---
     seg.hub.sever_all()
@@ -45,9 +49,12 @@ def test_sever_and_restore_converges_without_lost_critical_acks(segment_factory)
     seg.edge.publish_state("jumpdrive/s2", "b", source="edge")
     seg.edge.publish_state("jumpdrive/s3", "c", source="edge")
     assert seg.edge.get_state("jumpdrive/s1") == "a"          # local last-known-good
-    # One critical write during the outage — buffered, must survive.
+    # One critical write during the outage — never held: a fault at its origin now.
     cid = origin.publish_critical("jumpdrive/arm", "on",
                                   ack_from=["relay-master"], source="edge-panel")
+    assert origin.resolution(cid) == "link-down"
+    assert not seg.link.is_connected
+    assert len(link_down) == 1 and link_down[0]["cid"] == cid
     # Nothing has crossed yet (the link is down).
     assert got == {}
 
@@ -58,9 +65,12 @@ def test_sever_and_restore_converges_without_lost_critical_acks(segment_factory)
     assert _wait(lambda: got.get("jumpdrive/s1") == "a"
                  and got.get("jumpdrive/s2") == "b"
                  and got.get("jumpdrive/s3") == "c")
-    # ... and the buffered critical resolves as a GENUINE ack — none lost.
-    assert _wait(lambda: origin.resolution(cid) == "acked")
+    # ... and the critical write stayed a fault: never re-sent, never acked.
+    time.sleep(0.3)
+    assert origin.resolution(cid) == "link-down"
+    assert acker.processed == 0
     assert origin.silent_clear_count == 0
-    assert origin.faults == []
+    assert [f["fault"] for f in origin.faults] == ["link_down"]
+    assert len(link_down) == 1
     origin.close()
     acker.close()

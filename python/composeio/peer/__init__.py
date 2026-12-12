@@ -25,6 +25,14 @@ Reuse-by-reference bindings ([BPR-REUSE]):
   * critical-ack cid/retry/_bus/fault -> critical.py ([AMEND:BP-ACK])
   * trailing-glob prefix subscription -> mirror.py ([SPEC:CXC-PATSUB])
   * BusMessage + Transport interface -> hub.py / link.py ([SPEC:CIO-APP])
+
+composebus 0.1.6: the peer transport itself (hub, link, frame, buffer, mirror,
+critical, provenance) lives in ``composebus.peer`` (REQ-PEER-MODULE-HOME).
+``composeio.peer.hub`` and the other six names are aliases of the identical
+composebus modules (see composeio/__init__.py), and every name below that moved
+is the composebus object, not a copy (REQ-PEER-REEXPORT-IN-COMPOSEIO). The CAN
+adapter family (canbridge, canmap, frag, socketcan, mockcan, candecode) stays
+here (REQ-PEER-CAN-ADAPTER-FAMILY-STAYS).
 """
 
 from composeio.transport_contract import (
@@ -37,7 +45,10 @@ from composeio.transport_contract import (
 from composeio.peer.hub import PeerHub
 from composeio.peer.link import PeerLink
 from composeio.peer.critical import CriticalAckOrigin, CriticalAcker
-from composeio.peer.provenance import ActuationGuard, is_relayed
+from composeio.peer.provenance import (
+    ActuationGuard, Consent, is_relayed, with_gateway, namespace_hash,
+    claim_namespace_hash,
+)
 from composeio.peer.mirror import Resolution
 # Slice B — MQTT<->CANbus bridge edge.
 from composeio.peer.canmap import CanIdRegistry, MappingMiss, admits
@@ -67,7 +78,11 @@ __all__ = [
     "CriticalAckOrigin",
     "CriticalAcker",
     "ActuationGuard",
+    "Consent",
     "is_relayed",
+    "with_gateway",
+    "namespace_hash",
+    "claim_namespace_hash",
     "Resolution",
     # Slice B
     "CanIdRegistry",

@@ -15,8 +15,26 @@ and ``bus.on_message`` — no new transport authority.
 
 ``silent_clear_count`` is the conformance probe: ``_resolve`` is the SOLE
 mutator that removes an ack-pending entry, and it always records a reason in
-{``acked``, ``fault_timeout``, ``reject``}. The dropped-hop test asserts this
-counter is 0.
+{``acked``, ``fault_timeout``, ``reject``, ``link-down``}. The dropped-hop test
+asserts this counter is 0.
+
+A critical write sent while its link is down is never held: the transport fails
+it fast and delivers a ``_bus/fault`` event with reason ``link-down`` and the
+write's cid to the origin's bus (REQ-PEER-CRITICAL-DURING-OUTAGE). The origin
+resolves the entry as ``link-down`` on that event, at once, with no retry, but
+only for a fault its own bus's transport delivered about itself. That is told
+structurally, never from the fault's data: a peer transport marks its own fault
+with an EMPTY arrival detail, so the bus stamps it ``<transport_id>:``, a form
+no wire arrival has (a link's arrival is ``<transport_id>``, a hub session's
+``<transport_id>:<peer_id>``). The origin matches a fault whose arrival stamp is
+exactly ``<transport_id>:``, where ``<transport_id>`` is the one the fault names
+in ``data["transport"]`` and that transport is attached to the origin's bus. A
+link-down fault that crossed a link from another bus carries that link's own
+stamp, so it resolves nothing whatever its data says; nor does one published on
+the bus itself.
+
+An ack crosses a peer link with its source unchanged (REQ-PEER-INGRESS-GW), so
+the ack-pending table matches it on the designated acker's own module id.
 """
 
 from __future__ import annotations
@@ -28,9 +46,16 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from composeio.transport import BusMessage, MessageType
+from composebus.peer.frame import own_fault_stamp
+from composebus.tick import start_tick_thread
+from composebus.transport import BusMessage, MessageType
 
-logger = logging.getLogger("composeio.peer.critical")
+logger = logging.getLogger("composebus.peer.critical")
+
+#: The resolution of a critical write its link refused while down.
+RESOLUTION_LINK_DOWN = "link-down"
+#: The `_bus/fault` reason a transport publishes for it.
+FAULT_REASON_LINK_DOWN = "link-down"
 
 # Default retry backoff GAPS in ms ([BP-ACK-RETRY]: 50 / 200 / 1000).
 DEFAULT_BACKOFF_MS = (50, 200, 1000)
@@ -177,17 +202,17 @@ class CriticalAckOrigin:
     # --- ack ingress -------------------------------------------------------
 
     def _on_bus_message(self, msg) -> None:
+        if msg.type == MessageType.EVENT:
+            self._on_fault_event(msg)
+            return
         if msg.type != MessageType.ACK:
             return
         cid = msg.data.get("_cid")
         if cid is None:
             return
-        # An ack crossing the peer arrives with a provenance prefix
-        # (``peer:<id>/<module>``); the ack-pending table keys on the raw
-        # designated-acker module id ([BP-ACK-WHO]), so strip it.
+        # The ack's source is the designated acker's module id, unchanged
+        # across a peer link ([BP-ACK-WHO], REQ-PEER-INGRESS-GW).
         src = msg.source
-        if src.startswith("peer:") and "/" in src:
-            src = src.split("/", 1)[1]
         with self._lock:
             entry = self._table.get(cid)
             if entry is None:
@@ -206,16 +231,67 @@ class CriticalAckOrigin:
             if all(entry.acked.get(m) == "ok" for m in entry.expected):
                 self._resolve(cid, "acked")
 
+    def _from_own_transport(self, msg, data: dict) -> bool:
+        """True when the link-down fault `msg` was delivered by a transport of
+        this origin's bus about itself: its arrival stamp is exactly the
+        own-fault form `<transport_id>:` (an empty detail), where
+        `<transport_id>` is `data["transport"]`, and that transport is attached
+        to the bus. A fault that crossed a link carries that link's stamp and
+        never matches."""
+        transport_id = data.get("transport")
+        if not isinstance(transport_id, str) or not transport_id:
+            return False
+        if (msg.arrived_via or "") != own_fault_stamp(transport_id):
+            return False
+        attachments = getattr(self._bus, "attachments", None)
+        if attachments is None:
+            return False
+        try:
+            return transport_id in attachments().transports
+        except Exception:  # noqa: BLE001 - an unreadable registry matches nothing
+            logger.exception("reading the attachment registry for a link-down fault failed")
+            return False
+
+    def _on_fault_event(self, msg) -> None:
+        """A transport of this bus refused one of this origin's writes while its
+        link was down (REQ-PEER-CRITICAL-DURING-OUTAGE): resolve it as a fault
+        now, never as acked and never silently. Only a fault the bus's own
+        transport delivered counts (`_from_own_transport`); it is matched on
+        the cid, the namespace and the source the transport reports."""
+        if msg.namespace != "_bus/fault":
+            return
+        data = msg.data if isinstance(msg.data, dict) else {}
+        if data.get("reason") != FAULT_REASON_LINK_DOWN:
+            return
+        if not self._from_own_transport(msg, data):
+            return
+        cid = data.get("cid")
+        if cid is None:
+            return
+        with self._lock:
+            entry = self._table.get(cid)
+            if entry is None or entry.namespace != data.get("namespace"):
+                return
+            if "source" in data and data.get("source") != entry.source:
+                return
+            self.faults.append({
+                "fault": "link_down",
+                "target_ns": entry.namespace,
+                "original_cid": entry.cid,
+                "original_val": entry.value,
+                "original_src": entry.source,
+                "transport": data.get("transport"),
+            })
+            self._resolve(cid, RESOLUTION_LINK_DOWN)
+
     # --- retry / fault -----------------------------------------------------
 
     def _ensure_thread(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop.clear()
-        # The shared guarded tick loop ([CXC-SOB-TICK-SURVIVES]): one exception in pump() is
+        # The shared guarded tick loop (REQ-PEER-TICK-HELPER): one exception in pump() is
         # logged and the next pump runs; it must not end the retry/fault timers for good.
-        from composeio.source_bus import start_tick_thread
-
         self._thread = start_tick_thread("crit-ack", self._tick, self.pump, stop=self._stop)
 
     def pump(self, now: float | None = None) -> None:
@@ -346,14 +422,28 @@ class CriticalAcker:
         self.reacks = 0
         bus.on_message(self._on_msg)
 
-    def _on_msg(self, msg) -> None:
+    def _critical_cid(self, msg) -> int | None:
+        """The cid of a critical STATE on this acker's namespace, else None."""
         if msg.type != MessageType.STATE:
-            return
-        if msg.data.get("_priority") != "critical":
-            return
-        if msg.namespace != self._ns:
-            return
-        cid = msg.data.get("_cid")
+            return None
+        if msg.data.get("_priority") != "critical" or msg.namespace != self._ns:
+            return None
+        return msg.data.get("_cid")
+
+    def _handle(self, msg) -> Any:
+        """Run the handler once and turn its result into the ack status."""
+        if self._handler is None:
+            return "ok"
+        try:
+            r = self._handler(msg.namespace, msg.value)
+        except Exception:
+            return "error"
+        if isinstance(r, tuple):
+            return {"status": r[0], "reason": r[1]} if len(r) > 1 else r[0]
+        return r if r in ("ok", "reject", "error") else "ok"
+
+    def _on_msg(self, msg) -> None:
+        cid = self._critical_cid(msg)
         if cid is None:
             return
         self._expire()
@@ -363,18 +453,7 @@ class CriticalAcker:
             status = self._cache[cid][0]
             stamp_and_send_ack(self._bus, msg.namespace, status, cid, source=self._module_id)
             return
-        status: Any = "ok"
-        if self._handler is not None:
-            try:
-                r = self._handler(msg.namespace, msg.value)
-            except Exception:
-                status = "error"
-                r = None
-            else:
-                if isinstance(r, tuple):
-                    status = {"status": r[0], "reason": r[1]} if len(r) > 1 else r[0]
-                elif r in ("ok", "reject", "error"):
-                    status = r
+        status: Any = self._handle(msg)
         cache_status = status.get("status") if isinstance(status, dict) else status
         self._cache[cid] = (status if isinstance(status, str) else cache_status,
                             time.monotonic())

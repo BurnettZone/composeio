@@ -16,7 +16,7 @@ import time
 
 import pytest
 
-from composeio.peer import CriticalAckOrigin, CriticalAcker
+from composebus.peer import CriticalAckOrigin, CriticalAcker
 
 
 def _wait(pred, timeout=3.0, interval=0.005):

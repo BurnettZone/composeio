@@ -26,7 +26,6 @@ from composebus.bus import ComposeIOBus
 from composebus.namespace import Namespace
 from composebus.state_engine import StateEngine
 from composeio.config import apply_config
-from composeio.peer.link import PeerLink
 from composeio.transport import BusMessage, MessageType
 from composeio.transport_mqtt import MQTTTransport
 
@@ -192,13 +191,5 @@ def test_a_publishers_own_hold_false_is_kept_on_a_namespace_that_holds():
     assert [m.value for m in t._pending] == [2]
 
 
-# --------------------------------------------------------------------------- #
-# Every transport with a hold queue honours it: the peer link's replay buffer
-# --------------------------------------------------------------------------- #
-def test_the_peer_link_drops_and_counts_a_do_not_hold_message_while_down():
-    link = PeerLink("127.0.0.1", 1, subscriptions=["#"], auto_reconnect=False)
-    assert not link.is_connected
-    link.send(_msg("ordinary/a", 1))
-    link.send(_msg("rig/beat", 2, hold=False))
-    assert [f["ns"] for f in link._buffer.drain()] == ["ordinary/a"]
-    assert link._buffer.dropped == 1
+# The peer link's case of this mark moved with the peer transport to composebus
+# (python/composebus/tests/peer/test_peer_tick_and_hold.py).
