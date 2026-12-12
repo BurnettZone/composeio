@@ -907,7 +907,7 @@ class ComposeIOBus:
         # own — and `subscribe_pattern` makes a bus that publishes a
         # namespace it also watches a subscriber to itself.  We already
         # dispatched this message locally at publish time; dispatching it
-        # again is the second delivery David saw in his console channel.
+        # again is the second delivery the operator saw in the console.
         return self._is_own_echo(msg)
 
     def _dispatch_incoming_message(self, msg: BusMessage, transport,
