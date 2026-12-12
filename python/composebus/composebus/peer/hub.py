@@ -230,6 +230,7 @@ class PeerHub(Transport):
 
     def _init_session_state(self) -> None:
         self._server: socket.socket | None = None
+        self._accept_thread: threading.Thread | None = None
         self._sessions: list[_HubSession] = []
         self._peers: dict[str, _PeerRecord] = {}
         self._sess_lock = threading.RLock()
@@ -580,27 +581,38 @@ class PeerHub(Transport):
         self._port = srv.getsockname()[1]
         self._server = srv
         self._running = True
-        threading.Thread(target=self._accept_loop, name="hub-accept",
-                         daemon=True).start()
+        self._accept_thread = threading.Thread(target=self._accept_loop, name="hub-accept",
+                                               daemon=True)
+        self._accept_thread.start()
         logger.info(f"PeerHub listening on {self._host}:{self._port}")
 
     def stop(self) -> None:
+        """Stop listening, end the accept thread, and sever every session.
+
+        The listening socket is shut down before it is closed: a bare close()
+        while the accept thread is blocked in accept() leaves the socket
+        listening on Linux until that accept() returns, so a connection made
+        after stop() would still be accepted and start a session."""
         self._running = False
-        if self._server is not None:
-            try:
-                self._server.close()
-            except OSError:
-                pass
-            self._server = None
+        server, self._server = self._server, None
+        if server is not None:
+            F._close_socket(server)
+        accept_thread, self._accept_thread = self._accept_thread, None
+        if accept_thread is not None and accept_thread is not threading.current_thread():
+            accept_thread.join(timeout=2.0)
         self.sever_all()
 
     # --- sessions -----------------------------------------------------------------
 
     def _accept_loop(self) -> None:
-        while self._running and self._server is not None:
+        server = self._server
+        while self._running and server is not None:
             try:
-                sock, _ = self._server.accept()
+                sock, _ = server.accept()
             except OSError:
+                break
+            if not self._running:  # accepted as stop() began: no session on a stopped hub
+                F._close_socket(sock)
                 break
             sess = _HubSession(self, sock)
             with self._sess_lock:
