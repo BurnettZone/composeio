@@ -535,6 +535,8 @@ class PeerLink(ActuationAllowMixin, Transport):
                                lambda ch: F.receive_limit(ch, payload, control))
         self._conn = conn
         try:
+            # connect_timeout bounds the connect and the handshake wait below, not
+            # the session: start() takes it off the socket, so a quiet session stays.
             conn.start()
             conn.send({"ch": F.CH_HELLO, "token": self._auth_token,
                        "subs": list(self._subs), "peer_id": self.transport_id,

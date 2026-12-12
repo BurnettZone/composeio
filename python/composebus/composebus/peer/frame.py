@@ -32,6 +32,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import socket
 import struct
 import threading
 import time
@@ -397,6 +398,26 @@ def _age_ttl(frame: dict, enqueued: float) -> dict:
     return out
 
 
+def _close_socket(sock) -> None:
+    """Shut the socket down for both directions, then close it.
+
+    A bare close() is not enough when another thread is blocked in recv() on the
+    socket, as a session's reader thread nearly always is: Linux keeps the socket
+    open until that recv() returns, so the far end is sent no end of stream and the
+    reader stays blocked. shutdown() acts at once on every platform: the far end
+    reads end of stream and the blocked recv() returns."""
+    shutdown = getattr(sock, "shutdown", None)  # a test's stand-in socket may have none
+    if shutdown is not None:
+        try:
+            shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # already shut down, or the far end has gone
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
 class MuxConn:
     """One multiplexed session over a connected socket.
 
@@ -433,6 +454,13 @@ class MuxConn:
         self._rt = threading.Thread(target=self._reader, name=f"{name}-r", daemon=True)
 
     def start(self) -> None:
+        """Start the writer and reader threads. The socket is made blocking first:
+        the reader ends the session on any error, a read timeout included, and a
+        session has no heartbeat, so a timeout left on the socket (a connect
+        timeout, say) would end every session that is quiet for that long."""
+        settimeout = getattr(self._sock, "settimeout", None)  # a test's stand-in may have none
+        if settimeout is not None:
+            settimeout(None)
         self._wt.start()
         self._rt.start()
 
@@ -542,10 +570,7 @@ class MuxConn:
                 return
             self._alive = False
             self._cv.notify_all()
-        try:
-            self._sock.close()
-        except OSError:
-            pass
+        _close_socket(self._sock)
         if self._on_close:
             try:
                 self._on_close(self)
