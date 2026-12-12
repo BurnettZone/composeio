@@ -214,7 +214,12 @@ def test_scen_guard_link_subscription_widened_at_run_time(lab):
     tape = Tape(edge)
     assert wait_until(lambda: link.is_connected)
 
+    # A value held on the master before the widening: the hub's answer to the widening carries
+    # it in its index, which the edge must keep in its mirror only, never put on its bus (where
+    # the guard would read it as a native publish and fire).
+    master.publish_state("jumpdrive/relay", "preset", source="panel")
     link.subscribe_pattern("jumpdrive/*")
+    assert link.resolve_state("jumpdrive/relay").value == "preset"
     master.publish_state("jumpdrive/relay", "on", source="panel")
     assert wait_until(lambda: len(guard.refused) == 1)
     link.set_actuation_allow(["jumpdrive/*"])

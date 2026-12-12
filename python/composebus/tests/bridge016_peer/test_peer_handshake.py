@@ -10,6 +10,7 @@ link never sends.
 
 from __future__ import annotations
 
+import ast
 import logging
 import os
 import pathlib
@@ -233,10 +234,28 @@ def _run_python(code, timeout=600):
                           capture_output=True, text=True, timeout=timeout)
 
 
+def _composeio_import_statements(package):
+    """(file, line, module) for each import statement of composeio, at any depth of any module
+    under `package`: a soft import (inside try/except ImportError) counts as much as a hard one."""
+    hits = []
+    for path in sorted(package.rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                names = [node.module or ""]
+            else:
+                continue
+            hits += [(path.name, node.lineno, name) for name in names
+                     if name == "composeio" or name.startswith("composeio.")]
+    return hits
+
+
 def test_scen_import_with_composeio_absent():
     """SCEN-PEER-IMPORT-WITH-COMPOSEIO-ABSENT: with composeio blocked from import, composebus.peer
     and its tick helpers define every name the statement lists, and no composeio module is
-    imported."""
+    imported. A static scan finds no import statement of composeio, soft or hard, anywhere in the
+    composebus package (a soft import would pass the run above silently)."""
     code = _BLOCK_COMPOSEIO + (
         "import importlib\n"
         "checks = [\n"
@@ -266,6 +285,9 @@ def test_scen_import_with_composeio_absent():
     result = _run_python(code, timeout=120)
     assert result.returncode == 0, result.stderr[-2000:] + result.stdout[-500:]
     assert "OK" in result.stdout
+    package = COMPOSEBUS_ROOT / "composebus"
+    assert len(list(package.rglob("*.py"))) > 10       # the scan read the package
+    assert _composeio_import_statements(package) == []
 
 
 def test_scen_moved_tests_pass_alone(tmp_path):

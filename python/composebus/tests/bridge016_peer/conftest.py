@@ -3,14 +3,8 @@
 The NS- and LINK- fixtures are plain test data with the values the lane-B view gives them. A
 value the view leaves open is absent from the dict, never guessed. The view names no ROUTE-
 fixture for this lane.
-
-The guard's warn-once and publish-once memory is per process run (REQ-PEER-GUARD-REFUSAL-
-RECORD, REQ-PEER-GUARD-FAULT-EVENT). Each test is a new run, so the provenance module is
-reloaded before each test, which resets that memory. A missing module leaves the reload out and
-the test that imports it fails.
 """
 
-import importlib
 import os
 
 os.environ["COMPOSEIO_OVERLAY_ENV"] = "none"  # no test reads a developer's live host overlay
@@ -19,17 +13,6 @@ import pytest
 
 from composebus.bus import ComposeIOBus
 from peer_support import Lab
-
-
-@pytest.fixture(autouse=True)
-def _fresh_guard_process_memory():
-    try:
-        import composebus.peer.provenance as provenance
-    except ImportError:
-        yield
-        return
-    importlib.reload(provenance)
-    yield
 
 
 @pytest.fixture

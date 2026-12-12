@@ -152,37 +152,51 @@ def test_scen_ingress_source_and_arrival(lab):
 
 
 def test_scen_no_echo_but_bridged_passes(lab):
-    """SCEN-PEER-NO-ECHO-BUT-BRIDGED-PASSES: the edge republishes everything it receives back
-    through send_message. The edge bus saw the master's message once, and the master saw it zero
-    times back. A native message with gw "br1" published on the edge reaches the master once.
+    """SCEN-PEER-NO-ECHO-BUT-BRIDGED-PASSES: a peer transport decides no-echo from the arrival
+    stamp of the message it is handed, which names the session it arrived on. A message stamped
+    with the arriving session is not sent back to that session: the hub, handed one stamped
+    `hub:edge`, never sends it to the edge; the link, handed one stamped `edge`, returns False and
+    nothing crosses. A copy republished on the edge bus carries no stamp, so it does cross back,
+    once; and a native message with gw "br1" forwarded on the edge reaches the master once.
 
-    send_message clears arrived_via on the copy it routes (IF-BUS-KERNEL-EXTENSIONS, REQ-BUS-
-    ARRIVAL-STAMP), so the republished copy reaches the link with arrived_via "" and the
-    no-echo rule cannot read the session from it. The zero count is checked as the scenario
-    states it."""
+    Frames are counted where the hub reads them off the session (`_dispatch_incoming`), so the
+    master bus's self-echo memory, which is not the no-echo mechanism, hides nothing here."""
     master, hub = lab.master()
     edge, link = lab.edge(hub.port, ["jumpdrive/*"])
     edge_tape = Tape(edge)
     master_tape = Tape(master)
+    crossed = []
+    real_dispatch = hub._dispatch_incoming
+
+    def counting_dispatch(fr):
+        crossed.append(fr.get("val"))
+        return real_dispatch(fr)
+
+    hub._dispatch_incoming = counting_dispatch
 
     def republish(msg):
-        if msg.arrived_via == "edge":
+        if msg.arrived_via == "edge" and msg.value == "42":
             edge.send_message(msg)
 
     edge.on_message(republish)
     assert wait_until(lambda: link.is_connected)
 
-    master.publish_state("jumpdrive/s1", "42", source="sensor-1")
-    assert wait_until(lambda: any(m.value == "42" for m in edge_tape.arrivals()))
+    hub.send(state("jumpdrive/s1", "stamped-down", arrived_via="hub:edge"))
+    hub.send(state("jumpdrive/s1", "plain-down"))
+    assert wait_until(lambda: any(m.value == "plain-down" for m in edge_tape.arrivals()))
+    assert link.send(state("jumpdrive/s1", "stamped-up", arrived_via="edge")) is False
+    assert link.send(state("jumpdrive/s1", "plain-up")) is True
+    assert wait_until(lambda: "plain-up" in crossed)
 
+    master.publish_state("jumpdrive/s1", "42", source="sensor-1")
+    assert wait_until(lambda: "42" in crossed)
     edge.forward(state("jumpdrive/s1", "br", source="edge-app", gw="br1"), "jumpdrive/s1")
     assert wait_until(lambda: any(m.value == "br" for m in master_tape.arrivals()))
     time.sleep(0.5)
 
-    saw_at_edge = [m for m in edge_tape.arrivals("jumpdrive/s1") if m.value == "42"]
-    assert len(saw_at_edge) == 1
-    echoes = [m for m in master_tape.arrivals() if m.value == "42"]
-    assert echoes == []
+    assert [m.value for m in edge_tape.arrivals("jumpdrive/s1")] == ["plain-down", "42"]
+    assert "stamped-up" not in crossed
+    assert crossed.count("42") == 1
     bridged = [m for m in master_tape.arrivals("jumpdrive/s1") if m.value == "br"]
     assert len(bridged) == 1
     assert bridged[0].gw == "br1"
