@@ -45,7 +45,7 @@ confirm step in front of uninstall in the web manager. The one non-additive
 change: the web manager's `POST .../uninstall` no longer uninstalls, it shows
 the confirm screen.
 
-One runtime dependency: `composebus==0.1.5` (the runtime `ComposePlugin` and
+One runtime dependency: `composebus==0.1.6` (the runtime `ComposePlugin` and
 its `MessageType` names). No ComposeIO distribution is required, so a host
 that is not ComposeIO can use the library on its own.
 

@@ -28,9 +28,9 @@ def test_the_readme_names_the_contract_of_this_version():
 
 def test_the_readme_names_the_dependency_that_is_declared():
     declared = [d for d in project()["dependencies"] if d.startswith("composebus")]
-    assert declared == ["composebus==0.1.5"]
+    assert declared == ["composebus==0.1.6"]
     named = set(re.findall(r"composebus==[0-9.]+[0-9]", README))
-    assert named == {"composebus==0.1.5"}
+    assert named == {"composebus==0.1.6"}
 
 
 def test_the_readme_has_a_section_for_authors_with_the_new_keys():
