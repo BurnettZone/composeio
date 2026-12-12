@@ -40,9 +40,12 @@ restated: this module only declares WHERE on the spectrum an emitter sits.
 
 from __future__ import annotations
 
+import dataclasses
+import math
+import sys
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable, Protocol, runtime_checkable
+from typing import Any, Callable, Optional, Protocol, runtime_checkable
 
 
 class QoS(Enum):
@@ -90,6 +93,189 @@ class FarSide(Enum):
     bus semantics on the far side; nothing to preserve, nothing to ack."""
 
 
+# --------------------------------------------------------------------------- #
+# THE LINK DECLARATION (composebus 0.1.6, [SPEC:BUS-GATEWAY-IDENTITY]
+# IF-LINK-DECLARATION). What a link carries, declared by its transport. Every
+# field is None = UNKNOWN by default, and unknown is never read as perfect.
+# --------------------------------------------------------------------------- #
+
+#: The kinds a link may carry or replay. `media` is reserved: accepted here,
+#: declared by no built-in transport.
+LINK_KINDS = frozenset({"state", "event", "command", "log", "ack", "media"})
+
+_LINK_FLAG_FIELDS = (
+    "ordered", "lossy", "retains_state", "carries_identity", "carries_source",
+    "carries_seq", "carries_present_at", "rate_limited", "carries_gw",
+    "clock_shared",
+)
+_LINK_RATE_FIELDS = (
+    "max_send_msgs_per_s", "max_receive_msgs_per_s", "typical_latency_ms",
+    "max_hold_s",
+)
+_LINK_KIND_FIELDS = ("replays_after_outage", "carried_kinds")
+
+#: guarantees(name): the favourable value of each flag it answers for
+#: ([REQ-LINK-DECLARATION-UNKNOWN-VALUE]). replays_after_outage is answered by
+#: membership of `kind`; any other name raises ValueError.
+_FAVOURABLE = {
+    "ordered": True,
+    "lossy": False,
+    "retains_state": True,
+    "carries_identity": True,
+    "carries_source": True,
+    "carries_seq": True,
+    "carries_gw": True,
+    "clock_shared": True,
+}
+
+
+def _is_finite_number(value) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(value)
+
+
+@dataclass(frozen=True)
+class LinkDeclaration:
+    """What a link carries, from the declaring transport's view
+    ([REQ-LINK-DECLARATION-FIELDS]). 17 fields, each None (unknown) by default.
+
+    Refused at construction with ValueError naming the field
+    ([REQ-LINK-DECLARATION-VALUE-RANGE]): a max_payload_bytes below 1; a
+    negative rate, latency or hold; a bool, NaN or infinity in a numeric field;
+    a flag that is neither None nor a bool; a kind set holding a name that is
+    not a kind. A rate of 0 is allowed (that direction is unsupported).
+    """
+
+    max_payload_bytes: Optional[int] = None
+    max_send_msgs_per_s: Optional[float] = None
+    max_receive_msgs_per_s: Optional[float] = None
+    ordered: Optional[bool] = None
+    lossy: Optional[bool] = None
+    retains_state: Optional[bool] = None
+    typical_latency_ms: Optional[float] = None
+    carries_identity: Optional[bool] = None
+    carries_source: Optional[bool] = None
+    carries_seq: Optional[bool] = None
+    carries_present_at: Optional[bool] = None
+    rate_limited: Optional[bool] = None
+    replays_after_outage: Optional[frozenset] = None
+    carried_kinds: Optional[frozenset] = None
+    max_hold_s: Optional[float] = None
+    carries_gw: Optional[bool] = None
+    clock_shared: Optional[bool] = None
+
+    def __post_init__(self) -> None:
+        mpb = self.max_payload_bytes
+        if mpb is not None:
+            if not _is_finite_number(mpb):
+                raise ValueError(
+                    f"max_payload_bytes must be a finite number (not a bool), "
+                    f"got {mpb!r}")
+            if mpb < 1:
+                raise ValueError(
+                    f"max_payload_bytes must be at least 1, got {mpb!r}")
+        for name in _LINK_RATE_FIELDS:
+            v = getattr(self, name)
+            if v is None:
+                continue
+            if not _is_finite_number(v):
+                raise ValueError(
+                    f"{name} must be a finite number (not a bool), got {v!r}")
+            if v < 0:
+                raise ValueError(f"{name} must not be negative, got {v!r}")
+        for name in _LINK_FLAG_FIELDS:
+            v = getattr(self, name)
+            if v is not None and not isinstance(v, bool):
+                raise ValueError(
+                    f"{name} must be True, False or None (unknown), got {v!r}")
+        for name in _LINK_KIND_FIELDS:
+            v = getattr(self, name)
+            if v is None:
+                continue
+            if isinstance(v, str) or not isinstance(
+                    v, (set, frozenset, list, tuple)):
+                raise ValueError(
+                    f"{name} must be a set of kinds {sorted(LINK_KINDS)}, "
+                    f"got {v!r}")
+            kinds = frozenset(v)
+            bad = sorted(str(k) for k in kinds if k not in LINK_KINDS)
+            if bad:
+                raise ValueError(
+                    f"{name} holds {bad}, which is not a kind; the kinds are "
+                    f"{sorted(LINK_KINDS)}")
+            object.__setattr__(self, name, kinds)
+
+    def unknown_fields(self) -> tuple:
+        """The names of the fields that are None (unknown), in field order."""
+        return tuple(f.name for f in dataclasses.fields(self)
+                     if getattr(self, f.name) is None)
+
+    def guarantees(self, name: str, kind: Optional[str] = None) -> bool:
+        """True only for the favourable value ([REQ-LINK-DECLARATION-UNKNOWN-
+        VALUE]): ordered, retains_state, carries_identity, carries_source,
+        carries_seq, carries_gw and clock_shared True; lossy False; and for
+        replays_after_outage, `kind` in its set. None (unknown) is False. Any
+        other name raises ValueError."""
+        if name == "replays_after_outage":
+            kinds = self.replays_after_outage
+            return kinds is not None and kind in kinds
+        if name not in _FAVOURABLE:
+            raise ValueError(
+                f"guarantees() does not answer for {name!r}; it answers for "
+                f"{sorted([*_FAVOURABLE, 'replays_after_outage'])}")
+        value = getattr(self, name)
+        return value is not None and value is _FAVOURABLE[name]
+
+
+#: The in-process link, between two buses in one process ([LINK-IN-PROCESS]):
+#: no size limit (sys.maxsize), retains state, imposes no send rate, and the
+#: republish keeps gw, source and seq. Every other value is unknown.
+LINK_IN_PROCESS = LinkDeclaration(
+    max_payload_bytes=sys.maxsize,
+    retains_state=True,
+    carries_identity=True,
+    carries_source=True,
+    carries_seq=True,
+    carries_gw=True,
+    rate_limited=False,
+    carried_kinds=frozenset({"state", "event", "command", "log", "ack"}),
+)
+
+#: The time relation between a sender's clock and its receiver's, which a
+#: link's clock_shared expresses: True is "shared"; False or None is
+#: "independent" ([REQ-LINK-DECLARATION-CLOCK-SHARED]). A receiver is given it
+#: as an input and never reads it from a sender.
+TIME_RELATIONS = ("shared", "independent")
+
+
+def time_relation_of(link: Optional[LinkDeclaration]) -> str:
+    """The TIME_RELATIONS value a link declares: "shared" only when its
+    clock_shared is True."""
+    if link is not None and getattr(link, "clock_shared", None) is True:
+        return "shared"
+    return "independent"
+
+
+def apply_link_time_relation(msg, link):
+    """Apply a link's time relation to a message ARRIVING over it, on the
+    receiving transport's arrival path, before it hands the message to its bus
+    ([REQ-LINK-DECLARATION-CLOCK-SHARED], [REQ-LINK-DECLARATION-CLOCK-SHARED]).
+
+    Returns `(msg without present_at, True)` when the link's clock_shared is
+    not True and the message had a present_at; otherwise `(msg, False)`
+    unchanged. The caller counts `present_at_degraded` on True. The input
+    message is never written."""
+    if getattr(msg, "present_at", None) is None:
+        return msg, False
+    if time_relation_of(link) == "shared":
+        return msg, False
+    import copy as _copy
+    out = _copy.copy(msg)
+    out.present_at = None
+    return out, True
+
+
 @dataclass(frozen=True)
 class TransportProfile:
     """The three knobs, declared. An emitter exposes its profile so the platform
@@ -108,6 +294,9 @@ class TransportProfile:
     qos: QoS
     directionality: Directionality
     far_side: FarSide
+    #: What the link carries (composebus 0.1.6, [REQ-LINK-DECLARATION-FIELDS]),
+    #: or None: undeclared, read as every field unknown (`link_declaration`).
+    link: Optional[LinkDeclaration] = None
 
     def __post_init__(self) -> None:
         if self.qos is QoS.CRITICAL_ACK and self.directionality is Directionality.EGRESS:
@@ -144,20 +333,75 @@ class TransportProfile:
     # --- pole constructors (the two exemplars) ----------------------------
 
     @classmethod
-    def egress(cls, far_side: FarSide = FarSide.DUMB_SINK) -> "TransportProfile":
+    def egress(cls, far_side: FarSide = FarSide.DUMB_SINK,
+               link: Optional[LinkDeclaration] = None) -> "TransportProfile":
         """The EGRESS pole — fire-and-forget, one-way. Telemetry is the
         exemplar (``far_side=DUMB_SINK``)."""
         return cls(qos=QoS.FIRE_AND_FORGET,
                    directionality=Directionality.EGRESS,
-                   far_side=far_side)
+                   far_side=far_side, link=link)
 
     @classmethod
-    def bridge(cls, far_side: FarSide = FarSide.FULL_PEER) -> "TransportProfile":
+    def bridge(cls, far_side: FarSide = FarSide.FULL_PEER,
+               link: Optional[LinkDeclaration] = None) -> "TransportProfile":
         """The BRIDGE pole — critical-ack, bidirectional. A full peer
         (``FULL_PEER``) or a mapped device bus (``MAPPED_DEVICE_BUS``, CAN)."""
         return cls(qos=QoS.CRITICAL_ACK,
                    directionality=Directionality.BIDIRECTIONAL,
-                   far_side=far_side)
+                   far_side=far_side, link=link)
+
+
+def link_declaration(transport) -> LinkDeclaration:
+    """The transport's declared LinkDeclaration (`profile.link`), or one with
+    every field None when it declares none ([REQ-LINK-DECLARATION-UNKNOWN-
+    VALUE])."""
+    profile = getattr(transport, "profile", None)
+    link = getattr(profile, "link", None)
+    return link if isinstance(link, LinkDeclaration) else LinkDeclaration()
+
+
+# --------------------------------------------------------------------------- #
+# THE CAN GATEWAY RULES (IF-CAN-GATEWAY-RULES). The C++ firmware, when it
+# carries a relay, must match the same rules.
+# --------------------------------------------------------------------------- #
+
+#: Node ids 12 to 15 are the gateway range ([REQ-CAN-GATEWAY-ID-RANGE]).
+GATEWAY_NODE_ID_MIN = 12
+GATEWAY_NODE_ID_MAX = 15
+
+
+def require_gateway_node_id(node_id: int, backend: str, gateway: bool) -> None:
+    """Refuse a gateway whose node id is outside 12 to 15 on a real backend,
+    node id 0 included ([REQ-CAN-NODE-ID-ZERO], [REQ-CAN-GATEWAY-ID-RANGE]).
+
+    An ordinary node (gateway False) never raises: 0 is the documented default
+    of an unallocated ordinary node. On the "loopback" backend nothing raises,
+    so tests need no hardware."""
+    if not gateway or backend == "loopback":
+        return None
+    if (isinstance(node_id, bool) or not isinstance(node_id, int)
+            or not GATEWAY_NODE_ID_MIN <= node_id <= GATEWAY_NODE_ID_MAX):
+        raise ValueError(
+            f"a CAN gateway on backend {backend!r} must take a node id in the "
+            f"gateway range {GATEWAY_NODE_ID_MIN} to {GATEWAY_NODE_ID_MAX}, "
+            f"got {node_id!r}")
+    return None
+
+
+def prefixes_allowed(link: Optional[LinkDeclaration]) -> bool:
+    """False when the link's max_payload_bytes is 8 or less or None (unknown),
+    True otherwise ([REQ-CAN-PREFIX-ON-NARROW-LINK])."""
+    mpb = getattr(link, "max_payload_bytes", None)
+    return mpb is not None and mpb > 8
+
+
+def check_state_size(payload_length: int,
+                     link: Optional[LinkDeclaration]) -> bool:
+    """False when the link declares max_payload_bytes and `payload_length`
+    (the message's size in the link's own encoding, `Transport.encoded_size`)
+    is above it ([REQ-CAN-OVERSIZE-STATE])."""
+    mpb = getattr(link, "max_payload_bytes", None)
+    return mpb is None or payload_length <= mpb
 
 
 @runtime_checkable
@@ -193,4 +437,16 @@ __all__ = [
     "FarSide",
     "TransportProfile",
     "TransportContract",
+    "LinkDeclaration",
+    "LINK_KINDS",
+    "LINK_IN_PROCESS",
+    "TIME_RELATIONS",
+    "time_relation_of",
+    "apply_link_time_relation",
+    "link_declaration",
+    "GATEWAY_NODE_ID_MIN",
+    "GATEWAY_NODE_ID_MAX",
+    "require_gateway_node_id",
+    "prefixes_allowed",
+    "check_state_size",
 ]

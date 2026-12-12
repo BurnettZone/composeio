@@ -183,18 +183,47 @@ def test_message_log_survives_the_rebind_race(fanned_out):
 
 
 def test_seq_is_advisory_not_unique_under_concurrency(fanned_out):
-    """`_next_seq` is unlocked, so `seq` may collide. PIN that we know it.
+    """The kernel seq is one 32-bit counter per (source, namespace), taken under a lock
+    (composebus 0.1.6, [REQ-SEQ-FIELD-AT-BRIDGE]).
 
-    This is not an endorsement — it is [DD-SOB-SEQ-SEMANTICS] made executable. If
-    someone later makes `seq` load-bearing (gap detection, replay ordering), this
-    test is where they will discover that the bus does not currently guarantee
-    it, instead of discovering it from a replay that silently reorders.
+    In 0.1.5 `_next_seq` was one unlocked bus-wide uint16 counter, so `seq` could collide
+    under concurrency and this test pinned that it carried no uniqueness. It is now
+    load-bearing for a receiver's gap check ([REQ-SEQ-RECEIVER-CHECK]), so it pins the
+    opposite: under the fan-out each (source, namespace) key counts 1, 2, 3 ... with no
+    repeat and no gap; the counter is 32-bit (it passes the old uint16 edge); and
+    concurrent publishers of ONE key never draw one number twice.
     """
-    _bus, _sink, published, _errors = fanned_out
-    seqs = [m.sequence for m in published]
-    assert len(seqs) == N_THREADS * M_MESSAGES
-    assert all(0 <= s < 65536 for s in seqs), "seq must stay in the uint16 domain"
-    # No uniqueness assertion, deliberately: see the docstring.
+    bus, _sink, published, _errors = fanned_out
+    assert len(published) == N_THREADS * M_MESSAGES
+    per_key: dict = {}
+    for m in published:
+        per_key.setdefault((m.source, m.namespace), []).append(m.sequence)
+    assert len(per_key) == N_THREADS, "one counter per (source, namespace)"
+    for key, seqs in per_key.items():
+        assert sorted(seqs) == list(range(1, M_MESSAGES + 1)), key
+    # 32-bit: the counter goes past the old uint16 edge, and stays below 2^32
+    bus._seq_counters[("edge", "probe/edge")] = 65535
+    assert bus._next_seq("edge", "probe/edge") == 65536
+    # locked: many threads on ONE key draw distinct numbers
+    drawn: list = []
+    barrier = threading.Barrier(8)
+
+    def draw():
+        barrier.wait(timeout=10)
+        got = [bus._next_seq("one", "probe/one") for _ in range(2000)]
+        drawn.extend(got)
+
+    threads = [threading.Thread(target=draw, daemon=True) for _ in range(8)]
+    old = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60)
+    finally:
+        sys.setswitchinterval(old)
+    assert sorted(drawn) == list(range(1, 8 * 2000 + 1)), "a number was drawn twice"
 
 
 def test_self_echo_memory_under_forced_contention():

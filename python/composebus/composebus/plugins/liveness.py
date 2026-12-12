@@ -189,7 +189,7 @@ class LivenessEngine:
             # val.node, a projection that dropped the payload keys on src.
             source=node,
             scope="global",
-            sequence=bus._next_seq(),
+            sequence=bus._next_seq(node, "_bus/heartbeat"),
         ))
 
 

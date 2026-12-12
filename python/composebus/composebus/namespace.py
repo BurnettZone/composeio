@@ -6,6 +6,7 @@ A namespace carries a state engine, current value, scope, and subscriber list.
 
 from __future__ import annotations
 import collections
+import math
 import time
 from enum import Enum
 from typing import Any, Callable
@@ -66,6 +67,16 @@ STALENESS_MULTIPLIER = 3.0
 STALENESS_FLOOR_MARGIN_S = 0.1
 
 
+def check_positive_seconds(value, what: str):
+    """A positive, finite number of seconds (not a bool), or ValueError naming
+    `what` (event_max_age_s, expiry_s)."""
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or value <= 0):
+        raise ValueError(
+            f"{what} must be a positive number of seconds, got {value!r}")
+    return value
+
+
 class Namespace:
     """A named channel on the ComposeIO bus.
 
@@ -90,6 +101,7 @@ class Namespace:
         quiet_by_construction: bool = False,
         clock: Callable[[], float] | None = None,
         hold: bool = True,
+        event_max_age_s: float = 60,
     ):
         # THE RECEIVER'S CLOCK IS MONOTONIC AND INJECTABLE  [D4].
         #
@@ -186,6 +198,16 @@ class Namespace:
         # receiver is a different thing (a future kernel envelope), not retain.
         self.command = False
         self.retained_dropped = 0
+        #: composebus 0.1.6: a command's expiry in seconds, from
+        #: `declare_command(..., expiry_s=...)`; None = never expires by age.
+        #: The kernel's command publish stamps the first ttl_ms from it
+        #: ([REQ-BRIDGE-DECLARE-COMMAND-EXPIRY]).
+        self.expiry_s: float | None = None
+        #: composebus 0.1.6: the age limit, in seconds, a bridge's event queue
+        #: applies to this namespace's events; a route can only tighten it
+        #: ([REQ-BRIDGE-NAMESPACE-EVENT-MAX-AGE]). Default 60.
+        self.event_max_age_s = check_positive_seconds(
+            event_max_age_s, "event_max_age_s")
 
         self.name = name
         self.label = label  # DP-CIO-2: human-readable display name (machine contract vs human contract)

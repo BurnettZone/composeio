@@ -1,5 +1,77 @@
 # composebus changelog
 
+## 0.1.6 (Unreleased)
+
+The kernel half of the general bus bridge ([SPEC:BUS-BRIDGE] r4, [SPEC:PEER-TRANSPORT] r3,
+[SPEC:BUS-GATEWAY-IDENTITY] r3); this release is its kernel component (CMP-COMPOSEBUS-KERNEL). The bridge, the peer transport and
+ComposeApp's use of them come in later releases; this release gives them the kernel they build on.
+
+**What can break you.**
+- **A transport_id is unique per bus.** Every transport has one: `Transport.transport_id`, read-only, defaulting to the
+  class's `kind` (`transport` on the base, `inproc` on `LocalTransport`). Attaching a second transport with an id already
+  attached to the bus, or any id containing `:`, raises `ValueError` and leaves the bus unchanged. Two transports of one
+  kind on one bus take explicit ids: `MyTransport(transport_id="b")` through the new keyword-only base constructor
+  argument.
+- **The kernel seq is one 32-bit counter per (bus, source, namespace)**, not one 16-bit counter per bus. `bus._sequence`
+  is gone; `_next_seq(source, namespace)` is the one counter, and it is now locked. It never emits 0, which a receiver
+  reads as "no sequence": at the 32-bit wrap it goes from 2^32-1 to 1. The counters are never evicted (an evicted pair
+  would restart at 1 and hide loss); `seq_counter_pairs` is how many the bus holds.
+- **A local publish never writes the caller's message.** `send_message` (and every publish through it) sets the
+  local-publish marks (`arrived_via` "", `via_gateway` False, the loopback token, `publish_ordinal`, a command's first
+  `ttl_ms`, the do-not-hold and do-not-retain marks) on a copy, and the copy is what the connectors, the log and the
+  on_message callbacks get. A relay that hands a message it received, stamped, to another bus's `send_message` no longer
+  unstamps it for the first bus's later callbacks.
+- **A local connector dispatches arrivals.** The bus registers its incoming dispatch on local connectors as on external
+  ones, so a message another bus hands to a `LocalTransport` this bus shares now reaches this bus's subscribers. The bus's
+  own publish coming back through its own local loop is recognised by a private loopback token and is not delivered twice.
+- **A connector attached to a started bus is wired by the kernel.** `attach_connector` (and the `_global`/`_remote`
+  slot setters) on a bus that has started registers the incoming dispatch, arrival stamp included, at the attach, so a
+  late connector's messages never reach a subscriber or a guard unstamped. The wiring is idempotent per transport: a
+  caller that also calls `_wire_transport_incoming` (0.1.5's ComposeApp did) adds no second dispatch, and a second
+  `start()` no longer wires twice. The caller still starts the connector.
+- `BusMessage` refuses a malformed `gw`, `ttl_ms` or `present_at` with `ValueError`, at construction and in `from_json`.
+
+**Added.**
+- `BusMessage.gw` (the bridge id that last forwarded it, 1 to 8 characters from `[a-z0-9-]`), `ttl_ms` (a command's
+  remaining lifetime) and `present_at` (the bus time at which it should take effect; reserved, not scheduled). Each is
+  written by `to_json` only when set. `check_gateway_id`, `with_gateway`, `is_relayed`, `gateway_id_for_app`,
+  `namespace_hash`, `claim_namespace_hash`, `SeqChecker` and `pattern_matches` in `composebus.transport`.
+- `BusMessage.arrived_via` and `via_gateway`, local arrival fields that are never serialised. The bus stamps
+  `arrived_via` (`<transport_id>` or `<transport_id>:<detail>`) on a copy of every message that enters through a
+  connector, and clears both on a local publish.
+- The attachment registry: `attach_bridge(bridge_id, allows, routes=None)`, `detach_bridge`, `mark_protected`, and
+  `attachments()`, an immutable snapshot with `bridges`, `bridge_routes`, `transports` and `protected`.
+  `Transport.allows(name, peer_id=None)` (False on the base), `has_session`, `on_attach(bus)` (called once per
+  registration) and `encoded_size(message)`.
+- `ComposeIOBus.forward(msg, dst_ns)`, a bridge's republish: keeps source, seq, scope and gw, drops the legacy
+  `data["relayed"]` mark and the arrival flags, assigns no seq and stamps no ttl_ms.
+- `ComposeIOBus.publish_entry(msg, transport_id)`, for a frame a host puts on its bus on another party's behalf (a
+  plug-in child's): it runs exactly the local publish of a STATE or EVENT (the publish whitelist, the engine, every
+  connector including the global ones, the message log, the post-publish hooks), and every LOCAL delivery (local
+  connectors, the message log, on_message callbacks) sees a copy with `arrived_via = transport_id` and `via_gateway`
+  False, so a guard never reads it as native. Global and remote connectors get the plain publish. A `transport_id` not
+  attached to the bus, or another message type, raises `ValueError` and publishes nothing.
+- `declare_command(name, scope, expiry_s=None)` and `Namespace.expiry_s`: a local publish on a command with an expiry
+  carries `ttl_ms = max(1, int(expiry_s * 1000 + 0.5))` unless its publisher set one. `Namespace.event_max_age_s`
+  (default 60), set through `register_namespace` and `ensure_namespace`.
+- `bus_time()`, the bus time in the `_bus/time` base: this host's wall clock (`time.time()`) at full resolution, kept
+  monotone (it never returns less than its last value). A `_bus/time` tick does not move it: present_at crosses a link
+  unchanged only under `clock_shared`, where the hosts share one clock. The private `_bus_time` is unchanged, and the
+  time plugin (`TimeEngine`) is as in 0.1.5. `late_present_at` (per (source, namespace): count
+  and last lateness, at most 1024 pairs) and `late_present_at_evicted`.
+- `BusMessage.publish_ordinal`: one bus-wide order of local publishes, set at every local publish (forward included)
+  from a monotonic counter that never wraps. Local like `loopback_token`: `to_json` never writes it, `from_json` never
+  reads it, and the arrival stamp clears it. It orders two writers on one bus, which the per-(source, namespace) seq no
+  longer does (composeio's `RetainedReassert` reads it).
+- Each bus's own priority tier table: `register_namespace_priority`, `priority_for_namespace`, `priority_for`.
+- `message_callback_count()`. The on_message walk now iterates a copy of the callback list, so a callback added or
+  removed during a delivery changes the next delivery only.
+- `composebus.transport_contract`: `LinkDeclaration` (17 fields, every one unknown by default), `TransportProfile.link`,
+  `link_declaration`, `LINK_IN_PROCESS`, `TIME_RELATIONS`, `apply_link_time_relation`, and the CAN gateway rules
+  `GATEWAY_NODE_ID_MIN`/`MAX`, `require_gateway_node_id`, `prefixes_allowed` and `check_state_size`.
+- `LocalTransport(transport_id=None, actuation_allow=())`: the operator's actuation table (`actuation_allow`,
+  `set_actuation_allow`, `allows`), and a warning at attach for a wildcard of it that covers a protected name.
+
 ## 0.1.5 (Unreleased)
 
 Five fixes travel together in this release. Three are in this package (below). Two are in composeio and its services, and
