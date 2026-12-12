@@ -35,6 +35,7 @@ Change the spec and this module together, never one alone.
 
 from __future__ import annotations
 import logging
+import math
 import struct
 import threading
 import time
@@ -46,6 +47,9 @@ from composeio.transport import (
     message_type_for_wire_code, wire_code_for_type,
 )
 from composeio.config import namespace_hash
+from composebus.transport import ActuationAllowMixin
+from composebus.transport_contract import (
+    FarSide, LinkDeclaration, TransportProfile, apply_link_time_relation)
 from composeio.freshness import UNKNOWN, is_unknown
 
 logger = logging.getLogger("composeio.transport.uart")
@@ -312,15 +316,62 @@ def decode_message(frame: bytes) -> BusMessage | None:
     )
 
 
-class UARTTransport(Transport):
-    """UART transport using pyserial for physical CH32V003 communication."""
+#: The envelope guideline (DP-CIO-18) the UART rate assumes when a link
+#: declares no max_payload_bytes ([REQ-TRANSPORT-DECLARED-RATES]).
+UART_ASSUMED_PAYLOAD_BYTES = 256
+#: 8N1 framing: 10 bits on the line per byte.
+UART_BITS_PER_BYTE_8N1 = 10
+#: The design load, as for CAN.
+UART_DESIGN_LOAD = 0.4
+
+
+def uart_send_rate(baud: int, max_payload_bytes: int | None = None) -> int:
+    """max_send_msgs_per_s = floor(0.4 x baud / (10 x L)), L the link's
+    max_payload_bytes when declared, else 256 ([REQ-TRANSPORT-DECLARED-RATES];
+    the formula is Q-UART-RATE-FROM-BAUD). 18 at 115200 baud with L unknown.
+    Assumes 8N1 framing; a transport with other framing declares its rate
+    directly."""
+    length = (UART_ASSUMED_PAYLOAD_BYTES if max_payload_bytes is None
+              else max_payload_bytes)
+    return math.floor(UART_DESIGN_LOAD * baud / (UART_BITS_PER_BYTE_8N1 * length))
+
+
+class UARTTransport(ActuationAllowMixin, Transport):
+    """UART transport using pyserial for physical CH32V003 communication.
+
+    composebus 0.1.6: kind `uart`; takes the operator's `actuation_allow`;
+    declares LINK-UART with a send rate from its baud rate; its arrivals carry
+    arrived_via detail `<port>` (the bus stamps `uart:<port>`). The UART frame
+    carries no gw, ttl_ms or present_at, so `malformed` stays 0
+    ([REQ-TRANSPORT-MALFORMED-ENVELOPE]).
+    """
+
+    kind = "uart"
 
     def __init__(
         self,
         port: str = "/dev/cu.usbserial-3110",
         baud: int = 115200,
         timeout: float = 0.1,
+        *,
+        transport_id: str | None = None,
+        actuation_allow=(),
+        max_payload_bytes: int | None = None,
     ):
+        super().__init__(transport_id=transport_id)
+        self._init_actuation_allow(actuation_allow)
+        self.profile = TransportProfile.bridge(
+            FarSide.MAPPED_DEVICE_BUS,
+            link=LinkDeclaration(
+                max_payload_bytes=max_payload_bytes,
+                max_send_msgs_per_s=uart_send_rate(baud, max_payload_bytes),
+            ))
+        #: Always 0: a UART frame cannot carry a malformed gw, ttl_ms or
+        #: present_at ([REQ-TRANSPORT-MALFORMED-ENVELOPE]).
+        self.malformed = 0
+        #: Arrivals whose present_at was removed by the link's time relation
+        #: (none can carry one today).
+        self.present_at_degraded = 0
         self._port = port
         self._baud = baud
         self._timeout = timeout
@@ -442,6 +493,11 @@ class UARTTransport(Transport):
 
     def _dispatch(self, msg: BusMessage):
         """Dispatch decoded message to subscribers."""
+        # The port is arrived_via's detail ([REQ-ARRIVED-VIA-ANNOTATION]).
+        msg.arrived_via = f"{self.transport_id}:{self._port}"
+        msg, degraded = apply_link_time_relation(msg, self.profile.link)
+        if degraded:
+            self.present_at_degraded += 1
         for cb in self._subscribers.get(msg.namespace, []):
             try:
                 cb(msg)

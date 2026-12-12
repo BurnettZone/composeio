@@ -30,6 +30,11 @@ class ReplayTransport(Transport):
     the bus dispatch path handles it identically to live traffic.
     """
 
+    #: composebus 0.1.6: its kind, and so its default transport_id on a bus
+    #: ([REQ-TRANSPORT-ID]); without one it fell back to the base kind
+    #: `transport` ([REQ-CONFIG-BUILT-TRANSPORT-IDS]).
+    kind = "replay"
+
     def __init__(
         self,
         file: str | Path,
@@ -37,7 +42,10 @@ class ReplayTransport(Transport):
         loop: bool = False,
         start_offset_ms: int = 0,
         src_prefix: str = "",
+        *,
+        transport_id: str | None = None,
     ):
+        super().__init__(transport_id=transport_id)
         self._file = Path(file)
         self._speed = speed
         self._loop = loop

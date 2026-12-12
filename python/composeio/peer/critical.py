@@ -66,7 +66,7 @@ def stamp_and_send_critical(bus, namespace: str, value: Any, cid: int,
         value=value,
         source=source,
         scope="global",
-        sequence=bus._next_seq(),
+        sequence=bus._next_seq(source, resolved_ns),
         data={"_priority": "critical", "_cid": cid},
     ))
 
@@ -81,7 +81,7 @@ def stamp_and_send_ack(bus, namespace: str, status: Any, cid: int,
         value=status,
         source=source,
         scope="global",
-        sequence=bus._next_seq(),
+        sequence=bus._next_seq(source, namespace),
         data={"_cid": cid},
     ))
 

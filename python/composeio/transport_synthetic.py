@@ -64,13 +64,21 @@ class SyntheticTransport(Transport):
     The bus dispatch path handles it identically to live traffic.
     """
 
+    #: composebus 0.1.6: its kind, and so its default transport_id on a bus
+    #: ([REQ-TRANSPORT-ID]); without one it fell back to the base kind
+    #: `transport` ([REQ-CONFIG-BUILT-TRANSPORT-IDS]).
+    kind = "synthetic"
+
     def __init__(
         self,
         config: str | Path,
         speed: float = 1.0,
         loop: bool = False,
         src_prefix: str = "",
+        *,
+        transport_id: str | None = None,
     ):
+        super().__init__(transport_id=transport_id)
         self._config_path = Path(config)
         self._speed = speed
         self._loop = loop

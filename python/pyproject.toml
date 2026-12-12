@@ -37,7 +37,7 @@ dependencies = [
     # The ComposeBus kernel moved to its own distribution, python/composebus
     # ([SPEC:CXC-COMPOSEBUS-KERNEL] §7); composeio aliases its modules. Install
     # both locally in ONE command: `pip install ./python/composebus ./python`.
-    "composebus==0.1.5",
+    "composebus==0.1.6",
 ]
 
 [project.optional-dependencies]

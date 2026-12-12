@@ -20,6 +20,13 @@ from collections import defaultdict
 from typing import Callable
 
 from composeio.transport import Transport, BusMessage, MessageType
+from composebus.transport import ActuationAllowMixin, UnknownMessageTypeName
+from composebus.transport_contract import (
+    FarSide, LinkDeclaration, TransportProfile, apply_link_time_relation)
+
+#: The MQTT protocol maximum payload: the limit of the Remaining Length field
+#: ([LINK-MQTT], [REQ-TRANSPORT-DECLARED-RATES]).
+MQTT_MAX_PAYLOAD_BYTES = 268435455
 # Reuse by reference, never fork ([DX-NARROW-WAIST]): `bus_client` already owns
 # the one tested MQTT topic-filter matcher, and [CXC-SOB-ENDSTATE] has that
 # module folding INTO this one — so depending on it here is the direction of
@@ -697,8 +704,18 @@ class LinkHealth:
                 "send_dropped_transient": send_dropped_transient}
 
 
-class MQTTTransport(Transport):
-    """MQTT transport binding using paho-mqtt."""
+class MQTTTransport(ActuationAllowMixin, Transport):
+    """MQTT transport binding using paho-mqtt.
+
+    composebus 0.1.6: kind `mqtt`; takes the operator's `actuation_allow`;
+    declares LINK-MQTT (rate_limited False, max_payload_bytes the smaller of
+    the protocol maximum and a configured value, an optional configured send
+    rate); drops and counts in `malformed` an envelope the kernel refuses for
+    its gw, ttl_ms or present_at; removes present_at on arrival (its link does
+    not declare clock_shared True) and counts `present_at_degraded`.
+    """
+
+    kind = "mqtt"
 
     def __init__(
         self,
@@ -713,7 +730,29 @@ class MQTTTransport(Transport):
         will_namespace: str | None = None,
         will_value=None,
         will_delay_s: int = 0,
+        *,
+        transport_id: str | None = None,
+        actuation_allow=(),
+        max_send_msgs_per_s: float | None = None,
+        max_payload_bytes: int | None = None,
     ):
+        super().__init__(transport_id=transport_id)
+        self._init_actuation_allow(actuation_allow)
+        payload_cap = (MQTT_MAX_PAYLOAD_BYTES if max_payload_bytes is None
+                       else min(MQTT_MAX_PAYLOAD_BYTES, max_payload_bytes))
+        self.profile = TransportProfile.bridge(
+            FarSide.FULL_PEER,
+            link=LinkDeclaration(
+                max_payload_bytes=payload_cap,
+                max_send_msgs_per_s=max_send_msgs_per_s,
+                retains_state=True,
+                rate_limited=False,
+            ))
+        #: Envelopes dropped because the kernel refused their gw, ttl_ms or
+        #: present_at ([REQ-TRANSPORT-MALFORMED-ENVELOPE]).
+        self.malformed = 0
+        #: Arrivals whose present_at was removed by the link's time relation.
+        self.present_at_degraded = 0
         #: v5 NoLocal on every composeio/ subscription this transport makes:
         #: the broker never returns this client's own publishes. See
         #: MQTT5_ADOPTION["no_local"]. ON by default; False restores loopback.
@@ -2045,7 +2084,25 @@ class MQTTTransport(Transport):
         """Handle incoming MQTT message — deserialize and dispatch to subscribers."""
         try:
             payload = json.loads(mqtt_msg.payload.decode())
-            msg = BusMessage.from_json(payload)
+            try:
+                msg = BusMessage.from_json(payload)
+            except UnknownMessageTypeName:
+                raise
+            except ValueError as e:
+                # The kernel refused the envelope's gw, ttl_ms or present_at:
+                # drop it, deliver nothing, count it
+                # ([REQ-TRANSPORT-MALFORMED-ENVELOPE]).
+                self.malformed += 1
+                logger.warning(
+                    f"Malformed envelope on {getattr(mqtt_msg, 'topic', '?')} "
+                    f"dropped (malformed={self.malformed}): {e}")
+                return
+            # The link does not declare clock_shared True, so present_at is
+            # removed here, before the bus sees it ([REQ-LINK-DECLARATION-
+            # CLOCK-SHARED], [REQ-LINK-DECLARATION-CLOCK-SHARED]).
+            msg, degraded = apply_link_time_relation(msg, self.profile.link)
+            if degraded:
+                self.present_at_degraded += 1
             self._annotate_age(msg, payload, mqtt_msg)
             self._forget_if_superseded(getattr(mqtt_msg, "topic", None), payload,
                                        mqtt_msg)

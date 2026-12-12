@@ -101,7 +101,7 @@ def test_isolation_floor_is_a_minimum():
 def test_multi_attach_and_backward_compat_single():
     bus = ComposeIOBus()
     assert bus._global is None
-    t1, t2 = LocalTransport(), LocalTransport()
+    t1, t2 = LocalTransport(), LocalTransport(transport_id="inproc-2")  # composebus 0.1.6 REQ-TRANSPORT-ID: a transport_id is unique per bus.
     # historical single-attach write still works
     bus._global = t1
     assert bus._global is t1 and bus.connectors("global") == [t1]

@@ -85,12 +85,21 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import time
 from typing import Callable, Dict, List, Optional, Tuple
 
 from composeio.transport import (
     BusMessage, MessageType, Transport,
     PRIORITY_BITS, WIRE_TYPE_CODE_BITS,
     message_type_for_wire_code, priority_for, wire_code_for_type,
+)
+from composebus.transport import (
+    ActuationAllowMixin, claim_namespace_hash, is_relayed, namespace_hash,
+)
+from composebus.transport_contract import (
+    GATEWAY_NODE_ID_MAX, GATEWAY_NODE_ID_MIN, FarSide, LinkDeclaration,
+    TransportProfile, apply_link_time_relation, check_state_size,
+    require_gateway_node_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -137,8 +146,8 @@ _CODE_SCOPES = {v: k for k, v in _SCOPE_CODES.items()}
 
 
 def _ns_hash(namespace: str) -> int:
-    """The SHARED namespace hash — same function UART and the CAN bridge use."""
-    from composeio.config import namespace_hash
+    """The SHARED namespace hash — same function UART and the CAN bridge use:
+    `composebus.transport.namespace_hash` (composebus 0.1.6), a pure function."""
     return int(namespace_hash(namespace)) & _NS_HASH_MASK
 
 
@@ -273,15 +282,142 @@ def _reset_loopbacks_for_tests() -> None:
         _LOOPBACKS.clear()
 
 
-class CANTransport(Transport):
-    """ComposeBus over CAN. Backend defaults to in-process loopback."""
+#: REQ-CAN-EVENT-COUNTER's constants: a 4-bit counter, checked with a window of 8.
+CAN_COUNTER_MODULUS = 16
+CAN_COUNTER_WINDOW = 8
 
-    def __init__(self, channel: str = "loopback", bitrate: int = 500000,
+
+class CanCounterCheck:
+    """The receiver's check of the 4-bit per-name counter on CAN
+    ([REQ-CAN-EVENT-COUNTER]).
+
+    `observe(name, counter) -> (verdict, missing)` with SeqChecker's
+    vocabulary. For a step d = (new - last) mod 16: 1 is "ok", 0 "duplicate",
+    2 to 8 a "gap" of d - 1, and a larger d a backward jump of 16 - d:
+    "reordered" up to half the window (4), "restart" beyond it. `missing` is 0
+    for every verdict but "gap". Window 8 and modulus 16 are the
+    requirement's constants, so the constructor takes no arguments. One
+    instance per receiver; names never affect each other.
+
+    THE WIRE COUNTER IS DEFERRED ([REQ-CAN-EVENT-COUNTER]): 0.1.6 ships this check
+    and puts NO counter on the wire. The CAN frame is shared with the C++
+    firmware (BP-CAN wire format v2), a counter nibble would break it, and a
+    command travels as a STATE frame, so a receiver could not tell which
+    frames carry one. REQ-CAN-EVENT-COUNTER's wire half waits for a CAN wire
+    format v3; until then a CAN receive-buffer overrun is not detected per
+    name (the link layer's ACK and retransmit remain).
+    """
+
+    def __init__(self) -> None:
+        self._last: Dict[str, int] = {}
+        self._lock = threading.Lock()
+
+    def observe(self, name: str, counter: int) -> Tuple[str, int]:
+        counter = int(counter) % CAN_COUNTER_MODULUS
+        with self._lock:
+            last = self._last.get(name)
+            if last is None:
+                self._last[name] = counter
+                return ("first", 0)
+            d = (counter - last) % CAN_COUNTER_MODULUS
+            if d == 0:
+                return ("duplicate", 0)
+            if d <= CAN_COUNTER_WINDOW:
+                self._last[name] = counter
+                return ("ok", 0) if d == 1 else ("gap", d - 1)
+            back = CAN_COUNTER_MODULUS - d
+            if back <= CAN_COUNTER_WINDOW // 2:
+                return ("reordered", 0)
+            self._last[name] = counter
+            return ("restart", 0)
+
+
+#: The worst-case bits of a classic 8-byte extended frame with stuffing, and
+#: the design load: max_send_msgs_per_s = bitrate / 160 x 0.4
+#: ([REQ-CAN-TRANSPORT-DECLARATION]); 1,250 at 500 kbit/s.
+CAN_FRAME_BITS_WORST_CASE = 160
+CAN_DESIGN_LOAD = 0.4
+
+#: `CANTransport.bitrate` when none is given, as in 0.1.5. No backend reads
+#: it: the native SocketCAN backend takes its bitrate from the interface
+#: config ([REQ-CAN-TRANSPORT-DECLARATION]). The declared send rate is computed only
+#: from a bitrate passed explicitly ([REQ-TRANSPORT-DECLARED-RATES]).
+DEFAULT_BACKEND_BITRATE = 500000
+_BITRATE_UNSET = object()
+
+
+def can_link_declaration(bitrate: Optional[int] = None) -> LinkDeclaration:
+    """LINK-CAN-CLASSIC as this transport declares it: 8-byte frames, no
+    retain, identity through the gateway node id, neither source nor seq nor
+    present_at nor gw carried, and a send rate from `bitrate` when one is
+    known (None otherwise: a segment configured outside the process has a rate
+    the transport does not know)."""
+    rate = (None if bitrate is None
+            else bitrate / CAN_FRAME_BITS_WORST_CASE * CAN_DESIGN_LOAD)
+    return LinkDeclaration(
+        max_payload_bytes=8,
+        max_send_msgs_per_s=rate,
+        retains_state=False,
+        carries_identity=True,
+        carries_source=False,
+        carries_seq=False,
+        carries_present_at=False,
+        carries_gw=False,
+        carried_kinds=frozenset({"state", "event", "command", "ack"}),
+    )
+
+
+class CANTransport(ActuationAllowMixin, Transport):
+    """ComposeBus over CAN. Backend defaults to in-process loopback.
+
+    composebus 0.1.6 gateway identity ([SPEC:BUS-GATEWAY-IDENTITY]): kind
+    `can`; a `gateway` node (ids 12 to 15) is the only one that sends a
+    relayed message; each received frame's arrived_via detail is its src, and
+    a frame from a gateway id sets `via_gateway`; the namespace hash is claimed
+    through `claim_namespace_hash`, so a collision is refused and counted,
+    never overwritten; a message larger than the 8-byte frame is refused and
+    counted; each frame's priority tier is its bus's. No per-name counter is
+    put on the wire ([REQ-CAN-EVENT-COUNTER], see CanCounterCheck).
+    """
+
+    kind = "can"
+
+    #: How long a gateway listens at start() for a frame carrying its own src
+    #: ([REQ-CAN-GATEWAY-OWN-ID-HEARD]).
+    GATEWAY_START_LISTEN_S = 0.25
+
+    def __init__(self, channel: str = "loopback", bitrate=_BITRATE_UNSET,
                  backend: Optional[str] = None, app_id: str = "composeio",
-                 node_id: Optional[int] = None) -> None:
+                 node_id: Optional[int] = None, *,
+                 gateway: bool = False,
+                 transport_id: Optional[str] = None,
+                 actuation_allow=()) -> None:
+        super().__init__(transport_id=transport_id)
+        self._init_actuation_allow(actuation_allow)
         self.channel = channel
-        self.bitrate = bitrate
+        explicit_bitrate = bitrate is not _BITRATE_UNSET and bitrate is not None
+        self.bitrate = bitrate if explicit_bitrate else DEFAULT_BACKEND_BITRATE
         self.app_id = app_id
+        #: True for a gateway node: sends relayed messages, at node id 12 to 15
+        #: on a real backend ([REQ-CAN-GATEWAY-ID-RANGE]).
+        self.gateway = bool(gateway)
+        self.profile = TransportProfile.bridge(
+            FarSide.MAPPED_DEVICE_BUS,
+            link=can_link_declaration(self.bitrate if explicit_bitrate else None))
+        # Counters (read-only by convention; integers that only rise).
+        self.hash_collisions = 0
+        self.oversize_refused = 0
+        self.own_src_seen = 0
+        self.relayed_send_refused = 0
+        #: Always 0: a CAN frame carries no gw, ttl_ms or present_at, so it
+        #: cannot hold a malformed one (as for UART, [REQ-TRANSPORT-MALFORMED-ENVELOPE]).
+        self.malformed = 0
+        self.present_at_degraded = 0
+        #: The bus whose on_attach this transport last received: its priority
+        #: table places each frame ([REQ-CAN-FRAME-PRIORITY-TIER]).
+        self._bus = None
+        self._listening = False
+        self._own_src_heard = threading.Event()
         # The ALLOCATED 4-bit node id in the `src` field ([BP-CAN-ID] v2).
         # Defaults to 0 = UNASSIGNED, which is the truth for a node nobody has
         # allocated one to — it is not a fallback identity, and two unassigned
@@ -327,32 +463,123 @@ class CANTransport(Transport):
         # transmission). Caught by the round-trip test; keep the single binding.
         self._frame_cb = self._on_frame
 
+    # -- composebus 0.1.6 declarations ------------------------------------- #
+    @property
+    def is_can_backend(self) -> bool:
+        """True: this transport is a CAN backend (read-only)."""
+        return True
+
+    @property
+    def controller_state(self) -> Optional[str]:
+        """`error-active`, `error-passive` or `bus-off`, or None: unknown. No
+        backend here reads the controller, so it is None, never a guess."""
+        return None
+
+    @property
+    def tec(self) -> Optional[int]:
+        """The controller's transmit error counter, or None: unknown."""
+        return None
+
+    @property
+    def rec(self) -> Optional[int]:
+        """The controller's receive error counter, or None: unknown."""
+        return None
+
+    @property
+    def restart_count(self) -> Optional[int]:
+        """The controller's restarts since start, or None: unknown."""
+        return None
+
+    def on_attach(self, bus) -> None:
+        """Remember the bus (its priority table places each frame) and warn
+        for a wildcard of the actuation table that covers a protected name."""
+        self._bus = bus
+        super().on_attach(bus)
+
+    def _priority(self, message: BusMessage) -> int:
+        bus = self._bus
+        if bus is not None and hasattr(bus, "priority_for"):
+            return bus.priority_for(message.namespace, message.type)
+        return priority_for(message.namespace, message.type)
+
+    def encoded_size(self, message: BusMessage) -> int:
+        """The length of the CAN frame data for this message."""
+        return len(self._encode_value(message.value))
+
     # -- lifecycle ---------------------------------------------------------- #
     def start(self) -> None:
         if self._started:
             return
+        # A gateway on a real backend must sit in the gateway range
+        # ([REQ-CAN-GATEWAY-ID-RANGE]); the loopback backend is exempt.
+        require_gateway_node_id(self.node_id, self.backend, self.gateway)
+        if self.gateway:
+            # The start listen is ARMED before the first frame can arrive: on a
+            # real backend the rx thread may read one before the listen begins,
+            # and a frame with our own src read then would only be counted
+            # (found by the mocked-reader test).
+            self._own_src_heard.clear()
+            self._listening = True
+        try:
+            self._open_backend()
+        except BaseException:
+            self._listening = False
+            raise
+        if self.gateway:
+            self._listen_for_own_id()
+        logger.info("CAN transport up on %s (backend=%s)", self.channel, self.backend)
+
+    def _open_backend(self) -> None:
         if self.backend == "loopback":
             self._loop = loopback_bus(self.channel)
             self._loop.attach(self._frame_cb)
+            self._started = True
         else:
-            # Real hardware. Imported lazily and ONLY on this branch, so the
-            # loopback path has no python-can/socketcan dependency at all.
+            # Real hardware, NATIVE per [DD-CAN-NATIVE-PER-TIER]: the stdlib
+            # SocketCAN reader, imported lazily and ONLY on this branch, so the
+            # loopback path has no socketcan dependency at all. No bitrate is
+            # passed: SocketCAN takes it from the interface config (`ip link
+            # set can0 type can bitrate ...`), never from userspace, and the
+            # declared send rate comes only from an explicit config bitrate
+            # ([REQ-TRANSPORT-DECLARED-RATES], [REQ-CAN-TRANSPORT-DECLARATION]).
             from composeio.peer.socketcan import open_can
-            self._can = open_can(self.channel, bitrate=self.bitrate)
-            threading.Thread(target=self._rx_loop, name=f"can-rx:{self.channel}",
-                             daemon=True).start()
-        self._started = True
-        logger.info("CAN transport up on %s (backend=%s)", self.channel, self.backend)
+            self._can = open_can(self.channel)
+            reader = self._can
+            self._started = True
+            # The thread is handed the reader it was started with and ends
+            # when that reader is no longer this transport's, so a quick
+            # stop() and start() never leaves two rx threads reading
+            # (covered by the quick-restart test).
+            threading.Thread(target=self._rx_loop, args=(reader,),
+                             name=f"can-rx:{self.channel}", daemon=True).start()
+
+    def _listen_for_own_id(self) -> None:
+        """A gateway listens GATEWAY_START_LISTEN_S at start and refuses to
+        start, naming its node id, when a frame with its own src arrives: a
+        node never hears its own frames, and two gateways sending identical
+        frames raise no error frame ([REQ-CAN-GATEWAY-OWN-ID-HEARD]). start()
+        arms the listen before the backend opens."""
+        try:
+            heard = self._own_src_heard.wait(self.GATEWAY_START_LISTEN_S)
+        finally:
+            self._listening = False
+        if heard:
+            self.stop()
+            raise ValueError(
+                f"CAN gateway on {self.channel!r} heard a frame with its own "
+                f"node id {self.node_id} during its start listen: another node "
+                f"uses node id {self.node_id}; refusing to start")
 
     def stop(self) -> None:
         if self._loop is not None:
             self._loop.detach(self._frame_cb)
-        if self._can is not None:
+        self._started = False
+        can, self._can = self._can, None
+        if can is not None:
             try:
-                self._can.shutdown()
+                can.close()
             except Exception:
                 pass
-        self._started = False
 
     @property
     def is_connected(self) -> bool:
@@ -381,35 +608,76 @@ class CANTransport(Transport):
 
     # -- Transport ABC ------------------------------------------------------ #
     def send(self, message: BusMessage) -> None:
+        # A relayed message goes on CAN only from a gateway node id, so a
+        # receiver reads every relayed frame as relayed by its source id
+        # ([REQ-CAN-RELAYED-SEND-FROM-GATEWAY-ID]).
+        if not self.gateway and is_relayed(message):
+            self.relayed_send_refused += 1
+            logger.warning(
+                "CAN: %s is relayed and node %d is not a gateway: no frame "
+                "sent (relayed_send_refused=%d)", message.namespace,
+                self.node_id, self.relayed_send_refused)
+            return
+        # present_at does not cross CAN: the frame carries the value only, so
+        # the message acts at once on the CAN side ([REQ-PRESENT-AT-CAN]).
+        # The SIZE CHECK COMES FIRST ([REQ-CAN-OVERSIZE-STATE]): a message refused
+        # for its size sends nothing, so it must not claim its name's hash
+        # either, or a later colliding name that could be sent is refused.
+        data = self._encode_value(message.value)
+        if not check_state_size(len(data), self.profile.link):
+            # HONEST DEGRADATION, not silent truncation: a classic CAN frame is
+            # 8 bytes and no fragmenter ships ([REQ-CAN-OVERSIZE-STATE]).
+            self.oversize_refused += 1
+            logger.warning(
+                "CAN: %s payload is %d bytes (>8); classic CAN cannot carry it "
+                "— DROPPED, not truncated or fragmented: refused "
+                "(oversize_refused=%d).",
+                message.namespace, len(data), self.oversize_refused)
+            return
+        # The hash is CLAIMED, never assigned: a name whose hash another name
+        # holds is refused, counted and logged, and the incumbent keeps it
+        # ([REQ-CAN-HASH-COLLISION-SEND]).
+        with self._lock:
+            verdict = claim_namespace_hash(self._hash_to_ns, message.namespace)
+            incumbent = self._hash_to_ns.get(_ns_hash(message.namespace))
+        if verdict == "collision":
+            self.hash_collisions += 1
+            logger.error(
+                "CAN: %r hashes to 0x%04X, already held by %r: frame NOT sent "
+                "(hash_collisions=%d)", message.namespace,
+                _ns_hash(message.namespace), incumbent, self.hash_collisions)
+            return
         if not self._started:
             self.start()
-        with self._lock:
-            self._hash_to_ns[_ns_hash(message.namespace)] = message.namespace
         # `message.scope or "auto"` — NOT "global". An unset scope means the
         # sender did not say, and `auto` is exactly the bus's word for that;
         # substituting "global" was a claim about locality nobody made, and on a
         # mothercard trunk that claim is what leaks local chatter upstream.
+        # The tier is the attached bus's ([REQ-CAN-FRAME-PRIORITY-TIER]).
         arb = encode_arbitration_id(message.namespace, message.type,
-                                    message.scope or "auto", self.node_id)
-        data = self._encode_value(message.value)
-        if len(data) > 8:
-            # HONEST DEGRADATION, not silent truncation: a classic CAN frame is
-            # 8 bytes. Fragmentation across frames is a real feature and is NOT
-            # implemented yet, so say so instead of shipping half a payload.
-            logger.warning(
-                "CAN: %s payload is %d bytes (>8); classic CAN cannot carry it and "
-                "fragmentation is not implemented — DROPPED, not truncated.",
-                message.namespace, len(data))
-            return
+                                    message.scope or "auto", self.node_id,
+                                    priority=self._priority(message))
         if self._loop is not None:
             self._loop.send(arb, data, sender=self._frame_cb)
         elif self._can is not None:
-            self._can.send(arb, data)
+            # [BP-CAN-ID] v2 is a 29-bit id: an extended frame.
+            self._can.send(arb, data, eff=True)
 
     def subscribe(self, namespace: str, callback: Callable[[BusMessage], None]) -> None:
+        # Claimed like a send: a colliding name is not recorded, and the
+        # incumbent keeps the hash however it got it
+        # ([REQ-CAN-HASH-COLLISION-SUBSCRIBE]).
         with self._lock:
-            self._subs.setdefault(namespace, []).append(callback)
-            self._hash_to_ns[_ns_hash(namespace)] = namespace   # resolvable on rx
+            verdict = claim_namespace_hash(self._hash_to_ns, namespace)
+            incumbent = self._hash_to_ns.get(_ns_hash(namespace))
+            if verdict != "collision":
+                self._subs.setdefault(namespace, []).append(callback)
+        if verdict == "collision":
+            self.hash_collisions += 1
+            logger.error(
+                "CAN: subscription to %r refused: its hash 0x%04X is held by %r "
+                "(hash_collisions=%d)", namespace, _ns_hash(namespace),
+                incumbent, self.hash_collisions)
 
     def subscribe_all(self, callback: Callable[[BusMessage], None]) -> None:
         with self._lock:
@@ -421,15 +689,39 @@ class CANTransport(Transport):
                 self._subs[namespace].remove(callback)
 
     # -- rx ------------------------------------------------------------------ #
-    def _rx_loop(self) -> None:                    # pragma: no cover - hardware path
-        while self._started and self._can is not None:
-            try:
-                frame = self._can.recv(timeout=1.0)
-            except Exception as exc:
-                logger.warning("CAN rx error: %r", exc)
-                continue
-            if frame is not None:
-                self._on_frame(frame.arbitration_id, bytes(frame.data))
+    def _rx_loop(self, reader) -> None:
+        """Read `reader`, the native reader this thread was started with, one
+        guarded tick per frame ([CXC-SOB-TICK-SURVIVES]): an exception in one
+        read is logged and the loop goes on. The loop ends when `reader` is no
+        longer this transport's reader: on stop(), and on a stop() and start()
+        that opened a new one, whose own thread reads it."""
+        from composeio.source_bus import guarded_tick
+        tick = guarded_tick(lambda: self._rx_once(reader),
+                            name=f"can-rx:{self.channel}")
+        while self._started and self._can is reader:
+            tick()
+
+    def _rx_once(self, reader=None) -> None:
+        """One read of the native reader: `read_frame` gives a valid data frame
+        `(arb, eff, data)` or None (RTR, error and over-DLC frames are dropped
+        inside the reader). ComposeBus over CAN rides 29-bit extended ids only,
+        so a standard frame is not ours and is ignored, as
+        services/can_mqtt_bridge does ([REQ-CAN-TRANSPORT-DECLARATION])."""
+        can = self._can if reader is None else reader
+        if can is None or can is not self._can:
+            return                       # stopped, or a newer reader took over
+        try:
+            frame = can.read_frame(timeout=1.0)
+        except Exception:
+            if not self._started or can is not self._can:
+                return                   # the reader was closed by stop()
+            time.sleep(0.5)              # a reader failing at once must not spin
+            raise
+        if frame is None:
+            return
+        arb, eff, data = frame
+        if eff:
+            self._on_frame(arb, bytes(data))
 
     def _learn_announced(self, name: str) -> str:
         """Install a name a NODE told us about. Refuses a collision, loudly.
@@ -439,8 +731,10 @@ class CANTransport(Transport):
         carried cannot be. An announcement is evidence, not authority."""
         h = _ns_hash(name)
         with self._lock:
+            verdict = claim_namespace_hash(self._hash_to_ns, name)
             incumbent = self._hash_to_ns.get(h)
-            if incumbent is not None and incumbent != name:
+            if verdict == "collision":
+                self.hash_collisions += 1
                 logger.error(
                     "CAN: announced namespace %r hashes to 0x%04X, already held "
                     "by %r — REFUSING the newcomer. Frames carrying 0x%04X keep "
@@ -449,13 +743,18 @@ class CANTransport(Transport):
                     "VISIBLE, it does not make it rarer.", name, h, incumbent,
                     h, incumbent)
                 return "collision"
-            known = incumbent == name
-            self._hash_to_ns[h] = name
             self.announced[name] = h
-        return "known" if known else "new"
+        return verdict
 
     def _on_frame(self, arb_id: int, data: bytes) -> None:
         ns_hash, mtype, scope, src = decode_arbitration_id(arb_id)
+        # A frame carrying OUR OWN src is another node using our id: a node
+        # never hears its own transmission ([REQ-CAN-GATEWAY-OWN-ID-HEARD]).
+        if src == self.node_id and src != NODE_ID_UNASSIGNED:
+            if self._listening:
+                self._own_src_heard.set()
+                return
+            self.own_src_seen += 1
         # THE WELL-KNOWN ROOT IS CONSUMED, NOT DELIVERED ([PLAN G3]). It carries
         # config_chunk frame values, not a bus value: handing `[seq][content]`
         # to a subscriber as though it were a reading would deliver binary
@@ -493,6 +792,14 @@ class CANTransport(Transport):
             source = f"{source}:node{src}"
         msg = BusMessage(namespace=ns, type=mtype, value=self._decode_value(data),
                          source=source, scope=scope)
+        # The frame's src is arrived_via's detail (the bus stamps
+        # `<transport_id>:<src>`), and a frame from a gateway node id is
+        # relayed ([REQ-ARRIVED-VIA-ANNOTATION]).
+        msg.arrived_via = f"{self.transport_id}:{src}"
+        msg.via_gateway = GATEWAY_NODE_ID_MIN <= src <= GATEWAY_NODE_ID_MAX
+        msg, degraded = apply_link_time_relation(msg, self.profile.link)
+        if degraded:
+            self.present_at_degraded += 1
         with self._lock:
             targets = list(self._subs.get(ns, [])) + list(self._all)
         for cb in targets:

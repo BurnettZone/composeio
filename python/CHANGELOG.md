@@ -1,5 +1,50 @@
 # Changelog
 
+## Unreleased (composebus 0.1.6: gateway identity)
+
+Built on composebus 0.1.6 (see `python/composebus/CHANGELOG.md`). composeio and compose-plugins now pin
+`composebus==0.1.6` (the in-tree kernel's version, as `tests/test_composebus_pin_matches_tree.py` requires); their own
+versions are unchanged.
+
+- Each built-in transport has a `kind`, and so a default `transport_id` that is unique per bus: `mqtt`
+  (MQTTTransport), `can` (CANTransport), `uart` (UARTTransport), `canbridge` (CanBridge), and `ws` on WSPeer. Two
+  transports of one kind on one bus take `transport_id=...`; a duplicate raises `ValueError` at attach.
+- MQTTTransport, CANTransport, UARTTransport and CanBridge take the operator's `actuation_allow` table
+  (`actuation_allow`, `set_actuation_allow`, `allows`) and warn at attach for a wildcard of it that covers a protected
+  name.
+- Each declares its link (`profile.link`): MQTT `rate_limited` False with an optional configured
+  `max_send_msgs_per_s` and `max_payload_bytes` (capped at the protocol's 268435455); UART a send rate from its baud;
+  CAN LINK-CAN-CLASSIC with a send rate from a bitrate passed explicitly (none from the backend default). The registry
+  passes a CAN bitrate only when one is configured.
+- MQTTTransport drops and counts in `malformed` an envelope whose gw, ttl_ms or present_at the kernel refuses, and
+  removes `present_at` on arrival (counted in `present_at_degraded`), since its link does not declare `clock_shared`.
+- CANTransport: `gateway=False`; a non-gateway refuses to send a relayed message (`relayed_send_refused`); a gateway
+  listens 250 ms at start and refuses to start if it hears its own node id (`own_src_seen` after start); a namespace
+  hash collision on send, subscribe or announcement is refused and counted (`hash_collisions`), never overwritten; a
+  payload over 8 bytes is refused (`oversize_refused`); each frame's priority tier is its bus's
+  (`bus.priority_for`); a received frame's src is its arrived_via detail and a frame from node id 12 to 15 sets
+  `via_gateway`. `is_can_backend`, `controller_state`, `tec`, `rec` and `restart_count` (None: no backend reads them
+  yet). `CanCounterCheck` is the receiver's 4-bit counter check.
+- `composeio.peer.is_relayed` and `composeio.peer.provenance.is_relayed` are composebus's one predicate (gw, via_gateway
+  or the legacy mark). `composeio.config.namespace_hash` is composebus's.
+- The kinds are those of real transports only: `plugin` (the plug-in host's child bridge) and `channel`
+  (channel_bridge) are not Transport classes and have no kind; `ws` is a class attribute of WSPeer, which is attached
+  as a connector.
+- CAN puts no per-name counter on the wire. The frame is shared with the C++ firmware (BP-CAN wire format v2), so the
+  counter of REQ-CAN-EVENT-COUNTER waits for a wire format v3 decided with the firmware; `CanCounterCheck`, the
+  receiver's check, ships alone. Until then a CAN receive-buffer overrun is not detected per name.
+- `RetainedReassert` decides "newer" inside its own-publish window by composebus 0.1.6's bus-wide `publish_ordinal`
+  (the per-(source, namespace) seq no longer orders two writers), and by seq on a composebus that sets no ordinal. The
+  envelope test outside the window stays `(source, seq, ts)`.
+- `ComposeApp` no longer wires a transport it adds after start: the kernel wires it at the attach.
+- A config with two connectors of one kind stands up again: `transport_registry.assign_transport_ids` gives each
+  connector of one config its own `transport_id` (an explicit `transport_id:` key, else the kind for the first of a
+  kind and `<kind>-2`, `<kind>-3` ... in config order), and `composeserver.standup` uses it. Every registry type
+  takes `transport_id`. SyntheticTransport (`synthetic`), ReplayTransport (`replay`), HttpRelayTransport
+  (`http-relay`), MCPConnector (`mcp`) and WSConnector (`ws`) have kinds of their own instead of the base `transport`.
+- CANTransport refuses an oversize message before it claims the name's hash, so a message it never sends no longer
+  holds a hash a later colliding name could have used.
+
 ## 0.1.3 (2026-12-08)
 
 ### Changed

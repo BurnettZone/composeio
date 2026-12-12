@@ -93,6 +93,83 @@ def known_types() -> List[str]:
     return sorted(_FACTORIES)
 
 
+def assign_transport_ids(specs: "List[dict]") -> "List[dict]":
+    """Give each connector of ONE config its own transport_id (composebus 0.1.6
+    [REQ-TRANSPORT-ID]): a bus refuses a second transport
+    with an id it already holds, so two connectors of one kind need two ids.
+
+    Returns copies of ``specs``, in order. An explicit ``transport_id:`` key is
+    kept as written. Otherwise the first connector of a kind keeps the kind's
+    default id (no key is added) and later ones get ``<kind>-2``, ``<kind>-3``
+    and so on, in config order. The kind is the ``type:`` name, which is the
+    kind of every built-in transport ([REQ-CONFIG-BUILT-TRANSPORT-IDS]). A spec that is not
+    a mapping is passed through for ``build`` to refuse.
+
+    A GENERATED id never collides with an id that any connector of the same
+    config declares explicitly, nor with another generated one: where the id
+    a connector would get (the kind, or ``<kind>-<n>``) is taken, it gets the
+    next free suffix ([REQ-CONFIG-BUILT-TRANSPORT-IDS]). Two EXPLICIT ids that collide are
+    left as written, for the bus to refuse at attach ([REQ-TRANSPORT-ID]).
+
+    Each declared id is validated (``_check_declared_id``) BEFORE the set of
+    taken ids is built, so a list, dict, number or empty value given through
+    ``standup()`` raises TransportIdError, never a TypeError from hashing it
+    ([REQ-CONFIG-BUILT-TRANSPORT-IDS])."""
+    for spec in specs:
+        if isinstance(spec, dict):
+            _check_declared_id(spec)
+    taken = {spec.get("transport_id") for spec in specs
+             if isinstance(spec, dict) and spec.get("transport_id") is not None}
+    seen: Dict[str, int] = {}
+    out: List[Any] = []
+    for spec in specs:
+        if not isinstance(spec, dict):
+            out.append(spec)
+            continue
+        spec = dict(spec)
+        kind = str(spec.get("type", "")).strip().lower()
+        n = seen.get(kind, 0) + 1
+        seen[kind] = n
+        if spec.get("transport_id") is None:
+            k, tid = n, (kind if n == 1 else f"{kind}-{n}")
+            while tid in taken:
+                k += 1
+                tid = f"{kind}-{k}"
+            taken.add(tid)
+            if tid != kind:
+                spec["transport_id"] = tid
+        out.append(spec)
+    return out
+
+
+class TransportIdError(TransportPolicyError):
+    """A declared ``transport_id:`` the bus would refuse (empty, not a string,
+    or holding ``:``). A config error, so ``build`` re-raises it instead of
+    reporting the connector unreachable."""
+
+
+def _with_id(spec: dict, **kwargs: Any) -> dict:
+    """``kwargs`` plus ``transport_id`` when the spec carries one. Used by
+    ``_mqtt`` only, which already forwards conditional kwargs: its factory is
+    routinely handed a test double's constructor, and a keyword the double never
+    takes must not reach it on the common path. The other factories name
+    ``transport_id=`` explicitly, so the registry's signature cross-check
+    (test_factory_kwargs_match_constructor_signature) still reads them."""
+    if spec.get("transport_id") is not None:
+        kwargs["transport_id"] = spec["transport_id"]
+    return kwargs
+
+
+def _check_declared_id(spec: dict) -> None:
+    tid = spec.get("transport_id")
+    if tid is None:
+        return
+    if not isinstance(tid, str) or not tid or ":" in tid:
+        raise TransportIdError(
+            f"transport_id {tid!r} of the {spec.get('type')!r} connector is refused: "
+            "it must be a non-empty string with no ':' (composebus [REQ-TRANSPORT-ID])")
+
+
 def build(spec: dict, *, app_id: str = "composeio") -> Optional[Any]:
     """Build the Transport for one `transports:` entry.
 
@@ -106,6 +183,7 @@ def build(spec: dict, *, app_id: str = "composeio") -> Optional[Any]:
     if not ttype:
         raise UnknownTransportError(
             f"transport entry has no `type:` — {spec!r}. Known types: {known_types()}")
+    _check_declared_id(spec)
     factory = _FACTORIES.get(ttype)
     if factory is None:
         raise UnknownTransportError(
@@ -167,16 +245,20 @@ def _mqtt(spec: dict, app_id: str):
         broker=spec.get("broker") or os.environ.get("COMPOSEIO_MQTT_BROKER") or "localhost",
         port=int(spec.get("port") or os.environ.get("COMPOSEIO_MQTT_PORT") or 1883),
         client_id=f"{spec.get('client_id', app_id)}-{os.getpid()}",
-        **kwargs)
+        **_with_id(spec, **kwargs))
 
 
 def _can(spec: dict, app_id: str):
     from composeio.transport_can import CANTransport
     return CANTransport(
         channel=spec.get("channel", "loopback"),
-        bitrate=int(spec.get("bitrate", 500000)),
+        # Only a CONFIGURED bitrate is passed: the transport declares a send
+        # rate from it, and without one it configures its backend at its own
+        # default and declares the rate unknown ([REQ-TRANSPORT-DECLARED-RATES]).
+        bitrate=int(spec["bitrate"]) if spec.get("bitrate") is not None else None,
         backend=spec.get("backend"),
-        app_id=app_id)
+        app_id=app_id,
+        transport_id=spec.get("transport_id"))
 
 
 def _uart(spec: dict, app_id: str):
@@ -190,17 +272,20 @@ def _uart(spec: dict, app_id: str):
     # than the dispatch. Found 2026-08-12 while building the UART bridge; the
     # scene YAML key stays `baudrate:` because that is the published spelling.
     return UARTTransport(port=spec.get("port", "/dev/null"),
-                         baud=int(spec.get("baudrate", 115200)))
+                         baud=int(spec.get("baudrate", 115200)),
+                         transport_id=spec.get("transport_id"))
 
 
 def _synthetic(spec: dict, app_id: str):
     from composeio.transport_synthetic import SyntheticTransport
-    return SyntheticTransport(spec.get("config") or spec.get("gen"))
+    return SyntheticTransport(spec.get("config") or spec.get("gen"),
+                              transport_id=spec.get("transport_id"))
 
 
 def _replay(spec: dict, app_id: str):
     from composeio.transport_replay import ReplayTransport
-    return ReplayTransport(spec.get("capture") or spec.get("file"))
+    return ReplayTransport(spec.get("capture") or spec.get("file"),
+                           transport_id=spec.get("transport_id"))
 
 
 def _ws(spec: dict, app_id: str):

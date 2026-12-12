@@ -277,8 +277,11 @@ class RetainedReassert:
         own-publish WINDOW on the calling thread, under the helper's lock (windows
         nest). Inside it only a message carrying this source's own name is
         recorded as own; any other message seen there is another writer's and
-        silences the source only if it is NEWER on the wire (a higher seq on one
-        bus) than the source's own message in that window. A message outside a
+        silences the source only if it is NEWER on the bus than the source's own
+        message in that window: a higher `publish_ordinal` (composebus 0.1.6, one
+        bus-wide publish order; the per-(source, namespace) seq no longer orders
+        two writers), or a higher seq on a composebus that sets no ordinal (0.1.5
+        and older, whose seq was one bus-wide counter). A message outside a
         window is another writer's, unless its envelope was recorded (the
         broker's echo, or the transport's reconnect replay, which re-sends the
         stored payload byte for byte). Another publisher on the same bus, even
@@ -346,13 +349,36 @@ class RetainedReassert:
     def _known_own(self, envelope) -> bool:
         return envelope in self._own
 
+    @staticmethod
+    def _order(msg) -> tuple:
+        """Where `msg` stands in its bus's publish order, for the window test
+        ([REQ-SEQ-FIELD-AT-BRIDGE]). composebus 0.1.6 sets `publish_ordinal` on every
+        local publish from one bus-wide counter: ("ordinal", n). A message
+        without one (a composebus before 0.1.6, whose seq was one bus-wide
+        counter, or a message no bus here published) falls back to its seq:
+        ("seq", n)."""
+        ordinal = getattr(msg, "publish_ordinal", None)
+        if ordinal is not None:
+            return ("ordinal", ordinal)
+        return ("seq", getattr(msg, "sequence", None) or 0)
+
+    @staticmethod
+    def _newer(a: tuple, b: tuple) -> bool:
+        """True when order `a` is newer than order `b`. Two orders of one kind
+        compare by number. An ordinal and a seq are not comparable: the
+        foreign message is taken as newer, so the source stays quiet rather
+        than risk re-sending over another writer's value."""
+        if a[0] == b[0]:
+            return a[1] > b[1]
+        return True
+
     def _on_seen(self, msg) -> None:
         if (getattr(msg, "namespace", None) != self._ns
                 or getattr(getattr(msg, "type", None), "value", None) != "state"):
             return
         envelope = (getattr(msg, "source", None), getattr(msg, "sequence", None),
                     getattr(msg, "timestamp", None))
-        seq = getattr(msg, "sequence", None) or 0
+        seq = self._order(msg)
         with self._lock:     # another thread's message waits out an open window
             win = self._win
             if win is not None and win["thread"] == threading.get_ident():
@@ -360,17 +386,17 @@ class RetainedReassert:
                 # a message carrying this source's own name is ours; anything
                 # else seen here (a monitor or subscriber that wrote the
                 # namespace re-entrantly) is another writer's, and makes the
-                # source quiet only if it is NEWER on the wire (higher seq on
-                # one bus) than our own message in this window.
+                # source quiet only if it is NEWER on the bus (later in its
+                # publish order, `_order`) than our own message in this window.
                 if envelope[0] == self._source:
                     self._own.append(envelope)
                     win["own_seq"] = seq
-                    if any(f > seq for f in win["pending"]):
+                    if any(self._newer(f, seq) for f in win["pending"]):
                         self.superseded = True
                     win["pending"].clear()
                 elif win["own_seq"] is None:
                     win["pending"].append(seq)       # own message not seen yet
-                elif seq > win["own_seq"]:
+                elif self._newer(seq, win["own_seq"]):
                     self.superseded = True
                 return
             if self._is_retained(msg):

@@ -15,6 +15,10 @@ the provenance marker doing the bookkeeping for free).
 from __future__ import annotations
 
 from composeio.transport import BusMessage, MessageType
+# composebus 0.1.6: ONE predicate ([REQ-RELAYED-DETERMINATION]) -- gw set,
+# via_gateway True (a CAN frame from a gateway node id), or the legacy
+# `relayed` mark, which a 0.1.5 or third-party writer may still set.
+from composebus.transport import is_relayed  # noqa: F401  (re-export)
 
 
 def stamp(data: dict, peer_id: str) -> dict:
@@ -27,10 +31,6 @@ def stamp(data: dict, peer_id: str) -> dict:
 
 def prefixed_source(peer_id: str, original: str) -> str:
     return f"peer:{peer_id}/{original}"
-
-
-def is_relayed(msg: BusMessage) -> bool:
-    return bool(msg.data.get("relayed"))
 
 
 class ActuationGuard:

@@ -36,7 +36,8 @@ STATE_NS = "unit/job/status"
 class _Rec(Transport):
     """A transport that is not MQTT: records what the bus sends, and can hand the bus a message."""
 
-    def __init__(self):
+    def __init__(self, transport_id: str | None = None):
+        super().__init__(transport_id=transport_id)  # composebus 0.1.6 REQ-TRANSPORT-ID: a transport_id is unique per bus.
         self.sent: list[BusMessage] = []
         self.alls: list = []
 
@@ -75,7 +76,7 @@ class _Rec(Transport):
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("scope", [Scope.LOCAL, Scope.GLOBAL, Scope.REMOTE])
 def test_every_connector_class_is_handed_a_command_unretained(scope):
-    loc, glob, rem = _Rec(), _Rec(), _Rec()
+    loc, glob, rem = _Rec("loc"), _Rec("glob"), _Rec("rem")
     bus = ComposeIOBus("out", local_transport=loc, global_transport=glob,
                        remote_transport=rem)
     bus.register_namespace(CMD, "json", scope=scope)

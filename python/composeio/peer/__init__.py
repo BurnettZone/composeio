@@ -37,7 +37,7 @@ from composeio.transport_contract import (
 from composeio.peer.hub import PeerHub
 from composeio.peer.link import PeerLink
 from composeio.peer.critical import CriticalAckOrigin, CriticalAcker
-from composeio.peer.provenance import ActuationGuard
+from composeio.peer.provenance import ActuationGuard, is_relayed
 from composeio.peer.mirror import Resolution
 # Slice B — MQTT<->CANbus bridge edge.
 from composeio.peer.canmap import CanIdRegistry, MappingMiss, admits
@@ -67,6 +67,7 @@ __all__ = [
     "CriticalAckOrigin",
     "CriticalAcker",
     "ActuationGuard",
+    "is_relayed",
     "Resolution",
     # Slice B
     "CanIdRegistry",

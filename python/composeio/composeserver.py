@@ -222,9 +222,13 @@ def standup(
     # (1) bare bus
     bus = ComposeIOBus(bus_id=bus_id)
 
-    # (2) attach declared connectors (multi-attach)
+    # (2) attach declared connectors (multi-attach). Each gets its own
+    # transport_id first: the bus refuses a second transport with an id it
+    # already holds, so two connectors of one kind need two ids ([REQ-CONFIG-BUILT-TRANSPORT-IDS]):
+    # an explicit `transport_id:`, else the kind, then `<kind>-2`, ...
+    from composeio import transport_registry
     attached: list = []
-    for spec in (connectors or []):
+    for spec in transport_registry.assign_transport_ids(list(connectors or [])):
         built = build_connector(spec)
         if built is None:
             logger.warning(

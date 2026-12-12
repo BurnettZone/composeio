@@ -36,6 +36,7 @@ import time
 from typing import Any, Callable
 
 from composeio.transport import BusMessage, MessageType, Transport
+from composebus.transport import ActuationAllowMixin
 from composeio.transport_contract import FarSide, TransportProfile
 from composeio.peer import provenance as P
 from composeio.peer.canmap import CanIdRegistry, MappingMiss
@@ -45,8 +46,16 @@ from composeio.peer.mockcan import MockCanBus, MockCanNode, decode_ack_status
 logger = logging.getLogger("composeio.peer.canbridge")
 
 
-class CanBridge(Transport):
-    """A ComposeBus Transport bridging a scoped namespace slice to a CAN bus."""
+class CanBridge(ActuationAllowMixin, Transport):
+    """A ComposeBus Transport bridging a scoped namespace slice to a CAN bus.
+
+    composebus 0.1.6: kind `canbridge`; takes the operator's
+    `actuation_allow` ([REQ-TRANSPORT-ACTUATION-ALLOW]). Its ingress carries
+    JSON values, not envelopes, so it cannot receive a malformed gw, ttl_ms or
+    present_at: `malformed` stays 0.
+    """
+
+    kind = "canbridge"
 
     def __init__(
         self,
@@ -58,7 +67,14 @@ class CanBridge(Transport):
         frame_size: int = 8,
         reassembly_timeout: float = 1.0,
         now: Callable[[], float] = time.monotonic,
+        *,
+        transport_id: str | None = None,
+        actuation_allow=(),
     ):
+        super().__init__(transport_id=transport_id)
+        self._init_actuation_allow(actuation_allow)
+        #: Envelopes dropped as malformed ([REQ-TRANSPORT-MALFORMED-ENVELOPE]).
+        self.malformed = 0
         # The FAT / BRIDGE pole, far side = a MAPPED DEVICE BUS
         # ([BPR-TRANSPORT-CONTRACT]): CAN has no native QoS/retained/ack, so the
         # bridge maps namespaces to arbitration IDs ([BPR-B-CANMAP]) and
