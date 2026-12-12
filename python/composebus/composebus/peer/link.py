@@ -170,6 +170,7 @@ class PeerLink(ActuationAllowMixin, Transport):
         self._version_refused = 0
         self._last_version_refusal: F.VersionRefusal | None = None
         self._session_failures = 0
+        self._oversize_refused = 0
 
     # --- identity and configuration -----------------------------------------
 
@@ -250,6 +251,12 @@ class PeerLink(ActuationAllowMixin, Transport):
     def session_failures(self) -> int:
         """Failures inside a session that the link logged and survived."""
         return self._session_failures
+
+    @property
+    def oversize_refused(self) -> int:
+        """Frames refused on receive for a length over the declared
+        max_payload_bytes; each closed the session."""
+        return self._oversize_refused
 
     @property
     def events_dropped(self) -> int:
@@ -482,6 +489,7 @@ class PeerLink(ActuationAllowMixin, Transport):
         self._ready.clear()
         conn = F.MuxConn(sock, self._on_frame, self._on_close, name="link",
                          on_error=self._on_session_error)
+        conn.set_receive_limit(self.profile.link.max_payload_bytes, self._on_oversize)
         self._conn = conn
         try:
             conn.start()
@@ -508,6 +516,14 @@ class PeerLink(ActuationAllowMixin, Transport):
     def _sleep_backoff(self, delay: float) -> None:
         jitter = 1.0 + random.uniform(-self._jitter, self._jitter)
         self._stop.wait(max(0.0, delay * jitter))
+
+    def _on_oversize(self, conn, length: int) -> None:
+        """The hub sent a frame longer than the declared max_payload_bytes: it
+        was refused unread, and the session closes (the loop reconnects)."""
+        self._bump("_oversize_refused")
+        logger.warning("peer link %r: a frame of %d bytes is over max_payload_bytes %d; "
+                       "the session is closed", self.transport_id, length,
+                       self.profile.link.max_payload_bytes)
 
     def _on_session_error(self, conn, exc: BaseException) -> None:
         """A failure inside the session: logged with its traceback and counted;

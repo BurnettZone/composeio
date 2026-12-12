@@ -14,6 +14,10 @@ protected name, from the route through which the message entered the bus
      refused;
   4. else a local publish on this bus: accepted as native.
 
+A transport table (or a bridge predicate) that raises while the guard asks it
+is a refusal with reason ``allows-error``: the guard fails closed, and records
+and reports it like any other refusal.
+
 The guard reads one immutable snapshot of the bus's attachment registry
 (``bus.attachments()``) on the delivering thread, with no lock. It never reads
 ``via_gateway`` or ``is_relayed``. An event is not actuation and is never
@@ -54,8 +58,10 @@ REFUSAL_SESSION_GONE = "session-gone"
 REFUSAL_NOT_ALLOWED = "not-allowed"
 REFUSAL_NO_ROUTE = "no-route"
 REFUSAL_LEGACY_MARK = "legacy-mark"
+REFUSAL_ALLOWS_ERROR = "allows-error"
 REFUSAL_REASONS = (REFUSAL_UNKNOWN_TRANSPORT, REFUSAL_SESSION_GONE,
-                   REFUSAL_NOT_ALLOWED, REFUSAL_NO_ROUTE, REFUSAL_LEGACY_MARK)
+                   REFUSAL_NOT_ALLOWED, REFUSAL_NO_ROUTE, REFUSAL_LEGACY_MARK,
+                   REFUSAL_ALLOWS_ERROR)
 
 #: How many refusal records a guard keeps.
 REFUSED_KEEP = 256
@@ -230,15 +236,20 @@ class ActuationGuard:
             return
         # ONE snapshot, read on the delivering thread.
         snapshot = self._bus.attachments()
-        reason = self._decide(msg, snapshot)
+        error = None
+        try:
+            reason = self._decide(msg, snapshot)
+        except Exception as exc:  # noqa: BLE001 - a table that raises never lets input through
+            reason, error = REFUSAL_ALLOWS_ERROR, exc
         if reason is not None:
-            self._refuse(msg, reason)
+            self._refuse(msg, reason, error)
             return
         with self._lock:
             self.fired.append((msg.namespace, msg.value))
         actuate(msg.namespace, msg.value)
 
-    def _refuse(self, msg: BusMessage, reason: str) -> None:
+    def _refuse(self, msg: BusMessage, reason: str,
+                error: BaseException | None = None) -> None:
         record = RefusalRecord(msg.namespace, msg.source, msg.arrived_via or "",
                                msg.gw or "", reason)
         pair = (msg.namespace, reason)
@@ -253,7 +264,7 @@ class ActuationGuard:
             "actuation refused on %r (bus %r): reason %s, arrived_via %r, gw %r, "
             "source %r; later refusals of this name for this reason are counted, "
             "not logged", msg.namespace, self._bus_id(), reason, record.arrived_via,
-            record.gw, msg.source)
+            record.gw, msg.source, exc_info=error)
         try:
             self._bus.publish_event(FAULT_NAMESPACE, "fault", data={
                 "reason": FAULT_REASON,

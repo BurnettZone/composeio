@@ -7,7 +7,10 @@ backpressured: one writer thread drains a HIGH-priority queue (handshake,
 critical writes, acks) before a LOW-priority queue (state, events, fetch
 bodies), so a large ``fetch_res`` body cannot starve a ``crit`` frame.
 
-Framing is a 4-byte big-endian length followed by a JSON body. A frame that
+Framing is a 4-byte big-endian length followed by a JSON body. A reader given
+a receive limit (the link's declared ``max_payload_bytes``) refuses a frame
+whose length is over it from the length alone, before it reads or allocates
+the body, and closes the session. A frame that
 carries a bus message holds the message's envelope beside ``ch``: the keys
 ``BusMessage.to_json`` writes (``ns``, ``type``, ``src``, ``ts``, ``scope``,
 ``seq``, ``val``, ``evt``, ``data``, ``gw``, ``ttl_ms``, ``present_at``), and
@@ -288,10 +291,21 @@ def _send_frame(sock, obj: dict) -> None:
     sock.sendall(struct.pack(">I", len(body)) + body)
 
 
-def _recv_frames(sock):
+class OversizeFrame(Exception):
+    """A frame whose length is over the reader's receive limit."""
+
+    def __init__(self, length: int, limit: int):
+        super().__init__(f"frame of {length} bytes is over the receive limit of {limit}")
+        self.length = length
+        self.limit = limit
+
+
+def _recv_frames(sock, limit: int | None = None):
     while True:
         hdr = _recvall(sock, 4)
         (ln,) = struct.unpack(">I", hdr)
+        if limit is not None and ln > limit:
+            raise OversizeFrame(ln, limit)    # refused before the body is read
         body = _recvall(sock, ln)
         yield json.loads(body.decode("utf-8"))
 
@@ -341,12 +355,23 @@ class MuxConn:
         self._cv = threading.Condition()
         self._alive = True
         self._close_when_drained = False
+        self._receive_limit: int | None = None
+        self._on_oversize: Callable[["MuxConn", int], None] | None = None
         self._wt = threading.Thread(target=self._writer, name=f"{name}-w", daemon=True)
         self._rt = threading.Thread(target=self._reader, name=f"{name}-r", daemon=True)
 
     def start(self) -> None:
         self._wt.start()
         self._rt.start()
+
+    def set_receive_limit(self, max_bytes: int | None,
+                          on_oversize: Callable[["MuxConn", int], None] | None = None) -> None:
+        """Refuse any received frame longer than `max_bytes` (None: no limit).
+        Such a frame is refused from its length, before its body is read:
+        `on_oversize(conn, length)` is called and the session closes. Set it
+        before `start`, so it covers the first frame (the handshake too)."""
+        self._receive_limit = max_bytes
+        self._on_oversize = on_oversize
 
     @property
     def alive(self) -> bool:
@@ -402,14 +427,26 @@ class MuxConn:
 
     def _reader(self) -> None:
         try:
-            for frame in _recv_frames(self._sock):
+            for frame in _recv_frames(self._sock, self._receive_limit):
                 if not self._alive:
                     break
                 self._handle(frame)
+        except OversizeFrame as exc:
+            self._oversize(exc)
         except (OSError, ValueError):
             pass
         finally:
             self._shutdown()
+
+    def _oversize(self, exc: OversizeFrame) -> None:
+        """Report a refused oversize frame; the reader then closes the session."""
+        logger.warning("[%s] %s; session closed", self._name, exc)
+        if self._on_oversize is None:
+            return
+        try:
+            self._on_oversize(self, exc.length)
+        except Exception:  # noqa: BLE001 - reporting must not keep the session open
+            logger.exception("[%s] on_oversize raised", self._name)
 
     def _handle(self, frame: dict) -> None:
         """Hand one frame to `on_frame`; a failure there must not end the session."""

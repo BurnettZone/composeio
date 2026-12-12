@@ -19,9 +19,14 @@ mutator that removes an ack-pending entry, and it always records a reason in
 asserts this counter is 0.
 
 A critical write sent while its link is down is never held: the transport fails
-it fast and publishes a ``_bus/fault`` event with reason ``link-down`` and the
-write's cid on the origin's bus (REQ-PEER-CRITICAL-DURING-OUTAGE). The origin
-resolves the entry as ``link-down`` on that event, at once, with no retry.
+it fast and delivers a ``_bus/fault`` event with reason ``link-down`` and the
+write's cid to the origin's bus (REQ-PEER-CRITICAL-DURING-OUTAGE). The origin
+resolves the entry as ``link-down`` on that event, at once, with no retry, but
+only for a fault its own bus's transport delivered: the fault came in through a
+transport's incoming path (its arrival stamp is set), the stamp's transport id
+is the one the fault names in ``data["transport"]``, and that transport is
+attached to the origin's bus. A link-down fault that crossed a link from
+another bus, or one published on the bus itself, resolves nothing.
 
 An ack crosses a peer link with its source unchanged (REQ-PEER-INGRESS-GW), so
 the ack-pending table matches it on the designated acker's own module id.
@@ -220,15 +225,35 @@ class CriticalAckOrigin:
             if all(entry.acked.get(m) == "ok" for m in entry.expected):
                 self._resolve(cid, "acked")
 
+    def _from_own_transport(self, msg, data: dict) -> bool:
+        """True when the link-down fault `msg` was delivered by a transport of
+        this origin's bus about itself: it came in through a transport's
+        incoming path (arrived_via set), the transport id of its stamp equals
+        `data["transport"]`, and that transport is attached to the bus."""
+        transport_id = (msg.arrived_via or "").partition(":")[0]
+        if not transport_id or transport_id != data.get("transport"):
+            return False
+        attachments = getattr(self._bus, "attachments", None)
+        if attachments is None:
+            return False
+        try:
+            return transport_id in attachments().transports
+        except Exception:  # noqa: BLE001 - an unreadable registry matches nothing
+            logger.exception("reading the attachment registry for a link-down fault failed")
+            return False
+
     def _on_fault_event(self, msg) -> None:
-        """A transport refused one of this origin's writes while its link was
-        down (REQ-PEER-CRITICAL-DURING-OUTAGE): resolve it as a fault now,
-        never as acked and never silently. Matched on the cid, the namespace
-        and the source the transport reports."""
+        """A transport of this bus refused one of this origin's writes while its
+        link was down (REQ-PEER-CRITICAL-DURING-OUTAGE): resolve it as a fault
+        now, never as acked and never silently. Only a fault the bus's own
+        transport delivered counts (`_from_own_transport`); it is matched on
+        the cid, the namespace and the source the transport reports."""
         if msg.namespace != "_bus/fault":
             return
         data = msg.data if isinstance(msg.data, dict) else {}
         if data.get("reason") != FAULT_REASON_LINK_DOWN:
+            return
+        if not self._from_own_transport(msg, data):
             return
         cid = data.get("cid")
         if cid is None:
