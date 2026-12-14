@@ -13,7 +13,7 @@ one way to write such a loop:
     daemon thread.
 
 They are ported from composeio's ``source_bus`` module, which re-exports them,
-so a composebus-only process (a peer link, a bridge) and a composeio process use
+so a composebus-only process (a peer link) and a composeio process use
 the same objects. This module imports only the standard library and the
 composebus namespace scope.
 """
@@ -65,7 +65,7 @@ class GuardedTick:
 
     ``failures`` is the read-only count of every failed call since the tick
     was made; it is never reset. The tick's owner publishes it where it keeps
-    its health (a bridge's health state, ``PeerLink.tick_failures``).
+    its health (``PeerLink.tick_failures``, for one).
     """
 
     def __init__(self, fn: Callable[[], Any], *, name: str = "", bus: Any = None):

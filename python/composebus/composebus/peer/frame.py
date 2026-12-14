@@ -97,6 +97,7 @@ REJECT_AUTH = "auth"
 REJECT_VERSION = "peer-version-mismatch"
 REJECT_PEER_ID_IN_USE = "peer-id-in-use"
 REJECT_BAD_PEER_ID = "bad-peer-id"
+REJECT_BAD_SUBS = "bad-subs"
 
 
 class VersionRefusal(NamedTuple):

@@ -10,7 +10,9 @@ The kernel half of the general bus bridge ([SPEC:BUS-BRIDGE] r4, [SPEC:PEER-TRAN
   class's `kind` (`transport` on the base, `inproc` on `LocalTransport`). Attaching a second transport with an id already
   attached to the bus, or any id containing `:`, raises `ValueError` and leaves the bus unchanged. Two transports of one
   kind on one bus take explicit ids: `MyTransport(transport_id="b")` through the new keyword-only base constructor
-  argument.
+  argument, or set `kind` on the class.
+- **A transport can't set `self.transport_id`.** It is a read-only property now, so a subclass of `Transport` that assigns
+  it raises `AttributeError`. Pass the id on instead, `super().__init__(transport_id="b")`, or set `kind` on the class.
 - **The kernel seq is one 32-bit counter per (bus, source, namespace)**, not one 16-bit counter per bus. `bus._sequence`
   is gone; `_next_seq(source, namespace)` is the one counter, and it is now locked. It never emits 0, which a receiver
   reads as "no sequence": at the 32-bit wrap it goes from 2^32-1 to 1. The counters are never evicted (an evicted pair
@@ -31,9 +33,9 @@ The kernel half of the general bus bridge ([SPEC:BUS-BRIDGE] r4, [SPEC:PEER-TRAN
 - `BusMessage` refuses a malformed `gw`, `ttl_ms` or `present_at` with `ValueError`, at construction and in `from_json`.
 
 **Added.**
-- `BusMessage.gw` (the bridge id that last forwarded it, 1 to 8 characters from `[a-z0-9-]`), `ttl_ms` (a command's
-  remaining lifetime) and `present_at` (the bus time at which it should take effect; reserved, not scheduled). Each is
-  written by `to_json` only when set. `check_gateway_id`, `with_gateway`, `is_relayed`, `gateway_id_for_app`,
+- `BusMessage.gw` (the id of the bus bridge that last forwarded it, 1 to 8 characters from `[a-z0-9-]`; the bridge itself
+  comes in a later version), `ttl_ms` (a command's remaining lifetime) and `present_at` (the bus time at which it should
+  take effect; reserved, not scheduled). Each is written by `to_json` only when set. `check_gateway_id`, `with_gateway`, `is_relayed`, `gateway_id_for_app`,
   `namespace_hash`, `claim_namespace_hash`, `SeqChecker` and `pattern_matches` in `composebus.transport`.
 - `BusMessage.arrived_via` and `via_gateway`, local arrival fields that are never serialised. The bus stamps
   `arrived_via` (`<transport_id>` or `<transport_id>:<detail>`) on a copy of every message that enters through a
@@ -41,9 +43,10 @@ The kernel half of the general bus bridge ([SPEC:BUS-BRIDGE] r4, [SPEC:PEER-TRAN
 - The attachment registry: `attach_bridge(bridge_id, allows, routes=None)`, `detach_bridge`, `mark_protected`, and
   `attachments()`, an immutable snapshot with `bridges`, `bridge_routes`, `transports` and `protected`.
   `Transport.allows(name, peer_id=None)` (False on the base), `has_session`, `on_attach(bus)` (called once per
-  registration) and `encoded_size(message)`.
-- `ComposeIOBus.forward(msg, dst_ns)`, a bridge's republish: keeps source, seq, scope and gw, drops the legacy
-  `data["relayed"]` mark and the arrival flags, assigns no seq and stamps no ttl_ms.
+  registration) and `encoded_size(message)`. `attach_bridge` is for the bus bridge of a later version. It refuses, with
+  `ValueError`, an id that no message can carry in `gw`.
+- `ComposeIOBus.forward(msg, dst_ns)`, the republish of that later bridge: keeps source, seq, scope and gw, drops the
+  legacy `data["relayed"]` mark and the arrival flags, assigns no seq and stamps no ttl_ms.
 - `ComposeIOBus.publish_entry(msg, transport_id)`, for a frame a host puts on its bus on another party's behalf (a
   plug-in child's): it runs exactly the local publish of a STATE or EVENT (the publish whitelist, the engine, every
   connector including the global ones, the message log, the post-publish hooks), and every LOCAL delivery (local
@@ -92,8 +95,9 @@ moved submodules are now aliases of these modules (the same objects), and `compo
   its unchanged source.
 - **`ActuationGuard` decides by route.** Input that entered through a transport is accepted when that transport is
   attached and its operator table (`actuation_allow`, `allows(name, peer_id)`) allows the name; input with a `gw` when
-  an attached bridge allows it; the legacy relayed mark is refused; a local publish is native. A transport table or bridge predicate that raises while the
-  guard asks it is refused with reason `allows-error` (the guard fails closed). `opt_in` is removed (a
+  an attached bridge allows it (the bus bridge comes in a later version; with none attached, such input is refused); the
+  legacy relayed mark is refused; a local publish is native. A transport table or bridge predicate that raises while the guard
+  asks it is refused with reason `allows-error` (the guard fails closed). `opt_in` is removed (a
   call raises `AttributeError`). `refused` is now the last 256 records (namespace, source, arrived_via, gw, reason)
   rather than (namespace, source) tuples; `refused_counts` counts per reason; the first refusal of each (namespace,
   reason) is logged and published once as a `_bus/fault` event with reason `actuation-refused`. `protect` returns the
@@ -107,10 +111,12 @@ moved submodules are now aliases of these modules (the same objects), and `compo
   edges in scope: `send` returns False, one `link-down` fault is delivered (naming the edge when exactly one is in
   scope), and `refused_while_down` rises. When a live edge in scope carries it, an in-scope edge that is down gets no
   fault and no hold (a fault would report a write that did actuate, and a caller that retried on it would actuate
-  twice); each such edge is counted in `dropped_while_down`. State written while down is sent once, its latest value, on
-  reconnect; events are held (at most `event_buffer_cap`, default 1024, the oldest dropped) and replayed after the state
-  with `data["replayed"] = True`, unless older than the smaller of their namespace's `event_max_age_s` and the
-  transport's.
+  twice); each such edge is counted in `dropped_while_down`. State written while down crosses once, its latest value, on
+  reconnect. From the edge it reaches the hub's bus. From the hub it reaches only the link's mirror, which
+  `PeerLink.resolve_state(name)` reads; the edge's own bus, and who subscribes on it, get only what changes after the
+  reconnect. The same holds for what the hub's bus held before an edge joined. Events are held (at most
+  `event_buffer_cap`, default 1024, the oldest dropped) and replayed after the state with `data["replayed"] = True`,
+  unless older than the smaller of their namespace's `event_max_age_s` and the transport's.
 - **Frame limits are by kind.** A data frame (state, write, critical, ack, event) is limited to the declared
   `max_payload_bytes` (65536 unless configured). A control frame that carries the join index or a fetch result
   (`hello_ok`, `subs_ok`, `fetch_res`) is limited on receive to the new `max_control_frame_bytes` option on `PeerLink`
@@ -136,6 +142,12 @@ moved submodules are now aliases of these modules (the same objects), and `compo
   peer_id)` and `PeerHub(auth_token, resolver, host, port, peer_id)`; every other option (`backoff_initial`,
   `backoff_max`, `jitter`, `connect_timeout`, `auto_reconnect` and those below) is a keyword. An unknown keyword raises
   `TypeError`, and a `transport_id` other than the peer_id raises `ValueError`.
+- **`PeerLink` refuses one text as its `subscriptions`.** `PeerLink(host, port, "hub/*")` was read as the five patterns `h`,
+  `u`, `b`, `/` and `*`, and the last one matches every name. It raises `TypeError` now, and a pattern that is no text, or
+  an empty one, raises `ValueError`: write `["hub/*"]`. A hub refuses an edge whose scope is no list of texts, with reason
+  `bad-subs`, where it read the scope as empty.
+- **`PeerHub` refuses a port outside 0 to 65535 in its constructor**, with `ValueError`; before, only the start failed. It
+  compares the token in constant time.
 - **A blank host of `PeerHub` is this computer, not every address.** `PeerHub(host="")` listened on every address; a blank
   host, or None, now means `127.0.0.1`, as when no host is given, and a host that is neither a text nor None raises
   `TypeError`. A hub that is opened to a network (`host="0.0.0.0"`) writes one WARNING line with the address and the
@@ -161,7 +173,7 @@ moved submodules are now aliases of these modules (the same objects), and `compo
 - `composebus.tick`: `guarded_tick` (returns a `GuardedTick` with a read-only `failures` count), `park`,
   `start_tick_thread`, `health_ns`.
 
-## 0.1.5 (Unreleased)
+## 0.1.5 (2026-12-08)
 
 Five fixes travel together in this release. Three are in this package (below). Two are in composeio and its services, and
 need nothing from you beyond this kernel: a ComposeApp crossover now forwards every state receipt and not only a change,

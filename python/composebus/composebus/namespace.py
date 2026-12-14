@@ -207,8 +207,9 @@ class Namespace:
         #: The kernel's command publish stamps the first ttl_ms from it
         #: ([REQ-BRIDGE-DECLARE-COMMAND-EXPIRY]).
         self.expiry_s: float | None = None
-        #: composebus 0.1.6: the age limit, in seconds, a bridge's event queue
-        #: applies to this namespace's events; a route can only tighten it
+        #: composebus 0.1.6: the age limit, in seconds, of this namespace's
+        #: events while they wait for a peer that is away (and, in a later
+        #: version, in a bus bridge's queue, where a route can only tighten it)
         #: ([REQ-BRIDGE-NAMESPACE-EVENT-MAX-AGE]). Default 60; the bus's
         #: `register_namespace(..., event_max_age_s=...)` sets another.
         self.event_max_age_s = DEFAULT_EVENT_MAX_AGE_S
