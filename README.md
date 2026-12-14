@@ -35,6 +35,15 @@ This snapshot is deliberately scoped to the platform core; some demo apps and in
 
 > **Network config in examples is placeholdered.** Broker addresses and hostnames appear as `mqtt-broker.local` / `*.example.local` and device MACs as IEEE documentation addresses (`00:00:5E:00:53:xx`) and device serials as `<device-serial>`. Point them at your own bus.
 
+## Who can reach a service
+
+The services in `services/` have no login. Each one listens on this computer only (`127.0.0.1`)
+until you set its host (`COMPOSEIO_HOST`, `RELAY_HOST`, `FINGERPRINT_TEMPLATE_STORE_HOST`,
+`COMPOSEIO_HUB_HOST`, `PRINT_SERVICES_HOST`, `MCP_HOST`) to another address; `0.0.0.0` means every
+address the computer has. A service opened that way writes one WARNING line saying it has no login.
+In a container, the published port decides: `-p 127.0.0.1:8433:8433` keeps it on this computer
+(see `services/composer_mcp/`). Details: `python/README.md`.
+
 ## Status
 
 Beta / snapshot. APIs and wire formats may still move between the occasional major drops. Curiosity and issues are welcome; steady week‑to‑week maintenance is not promised.

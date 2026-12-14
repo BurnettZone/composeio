@@ -85,6 +85,37 @@ bus.publish_state("demo/throttle", 0.7)
 print(bus.get_state("demo/throttle"))
 ```
 
+## What listens on the network, and who can reach it
+
+A few parts of composeio open a network port: the HTTP faces of the `bus_storage` and
+`fingerprint_template_store` plug-ins, the `WebBusModule` page, and the WebSocket and MCP
+endpoints of a `ComposeServer`. **None of them asks who is calling: there is no login.**
+
+So each one listens on **this computer only** (`127.0.0.1`) until you give it another address.
+Other computers cannot reach it. To open one, set its host: `http_host` in the plug-in's config,
+`WebBusModule(host=...)`, `attach_ws_endpoint(host=...)`, `attach_mcp_endpoint(host=...)`.
+`0.0.0.0` means every address the computer has; an interface's own address means that network
+only. When you do this, the service writes one WARNING line to the log with its name, the address,
+the port and the words "no login". Anyone who can reach that address and port can read and change
+what the service holds, so open one only on a network you trust.
+
+**In a container** this matters twice. A process that listens on `127.0.0.1` inside a container cannot be
+reached through a published port, and from outside the failure is silent: the port is open and nothing answers.
+If you publish the port of the `bus_storage` or `fingerprint_template_store` plug-in, set `http_host` in
+the tenant manifest yourself, and publish the port to this computer only where you can
+(`-p 127.0.0.1:8420:8420`):
+
+```json
+{"plugins": [{"plugin": "composeio.plugins.fingerprint_template_store:FingerprintTemplateStorePlugin",
+              "config": {"http_host": "0.0.0.0", "http_port": 8422}}]}
+```
+
+The log says which case you are in: a service on this machine only writes one INFO line, "listens on
+127.0.0.1:PORT (this machine only); set <setting> to change that", and an opened one writes the WARNING.
+
+Versions 0.1.0 to 0.1.3 listened on every address by default (`WebBusModule` and the HTTP faces of
+the two plug-ins). If you relied on that, set the host yourself after you upgrade (see the changelog).
+
 ## What is not in this package
 
 The agent-operations tools kept in the source repository (the decision-graph,
