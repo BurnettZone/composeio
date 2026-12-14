@@ -264,8 +264,9 @@ def main():
     hb.start()
 
     httpd = _ThreadingServer((host, port), _Handler)
+    port = httpd.server_address[1]  # the one that was bound: for port 0 the system picks it
     logger.info("print_services listening on %s:%s (HTTP) | MQTT %s | backends=%s",
-                host, httpd.server_address[1], _SERVICE.mqtt_url, list(_SERVICE.backends))
+                host, port, _SERVICE.mqtt_url, list(_SERVICE.backends))
     warn_if_open("print_services", host, port, "PRINT_SERVICES_HOST")
 
     def _sig(_signum, _frame):

@@ -249,13 +249,17 @@ class _ThreadingServer(ThreadingHTTPServer):
 
 
 def main() -> int:
-    from listen_policy import listen_host, warn_if_open  # sibling file; the script dir is on the path
+    if __package__:  # started as `python -m services.<name>.server`, or as a script
+        from .listen_policy import listen_host, warn_if_open
+    else:
+        from listen_policy import listen_host, warn_if_open
     host = listen_host(os.environ.get("FINGERPRINT_TEMPLATE_STORE_HOST"))  # this machine, unless the operator names another
     port = int(os.environ.get("FINGERPRINT_TEMPLATE_STORE_PORT", "8422"))
 
     ensure_dirs()
     server = _ThreadingServer((host, port), TemplateStoreHandler)
-    logger.info(f"fingerprint_template_store listening on {host}:{server.server_address[1]}")
+    port = server.server_address[1]  # the one that was bound: for port 0 the system picks it
+    logger.info(f"fingerprint_template_store listening on {host}:{port}")
     warn_if_open("fingerprint_template_store", host, port, "FINGERPRINT_TEMPLATE_STORE_HOST")
     logger.info(f"Data directory: {DATA_DIR}  (SEPARATE from bus_storage's DATA_DIR)")
 

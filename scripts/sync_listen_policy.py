@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Copy python/composeio/listen_policy.py to the services that are deployed on their own.
+"""Write the copies of python/composeio/listen_policy.py, the one place that decides where a service listens.
 
-The services are separate programs, so each carries the text of the one shared decision
-([REQ-NET-LISTEN-LOCAL-DEFAULT]): a file beside server.py, and, for the hub that is deployed as one
-file, a block between two marker lines in hub.py. Run this after you change the canonical file;
-tests/test_listen_on_this_machine.py fails while a copy differs.
+The programs that are deployed without the composeio package each carry its text: a file beside their server.py, and,
+in the hub, which is deployed as one file, a block at the top of hub.py between two marker lines. Run this after you change the
+first file; tests/test_listen_register.py fails while a copy differs.
 """
 from __future__ import annotations
 
@@ -12,24 +11,20 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CANONICAL = ROOT / "python" / "composeio" / "listen_policy.py"
-COPIES = [ROOT / "services" / d / "listen_policy.py"
-          for d in ("bus_storage", "fingerprint_template_store", "coordination_relay", "print_services")]
+COPIES = [*(ROOT / "services" / d / "listen_policy.py"
+            for d in ("bus_storage", "fingerprint_template_store", "coordination_relay", "print_services")),
+          ROOT / "python/composebus/composebus/peer/listen_policy.py"]
 HUB = ROOT / "services" / "service_hub" / "hub.py"
-BEGIN = "# --- listen_policy: begin (verbatim copy; tests/test_listen_on_this_machine.py)\n"
+BEGIN = "# --- listen_policy: begin (a copy, word for word: scripts/sync_listen_policy.py writes it)\n"
 END = "# --- listen_policy: end\n"
-
-
-def hub_text(hub: str, canonical: str) -> str:
-    """`hub` with the block between the markers replaced by `canonical`."""
-    head, rest = hub.split(BEGIN, 1)
-    return head + BEGIN + canonical + END + rest.split(END, 1)[1]
 
 
 def main() -> None:
     canonical = CANONICAL.read_text()
     for path in COPIES:
         path.write_text(canonical)
-    HUB.write_text(hub_text(HUB.read_text(), canonical))
+    before, rest = HUB.read_text().split(BEGIN, 1)
+    HUB.write_text(before + BEGIN + canonical + END + rest.split(END, 1)[1])
 
 
 if __name__ == "__main__":

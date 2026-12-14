@@ -466,8 +466,6 @@ LOOP_ALLOW = {
         "a stress-test harness script, not a service",
     ("services/can_mqtt_bridge/stress.py", "cmd_ackstarve.ack_loop"):
         "a stress-test harness script, not a service",
-    ("services/composer_mcp/composer_mcp/server.py", "run_fallback_server"):
-        "keeps the fallback server alive until cancelled; not a tick",
     ("services/composer_mcp/composer_mcp/server.py", "run_fallback_server.handle_sse"):
         "one SSE request's keep-alive stream: a failure ends that request only",
     ("services/fingerprint_service/local_live_demo.py", "main"):

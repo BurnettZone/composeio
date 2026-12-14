@@ -1,111 +1,125 @@
 """Every service listens on this machine only, unless its operator names another address.
 
-[REQ-NET-LISTEN-LOCAL-DEFAULT] and its scenarios. Each test starts the real service with NO host
-setting and asks the operating system (lsof) which address it listens on: the code is not read.
-A second group opens each service on purpose and looks for the one WARNING line. The last group
-finds a service nobody listed (scan of the shipped code) and proves the scan on a planted one.
+Each test starts the real listener and asks the operating system (lsof) which address it listens on: the code is not read.
+The system picks every port (port 0), so a log line that names the port asked for, and not the port bound, is red here.
+The programs of services/ are started side by side, on this machine only, and stopped by pid.
 
-The services are started on a free high port, on this machine only, and stopped by pid.
+test_listen_register.py finds the listeners that nobody has listed here.
 """
 from __future__ import annotations
 
-import ast
 import logging
 import os
 import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import NamedTuple
 
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-CANONICAL = ROOT / "python" / "composeio" / "listen_policy.py"
 LOOPBACK_ADDRESSES = {"127.0.0.1", "[::1]"}
-START_TIMEOUT_S = 60  # print_services waits 10 s for a bus that is not there before it serves
-
-pytestmark = pytest.mark.skipif(shutil.which("lsof") is None, reason="lsof reads the listening address")
-
-
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+START_TIMEOUT_S = 90  # print_services waits 10 s for a bus that is not there before it serves
+# On GitHub a missing lsof is a failure: a skip there would be a check that nobody misses.
+pytestmark = pytest.mark.skipif(shutil.which("lsof") is None and not os.environ.get("GITHUB_ACTIONS"),
+                                reason="lsof reads the listening address")
 
 
-def _listening(pid: int) -> list[tuple[str, int]]:
+def _listening(pid: int) -> set[tuple[str, int]]:
     """(address, port) of every TCP socket the process listens on, as the system reports it."""
     out = subprocess.run(["lsof", "-a", "-p", str(pid), "-iTCP", "-sTCP:LISTEN", "-P", "-n", "-Fn"],
                          capture_output=True, text=True, check=False).stdout
-    rows = [line[1:] for line in out.splitlines() if line.startswith("n")]
-    return sorted({(r.rpartition(":")[0], int(r.rpartition(":")[2])) for r in rows})
+    rows = [line[1:].rpartition(":") for line in out.splitlines() if line.startswith("n")]
+    return {(address, int(port)) for address, _, port in rows}
 
 
-def _on_port(pid: int, port: int) -> list[str]:
-    return [a for a, p in _listening(pid) if p == port]
-
-
+# ---------------------------------------------------------------------------------------------
+# The programs: each is started with its own host setting
+# ---------------------------------------------------------------------------------------------
 class Svc(NamedTuple):
-    name: str
+    name: str                # the name it writes in its log line
     argv: tuple
     cwd: str
-    port_env: str
+    ports: tuple             # its port settings: one listener for each
     host_env: str
-    extra_env: dict
+    extra_env: dict = {}
+    says_where: bool = True  # it has logging set up, so the INFO line is in its log
 
 
-SERVICES = [
-    Svc("bus_storage", ("services/bus_storage/server.py",), ".", "COMPOSEIO_PORT", "COMPOSEIO_HOST",
-        {"COMPOSEIO_DATA_DIR": "{tmp}/bus_storage"}),
-    Svc("fingerprint_template_store", ("services/fingerprint_template_store/server.py",), ".",
-        "FINGERPRINT_TEMPLATE_STORE_PORT", "FINGERPRINT_TEMPLATE_STORE_HOST",
-        {"FINGERPRINT_TEMPLATE_STORE_DATA_DIR": "{tmp}/fp"}),
-    Svc("coordination_relay", ("services/coordination_relay/server.py",), ".", "RELAY_PORT", "RELAY_HOST", {}),
-    Svc("service_hub", ("services/service_hub/hub.py",), ".", "COMPOSEIO_HUB_PORT", "COMPOSEIO_HUB_HOST",
-        {"COMPOSEIO_HUB_DIR": "{tmp}/hub"}),
-    Svc("print_services", ("-m", "print_services"), "services", "PRINT_SERVICES_PORT", "PRINT_SERVICES_HOST", {}),
-    Svc("composer_mcp", ("-m", "composer_mcp"), "services/composer_mcp", "MCP_PORT", "MCP_HOST", {}),
-]
-PREFIXES = ("COMPOSEIO_", "RELAY_", "PRINT_", "MCP_", "FINGERPRINT_", "BUS_")
+NO_SDK = {"PYTHONPATH_FIRST": "{tmp}/no-sdk"}  # a folder with an `mcp` that does not import: the server without the SDK
+BUS_STORAGE = Svc("bus_storage", ("services/bus_storage/server.py",), ".", ("COMPOSEIO_PORT",), "COMPOSEIO_HOST",
+                  {"COMPOSEIO_DATA_DIR": "{tmp}/data"})
+FINGERPRINT = Svc("fingerprint_template_store", ("services/fingerprint_template_store/server.py",), ".",
+                  ("FINGERPRINT_TEMPLATE_STORE_PORT",), "FINGERPRINT_TEMPLATE_STORE_HOST",
+                  {"FINGERPRINT_TEMPLATE_STORE_DATA_DIR": "{tmp}/data"})
+RELAY = Svc("coordination_relay", ("services/coordination_relay/server.py",), ".", ("RELAY_PORT",), "RELAY_HOST")
+HUB = Svc("service_hub", ("services/service_hub/hub.py",), ".", ("COMPOSEIO_HUB_PORT",), "COMPOSEIO_HUB_HOST",
+          {"COMPOSEIO_HUB_DIR": "{tmp}/hub"})
+PRINT = Svc("print_services", ("-m", "print_services"), "services", ("PRINT_SERVICES_PORT",), "PRINT_SERVICES_HOST")
+COMPOSER = Svc("composer_mcp", ("-m", "composer_mcp"), "services/composer_mcp", ("MCP_PORT",), "MCP_HOST")
+SERVICES = {
+    "bus_storage": BUS_STORAGE, "fingerprint_template_store": FINGERPRINT, "coordination_relay": RELAY, "service_hub": HUB,
+    "print_services": PRINT, "composer_mcp": COMPOSER, "composer_mcp without the SDK": COMPOSER._replace(extra_env=NO_SDK),
+    "dom demo": Svc("dom_demo", ("-m", "composeio.render.dom.server"), ".", ("DOM_DEMO_HTTP_PORT", "DOM_DEMO_WS_PORT"),
+                    "DOM_DEMO_HOST", says_where=False),
+    "dom demo on a ComposeServer": Svc("", ("-m", "composeio.render.dom.demo_composeserver"), ".",
+                                       ("DOM_DEMO_HTTP_PORT", "DOM_DEMO_WS_PORT"), "DOM_DEMO_HOST", says_where=False),
+}
+HOSTS = {"not set": None, "blank": "  ", "this machine": "127.0.0.1", "every address": "0.0.0.0"}
+# The other way to start the services that run without the composeio package, and the oldest Python they run on.
+MODULES = {"bus_storage": "services.bus_storage.server", "fingerprint_template_store": "services.fingerprint_template_store.server",
+           "coordination_relay": "services.coordination_relay.server", "service_hub": "services.service_hub.hub",
+           "print_services": "services.print_services.server"}
+PYTHONS = [p for p in (sys.executable, shutil.which("python3", path="/usr/bin")) if p]
+STARTS = {f"{name}, python {i}, {way}": (python, SERVICES[name]._replace(cwd=".", argv=argv))
+          for i, python in enumerate(PYTHONS) for name, module in MODULES.items()
+          for way, argv in {"module": ("-m", module), "script": SERVICES[name].argv}.items()
+          if argv[0] != "-m" or way == "module"}  # print_services is a package: its server.py is no script
 
 
-def _env(svc: Svc, port: int, host: str | None, tmp: Path) -> dict:
-    env = {k: v for k, v in os.environ.items() if not k.startswith(PREFIXES)}
-    env.update({k: v.format(tmp=tmp) for k, v in svc.extra_env.items()})
-    env[svc.port_env] = str(port)
-    if host is not None:
-        env[svc.host_env] = host
-    env["PYTHONPATH"] = os.pathsep.join(str(ROOT / p) for p in ("python/composebus", "python/compose_plugins", "python"))
-    env["COMPOSEIO_OVERLAY_ENV"] = "none"
+class Seen(NamedTuple):
+    addresses: set
+    log: str
+
+
+def _env(svc: Svc, host: str | None, tmp: Path) -> dict:
+    prefixes = ("COMPOSEIO_", "RELAY_", "PRINT_", "MCP_", "FINGERPRINT_", "BUS_", "DOM_", "PYTHONPATH")
+    extra = {k: v.format(tmp=tmp) for k, v in svc.extra_env.items()}
+    path = [extra.pop("PYTHONPATH_FIRST", ""), *(str(ROOT / p) for p in ("python/composebus", "python/compose_plugins", "python"))]
+    env = {k: v for k, v in os.environ.items() if not k.startswith(prefixes)}
+    env.update(extra, PYTHONPATH=os.pathsep.join(p for p in path if p), PYTHONUNBUFFERED="1", COMPOSEIO_OVERLAY_ENV="none")
+    env.update({port: "0" for port in svc.ports}, **({} if host is None else {svc.host_env: host}))
     return env
 
 
-def _wait_listening(proc: subprocess.Popen, port: int, log: Path) -> None:
+def _wait(proc: subprocess.Popen, svc: Svc, log: Path) -> Seen:
+    """Wait until the program listens on all its ports and has written what it says about them."""
     deadline = time.time() + START_TIMEOUT_S
     while time.time() < deadline:
-        if proc.poll() is not None:
-            pytest.fail(f"service ended early (status {proc.returncode}):\n{log.read_text()[-1500:]}")
-        if _on_port(proc.pid, port):
-            return
+        assert proc.poll() is None, f"{svc.argv} ended early (status {proc.returncode}):\n{log.read_text()[-1500:]}"
+        addresses, text = _listening(proc.pid), log.read_text()
+        said = text.count("no login") + text.count("this machine only")
+        if len(addresses) >= len(svc.ports) and (said >= len(svc.ports) or not svc.says_where):
+            time.sleep(0.5)  # a second line would be one too many, so give it the time to come
+            return Seen(_listening(proc.pid), log.read_text())
         time.sleep(0.3)
-    pytest.fail(f"service did not listen on {port} in {START_TIMEOUT_S} s:\n{log.read_text()[-1500:]}")
+    raise AssertionError(f"{svc.argv} did not say where it listens in {START_TIMEOUT_S} s: {addresses}\n{text[-1500:]}")
 
 
-@contextmanager
-def running(svc: Svc, tmp: Path, host: str | None):
-    """Start `svc` (host setting `host`, None = not set) on a free port; yield (pid, port, log text reader)."""
-    port, log = _free_port(), tmp / f"{svc.name}.log"
-    cmd = [sys.executable, *(str(ROOT / a) if a.endswith(".py") else a for a in svc.argv)]
+def observe(svc: Svc, host: str | None, tmp: Path, python: str = sys.executable) -> Seen:
+    """Start the program with this host setting (None = not set) on ports that the system picks, look, and stop it."""
+    (tmp / "no-sdk").mkdir()
+    (tmp / "no-sdk" / "mcp.py").write_text("raise ImportError('this server runs without the SDK')\n")
+    log = tmp / "log.txt"
     with log.open("w") as sink:
-        proc = subprocess.Popen(cmd, env=_env(svc, port, host, tmp), cwd=ROOT / svc.cwd,
-                                stdout=sink, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen([python, *svc.argv], env=_env(svc, host, tmp), cwd=ROOT / svc.cwd, stdout=sink, stderr=subprocess.STDOUT)
     try:
-        _wait_listening(proc, port, log)
-        yield proc.pid, port, log.read_text
+        return _wait(proc, svc, log)
     finally:
         proc.terminate()
         try:
@@ -115,142 +129,293 @@ def running(svc: Svc, tmp: Path, host: str | None):
             proc.wait(10)
 
 
-def _warnings_about_login(text: str) -> list[str]:
-    return [ln for ln in text.splitlines() if "WARNING" in ln and "no login" in ln]
+@pytest.fixture(scope="module")
+def seen(tmp_path_factory):
+    """Every program with every host setting, started side by side: what each test asks for is one of these."""
+    cases = {(name, host): (svc, HOSTS[host]) for name, svc in SERVICES.items() for host in HOSTS}
+    cases.update({start: (svc, None, python) for start, (python, svc) in STARTS.items()})
+    cases = dict(sorted(cases.items(), key=lambda case: "print_services" not in str(case[0])))  # those wait longest, so they go first
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        running = {case: pool.submit(observe, what[0], what[1], tmp_path_factory.mktemp("svc"), *what[2:]) for case, what in cases.items()}
+        yield lambda case: running[case].result()
+
+
+def _no_login_lines(text: str) -> list[str]:
+    return [ln for ln in text.splitlines() if "no login" in ln]
+
+
+@pytest.mark.parametrize("host", [h for h in HOSTS if h != "every address"])
+@pytest.mark.parametrize("name", SERVICES)
+def test_a_program_listens_on_this_machine_only_until_a_host_is_set(seen, name, host):
+    svc, (addresses, log) = SERVICES[name], seen((name, host))
+    assert len(addresses) == len(svc.ports) and {a for a, _ in addresses} <= LOOPBACK_ADDRESSES, addresses
+    assert _no_login_lines(log) == []
+    if svc.says_where:
+        [info] = [ln for ln in log.splitlines() if "this machine only" in ln]
+        assert svc.name in info and svc.host_env in info and all(f":{port} " in info for _, port in addresses), info
+
+
+@pytest.mark.parametrize("name", SERVICES)
+def test_a_program_opened_to_the_network_says_so_once_for_each_port(seen, name):
+    svc, (addresses, log) = SERVICES[name], seen((name, "every address"))
+    lines = _no_login_lines(log)
+    assert {a for a, _ in addresses} == {"*"} and len(addresses) == len(svc.ports), "the operator's choice was not honoured"
+    assert len(lines) == len(svc.ports), f"want one WARNING for each port, got {lines}"
+    assert all(svc.name in ln and ("WARNING" in ln or not svc.says_where) for ln in lines), lines
+    assert all(any(f" 0.0.0.0:{port}," in ln for ln in lines) for _, port in addresses), f"{addresses}: {lines}"
+
+
+@pytest.mark.parametrize("start", STARTS)
+def test_a_service_starts_as_a_script_and_as_a_module_on_each_python(seen, start):
+    assert {a for a, _ in seen(start).addresses} == {"127.0.0.1"}
 
 
 # ---------------------------------------------------------------------------------------------
-# The two checks on every standalone service
+# The parts that listen inside the caller's process. Each opener starts one and returns how to stop it.
 # ---------------------------------------------------------------------------------------------
-@pytest.mark.parametrize("svc", SERVICES, ids=lambda s: s.name)
-def test_a_service_started_with_no_settings_listens_on_this_machine_only(svc, tmp_path):
-    """SCEN-NET-LISTEN-NO-SETTINGS: no host setting; the system reports a loopback address."""
-    with running(svc, tmp_path, host=None) as (pid, port, read_log):
-        addresses, log_text = _on_port(pid, port), read_log()
-    assert addresses, "the service listens on no address at all"
-    info = [ln for ln in log_text.splitlines() if "this machine only" in ln]
-    assert len(info) == 1 and svc.host_env in info[0], f"want one INFO line naming {svc.host_env}: {info}"
-    assert set(addresses) <= LOOPBACK_ADDRESSES, f"{svc.name} listens on {addresses}, not on this machine only"
-
-
-@pytest.mark.parametrize("svc", SERVICES, ids=lambda s: s.name)
-def test_opening_a_service_to_the_network_says_so_in_one_warning(svc, tmp_path):
-    """SCEN-NET-LISTEN-OPENED: the operator sets 0.0.0.0; one WARNING names service, address, port, no login."""
-    with running(svc, tmp_path, host="0.0.0.0") as (pid, port, read_log):
-        addresses = _on_port(pid, port)
-        lines = _warnings_about_login(read_log())
-    assert "*" in addresses or "0.0.0.0" in addresses, "the operator's choice was not honoured"
-    assert len(lines) == 1, f"want exactly one 'no login' WARNING line, got {lines}"
-    assert svc.name in lines[0] and "0.0.0.0" in lines[0] and str(port) in lines[0], lines[0]
-
-
-@pytest.mark.parametrize("svc", SERVICES, ids=lambda s: s.name)
-def test_a_service_on_this_machine_only_does_not_warn(svc, tmp_path):
-    """SCEN-NET-LISTEN-LOCAL-QUIET: the operator names 127.0.0.1; nothing is said about a login."""
-    with running(svc, tmp_path, host="127.0.0.1") as (pid, port, read_log):
-        assert set(_on_port(pid, port)) <= LOOPBACK_ADDRESSES
-        assert _warnings_about_login(read_log()) == []
-
-
-# ---------------------------------------------------------------------------------------------
-# The parts of the package that listen inside the caller's process
-# ---------------------------------------------------------------------------------------------
-def _warnings(caplog) -> list[logging.LogRecord]:
-    return [r for r in caplog.records if r.levelno == logging.WARNING and "no login" in r.getMessage()]
-
-
-def _plugin(ref: str, config: dict, tmp: Path):
-    from composeio.composeserver import ComposeServer
-    from composeio.composeserver_loader import load_tenant_manifest
-    srv = ComposeServer()
-    result = load_tenant_manifest(srv, "haven", {"plugins": [{"plugin": ref, "config": config}]})
-    return srv, next(p for p in result.standup.loaded if p.name == ref.split(":")[0].rsplit(".", 1)[1])
-
-
-class Plug(NamedTuple):
-    ref: str
-    config: dict
-    name: str
-    port_of: object
-
-
-PLUGINS = [
-    Plug("composeio.plugins.fingerprint_template_store:FingerprintTemplateStorePlugin", {"http_enabled": True},
-         "fingerprint_template_store", lambda p: p.http_address[1]),
-    Plug("composeio.plugins.bus_storage:BusStoragePlugin", {"serve_http": True},
-         "bus_storage", lambda p: p._http_server.server_address[1]),
-]
-
-
-def _started_plugin(plug: Plug, tmp: Path, monkeypatch, host: str | None):
-    monkeypatch.setenv("COMPOSEIO_BUS_STORAGE_SERVICE", str(ROOT / "services/bus_storage/server.py"))
-    config = {**plug.config, "data_dir": str(tmp), "http_port": 0, **({} if host is None else {"http_host": host})}
-    return _plugin(plug.ref, config, tmp)
-
-
-@pytest.mark.parametrize("plug", PLUGINS, ids=lambda p: p.name)
-def test_a_plugin_started_with_no_host_listens_on_this_machine_only(plug, tmp_path, monkeypatch, caplog):
-    """SCEN-NET-LISTEN-NO-SETTINGS for the two plug-ins that ship in the wheel."""
-    caplog.set_level(logging.INFO)
-    srv, plugin = _started_plugin(plug, tmp_path, monkeypatch, host=None)
+def _hub_class():
     try:
-        addresses = _on_port(os.getpid(), plug.port_of(plugin))
-    finally:
-        srv.stop()
-    info = [r.getMessage() for r in caplog.records if "this machine only" in r.getMessage()]
-    assert len(info) == 1 and "http_host" in info[0], info
-    assert addresses and set(addresses) <= LOOPBACK_ADDRESSES, f"{plug.name} plug-in listens on {addresses}"
+        from composebus.peer.hub import PeerHub
+    except ImportError:  # composeio 0.1.x: the hub was in composeio
+        from composeio.peer.hub import PeerHub
+    return PeerHub
 
 
-@pytest.mark.parametrize("plug", PLUGINS, ids=lambda p: p.name)
-def test_opening_a_plugin_to_the_network_says_so_in_one_warning(plug, tmp_path, monkeypatch, caplog):
-    caplog.set_level(logging.INFO)
-    srv, plugin = _started_plugin(plug, tmp_path, monkeypatch, host="0.0.0.0")
-    try:
-        port, records = plug.port_of(plugin), _warnings(caplog)
-    finally:
-        srv.stop()
-    assert len(records) == 1, [r.getMessage() for r in records]
-    assert plug.name in records[0].getMessage() and "0.0.0.0" in records[0].getMessage() and str(port) in records[0].getMessage()
-
-
-def test_the_web_bus_module_listens_on_this_machine_only_and_warns_when_opened(caplog):
+def _web(**host):
     from composeio.web import WebBusModule
-    caplog.set_level(logging.INFO)
-    quiet = WebBusModule(port=_free_port())
-    quiet.on_ready()
-    try:
-        assert set(_on_port(os.getpid(), quiet.port)) <= LOOPBACK_ADDRESSES
-        assert _warnings(caplog) == []
-    finally:
-        quiet.on_stop()
-    opened = WebBusModule(host="0.0.0.0", port=_free_port())
-    opened.on_ready()
-    try:
-        records = _warnings(caplog)
-    finally:
-        opened.on_stop()
-    assert len(records) == 1 and "0.0.0.0" in records[0].getMessage() and str(opened.port) in records[0].getMessage()
+    module = WebBusModule(port=0, **host)
+    module.on_ready()
+    return module.on_stop
 
 
-def test_the_ws_endpoint_warns_when_it_is_opened_and_not_when_it_is_not(caplog):
+def _ws_connector(**host):
     from composeio.transport_ws import WSConnector
+    connector = WSConnector(port=0, **host)
+    connector.start()
+    return connector.stop
+
+
+def _endpoint(kind: str):
+    def start(**host):
+        from composeio.composeserver import ComposeServer
+        server = ComposeServer()
+        getattr(server, f"attach_{kind}_endpoint")(port=0, **host)
+        return server.stop
+    return start
+
+
+def _peer_hub(**host):
+    hub = _hub_class()(**host)
+    hub.start()
+    return hub.stop
+
+
+def _plugin(ref: str, **config):
+    def start(host="NOT SET"):
+        from composeio.composeserver import ComposeServer
+        from composeio.composeserver_loader import load_tenant_manifest
+        server = ComposeServer()
+        chosen = {} if host == "NOT SET" else {"http_host": host}
+        manifest = {"plugins": [{"plugin": f"composeio.plugins.{ref}", "config": {**config, "http_port": 0, **chosen}}]}
+        load_tenant_manifest(server, "haven", manifest)
+        return server.stop
+    return start
+
+
+class Part(NamedTuple):
+    start: object
+    name: str      # in its log line
+    setting: str   # in its log line
+    module: str    # where its `warn_if_open` stands
+
+
+STORE = "bus_storage:BusStoragePlugin"
+TEMPLATES = "fingerprint_template_store:FingerprintTemplateStorePlugin"
+
+
+@pytest.fixture
+def parts(tmp_path, monkeypatch):
+    monkeypatch.setenv("COMPOSEIO_BUS_STORAGE_SERVICE", str(ROOT / "services/bus_storage/server.py"))
+    data = str(tmp_path / "data")
+    return {
+        "WebBusModule": Part(_web, "WebBusModule", "host", "composeio.web"),
+        "WebSocket connector": Part(_ws_connector, "ws_endpoint", "host", "composeio.transport_ws"),
+        "WebSocket endpoint": Part(_endpoint("ws"), "ws_endpoint", "host", "composeio.transport_ws"),
+        "agent endpoint": Part(_endpoint("mcp"), "mcp_endpoint", "host", "composeio.transport_mcp"),
+        "PeerHub": Part(_peer_hub, "PeerHub", "host", _hub_class().__module__),
+        "bus_storage plug-in": Part(_plugin(STORE, data_dir=data, serve_http=True), "bus_storage", "http_host", "composeio.plugins.bus_storage"),
+        "fingerprint plug-in": Part(_plugin(TEMPLATES, data_dir=data), "fingerprint_template_store", "http_host",
+                                    "composeio.plugins.fingerprint_template_store"),
+    }
+
+
+PARTS = ["WebBusModule", "WebSocket connector", "WebSocket endpoint", "agent endpoint", "PeerHub", "bus_storage plug-in", "fingerprint plug-in"]
+NETWORK_PARTS = [p for p in PARTS if p != "agent endpoint"]  # that one refuses to listen on every address
+
+
+def _opened(start, **host) -> set[tuple[str, int]]:
+    """What the process listens on because of `start`."""
+    before = _listening(os.getpid())
+    stop = start(**host)
+    try:
+        return _listening(os.getpid()) - before
+    finally:
+        stop()
+
+
+def _lines(caplog, level: int) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "composeio.listen" and r.levelno == level]
+
+
+@pytest.mark.parametrize("host", [{}, {"host": None}, {"host": ""}, {"host": "  "}, {"host": "127.0.0.1"}], ids=lambda h: repr(h.get("host", "not set")))
+@pytest.mark.parametrize("name", PARTS)
+def test_a_part_listens_on_this_machine_only_until_a_host_is_set(parts, name, host, caplog):
+    if name == "agent endpoint":
+        pytest.importorskip("mcp")
+        if not (host.get("host", "set") or "").strip():
+            pytest.skip("this endpoint refuses a blank host: test_the_agent_endpoint_refuses_every_address")
     caplog.set_level(logging.INFO)
-    local = WSConnector(port=0)
-    local.start()
+    [(address, port)] = _opened(parts[name].start, **host)
+    assert address in LOOPBACK_ADDRESSES
+    assert _lines(caplog, logging.WARNING) == []
+    [info] = _lines(caplog, logging.INFO)
+    assert f"{parts[name].name} listens on 127.0.0.1:{port} " in info and f"set {parts[name].setting} " in info
+
+
+@pytest.mark.parametrize("name", NETWORK_PARTS)
+def test_a_part_opened_to_the_network_says_so_once(parts, name, caplog):
+    [(address, port)] = _opened(parts[name].start, host="0.0.0.0")
+    assert address == "*", "the operator's choice was not honoured"
+    [line] = _lines(caplog, logging.WARNING)
+    assert f"{parts[name].name} listens on 0.0.0.0:{port}," in line and "no login" in line
+
+
+@pytest.mark.parametrize("host", [["127.0.0.1"], ["0.0.0.0", "::"], b"0.0.0.0", 0], ids=repr)
+@pytest.mark.parametrize("name", PARTS)
+def test_a_host_that_is_no_text_opens_nothing(parts, name, host):
+    before = _listening(os.getpid())
+    if "plug-in" in name:  # the plug-in's config is refused, so the server runs without it
+        if host == b"0.0.0.0":
+            pytest.skip("the config library reads these bytes as the text 0.0.0.0, so the plug-in is opened as for that text")
+        assert _opened(parts[name].start, host=host) == set()
+    else:
+        with pytest.raises(TypeError, match="the host to listen on must be a text or None"):
+            parts[name].start(host=host)
+    assert _listening(os.getpid()) == before
+
+
+@pytest.mark.parametrize("name", PARTS)
+def test_an_error_after_the_port_is_open_closes_it(parts, name, monkeypatch):
+    if name == "agent endpoint":
+        pytest.importorskip("mcp")
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("planted")
+    monkeypatch.setattr(f"{parts[name].module}.warn_if_open", broken)
+    before = _listening(os.getpid())
+    stop = None
     try:
-        assert set(_on_port(os.getpid(), local.bound_port)) <= LOOPBACK_ADDRESSES
-        assert _warnings(caplog) == []
-    finally:
-        local.stop()
-    opened = WSConnector(host="0.0.0.0", port=0)
-    opened.start()
-    try:
-        records = _warnings(caplog)
-        port = opened.bound_port
-    finally:
-        opened.stop()
-    assert len(records) == 1 and "0.0.0.0" in records[0].getMessage() and str(port) in records[0].getMessage()
+        stop = parts[name].start()
+    except RuntimeError as exc:
+        assert "planted" in str(exc)
+    still_open = _listening(os.getpid()) - before
+    if stop:
+        stop()
+    assert still_open == set()
+
+
+def test_a_page_that_failed_to_start_can_be_stopped(monkeypatch):
+    """`on_stop` waits for the server's loop to end, so it must not know a server whose loop never ran."""
+    from composeio import web
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("planted")
+    monkeypatch.setattr(web, "warn_if_open", broken)
+    module = web.WebBusModule(port=0)
+    with pytest.raises(RuntimeError, match="planted"):
+        module.on_ready()
+    stopping = threading.Thread(target=module.on_stop, daemon=True)
+    stopping.start()
+    stopping.join(5)
+    assert not stopping.is_alive()
+
+
+def _connector(kind: str, **settings):
+    from composeio.composeserver import ComposeServer
+    if kind == "agent":
+        pytest.importorskip("mcp")
+        from composeio.transport_mcp import MCPConnector as Connector
+    else:
+        from composeio.transport_ws import WSConnector as Connector
+    return Connector(registry=ComposeServer(), **settings)
+
+
+@pytest.mark.parametrize("kind", ["WebSocket", "agent"])
+def test_a_start_that_failed_can_be_stopped_and_tried_again(kind):
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        connector = _connector(kind, port=taken.getsockname()[1])
+        with pytest.raises(RuntimeError, match="failed to bind"):
+            connector.start()
+        connector.stop()
+    assert _opened(lambda: connector.start() or connector.stop) == {("127.0.0.1", connector.port)}
+
+
+@pytest.mark.parametrize("kind", ["WebSocket", "agent"])
+def test_a_start_that_gave_up_waiting_does_not_open_the_port_later(kind, monkeypatch):
+    """A slow name server: the answer comes after `start()` has raised."""
+    real, before = socket.getaddrinfo, _listening(os.getpid())
+
+    def slow(host, *args, **kwargs):
+        if host == "slow.test":
+            time.sleep(0.6)
+            host = "127.0.0.1"
+        return real(host, *args, **kwargs)
+    monkeypatch.setattr(socket, "getaddrinfo", slow)
+    connector = _connector(kind, host="slow.test", port=0)
+    connector.start_timeout_s = 0.3
+    with pytest.raises(RuntimeError, match="failed to bind"):
+        connector.start()
+    time.sleep(1)
+    assert _listening(os.getpid()) == before
+
+
+def test_a_peer_hub_with_a_token_warns_and_does_not_say_that_it_has_no_login(caplog):
+    with_token = _hub_class()(auth_token="planted", host="0.0.0.0")
+    with_token.start()
+    with_token.stop()
+    [line] = _lines(caplog, logging.WARNING)
+    assert "PeerHub listens on 0.0.0.0:" in line and "token" in line and "no login" not in line
+    assert "planted" not in line, "a token is never written to the log"
+
+
+# ---------------------------------------------------------------------------------------------
+# The agent endpoint refuses to listen on every address, however that is written
+# ---------------------------------------------------------------------------------------------
+EVERY_ADDRESS = ["", "  ", None, "*", "0.0.0.0", " 0.0.0.0 ", "0", "0.0", "0x0", "000.0.0.0", "::", "[::]", "::0", "0:0:0:0:0:0:0:0",
+                 "::ffff:0.0.0.0", "::%1"]
+
+
+@pytest.mark.parametrize("host", EVERY_ADDRESS, ids=repr)
+def test_the_agent_endpoint_refuses_every_address(host):
+    from composeio.transport_mcp import MCPConnector, UnsafeBindError
+    with pytest.raises(UnsafeBindError):
+        MCPConnector(host=host)
+
+
+def test_the_agent_endpoint_refuses_a_name_that_means_every_address(monkeypatch):
+    """A name is looked up when the endpoint starts, so it is judged then, before a port is open."""
+    pytest.importorskip("mcp")
+    from composeio.composeserver import ComposeServer
+    real = socket.getaddrinfo
+
+    def lookup(host, *args, flags=0, **kwargs):
+        by_name = host == "everything.test" and not flags & socket.AI_NUMERICHOST
+        return real("0.0.0.0" if by_name else host, *args, flags=flags, **kwargs)
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    server, before = ComposeServer(), _listening(os.getpid())
+    with pytest.raises(RuntimeError, match="refus"):
+        server.attach_mcp_endpoint(host="everything.test", port=0)
+    assert _listening(os.getpid()) == before
 
 
 def _own_network_address() -> str | None:
@@ -264,164 +429,18 @@ def _own_network_address() -> str | None:
     return None if ip.startswith("127.") else ip
 
 
-def test_the_mcp_endpoint_listens_here_by_default_and_warns_when_given_a_network_address(caplog):
+def test_the_agent_endpoint_on_a_network_address_says_so_once(parts, caplog):
     pytest.importorskip("mcp")
     ip = _own_network_address()
     if ip is None:
         pytest.skip("this machine has no network address besides loopback")
-    from composeio.composeserver import ComposeServer
-    caplog.set_level(logging.INFO)
-    srv = ComposeServer()
-    try:
-        local = srv.attach_mcp_endpoint(port=0)
-        assert set(_on_port(os.getpid(), local._bound_port)) <= LOOPBACK_ADDRESSES
-        assert _warnings(caplog) == []
-        opened = srv.attach_mcp_endpoint(host=ip, port=0)
-        records, port = _warnings(caplog), opened._bound_port
-    finally:
-        srv.stop()
-    assert len(records) == 1 and ip in records[0].getMessage() and str(port) in records[0].getMessage()
+    assert {a for a, _ in _opened(parts["agent endpoint"].start, host=ip)} == {ip}
+    [line] = _lines(caplog, logging.WARNING)
+    assert f"mcp_endpoint listens on {ip}:" in line and "no login" in line
 
 
-# ---------------------------------------------------------------------------------------------
-# The one shared decision
-# ---------------------------------------------------------------------------------------------
-def test_this_run_uses_the_clones_own_composebus():
+def test_this_run_uses_the_composebus_of_this_checkout():
+    """An installed composebus of another version would make every line above a statement about other code."""
     import composebus
     print("composebus.__file__ =", composebus.__file__)
-    assert Path(composebus.__file__).resolve().is_relative_to(ROOT), composebus.__file__
-
-
-def test_the_decision_is_made_in_one_place(caplog):
-    """REQ-NET-LISTEN-LOCAL-DEFAULT, rule 1 and 2, on the shared function itself."""
-    from composeio import listen_policy as lp
-    assert lp.listen_host(None) == lp.listen_host("") == lp.listen_host("  ") == "127.0.0.1"
-    assert lp.listen_host("192.0.2.10") == "192.0.2.10"
-    for quiet in ("127.0.0.1", "127.1.2.3", "::1", "localhost"):
-        assert lp.is_loopback(quiet), quiet
-    for open_ in ("0.0.0.0", "::", "192.0.2.10", "example.test", "*"):
-        assert not lp.is_loopback(open_), open_
-    caplog.set_level(logging.INFO)
-    assert lp.warn_if_open("demo", "127.0.0.1", 9, "DEMO_HOST") is False
-    assert [r.levelno for r in caplog.records] == [logging.INFO] and "DEMO_HOST" in caplog.records[0].getMessage()
-    assert lp.warn_if_open("demo", "0.0.0.0", 9) is True
-    assert [r.levelno for r in caplog.records] == [logging.INFO, logging.WARNING]
-
-
-COPY_FILES = [ROOT / "services" / d / "listen_policy.py"
-              for d in ("bus_storage", "fingerprint_template_store", "coordination_relay", "print_services")]
-HUB = ROOT / "services" / "service_hub" / "hub.py"
-BEGIN, END = "# --- listen_policy: begin (verbatim copy; tests/test_listen_on_this_machine.py)\n", "# --- listen_policy: end\n"
-
-
-def test_every_standalone_copy_is_the_canonical_text():
-    """The services are separate programs, so each carries the text; this test makes drift impossible."""
-    canonical = CANONICAL.read_text()
-    assert [str(p.relative_to(ROOT)) for p in COPY_FILES if not p.is_file() or p.read_text() != canonical] == []
-    hub = HUB.read_text()
-    assert BEGIN in hub and END in hub, "the hub carries the text between markers"
-    assert hub.split(BEGIN, 1)[1].split(END, 1)[0] == canonical
-
-
-# ---------------------------------------------------------------------------------------------
-# A listener that nobody listed
-# ---------------------------------------------------------------------------------------------
-SCAN_DIRS = ("python/composeio", "python/composebus/composebus", "python/compose_plugins/compose_plugins",
-             "services", "apps", "compose_projects", "admin", "simulator", "tools", "scripts")
-SERVER_CALLS = {"ThreadingHTTPServer", "HTTPServer", "TCPServer", "ThreadingTCPServer", "UDPServer",
-                "ThreadingUDPServer", "TCPSite", "create_server", "start_server", "create_datagram_endpoint"}
-SERVER_BASES = ("HTTPServer", "TCPServer", "UDPServer")
-
-# Listeners that do not use the shared decision, each with the reason that makes that safe.
-EXEMPT = {
-    "python/compose_plugins/compose_plugins/host.py": "binds 127.0.0.1 itself, to find a free port, and releases it",
-    "python/composeio/peer/socketcan.py": "a CAN socket, not a network address",
-    "services/can_mqtt_bridge/stress.py": "a CAN socket, not a network address",
-    "python/composebus/composebus/peer/hub.py": "defaults to 127.0.0.1 and asks for a token; composebus is a separate package",
-    "python/composeio/render/dom/server.py": "demo, left out of the wheel (setup.py), host defaults to 127.0.0.1",
-    "python/composeio/render/dom/demo_composeserver.py": "demo, left out of the wheel (setup.py), host defaults to 127.0.0.1",
-}
-
-
-def _called_name(node: ast.Call) -> str:
-    f = node.func
-    return f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "")
-
-
-def _owner(node: ast.Call) -> str:
-    f = node.func
-    return ast.unparse(f.value) if isinstance(f, ast.Attribute) else ""
-
-
-def _server_subclasses(tree: ast.AST) -> set[str]:
-    return {c.name for c in ast.walk(tree) if isinstance(c, ast.ClassDef)
-            and any(any(b in ast.unparse(base) for b in SERVER_BASES) for base in c.bases)}
-
-
-def _opens_a_socket(node: ast.Call, subclasses: set[str], websockets: bool) -> bool:
-    name, owner = _called_name(node), _owner(node)
-    if name in SERVER_CALLS or name in subclasses or name.endswith("ThreadingServer"):
-        return True
-    if name == "serve" and ("websockets" in owner or websockets) or name in ("run", "Config") and owner == "uvicorn":
-        return True
-    return name == "listen" and bool(node.args) or name == "bind" and bool(node.args) and isinstance(node.args[0], ast.Tuple)
-
-
-def listeners_in(source: str) -> list[int]:
-    """Line numbers of the calls in `source` that open a listening socket."""
-    tree = ast.parse(source)
-    subclasses, websockets = _server_subclasses(tree), "websockets" in source
-    return sorted(n.lineno for n in ast.walk(tree)
-                  if isinstance(n, ast.Call) and _opens_a_socket(n, subclasses, websockets))
-
-
-def _shipped_files(root: Path) -> list[Path]:
-    files = [p for d in SCAN_DIRS if (root / d).is_dir() for p in (root / d).rglob("*.py")]
-    return [p for p in files if "tests" not in p.parts and not p.name.startswith(("test_", "conftest"))]
-
-
-def unlisted_listeners(root: Path) -> list[str]:
-    """Files under `root` that open a listening socket and neither use the shared decision nor are exempt."""
-    found = []
-    for path in _shipped_files(root):
-        rel = path.relative_to(root).as_posix()
-        text = path.read_text(errors="replace")
-        if listeners_in(text) and "listen_policy" not in text and rel not in EXEMPT:
-            found.append(rel)
-    return sorted(found)
-
-
-def test_no_listener_in_the_repository_bypasses_the_shared_decision():
-    assert unlisted_listeners(ROOT) == []
-
-
-def test_the_exemptions_are_still_listeners_and_still_explained():
-    stale = [rel for rel, why in EXEMPT.items()
-             if not why or not (ROOT / rel).is_file() or not listeners_in((ROOT / rel).read_text())]
-    assert stale == []
-
-
-def test_the_scan_finds_a_planted_service_nobody_listed(tmp_path):
-    """Positive control: the scan is not a check that can only pass."""
-    (tmp_path / "services" / "newest").mkdir(parents=True)
-    planted = tmp_path / "services" / "newest" / "server.py"
-    planted.write_text("from http.server import ThreadingHTTPServer\n"
-                       "class _S(ThreadingHTTPServer):\n    pass\n"
-                       "def main():\n    _S(('0.0.0.0', 9), object).serve_forever()\n")
-    assert unlisted_listeners(tmp_path) == ["services/newest/server.py"]
-    planted.write_text(planted.read_text() + "from listen_policy import listen_host\n")
-    assert unlisted_listeners(tmp_path) == []
-
-
-@pytest.mark.parametrize("source", [
-    "import uvicorn\nuvicorn.run(app, host='0.0.0.0')\n",
-    "import websockets\nasync def f():\n    await websockets.serve(h, '0.0.0.0', 1)\n",
-    "import socket\ns = socket.socket()\ns.bind(('', 1))\ns.listen(5)\n",
-    "from aiohttp import web\nsite = web.TCPSite(runner, '0.0.0.0', 1)\n",
-    "import asyncio\nasyncio.start_server(h, '0.0.0.0', 1)\n",
-    "from http.server import HTTPServer\nHTTPServer(('', 1), H)\n",
-    "svc = load()\nsvc._ThreadingServer(('', 1), H)\n",
-    "from websockets.asyncio.server import serve\nasync def f():\n    await serve(h, '0.0.0.0', 1)\n",
-], ids=["uvicorn", "websockets", "raw-socket", "aiohttp", "asyncio", "stdlib-http", "server-built-elsewhere", "bare-serve"])
-def test_the_scan_knows_each_way_a_socket_is_opened(source):
-    assert listeners_in(source) != []
+    assert Path(composebus.__file__).with_name("transport.py").read_text() == (ROOT / "python/composebus/composebus/transport.py").read_text()

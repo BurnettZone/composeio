@@ -299,11 +299,15 @@ def render_ui() -> str:
 
 
 def main():
-    from listen_policy import listen_host, warn_if_open  # sibling file; the script dir is on the path
+    if __package__:  # started as `python -m services.<name>.server`, or as a script
+        from .listen_policy import listen_host, warn_if_open
+    else:
+        from listen_policy import listen_host, warn_if_open
     host = listen_host(os.environ.get("RELAY_HOST"))  # this machine, unless the operator names another address
     port = int(os.environ.get("RELAY_PORT", "8422"))
     server = _ThreadingServer((host, port), RelayHandler)
-    logger.info(f"Coordination Relay listening on {host}:{server.server_address[1]}")
+    port = server.server_address[1]  # the one that was bound: for port 0 the system picks it
+    logger.info(f"Coordination Relay listening on {host}:{port}")
     warn_if_open("coordination_relay", host, port, "RELAY_HOST")
     try:
         server.serve_forever()

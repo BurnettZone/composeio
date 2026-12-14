@@ -347,7 +347,7 @@ class FingerprintTemplateStorePlugin(ComposePlugin):
             description="Directory holding template files (SEPARATE from "
                         "bus_storage's assets/). One file per opaque id.",
         )
-        http_host: str = Field(
+        http_host: Optional[str] = Field(
             default="127.0.0.1",
             description="HTTP bind host for the existing-caller REST surface. "
                         "This machine only, unless you name another address; "
@@ -479,15 +479,19 @@ class FingerprintTemplateStorePlugin(ComposePlugin):
     def _start_http(self) -> None:
         handler = _make_http_handler(self._store)
         host = listen_host(self.config.http_host)
-        self._http = _ThreadingHTTPServer((host, self.config.http_port), handler)
+        http = _ThreadingHTTPServer((host, self.config.http_port), handler)
+        try:
+            warn_if_open("fingerprint_template_store", host, http.server_address[1], "http_host")
+        except Exception:
+            http.server_close()
+            raise
+        self._http = http
         self._http_thread = threading.Thread(
             target=self._http.serve_forever, name="fp-template-store-http",
             daemon=True)
         self._http_thread.start()
         logger.info("fingerprint_template_store HTTP listening on %s",
                     self._http.server_address)
-        warn_if_open("fingerprint_template_store", host, self._http.server_address[1],
-                     "http_host")
 
     def stop(self) -> None:
         if self._bus is not None:

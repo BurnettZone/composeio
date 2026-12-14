@@ -223,6 +223,11 @@ def build_mcp_sdk_server(app: ComposeApp, config: dict):
     return mcp_server, sessions, _current_session_id, _get_session
 
 
+def _say_where(config: dict, port: int) -> None:
+    """Once the port is bound, in both modes."""
+    warn_if_open("composer_mcp", config["host"], port, "MCP_HOST or --host")
+
+
 def _try_mcp_sdk_server(app: ComposeApp, config: dict) -> bool:
     """Attempt to run using the MCP Python SDK. Returns False if not available."""
     try:
@@ -266,7 +271,14 @@ def _try_mcp_sdk_server(app: ComposeApp, config: dict) -> bool:
     )
 
     logger.info(f"Starting MCP server (SDK mode) on {config['host']}:{config['port']}")
-    uvicorn.run(starlette_app, host=config["host"], port=config["port"])
+
+    class Server(uvicorn.Server):
+        async def startup(self, sockets=None):
+            await super().startup(sockets)  # it ends the program itself when the port is taken
+            if self.started:
+                _say_where(config, self.servers[0].sockets[0].getsockname()[1])
+
+    Server(uvicorn.Config(starlette_app, host=config["host"], port=config["port"])).run()
     return True
 
 
@@ -285,6 +297,27 @@ class MCPSession:
         self.message_queue: asyncio.Queue = asyncio.Queue()
         self.messages_endpoint = f"/messages/{session_id}"
         self.created_at = time.time()
+
+
+async def _run_site(runner, config: dict) -> None:
+    from aiohttp import web
+
+    await runner.setup()
+    site = web.TCPSite(runner, config["host"], config["port"])
+    await site.start()
+    _say_where(config, runner.addresses[0][1])
+
+    logger.info(
+        f"MCP server (fallback mode) listening on "
+        f"http://{config['host']}:{config['port']}/sse"
+    )
+
+    try:
+        await asyncio.Event().wait()  # until the program is stopped
+    except asyncio.CancelledError:
+        pass
+    finally:
+        await runner.cleanup()
 
 
 async def run_fallback_server(app: ComposeApp, config: dict) -> None:
@@ -392,24 +425,7 @@ async def run_fallback_server(app: ComposeApp, config: dict) -> None:
     web_app.router.add_post("/messages/{session_id}", handle_messages)
     web_app.router.add_get("/health", handle_health)
 
-    runner = web.AppRunner(web_app)
-    await runner.setup()
-    site = web.TCPSite(runner, config["host"], config["port"])
-    await site.start()
-
-    logger.info(
-        f"MCP server (fallback mode) listening on "
-        f"http://{config['host']}:{config['port']}/sse"
-    )
-
-    # Run forever
-    try:
-        while True:
-            await asyncio.sleep(3600)
-    except asyncio.CancelledError:
-        pass
-    finally:
-        await runner.cleanup()
+    await _run_site(web.AppRunner(web_app), config)
 
 
 async def _handle_jsonrpc(
@@ -496,7 +512,7 @@ def main():
     # Build config from env vars + CLI overrides
     config = get_config()
     if args.host:
-        config["host"] = args.host
+        config["host"] = listen_host(args.host)
     if args.port:
         config["port"] = args.port
     if args.mqtt_broker:
@@ -512,7 +528,6 @@ def main():
     compose_app = create_compose_app(config)
     compose_app.start()
     logger.info("ComposeApp started (MQTT transport connected)")
-    warn_if_open("composer_mcp", config["host"], config["port"], "MCP_HOST or --host")
 
     # Try MCP SDK first, fall back to aiohttp
     if not _try_mcp_sdk_server(compose_app, config):

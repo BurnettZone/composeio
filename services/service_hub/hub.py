@@ -1,4 +1,55 @@
-"""ComposeIO Service Hub v2 — workload + ComposeApp supervisor.
+# --- listen_policy: begin (a copy, word for word: scripts/sync_listen_policy.py writes it)
+"""Where a service listens: this machine, unless its operator names another address.
+
+The one place that decides. A listener asks `listen_host` for the address to bind, and tells
+`warn_if_open` the address and the port once they are bound. Nothing here opens a socket.
+
+This file uses the standard library only and runs on Python 3.9, so that a program that is
+deployed without the composeio package can carry a copy, word for word. Run
+scripts/sync_listen_policy.py after a change here; tests/test_listen_register.py fails while a
+copy differs.
+"""
+from __future__ import annotations
+
+import ipaddress
+import logging
+
+LOOPBACK = "127.0.0.1"
+_log = logging.getLogger("composeio.listen")
+
+
+def listen_host(requested: str | None) -> str:
+    """The address to bind: what the operator set, or this machine when nothing (None, or only blanks) was set."""
+    if requested is not None and not isinstance(requested, str):
+        raise TypeError(f"the host to listen on must be a text or None, not {type(requested).__name__}: {requested!r}")
+    return (requested or "").strip() or LOOPBACK
+
+
+def is_loopback(host: str) -> bool:
+    """True when `host` can be reached from this machine only (127.0.0.0/8, ::1, localhost)."""
+    name = host.strip().strip("[]").lower()
+    if name == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(name).is_loopback
+    except ValueError:
+        return False
+
+
+def warn_if_open(service: str, host: str, port: int, setting: str = "its host setting", token_set: bool = False) -> bool:
+    """Say, in one WARNING line, that other machines can reach `service`, and whether it asks them for anything.
+
+    A service on this machine only says so in one INFO line instead, naming `setting`, the one that opens it:
+    a container whose published port reaches nothing is otherwise silent."""
+    if is_loopback(host):
+        _log.info("%s listens on %s:%s (this machine only); set %s to change that", service, host, port, setting)
+        return False
+    _log.warning("%s listens on %s:%s, so other machines on the network can reach it, and it %s", service, host, port,
+                 "asks them only for its token" if token_set else "has no login")
+    return True
+# --- listen_policy: end
+
+__doc__ = """ComposeIO Service Hub v2 — workload + ComposeApp supervisor.
 
 DP-CIO-24: Compute-intensive work runs on a service hub, not edge devices.
 
@@ -21,7 +72,6 @@ ComposeApp format:
     See SPEC:CIO-SERVICE-HUB-V2 for full schema.
 """
 
-from __future__ import annotations
 import json
 import logging
 import os
@@ -39,53 +89,6 @@ from urllib.parse import urlparse, parse_qs
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("service_hub")
-
-# --- listen_policy: begin (verbatim copy; tests/test_listen_on_this_machine.py)
-"""Where a service listens: this machine, unless its operator names another address.
-
-The one place that decides ([REQ-NET-LISTEN-LOCAL-DEFAULT]). A service asks `listen_host` for the
-address to bind, and tells `warn_if_open` once it knows its port
-(and the name of the setting that opens it). Nothing here opens a socket.
-
-This file uses the standard library only, so that a service that is deployed on its own can carry
-a verbatim copy (Python 3.10 or newer, for `str | None`). The copies are checked against this
-file by tests/test_listen_on_this_machine.py.
-"""
-import ipaddress
-import logging
-
-LOOPBACK = "127.0.0.1"
-_log = logging.getLogger("composeio.listen")
-
-
-def listen_host(requested: str | None) -> str:
-    """The address to bind: what the operator set, or this machine when nothing (or only blanks) was set."""
-    return (requested or "").strip() or LOOPBACK
-
-
-def is_loopback(host: str) -> bool:
-    """True when `host` can be reached from this machine only (127.0.0.0/8, ::1, localhost)."""
-    name = host.strip().strip("[]").lower()
-    if name == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(name).is_loopback
-    except ValueError:
-        return False
-
-
-def warn_if_open(service: str, host: str, port: int, setting: str = "its host setting") -> bool:
-    """Say, in one WARNING line, that `service` can be reached from other machines and has no login.
-
-    A service on this machine only says so in one INFO line instead, naming `setting`, the one that opens it:
-    a container whose published port reaches nothing is otherwise silent."""
-    if is_loopback(host):
-        _log.info("%s listens on %s:%s (this machine only); set %s to change that", service, host, port, setting)
-        return False
-    _log.warning("%s listens on %s:%s, so other machines on the network can reach it, and it has no login",
-                 service, host, port)
-    return True
-# --- listen_policy: end
 
 # ---------------------------------------------------------------------------
 # Directories
@@ -1222,8 +1225,9 @@ class ServiceHub:
         self._http_server = _ThreadingServer((HUB_HOST, HUB_PORT), handler_class)
         self._http_thread = Thread(target=self._http_server.serve_forever, daemon=True)
         self._http_thread.start()
-        logger.info(f"Hub API listening on port {self._http_server.server_address[1]}")
-        warn_if_open("service_hub", HUB_HOST, HUB_PORT, "COMPOSEIO_HUB_HOST")
+        port = self._http_server.server_address[1]  # the one that was bound: for port 0 the system picks it
+        logger.info(f"Hub API listening on port {port}")
+        warn_if_open("service_hub", HUB_HOST, port, "COMPOSEIO_HUB_HOST")
 
     def supervise_loop(self):
         """Main supervision loop — check workloads (2s) and apps (5s cycle).

@@ -269,7 +269,7 @@ class BusStoragePlugin(ComposePlugin):
         serve_http: bool = False
         #: HTTP bind host/port when serve_http is set (extant COMPOSEIO_HOST/PORT). This
         #: machine only, unless you name another address; the HTTP face has no login.
-        http_host: str = "127.0.0.1"
+        http_host: Optional[str] = "127.0.0.1"
         http_port: int = 8420
 
     name = "bus_storage"
@@ -492,6 +492,11 @@ class BusStoragePlugin(ComposePlugin):
             host = listen_host(self.config.http_host)
             server = svc._ThreadingServer(
                 (host, self.config.http_port), svc.BusStorageHandler)
+            try:
+                warn_if_open("bus_storage", host, server.server_address[1], "http_host")
+            except Exception:
+                server.server_close()
+                raise
             self._http_server = server
             self._http_thread = threading.Thread(
                 target=server.serve_forever, name="bus_storage-http", daemon=True)
@@ -499,6 +504,5 @@ class BusStoragePlugin(ComposePlugin):
             # the port the SERVER bound (config 0 = "any free port"): a test or operator learns it from here,
             # never from a free-port guess ([CXC-NL-HTTP-BIND-NAME-LOOKUP]). Logged only once the socket LISTENS.
             logger.info("bus_storage HTTP face on %s:%s", host, server.server_address[1])
-            warn_if_open("bus_storage", host, server.server_address[1], "http_host")
         except Exception:  # noqa: BLE001 - HTTP is additive, the bus face is not
             logger.exception("bus_storage HTTP face failed to start (bus face unaffected)")
