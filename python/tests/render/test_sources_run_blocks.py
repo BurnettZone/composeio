@@ -64,8 +64,12 @@ JOIN_BUDGET_S = 2.0
 # (~15ms warm, ~350ms COLD on the first git in a process). ALIVE_WINDOW_S sits
 # between the two, so a snapshot at the window RACED a cold git. WHETHER the
 # manifest reaches the redirected stream is SOB-C3's invariant; WHEN it lands is
-# not — so this budget must exceed a cold seed, comfortably.
-MANIFEST_BUDGET_S = 2.0
+# not — so this budget must exceed a cold seed, comfortably. The wait ends the
+# moment the line is there, so a generous budget costs nothing on a quiet
+# machine; it is 30s, like PARKED_BUDGET_S, because a loaded machine can delay
+# the line by seconds and 2s turned that delay into a failure that says nothing
+# about the manifest. This is a bound on an event, not a measurement.
+MANIFEST_BUDGET_S = 30.0
 # leg 2c waits (bounded) until the source first CONSULTS its stop Event — the
 # moment it reaches its parking point. Before that, a source may still be in its
 # synchronous first tick, which does real host I/O: lts_engine_status builds the

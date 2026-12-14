@@ -191,6 +191,15 @@ def _fixture_repo():
             },
             "touch python/ AND services/ (top-level) in one commit",
         )
+        # A workflow file, then a note beside it: the first is read by tests (the merge queue's
+        # own), the second is not a workflow.
+        shas["workflow"] = _commit(
+            tmp, {".github/workflows/merge-queue.yml": "name: merge-queue\n"},
+            "touch a workflow file",
+        )
+        shas["workflownote"] = _commit(
+            tmp, {".github/workflows/NOTES.md": "n\n"}, "touch a note beside the workflows",
+        )
         yield tmp, script, shas
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -441,3 +450,63 @@ def test_real_landing_range_selects_the_python_suite_where_cached_runs_nothing()
     assert counted, res.stdout
     n_python = int(counted[0].split("changed files,")[1].split("python")[0].strip())
     assert n_python > 0, counted[0]
+
+
+# --------------------------------------------------------------------------------------
+# 5. A change to a workflow file runs the tests that read merge-queue.yml. Before this arm it
+#    was a docs-shaped change to the gate: "no python changes -> pass", with no test run.
+# --------------------------------------------------------------------------------------
+
+#: The tests that read .github/workflows/merge-queue.yml.
+WORKFLOW_TESTS = [
+    "tests/test_merge_queue_render_gating.py",
+    "tests/test_queue_leakcheck_reread.py",
+    "tests/test_function_limits_gate.py",
+    "tests/test_render_spec_ci_claim.py",
+    "python/tests/render/test_precommit_gate_reachability.py",
+]
+
+
+def test_a_changed_workflow_file_selects_the_tests_that_read_it():
+    with _fixture_repo() as (repo, script, shas):
+        res = _run_script(
+            ["--range", f"{shas['multitree']}..{shas['workflow']}", "--dry-run"], script=script
+        )
+        assert res.returncode == 0, res.stderr
+        tokens = _plan_suite_tokens(res.stdout)
+        assert tokens == WORKFLOW_TESTS, res.stdout
+        assert "-> workflow tests (the tests that read .github/workflows/merge-queue.yml)" in res.stdout, res.stdout
+        assert "pass (skipping tests)" not in res.stdout, res.stdout
+        # It is not the python arm: no python changed, so the python suite must not be dragged in.
+        assert "python suite" not in res.stdout, res.stdout
+
+
+def test_a_staged_workflow_file_selects_them_too():
+    with _fixture_repo() as (repo, script, shas):
+        _write(repo, ".github/workflows/other.yml", "name: other\n")
+        _git(repo, "add", ".github/workflows/other.yml")
+        res = _run_script(["--dry-run"], script=script)
+        assert res.returncode == 0, res.stderr
+        assert _plan_suite_tokens(res.stdout) == WORKFLOW_TESTS, res.stdout
+
+
+def test_a_file_beside_the_workflows_that_is_not_one_selects_nothing():
+    """The arm is for a workflow file: `*.yml` or `*.yaml` under .github/workflows/."""
+    with _fixture_repo() as (repo, script, shas):
+        res = _run_script(
+            ["--range", f"{shas['workflow']}..{shas['workflownote']}", "--dry-run"], script=script
+        )
+        assert res.returncode == 0, res.stderr
+        assert _plan_suite_tokens(res.stdout) == [], res.stdout
+        assert "no python changes" in res.stdout, res.stdout
+
+
+def test_the_tests_the_workflow_arm_names_exist_and_it_runs_them_in_one_pytest_call():
+    """A name that matches no file makes pytest fail ("file or directory not found"), but only in
+    the commit that happens to touch a workflow: so the names are held to the files here. The call
+    has the shape that test_precommit_gate_reachability.py parses."""
+    for name in WORKFLOW_TESTS:
+        assert os.path.isfile(os.path.join(REPO_ROOT, name)), name
+    with open(SCRIPT, encoding="utf-8") as fh:
+        text = fh.read()
+    assert f'( cd "$REPO_ROOT" && "$PY" -m pytest {" ".join(WORKFLOW_TESTS)} -q -p no:cacheprovider )' in text
