@@ -27,6 +27,7 @@ import time
 from typing import Any, Callable
 
 from composeio.bus import pattern_matches
+from composeio.listen_policy import listen_host, warn_if_open
 from composeio.transport import BusMessage, MessageType, Transport
 from composeio.transport_contract import FarSide, TransportProfile
 from composeio.peer import frame as F
@@ -111,7 +112,7 @@ class PeerHub(Transport):
         self,
         auth_token: str = "",
         resolver: Callable[[str], bytes | None] | None = None,
-        host: str = "127.0.0.1",
+        host: str | None = "127.0.0.1",
         port: int = 0,
         peer_id: str = "hub",
     ):
@@ -123,7 +124,7 @@ class PeerHub(Transport):
 
         self.auth_token = auth_token
         self.resolver = resolver
-        self._host = host
+        self._host = listen_host(host)
         self._req_port = port
         self.peer_id = peer_id
 
@@ -206,10 +207,15 @@ class PeerHub(Transport):
         if self._running:
             return
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((self._host, self._req_port))
-        srv.listen(8)
-        self._port = srv.getsockname()[1]
+        try:
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind((self._host, self._req_port))
+            srv.listen(8)
+            self._port = srv.getsockname()[1]
+            warn_if_open("PeerHub", self._host, self._port, "host", token_set=bool(self.auth_token))
+        except Exception:
+            srv.close()
+            raise
         self._server = srv
         self._running = True
         threading.Thread(target=self._accept_loop, name="hub-accept",

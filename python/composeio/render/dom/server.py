@@ -42,6 +42,8 @@ try:
 except Exception as exc:  # pragma: no cover
     raise ImportError("the DOM demo server needs the 'websockets' package") from exc
 
+from composeio.listen_policy import listen_host, warn_if_open
+
 from .validation import validate_config_result
 
 _DOM_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -179,7 +181,9 @@ async def _ws_main(host: str, port: int) -> None:
         finally:
             bus.peers.discard(peer)
 
-    async with websockets.serve(handler, host, port):
+    async with websockets.serve(handler, host, port) as server:
+        port = server.sockets[0].getsockname()[1]
+        warn_if_open("dom_demo (bus)", host, port, "DOM_DEMO_HOST")
         print(f"[dom-demo] WS bus on ws://{host}:{port}")
         await asyncio.Future()   # run forever
 
@@ -187,12 +191,14 @@ async def _ws_main(host: str, port: int) -> None:
 def _serve_static(host: str, port: int) -> None:
     handler = partial(SimpleHTTPRequestHandler, directory=_DOM_DIR)
     httpd = ThreadingHTTPServer((host, port), handler)
+    port = httpd.server_address[1]
+    warn_if_open("dom_demo (page)", host, port, "DOM_DEMO_HOST")
     print(f"[dom-demo] static on http://{host}:{port}/demo/demo.html")
     httpd.serve_forever()
 
 
 def main() -> int:
-    host = os.environ.get("DOM_DEMO_HOST", "127.0.0.1")
+    host = listen_host(os.environ.get("DOM_DEMO_HOST"))
     http_port = int(os.environ.get("DOM_DEMO_HTTP_PORT", "8900"))
     ws_port = int(os.environ.get("DOM_DEMO_WS_PORT", "8901"))
     t = threading.Thread(target=_serve_static, args=(host, http_port), daemon=True)

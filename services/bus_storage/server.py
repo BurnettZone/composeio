@@ -846,7 +846,10 @@ class _ThreadingServer(ThreadingHTTPServer):
 
 
 def main():
-    from listen_policy import listen_host, warn_if_open  # sibling file; the script dir is on the path
+    if __package__:  # started as `python -m services.<name>.server`, or as a script
+        from .listen_policy import listen_host, warn_if_open
+    else:
+        from listen_policy import listen_host, warn_if_open
     host = listen_host(os.environ.get("COMPOSEIO_HOST"))  # this machine, unless the operator names another address
     port = int(os.environ.get("COMPOSEIO_PORT", "8420"))
 
@@ -863,6 +866,7 @@ def main():
         logger.error("asset-change producer init failed — serving without it: %s", exc)
 
     server = _ThreadingServer((host, port), BusStorageHandler)
+    port = server.server_address[1]  # the one that was bound: for port 0 the system picks it
     logger.info(f"ComposeIO Bus Storage listening on {host}:{port}")
     warn_if_open("bus_storage", host, port, "COMPOSEIO_HOST")
     logger.info(f"Data directory: {DATA_DIR}")
