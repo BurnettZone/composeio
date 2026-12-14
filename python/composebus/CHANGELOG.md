@@ -1,6 +1,6 @@
 # composebus changelog
 
-## 0.1.6 (Unreleased)
+## 0.1.6 (December 2026)
 
 The kernel half of the general bus bridge ([SPEC:BUS-BRIDGE] r4, [SPEC:PEER-TRANSPORT] r3,
 [SPEC:BUS-GATEWAY-IDENTITY] r3); this release is its kernel and its peer transport (below). The bridge and ComposeApp's use of it come in later releases; this release gives them the kernel they build on.
