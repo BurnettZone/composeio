@@ -17,6 +17,10 @@ dependencies = ["pydantic>=2.0"]
 [project.optional-dependencies]
 test = ["pytest>=7.0"]
 
+[project.urls]
+Source = "https://github.com/BurnettZone/composeio/tree/main/python/composebus"
+Changelog = "https://github.com/BurnettZone/composeio/blob/main/python/composebus/CHANGELOG.md"
+
 [tool.setuptools]
 packages = ["composebus", "composebus.plugins", "composebus.peer"]
 

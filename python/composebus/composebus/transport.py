@@ -555,8 +555,9 @@ class BusMessage:
     retain: bool = True
 
     # --- composebus 0.1.6 ENVELOPE FIELDS (serialised only when set) -------
-    #: The id of the BusBridge that last forwarded this message: "" when unset,
-    #: otherwise 1 to 8 characters from [a-z0-9-] ([REQ-GW-FIELD-FORMAT]).
+    #: The id of the bus bridge that last forwarded this message: "" when unset,
+    #: otherwise 1 to 8 characters from [a-z0-9-] ([REQ-GW-FIELD-FORMAT]). The
+    #: bridge itself comes in a later version; this one has only the field.
     #: Replaced per hop, never appended (`with_gateway`).
     gw: str = ""
     #: A command's remaining lifetime in milliseconds, None when absent
@@ -698,8 +699,9 @@ def is_relayed(msg) -> bool:
 
 
 def gateway_id_for_app(app_id: str) -> str:
-    """A ComposeApp's bridge id, derived from its app id: the one place the
-    derivation lives ([REQ-GW-ID-FROM-APP-ID]).
+    """An app's bridge id, derived from its app id: the one place the
+    derivation lives ([REQ-GW-ID-FROM-APP-ID]). The bus bridge that will use
+    it comes in a later version.
 
     Lowercase; map each `_` to `-`; drop every other character outside
     `[a-z0-9-]`. 8 characters or fewer is the id. Longer: its first 5
@@ -774,6 +776,10 @@ class SeqChecker:
     "duplicate", a step backward of at most 2^31 "reordered" and a larger one
     "restart" (so a 32-bit wrap reads as one restart). `missing` is 0 for
     every verdict but "gap". Two pairs never affect each other. Never raises.
+
+    When several threads publish one name under one source, their messages can
+    leave out of the order of their numbers, and read here as a gap and then as
+    "reordered" although none is lost.
     """
 
     CHECKED_KINDS = frozenset({"event", "command"})
@@ -832,14 +838,19 @@ def _is_wildcard(pattern: str) -> bool:
     return pattern == "*" or pattern.endswith("/*")
 
 
-def _check_transport_id(tid, what: str = "transport_id") -> str:
-    """A transport_id or bridge_id: a non-empty str with no `:`, since the
+#: What a refusal of a transport's id tells its author to do.
+_OWN_ID_ADVICE = ("pass it to the constructor (a subclass with its own __init__ hands it on: "
+                  "super().__init__(transport_id=...)), or set `kind` on the class")
+
+
+def _check_transport_id(tid) -> str:
+    """A transport_id: a non-empty str with no `:`, since the
     actuation guard splits arrived_via at the first `:` ([REQ-TRANSPORT-ID])."""
     if not isinstance(tid, str) or not tid:
-        raise ValueError(f"{what} must be a non-empty str, got {tid!r}")
+        raise ValueError(f"transport_id must be a non-empty str, got {tid!r}")
     if ":" in tid:
         raise ValueError(
-            f"{what} {tid!r} contains ':', which arrived_via reserves as the "
+            f"transport_id {tid!r} contains ':', which arrived_via reserves as the "
             f"separator between a transport id and its detail")
     return tid
 
@@ -887,6 +898,11 @@ class Transport(ABC):
         the id the actuation guard matches ([REQ-TRANSPORT-ID])."""
         tid = self.__dict__.get("_transport_id")
         return tid if tid is not None else type(self).kind
+
+    @transport_id.setter
+    def transport_id(self, value) -> None:
+        raise AttributeError(f"transport_id is read-only, so it can't be set to {value!r}; "
+                             f"to give a transport its own id, {_OWN_ID_ADVICE}")
 
     def allows(self, name: str, peer_id: str | None = None) -> bool:
         """This transport's consent to drive the actuator `name` on its bus.

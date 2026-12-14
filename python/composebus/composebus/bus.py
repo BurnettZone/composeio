@@ -30,7 +30,8 @@ from composebus.freshness import (
 from composebus.bus_clock import BusClock, shared_clock
 from composebus.state_engine import StateEngine
 from composebus.transport import (
-    Transport, BusMessage, MessageType, pattern_matches, _check_transport_id,
+    Transport, BusMessage, MessageType, pattern_matches, check_gateway_id,
+    _check_transport_id, _OWN_ID_ADVICE,
     MESSAGE_TYPE_PRIORITY, PRIORITY_MASK,
     priority_for_namespace as _module_priority_for_namespace,
 )
@@ -148,7 +149,8 @@ class Attachments:
     ActuationGuard) reads it on its delivering thread with no lock; a returned
     snapshot never changes.
 
-    * `bridges`: each attached bridge id -> its `allows(name) -> bool`;
+    * `bridges`: each attached bridge id -> its `allows(name) -> bool` (the
+      bus bridge comes in a later version);
     * `bridge_routes`: each attached bridge id -> the `routes` callable given to
       `attach_bridge`, or None ([REQ-BUS-ATTACHMENT-REGISTRY]);
     * `transports`: each attached transport_id -> its `allows(name,
@@ -711,8 +713,8 @@ class ComposeIOBus:
                 if held is not None and held is not t:
                     raise ValueError(
                         f"transport_id {tid!r} is already attached to bus "
-                        f"{self.bus_id!r}; give the second transport its own "
-                        f"id (transport_id=...)")
+                        f"{self.bus_id!r}; to give the second transport its "
+                        f"own id, {_OWN_ID_ADVICE}")
                 entries[tid] = t
         return entries
 
@@ -758,9 +760,14 @@ class ComposeIOBus:
                       routes: "Callable[[], tuple] | None" = None) -> None:
         """Register a bridge on this bus: `allows(name)` is True when a route of
         that bridge delivers `name` onto this bus; `routes()` gives the route
-        forms that do, or None. A bridge id already attached, or one containing
-        ':', raises ValueError and the registry is unchanged."""
-        _check_transport_id(bridge_id, "bridge_id")
+        forms that do, or None. The bus bridge that calls this comes in a later
+        version; this one has only the registry, which the actuation guard reads.
+
+        `bridge_id` is what the bridge writes into a message's `gw`, so it
+        follows that field's rule: 1 to 8 characters from [a-z0-9-]. Any other
+        id, or one already attached, raises ValueError and the registry is
+        unchanged."""
+        check_gateway_id(bridge_id)
         with self._registry_lock:
             if bridge_id in self._bridge_entries:
                 raise ValueError(
@@ -771,7 +778,7 @@ class ComposeIOBus:
             self._publish_attachments()
 
     def detach_bridge(self, bridge_id: str) -> None:
-        """Remove a bridge from the registry (no-op if it is not attached)."""
+        """Remove what `attach_bridge` registered (no-op if it is not attached)."""
         with self._registry_lock:
             if bridge_id not in self._bridge_entries:
                 return
@@ -1162,8 +1169,9 @@ class ComposeIOBus:
         unchanged on a re-registration).
 
         `event_max_age_s` (composebus 0.1.6, [REQ-BRIDGE-NAMESPACE-EVENT-MAX-
-        AGE]) is the age limit a bridge's event queue applies to the
-        namespace's events: a positive number of seconds, default 60; zero, a
+        AGE]) is the age limit of the namespace's events while they wait for a
+        peer that is away (and, in a later version, in a bus bridge's queue):
+        a positive number of seconds, default 60; zero, a
         negative number or a non-number raises ValueError. None = not declared
         here (60 for a new namespace; unchanged on a re-registration). It is
         keyword-only, taken from `**declared`; any other keyword there raises
@@ -1686,8 +1694,9 @@ class ComposeIOBus:
             self._send_message(msg, entry_id=entry_id)
 
     def forward(self, msg: BusMessage, dst_ns: str) -> None:
-        """Publish `msg` on this bus under `dst_ns` as a LOCAL publish: a
-        bridge's republish ([REQ-BUS-FORWARD]).
+        """Publish `msg` on this bus under `dst_ns` as a LOCAL publish: the
+        republish of the bus bridge, which comes in a later version
+        ([REQ-BUS-FORWARD]).
 
         Keeps `source`, `sequence` (forward assigns no number of this bus),
         `scope` and `gw` as the caller gives them, and carries every other
@@ -2047,6 +2056,20 @@ class ComposeIOBus:
 
     # --- Message Routing ---
 
+    def _connectors_for(self, scope: str) -> list:
+        """The external connectors that a message of this resolved scope is
+        sent to. A local connector is sent every message, whatever its scope."""
+        if scope in ("global", "auto"):
+            return self._global_connectors
+        return self._remote_connectors if scope == "remote" else []
+
+    def _would_send_to(self, transport, ns: Namespace) -> bool:
+        """True when a publish on `ns` now would be handed to `transport`: what
+        a transport that also gives out current values (a peer hub's join index)
+        asks, so that it gives out no name that a live publish would not."""
+        external = self._connectors_for(self._resolve_scope(ns))
+        return any(c is transport for c in (*self._local_connectors, *external))
+
     def send_message(self, message: BusMessage) -> None:
         """Route a PRE-BUILT envelope through the kernel's scope routing.
 
@@ -2109,20 +2132,15 @@ class ComposeIOBus:
         for connector in self._local_connectors:
             connector.send(local_view)
 
-        # Route to global connectors if scope is global or auto-resolved to global
-        if message.scope in ("global", "auto") and self._global_connectors:
+        # Route to the external connectors of its scope
+        external = self._connectors_for(message.scope)
+        if external:
             # Remember BEFORE the send: a synchronous transport (the in-process
             # peer link, a test double) can hand the echo back inside send(),
             # and a record written afterwards would arrive too late to suppress
             # it ([CXC-PS-NO-SELF-ECHO]).
             self._remember_emitted(message)
-            for connector in self._global_connectors:
-                connector.send(message)
-
-        # Route to remote connectors if scope is remote
-        if message.scope == "remote" and self._remote_connectors:
-            self._remember_emitted(message)
-            for connector in self._remote_connectors:
+            for connector in external:
                 connector.send(message)
 
         # Log

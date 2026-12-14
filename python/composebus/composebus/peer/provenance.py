@@ -9,7 +9,8 @@ protected name, from the route through which the message entered the bus
      accepted when the transport it names is attached to the bus and that
      transport's operator table allows the name for the session it names;
   2. else ``gw`` set: accepted when gw names a bridge attached to the bus whose
-     predicate allows the name;
+     predicate allows the name (the bus bridge comes in a later version; with
+     none attached, such input is refused);
   3. else the legacy ``data["relayed"]`` mark: relayed by no declared route,
      refused;
   4. else a local publish on this bus: accepted as native.
@@ -87,10 +88,11 @@ def prefixed_source(peer_id: str, original: str) -> str:
 
 class Consent(NamedTuple):
     """One consent that allows a protected name on a bus
-    (REQ-PEER-GUARD-CONSENT-REPORT): ``kind`` "bridge" or "transport", ``id``
-    the bridge id or transport_id, ``peer_id`` the session a PeerHub's table
-    entry names (None otherwise), and ``pattern`` the route form or table
-    pattern that covers the name (None when the owner states none)."""
+    (REQ-PEER-GUARD-CONSENT-REPORT): ``kind`` "transport", or "bridge" for the
+    bus bridge, which comes in a later version; ``id`` the bridge id or
+    transport_id, ``peer_id`` the session a PeerHub's table entry names (None
+    otherwise), and ``pattern`` the route form or table pattern that covers the
+    name (None when the owner states none)."""
 
     kind: str
     id: str

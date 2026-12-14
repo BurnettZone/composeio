@@ -1,7 +1,7 @@
 """[CXC-CBK-PKG-CONTENTS] — the package holds exactly the 14 named top-level
-modules (+ ``__init__.py``), the 6 ``plugins/`` files and the 8 ``peer/`` files
+modules (+ ``__init__.py``), the 6 ``plugins/`` files and the 9 ``peer/`` files
 (composebus 0.1.6: ``tick.py``, REQ-PEER-TICK-HELPER, and the peer transport,
-REQ-PEER-MODULE-HOME), and nothing else.
+REQ-PEER-MODULE-HOME, with its copy of the decision where a listener binds), and nothing else.
 
 Lists the .py files of the package as imported (the INSTALLED copy in a consumer
 venv). Run directly to print the raw listing; exit 0 iff the sets match.
@@ -23,7 +23,8 @@ PLUGINS = {
 }
 PEER = {
     "peer/__init__.py", "peer/buffer.py", "peer/critical.py", "peer/frame.py",
-    "peer/hub.py", "peer/link.py", "peer/mirror.py", "peer/provenance.py",
+    "peer/hub.py", "peer/link.py", "peer/listen_policy.py", "peer/mirror.py",
+    "peer/provenance.py",
 }
 EXPECTED = TOP_LEVEL | PLUGINS | PEER | {"__init__.py"}
 
@@ -35,7 +36,7 @@ def listing() -> tuple[pathlib.Path, set[str]]:
 
 
 def test_package_contents_are_exactly_the_named_modules():
-    assert len(TOP_LEVEL) == 14 and len(PLUGINS) == 6 and len(PEER) == 8
+    assert len(TOP_LEVEL) == 14 and len(PLUGINS) == 6 and len(PEER) == 9
     _, found = listing()
     assert found, "listed ZERO files — the instrument is blind"
     assert found == EXPECTED, {"missing": sorted(EXPECTED - found),
