@@ -130,7 +130,8 @@ house/mode changed to night
 - **What was there before.** When an edge connects, or connects again, the values that the hub already has are in the link:
   read them with `link.resolve_state(name)`. Only what the hub's program publishes later reaches the edge's own bus and its
   subscribers. What another edge writes is not passed on; it is among the values at the next connection.
-- **When the connection breaks,** the edge connects again by itself.
+- **When the connection breaks,** the edge connects again by itself. A hub program that was restarted doesn't know what the
+  edge published before: the edge doesn't send it again by itself. Publish a value again when the hub must have it.
 - **Versions.** Both programs need composebus 0.1.6 or newer.
 
 ### What is safe to open, and what is not
@@ -139,7 +140,7 @@ A hub listens on its own computer only, until you give it an address: `PeerHub(t
 to every computer that can reach it, and a warning in the log says so. Do that only on a network you trust.
 
 - **Set a token.** Without one, anybody who can reach the hub can join it. Whoever joins can read every name on the hub's
-  bus, except those that you declared local there, and can write every name, also the local ones. To let a linked program
+  bus, except those that you declared local or remote there, and can write every name, also those. To let a linked program
   switch a real device only with your permission, use `ActuationGuard`.
 - **Nothing is encrypted.** The token, too, crosses the network readable.
 - **The number of connections has no limit.**
