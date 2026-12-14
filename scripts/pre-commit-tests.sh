@@ -320,6 +320,7 @@ run_fpexample=0       # examples/fingerprint/**.py changed -> pytest examples/fi
 run_scripts=0         # scripts/branch_hygiene.py OR scripts/*.sh changed -> pytest scripts/tests
 run_composebus=0      # python/composebus/** changed -> pytest python/composebus/tests (stacks with run_python)
 run_compose_plugins=0 # python/compose_plugins/** changed -> pytest python/compose_plugins/tests + python/tests
+run_workflows=0       # .github/workflows/*.yml changed -> the four tests that read merge-queue.yml
 unmapped=""           # changed .py in a tree with NO suite mapping (reported, never silent)
 selftest_mods=""
 n_files=0             # every changed file — so a log reader can tell COVERAGE from VACUITY
@@ -420,6 +421,15 @@ while IFS= read -r f; do
     python/compose_plugins/*) run_compose_plugins=1; run_python=1 ;;
   esac
 
+  # .github/workflows/*.yml is read by tests, and a workflow is code: a change to one used to match
+  # no arm here ("no python changes -> pass") although four tests read merge-queue.yml and turn red
+  # when it is changed wrongly. A stacking block, as above, so it adds to whatever else changed.
+  # The files named in section 1j are held to existing by
+  # python/tests/render/test_precommit_gate_range.py.
+  case "$f" in
+    .github/workflows/*.yml|.github/workflows/*.yaml) run_workflows=1 ;;
+  esac
+
   # NOTE examples/fingerprint/ is routed in the FIRST case block above (not a stacking block
   # like the service arms): it has no parent arm there — services/fingerprint_service rides
   # `services/*.py) run_toplevel=1`, but nothing covers examples/*, so routing it in the
@@ -463,6 +473,7 @@ plan=""
 [ "$run_scripts" -eq 1 ] && plan="$plan scripts/tests"
 [ "$run_composebus" -eq 1 ] && plan="$plan python/composebus/tests"
 [ "$run_compose_plugins" -eq 1 ] && plan="$plan python/compose_plugins/tests"
+[ "$run_workflows" -eq 1 ] && plan="$plan tests/test_merge_queue_render_gating.py tests/test_queue_leakcheck_reread.py tests/test_function_limits_gate.py python/tests/render/test_precommit_gate_reachability.py"
 if [ -n "$plan" ]; then
   echo "pre-commit-tests: $source_desc: $n_files changed files, $n_python python ->$plan suite(s)"
 else
@@ -476,7 +487,7 @@ if [ -n "$unmapped" ]; then
   echo "pre-commit-tests: !! add a tree mapping in scripts/pre-commit-tests.sh if these deserve a suite."
 fi
 
-if [ "$run_python" -eq 0 ] && [ "$run_intelligence" -eq 0 ] && [ "$run_toplevel" -eq 0 ] && [ "$run_fpstorage" -eq 0 ] && [ "$run_timeservice" -eq 0 ] && [ "$run_storagemon" -eq 0 ] && [ "$run_fpexample" -eq 0 ] && [ "$run_scripts" -eq 0 ] && [ "$run_composebus" -eq 0 ] && [ "$run_compose_plugins" -eq 0 ]; then
+if [ "$run_python" -eq 0 ] && [ "$run_intelligence" -eq 0 ] && [ "$run_toplevel" -eq 0 ] && [ "$run_fpstorage" -eq 0 ] && [ "$run_timeservice" -eq 0 ] && [ "$run_storagemon" -eq 0 ] && [ "$run_fpexample" -eq 0 ] && [ "$run_scripts" -eq 0 ] && [ "$run_composebus" -eq 0 ] && [ "$run_compose_plugins" -eq 0 ] && [ "$run_workflows" -eq 0 ]; then
   # Legitimate pass: the file set was DETERMINED (non-empty) and holds nothing this gate maps.
   if [ -n "$unmapped" ]; then
     echo "pre-commit-tests: no MAPPED python in $source_desc ($n_files files) -> pass (nothing run; see the unmapped list above)"
@@ -702,6 +713,23 @@ if [ "$run_compose_plugins" -eq 1 ]; then
       fail=1
     fi
     ran="$ran python/compose_plugins/tests"
+  fi
+fi
+
+# 1j. The tests that read .github/workflows/merge-queue.yml. They read the YAML (and run its shell
+#     steps under stand-ins), so they are the only thing that says a change to a workflow file is
+#     wrong before GitHub does. Four files, one call, from REPO_ROOT as the top-level arm runs
+#     tests/. The call has the shape that test_precommit_gate_reachability.py parses.
+if [ "$run_workflows" -eq 1 ]; then
+  echo "  -> workflow tests (the tests that read .github/workflows/merge-queue.yml)"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "     (dry-run: not executed)"
+  else
+    if ! ( cd "$REPO_ROOT" && "$PY" -m pytest tests/test_merge_queue_render_gating.py tests/test_queue_leakcheck_reread.py tests/test_function_limits_gate.py python/tests/render/test_precommit_gate_reachability.py -q -p no:cacheprovider ) ; then
+      echo "  !! WORKFLOW TESTS FAILED"
+      fail=1
+    fi
+    ran="$ran tests/test_merge_queue_render_gating.py tests/test_queue_leakcheck_reread.py tests/test_function_limits_gate.py python/tests/render/test_precommit_gate_reachability.py"
   fi
 fi
 
