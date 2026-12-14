@@ -45,7 +45,10 @@ class Flaky:
             raise OSError(5, "injected: one failed measurement")
 
 
-def _wait_for(pred, timeout=3.0):
+def _wait_for(pred, timeout=30.0):
+    # Waits for something that must happen (a loop ticking again): the poll ends
+    # the moment it does, so a long budget costs nothing when the machine is quiet,
+    # and a loaded machine that is slow to start a loop no longer fails the test.
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         if pred():
