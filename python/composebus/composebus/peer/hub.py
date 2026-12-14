@@ -65,6 +65,7 @@ from composebus.bus import pattern_matches
 from composebus.freshness import is_unknown
 from composebus.peer import frame as F
 from composebus.peer.buffer import OutageBuffer
+from composebus.peer.listen_policy import listen_host, warn_if_open
 from composebus.transport import (ActuationAllowMixin, BusMessage, MessageType,
                                   Transport)
 from composebus.transport_contract import (FarSide, TransportProfile,
@@ -190,7 +191,7 @@ class PeerHub(Transport):
 
     def __init__(self, auth_token: str = "",
                  resolver: Callable[[str], bytes | None] | None = None,
-                 host: str = "127.0.0.1", port: int = 0, peer_id: str = "hub", **kwargs):
+                 host: str | None = "127.0.0.1", port: int = 0, peer_id: str = "hub", **kwargs):
         """``PeerHub(auth_token="", resolver=None, host="127.0.0.1", port=0,
         peer_id="hub", *, clock_shared=None, actuation_allow=None,
         event_buffer_cap=1024, event_max_age_s=60, max_send_msgs_per_s=1000,
@@ -203,7 +204,7 @@ class PeerHub(Transport):
         self._configure(opts)
         self.auth_token = auth_token
         self.resolver = resolver
-        self._host = host
+        self._host = listen_host(host)
         self._req_port = port
         self._port = port
         self._init_session_state()
@@ -575,10 +576,15 @@ class PeerHub(Transport):
         if self._running:
             return
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((self._host, self._req_port))
-        srv.listen(8)
-        self._port = srv.getsockname()[1]
+        try:
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind((self._host, self._req_port))
+            srv.listen(8)
+            self._port = srv.getsockname()[1]
+            warn_if_open("PeerHub", self._host, self._port, "host", token_set=bool(self.auth_token))
+        except Exception:
+            srv.close()
+            raise
         self._server = srv
         self._running = True
         self._accept_thread = threading.Thread(target=self._accept_loop, name="hub-accept",

@@ -136,6 +136,10 @@ moved submodules are now aliases of these modules (the same objects), and `compo
   peer_id)` and `PeerHub(auth_token, resolver, host, port, peer_id)`; every other option (`backoff_initial`,
   `backoff_max`, `jitter`, `connect_timeout`, `auto_reconnect` and those below) is a keyword. An unknown keyword raises
   `TypeError`, and a `transport_id` other than the peer_id raises `ValueError`.
+- **A blank host of `PeerHub` is this computer, not every address.** `PeerHub(host="")` listened on every address; a blank
+  host, or None, now means `127.0.0.1`, as when no host is given, and a host that is neither a text nor None raises
+  `TypeError`. A hub that is opened to a network (`host="0.0.0.0"`) writes one WARNING line with the address and the
+  port, which says that it has no login when no `auth_token` is set.
 - `guarded_tick` logs its failures through the `composebus.tick` logger, and a recovery at info rather than warning.
 - `LinkDeclaration.max_payload_bytes` must be an int: a float raises `ValueError`.
 
