@@ -1,17 +1,24 @@
 """Nothing in this repository opens a port that nobody has looked at.
 
 A scan for the known ways to open a socket always misses one. So this test looks for WORDS (bind, listen, serve,
-anything that ends in Server, uvicorn, 0.0.0.0 and the like) in the names and the texts of every Python file outside the
-test folders, and in the lines of the container files that publish a port or set a host. Each file that holds one stands in
-tests/listen_register.json with its words, how often each occurs, and one line that says what they are. A new file, or a
-new word in a registered file, fails here until a person has looked and has written the line.
+anything that ends in Server, uvicorn, 0.0.0.0 and the like) in the names and the texts of the Python files (.py, .pyw), and
+in the lines of the container files that publish a port or set a host. Each file that holds one stands in
+tests/listen_register.json with its words, how often each occurs, one line that says what they are, and "listens": true when
+the file opens a port that another program can reach, else false. A new file, or a new word in a registered file, fails here
+until a person has looked and has written the line.
 
-A registered file that opens a port for other programs ("listens": true) must call the shared decision, `listen_host`, and
-`warn_if_open`. That is read from the syntax tree, so a comment does not count. A copy of the decision must be the text of
-python/composeio/listen_policy.py, word for word.
+A file with "listens": true must call the shared decision, `listen_host`, and `warn_if_open`. That is read from the syntax
+tree, so a comment does not count. A copy of the decision must be the text of python/composeio/listen_policy.py, word for
+word. A container file opens no port itself, the program that it starts does, so it says false.
 
-Standard library and pytest only, and no service is started: test_listen_on_this_machine.py starts them.
-What this does not see: a port opened by a program that is not Python, or by text that the program builds as it runs.
+What is NOT read, so a port that is opened there is not seen here:
+- a Python program whose name does not end in .py or .pyw;
+- a file in a folder named test or tests, except inside a package that people install (INSTALLED below);
+- a shell script, and any other file that is neither Python nor a container file;
+- text that a program puts together while it runs.
+What a person writes is not judged either: that a "listens": false is true, or that the host which `listen_host` returns is
+the one that is bound. test_listen_on_this_machine.py starts the listeners that it names and looks at the address; this
+file starts nothing and needs the standard library and pytest only.
 """
 from __future__ import annotations
 
@@ -31,6 +38,7 @@ ROOT = Path(__file__).resolve().parent.parent
 CANONICAL = ROOT / "python" / "composeio" / "listen_policy.py"
 REGISTER = ROOT / "tests" / "listen_register.json"
 TEST_FOLDERS = {"tests", "test"}
+INSTALLED = ("python/composeio/", "python/composebus/composebus/", "python/compose_plugins/compose_plugins/")
 DECISION = {"listen_host", "warn_if_open"}
 
 WORDS = re.compile(
@@ -79,6 +87,11 @@ def _texts(tree: ast.AST):
             yield node.value
 
 
+def _is_test(rel: str) -> bool:
+    """In a test folder, and not one that is installed with a package."""
+    return not rel.startswith(INSTALLED) and not TEST_FOLDERS.isdisjoint(rel.split("/")[:-1])
+
+
 def python_hits(source: str) -> Counter:
     return Counter(m.group(0) for text in _texts(ast.parse(source)) for m in WORDS.finditer(text))
 
@@ -90,11 +103,11 @@ def container_hits(source: str) -> Counter:
 
 
 def found(root: Path) -> dict[str, dict[str, int]]:
-    """File -> its words and how often each occurs, for every file outside the test folders that holds one."""
+    """File -> its words and how often each occurs, for every file that is read and holds one."""
     out = {}
     for rel in _files(root):
         path = root / rel
-        if TEST_FOLDERS & set(rel.split("/")[:-1]):
+        if _is_test(rel):
             continue
         if path.suffix in (".py", ".pyw"):
             hits = python_hits(path.read_text(encoding="utf-8"))
@@ -121,14 +134,24 @@ def _made(tree: ast.AST) -> list[str]:
     return sorted(n for n in names if n in DECISION)
 
 
+LOOK = ("look at the file first. Can another program reach a port that it opens? Then it takes its host from listen_host, calls "
+        "warn_if_open with the address and the port that it bound, and its line says \"listens\": true; if not, false. In a "
+        "container file, look at the address that the port is published on.")
+
+
 def register_faults(root: Path, register: dict) -> list[str]:
     """What differs between the files of `root` and the register."""
     now, out = found(root), []
     for rel in sorted(now.keys() | register.keys()):
-        want = register.get(rel, {}).get("hits")
-        if now.get(rel) != want:
-            out.append(f"{rel}: look at it, then put what it holds into tests/listen_register.json: {json.dumps(now.get(rel))}, not {want}")
-        elif len(register[rel]["what"].split()) < 3:
+        entry = register.get(rel, {})
+        if rel not in now:
+            out.append(f"{rel}: it is gone, or holds no such word now: take its line out of tests/listen_register.json")
+        elif now[rel] != entry.get("hits"):
+            was = f" (its hits there now: {json.dumps(entry['hits'])})" if "hits" in entry else ""
+            out.append(f'{rel}: {LOOK} Then its line in tests/listen_register.json is "{rel}": {{"listens": true or false, "what": "what it is", "hits": {json.dumps(now[rel])}}}{was}')
+        elif not isinstance(entry.get("listens"), bool):
+            out.append(f'{rel}: {LOOK} Its line in tests/listen_register.json does not say "listens": true or false')
+        elif len(entry.get("what", "").split()) < 3:
             out.append(f"{rel}: say in a line what it is")
     return out
 
@@ -136,7 +159,7 @@ def register_faults(root: Path, register: dict) -> list[str]:
 def decision_faults(root: Path, register: dict, canonical: str) -> list[str]:
     """A listener that does not call the shared decision, and a decision that is not the shared one."""
     out = []
-    for rel in (f for f in _files(root) if f.endswith((".py", ".pyw")) and not TEST_FOLDERS & set(f.split("/")[:-1])):
+    for rel in (f for f in _files(root) if f.endswith((".py", ".pyw")) and not _is_test(f)):
         text = (root / rel).read_text(encoding="utf-8")
         tree = ast.parse(text)
         missing = DECISION - _called(tree) if register.get(rel, {}).get("listens") else set()
@@ -155,7 +178,7 @@ def test_every_file_that_could_open_a_port_is_in_the_register():
 def test_every_listener_calls_the_shared_decision_and_every_copy_of_it_is_the_same_text():
     register = json.loads(REGISTER.read_text())
     assert decision_faults(ROOT, register, CANONICAL.read_text()) == []
-    assert sum(entry.get("listens", False) for entry in register.values()) >= 10, "the register names the listeners"
+    assert sum(entry.get("listens") is True for entry in register.values()) >= 10, "the register names the listeners"
 
 
 # ---- the test can fail ---------------------------------------------------------------------------------------------------------
@@ -172,7 +195,7 @@ def _planted(root: Path, files: dict[str, str]) -> None:
 
 def _look(root: Path, **entry) -> dict:
     """A register as a person writes it who has looked at every file of `root`."""
-    return {rel: {"what": "planted for this test", "hits": hits, **entry} for rel, hits in found(root).items()}
+    return {rel: {"listens": False, "what": "planted for this test", "hits": hits, **entry} for rel, hits in found(root).items()}
 
 
 def test_a_new_file_and_a_new_word_in_a_registered_one_both_fail(tmp_path):
@@ -185,6 +208,41 @@ def test_a_new_file_and_a_new_word_in_a_registered_one_both_fail(tmp_path):
     assert len(register_faults(tmp_path, register)) == 1, "a new file"
     (tmp_path / "services/a/server.py").unlink()
     assert len(register_faults(tmp_path, register)) == 2, "a registered file that is gone"
+
+
+@pytest.mark.parametrize("entry", [{}, {"listens": None}, {"listens": "yes"}, {"listens": 1}], ids=repr)
+def test_a_line_that_does_not_say_whether_the_file_listens_fails(tmp_path, entry):
+    _planted(tmp_path, {"services/a/server.py": LISTENER})
+    hits = found(tmp_path)["services/a/server.py"]
+    [fault] = register_faults(tmp_path, {"services/a/server.py": {"what": "planted for this test", "hits": hits, **entry}})
+    assert '"listens"' in fault and "true" in fault and "false" in fault
+
+
+def test_a_failure_says_what_to_check_before_it_shows_the_line_and_the_line_is_not_ready_to_paste(tmp_path):
+    _planted(tmp_path, {"services/a/server.py": LISTENER})
+    [fault] = register_faults(tmp_path, {})
+    checks, _, line = fault.partition('"services/a/server.py": {')
+    assert all(word in checks for word in ("another program", "listen_host", "warn_if_open", "address")), checks
+    with pytest.raises(json.JSONDecodeError):
+        json.loads("{" + line)
+
+
+@pytest.mark.parametrize("rel,is_read", [
+    ("python/composeio/tests/serve_it.py", True), ("python/composeio/render/test/serve_it.py", True),
+    ("python/composebus/composebus/tests/serve_it.py", True), ("python/compose_plugins/compose_plugins/tests/serve_it.py", True),
+    ("python/tests/serve_it.py", False), ("python/composebus/tests/serve_it.py", False), ("services/a/tests/serve_it.py", False),
+    ("scripts/serve-it", False), ("scripts/serve-it.sh", False)])
+def test_what_is_read_and_what_is_not(tmp_path, rel, is_read):
+    """What is not read is named at the top of this file. A test folder inside a package that people install is read."""
+    _planted(tmp_path, {rel: "#!/usr/bin/env python3\nfrom http.server import HTTPServer\nHTTPServer(('', 1), None)\nlisten_host = str\n"})
+    assert list(found(tmp_path)) == [rel] * is_read
+    assert len(decision_faults(tmp_path, {}, CANONICAL.read_text())) == is_read
+
+
+def test_each_package_that_people_install_is_named():
+    projects = [rel.split("/")[:-1] for rel in _files(ROOT) if rel.startswith("python/") and rel.endswith("/pyproject.toml")]
+    assert all((ROOT / package).is_dir() for package in INSTALLED)
+    assert {tuple(package.split("/")[:-2]) for package in INSTALLED} == {tuple(p) for p in projects}
 
 
 def test_a_listener_must_call_the_decision_and_a_comment_is_no_call(tmp_path):
