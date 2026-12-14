@@ -14,9 +14,11 @@ The kernel half of the general bus bridge ([SPEC:BUS-BRIDGE] r4, [SPEC:PEER-TRAN
 - **A transport can't set `self.transport_id`.** It is a read-only property now, so a subclass of `Transport` that assigns
   it raises `AttributeError`. Pass the id on instead, `super().__init__(transport_id="b")`, or set `kind` on the class.
 - **The kernel seq is one 32-bit counter per (bus, source, namespace)**, not one 16-bit counter per bus. `bus._sequence`
-  is gone; `_next_seq(source, namespace)` is the one counter, and it is now locked. It never emits 0, which a receiver
-  reads as "no sequence": at the 32-bit wrap it goes from 2^32-1 to 1. The counters are never evicted (an evicted pair
-  would restart at 1 and hide loss); `seq_counter_pairs` is how many the bus holds.
+  is gone; `_next_seq(source, namespace)` is the one counter, and it is now locked. `_next_seq()` without arguments still
+  works: it counts in a counter of its own (the pair of two empty names), so its numbers are not those of any
+  (source, namespace). No number is ever 0, which a receiver reads as "no sequence": at the 32-bit wrap it goes from
+  2^32-1 to 1. The counters are never evicted (an evicted pair would restart at 1 and hide loss); `seq_counter_pairs` is
+  how many the bus holds.
 - **A local publish never writes the caller's message.** `send_message` (and every publish through it) sets the
   local-publish marks (`arrived_via` "", `via_gateway` False, the loopback token, `publish_ordinal`, a command's first
   `ttl_ms`, the do-not-hold and do-not-retain marks) on a copy, and the copy is what the connectors, the log and the
