@@ -256,7 +256,7 @@ def test_peer_hub_hello_index_skips_a_command():
     bus.publish_state("a/cmd", 1, source="t")
     bus.publish_state("a/state", 2, source="t")
     hub = PeerHub()
-    hub.bind_bus(bus)
+    bus.attach_connector(hub)      # the index holds only what the bus would send the hub
     index = hub._scoped_index(["a/*"])
     assert index.get("a/state") == 2                                 # control
     assert "a/cmd" not in index

@@ -2056,6 +2056,20 @@ class ComposeIOBus:
 
     # --- Message Routing ---
 
+    def _connectors_for(self, scope: str) -> list:
+        """The external connectors that a message of this resolved scope is
+        sent to. A local connector is sent every message, whatever its scope."""
+        if scope in ("global", "auto"):
+            return self._global_connectors
+        return self._remote_connectors if scope == "remote" else []
+
+    def _would_send_to(self, transport, ns: Namespace) -> bool:
+        """True when a publish on `ns` now would be handed to `transport`: what
+        a transport that also gives out current values (a peer hub's join index)
+        asks, so that it gives out no name that a live publish would not."""
+        external = self._connectors_for(self._resolve_scope(ns))
+        return any(c is transport for c in (*self._local_connectors, *external))
+
     def send_message(self, message: BusMessage) -> None:
         """Route a PRE-BUILT envelope through the kernel's scope routing.
 
@@ -2118,20 +2132,15 @@ class ComposeIOBus:
         for connector in self._local_connectors:
             connector.send(local_view)
 
-        # Route to global connectors if scope is global or auto-resolved to global
-        if message.scope in ("global", "auto") and self._global_connectors:
+        # Route to the external connectors of its scope
+        external = self._connectors_for(message.scope)
+        if external:
             # Remember BEFORE the send: a synchronous transport (the in-process
             # peer link, a test double) can hand the echo back inside send(),
             # and a record written afterwards would arrive too late to suppress
             # it ([CXC-PS-NO-SELF-ECHO]).
             self._remember_emitted(message)
-            for connector in self._global_connectors:
-                connector.send(message)
-
-        # Route to remote connectors if scope is remote
-        if message.scope == "remote" and self._remote_connectors:
-            self._remember_emitted(message)
-            for connector in self._remote_connectors:
+            for connector in external:
                 connector.send(message)
 
         # Log

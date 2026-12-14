@@ -28,9 +28,11 @@ both ride the one edge-initiated session.
   * On (re)connect: the handshake (auth, scope, version), the hub's scoped
     mirror index, then the state snapshot, then the held events in capture
     order marked ``data["replayed"] = True``, then live traffic. The mirror
-    index is the hub's state at that moment. It goes into this link's mirror,
-    which ``resolve_state`` reads, and is NOT published on the edge's bus: that
-    bus gets only what changes on the hub from then on.
+    index is the hub's state at that moment, without the names that its bus would
+    not send it live (one of scope LOCAL). It goes into this link's mirror, which
+    ``resolve_state`` reads, and is NOT published on the edge's bus: that bus
+    gets only what the hub's program publishes from then on. The mirror forgets
+    nothing: a name that is declared LOCAL later keeps its last value there.
   * A frame from the hub is delivered onto the edge bus as the message it
     carries; the bus stamps ``arrived_via`` with this link's transport_id, which
     is its peer_id. The link writes no relayed mark and no source prefix.

@@ -17,15 +17,21 @@ declared (``provenance``).
 For a network you trust, and no other:
 
   * Nothing is encrypted, and the token crosses the network readable.
-  * The token is the whole login. Who holds it can read every name on the hub's
-    bus (one of scope LOCAL included, as it stands at the join), write any, and
-    join under any ``peer_id`` that isn't connected, with what the hub's
-    ``actuation_allow`` allows that peer_id.
+  * The token is the whole login. Who holds it can join under any ``peer_id``
+    that isn't connected, with what the hub's ``actuation_allow`` allows that
+    peer_id.
+  * An edge that joined can read each name that the hub's bus would send the hub:
+    its value at the join, then what the hub's own program publishes on it. That
+    is every name but those of scope LOCAL and, when the hub is attached as global
+    (the default), REMOTE. Declare the scope before the first value: what an edge
+    was sent, it keeps. A critical write crosses whatever the scope of its name.
+  * It can write every name on the hub's bus, one of scope LOCAL included.
   * There is no heartbeat: an edge that vanishes without closing its connection
     is noticed only when the system ends its socket.
   * What waits for a peer that is connected but has stopped reading is kept in
     memory without a limit, on either side. The memory goes on growing until that
-    connection ends, and the program doesn't give all of it back then.
+    connection ends. What waited is dropped then, events too, and its memory is
+    free for the program to use again.
   * There is no limit on the number of connections, with or without the token.
 
 This package imports nothing from composeio; composeio.peer re-exports it.

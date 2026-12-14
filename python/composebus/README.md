@@ -123,10 +123,13 @@ house/mode changed to night
 ```
 
 - **What crosses.** The edge gets the names in its list, here everything under `house/`. Every value that the edge
-  publishes goes to the hub, unless you declared its name local. Its events go there only when you name them in
-  `up_patterns`.
+  publishes goes to the hub. Its events go there only when you name them in `up_patterns`.
+- **What stays.** A name that a program declares local on its own bus is not sent to the other program. Declare it before
+  its first value: `bus.register_namespace("house/code", "json", scope=Scope.LOCAL)`, with `Scope` from
+  `composebus.namespace`.
 - **What was there before.** When an edge connects, or connects again, the values that the hub already has are in the link:
-  read them with `link.resolve_state(name)`. Only later changes reach the edge's own bus and its subscribers.
+  read them with `link.resolve_state(name)`. Only what the hub's program publishes later reaches the edge's own bus and its
+  subscribers. What another edge writes is not passed on; it is among the values at the next connection.
 - **When the connection breaks,** the edge connects again by itself.
 - **Versions.** Both programs need composebus 0.1.6 or newer.
 
@@ -135,18 +138,19 @@ house/mode changed to night
 A hub listens on its own computer only, until you give it an address: `PeerHub(token, host="0.0.0.0", port=8765)` opens it
 to every computer that can reach it, and a warning in the log says so. Do that only on a network you trust.
 
-- **Set a token.** Without one, anybody who can reach the hub can join it. Whoever joins can read and change every name on
-  the hub's bus, also one that you declared local there. To let a linked program switch a real device only with your
-  permission, use `ActuationGuard`.
+- **Set a token.** Without one, anybody who can reach the hub can join it. Whoever joins can read every name on the hub's
+  bus, except those that you declared local there, and can write every name, also the local ones. To let a linked program
+  switch a real device only with your permission, use `ActuationGuard`.
 - **Nothing is encrypted.** The token, too, crosses the network readable.
 - **The number of connections has no limit.**
 - **There is no heartbeat.** When an edge vanishes without closing its connection (a pulled cable, a lost power supply), the
   hub notices only when the system ends the connection.
 - **Watch the memory of the hub program.** What waits for an edge that is connected but has stopped reading, because its
   program hangs for instance, is kept in memory without a limit. The sign: the hub program's memory goes on growing while
-  one edge is connected but takes nothing. (A healthy hub grows too after its start, but levels off.) End or restart that
-  edge, and the growth stops. The hub program keeps most of that memory even then: restart it to get the memory back. The
-  edges connect again by themselves.
+  one edge is connected but takes nothing. (A healthy hub grows too after its start, but levels off.) The remedy: end or
+  restart that edge's program. When its connection ends, the hub drops what waited. The growth stops, and within about half
+  a minute most of that memory is free again, though `ps` may go on showing the higher number. The hub can go on running.
+  When the edge connects again it finds the values of that moment. The events that waited are lost.
 
 ## What changed since 0.1.5
 

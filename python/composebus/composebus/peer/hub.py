@@ -322,8 +322,9 @@ class PeerHub(Transport):
                        for s in self._sessions)
 
     def bind_bus(self, bus) -> None:
-        """Give the hub read access to the master bus for the join index (the
-        current values of scoped namespaces)."""
+        """Give the hub read access to the master bus for the join index: the
+        current values of the names in an edge's scope that the bus would send
+        this hub live. A hub that isn't attached to the bus is sent none."""
         self._bus = bus
 
     def on_attach(self, bus) -> None:
@@ -776,6 +777,8 @@ class PeerHub(Transport):
         for ns_name, ns_obj in self._bus.namespaces.items():
             if ns_name == "_bus/time" or ns_obj.command:
                 continue    # a COMMAND is never handed to a joining peer
+            if not self._bus._would_send_to(self, ns_obj):
+                continue    # nor a name whose changes the bus does not send here (LOCAL)
             if not any(pattern_matches(pat, ns_name) for pat in subs):
                 continue
             value = ns_obj.value

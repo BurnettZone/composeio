@@ -150,6 +150,12 @@ moved submodules are now aliases of these modules (the same objects), and `compo
   `bad-subs`, where it read the scope as empty.
 - **`PeerHub` refuses a port outside 0 to 65535 in its constructor**, with `ValueError`; before, only the start failed. It
   compares the token in constant time.
+- **An edge gets no value of a name that the hub's bus would not send it.** The join index held every name in the edge's
+  scope, also one declared `Scope.LOCAL`. The later changes of such a name are never sent, so the edge's mirror went on
+  showing the old value. The index (at the first join, after a reconnect, and when `subscribe_pattern` widens the scope)
+  now holds only the names that the bus would send the hub live: none of scope LOCAL, and one of scope REMOTE only for a
+  hub attached as `remote`. A hub that is bound to a bus (`bind_bus`) but not attached to it gives out no name. An edge
+  can write a name of scope LOCAL as before.
 - **A blank host of `PeerHub` is this computer, not every address.** `PeerHub(host="")` listened on every address; a blank
   host, or None, now means `127.0.0.1`, as when no host is given, and a host that is neither a text nor None raises
   `TypeError`. A hub that is opened to a network (`host="0.0.0.0"`) writes one WARNING line with the address and the
@@ -172,6 +178,8 @@ moved submodules are now aliases of these modules (the same objects), and `compo
   `refused_while_down` and `tick_failures`; on `PeerHub` `refused_while_down`, `dropped_while_down`, `session_count` and
   `has_session(peer_id)`. Both have a read-only `max_control_frame_bytes`.
 - `PeerLink.subscribe_pattern` widens the scope of a live session on the hub before it returns.
+- A peer connection that ends drops what still waited in it at once. It was never sent before either, but its memory was
+  kept until Python's garbage collector came by.
 - `composebus.tick`: `guarded_tick` (returns a `GuardedTick` with a read-only `failures` count), `park`,
   `start_tick_thread`, `health_ns`.
 
