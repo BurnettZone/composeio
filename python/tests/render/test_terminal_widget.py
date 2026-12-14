@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import subprocess
 import sys
 import time
@@ -642,7 +643,7 @@ def test_tab_reaches_a_real_child_through_the_focus_manager():
         for _ in range(150):
             ctx.run_updates()
             screen = "\n".join(w._screen.display)
-            if "SAW:" in screen:
+            if "SAW:" in screen and screen.rstrip().endswith("\\n'"):  # the whole line, not its start
                 break
             time.sleep(0.02)
         assert "SAW:" in screen and "\\t" in screen, screen
@@ -720,14 +721,26 @@ def test_an_ordinary_reply_injects_nothing():
     assert child.writes == []
 
 
-def test_the_widget_and_the_launcher_write_identical_bytes(tmp_path):
+@pytest.mark.parametrize("pieces", [False, True], ids=["whole reads", "reads in small pieces"])
+def test_the_widget_and_the_launcher_write_identical_bytes(pieces, monkeypatch):
     """TERM-C8, satisfied BY CONSTRUCTION: both hosts drive the SAME core method, so the
-    child cannot distinguish a bus keystroke from a keyboard keystroke."""
+    child cannot distinguish a bus keystroke from a keyboard keystroke.
+
+    Each capture reads until the child's WHOLE answer line is in. Stopping at the start of
+    it (`GOT:`) left the rest of the line to chance: a read may end inside it, and the two
+    captures then differ in where they stopped, not in what the child was sent. The second
+    case makes every read of the child's output 1 to 9 bytes long, so that a stop that
+    does not wait for the whole line fails here every time, not once in a while."""
+    from composeio import ptycore
     from composeio.ptycore import PtyChild
     src = ("import sys\n"
            "line = sys.stdin.readline()\n"
            "sys.stdout.write('GOT:' + line.strip() + '\\n')\n"
            "sys.stdout.flush()\n")
+    if pieces:
+        real, sizes = os.read, random.Random(3)
+        monkeypatch.setattr(ptycore.os, "read",
+                            lambda fd, n: real(fd, sizes.randint(1, 9) if n == 65536 else n))
 
     def _capture(fn) -> bytes:
         child = PtyChild([sys.executable, "-c", src], term_size=(24, 80),
@@ -735,21 +748,23 @@ def test_the_widget_and_the_launcher_write_identical_bytes(tmp_path):
         child.start()
         child.compact_phase_delay = 0
         seen: list = []
+        deadline = time.monotonic() + 10.0
         try:
             fn(child)
-            for _ in range(80):
+            while time.monotonic() < deadline:
                 if not child.pump(seen.append, timeout=0.02):
                     break
-                if b"GOT:" in b"".join(seen):
+                if b"GOT:hello\r\n" in b"".join(seen):   # the whole line, not its start
                     break
         finally:
             child.shutdown()
         return b"".join(seen)
 
-    typed = _capture(lambda c: c.write_keys(b"hello\r"))
-    bussed = _capture(lambda c: c.inject("hello\r", kind="inject"))
-    assert b"GOT:hello" in typed, typed
-    assert typed == bussed, (typed, bussed)
+    for _ in range(5 if pieces else 1):
+        typed = _capture(lambda c: c.write_keys(b"hello\r"))
+        bussed = _capture(lambda c: c.inject("hello\r", kind="inject"))
+        assert b"GOT:hello" in typed, typed
+        assert typed == bussed, (typed, bussed)
 
 
 def test_keyboard_input_never_lands_in_the_injection_log():
