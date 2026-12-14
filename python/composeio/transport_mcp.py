@@ -59,6 +59,7 @@ from typing import Any, Optional, Protocol, runtime_checkable
 from pydantic import BaseModel, ValidationError
 
 from composeio.freshness import is_unknown
+from composeio.listen_policy import warn_if_open
 from composeio.plugin import ComposePlugin, ReadMode, ToolDirection
 from composeio.transport_registry import TransportPolicyError
 
@@ -872,6 +873,7 @@ class MCPConnector:
             self._bound_port = sock.getsockname()[1]
         except Exception:  # noqa: BLE001
             self._bound_port = self.port
+        warn_if_open("mcp_endpoint", self.host, self._bound_port, "host")
 
     def stop(self) -> None:
         for peer in self.sessions:

@@ -50,6 +50,7 @@ from typing import Any, Callable, Optional, Protocol, runtime_checkable
 
 from composeio.bus import is_pattern, pattern_matches, validate_pattern
 from composeio.connector_replay import egress_allowed as _egress_allowed
+from composeio.listen_policy import warn_if_open
 from composeio.connector_replay import replay_retained, wire_scope as _wire_scope
 from composeio.transport import BusMessage, MessageType
 
@@ -467,6 +468,7 @@ class WSConnector:
                 break
         except Exception:
             self._bound_port = self.port
+        warn_if_open("ws_endpoint", self.host, self._bound_port, "host")
         self._started.set()
         self._ready.set()
 
