@@ -70,6 +70,8 @@ CONCURRENCY = {"group": "merge-queue-${{ github.event.pull_request.number || git
                "cancel-in-progress": "${{ github.event_name == 'pull_request' }}"}
 CHECKOUT = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
 UPLOAD = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
+SETUP_PYTHON = "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065"
+PYTHONS = ("3.10", "3.11")  # the job `composebus-pythons`: the oldest Python composebus allows, and the first that refuses every dataclass default whose type has no hash
 SHELLS = {None: ["-e"], "bash": ["--noprofile", "--norc", "-eo", "pipefail"]}  # a step's `shell:` -> bash's arguments on Actions
 
 
@@ -81,71 +83,82 @@ HEADLESS = {**QUIET_PIP, "SDL_VIDEODRIVER": "dummy"}
 APT = "sudo apt-get install -y --no-install-recommends"
 SKIA = "144.0.post2"
 RENDER_INSTALL = [
-    "python3 -m venv RT/venv", "pip install --quiet ./python/composebus",
-    f"pip install --quiet -e ./python[render,mqtt,terminal,ws,uart,mcp,dev] skia-python=={SKIA} pillow pysdl2-dll",
-    "pip install --quiet factlattice @ git+https://github.com/BurnettZone/factlattice@19fd34c50f380a914894ccd2dfa4eef4d533fcf4",
-    "python -c import factlattice, factlattice_engine.tools, factlattice_engine.lint, composeio.decision_ops.core; print('factlattice import ok')",
-    "python -c import skia, platform; print('skia-python', skia.__version__, platform.system(), platform.machine())"]
+    "python3 -m venv RT/venv", "RT/venv/bin/pip install --quiet ./python/composebus",
+    f"RT/venv/bin/pip install --quiet -e ./python[render,mqtt,terminal,ws,uart,mcp,dev] skia-python=={SKIA} pillow pysdl2-dll",
+    "RT/venv/bin/pip install --quiet factlattice @ git+https://github.com/BurnettZone/factlattice@19fd34c50f380a914894ccd2dfa4eef4d533fcf4",
+    "RT/venv/bin/python -c import factlattice, factlattice_engine.tools, factlattice_engine.lint, composeio.decision_ops.core; print('factlattice import ok')",
+    "RT/venv/bin/python -c import skia, platform; print('skia-python', skia.__version__, platform.system(), platform.machine())"]
 GOLDEN = [f"# platform key: linux-aarch64-skia-python-{SKIA}", f"pattern_translucent_xform ok golden=platform/linux-aarch64-skia-python-{SKIA}"]
 
 
 # The two checks of the job `macos`, as commands; test_the_macos_job_refuses_another_machine_or_version runs the first.
 MACOS_IS = ("Darwin", "arm64", "3.13.", "15.1.0", SKIA, "1.6.1")
 MACOS_CHECKS = [
-    "python -I -c import platform, unicodedata, skia, paho.mqtt; got = (platform.system(), platform.machine(), platform.python_version()[:5], "
+    "RT/venv/bin/python -I -c import platform, unicodedata, skia, paho.mqtt; got = (platform.system(), platform.machine(), platform.python_version()[:5], "
     f"unicodedata.unidata_version, skia.__version__, paho.mqtt.__version__); print(*got); raise SystemExit(got != {MACOS_IS})",
-    "python -I -c import shutil; gone = [p for p in ('mosquitto', 'lsof', 'node') if not shutil.which(p)]; "
+    "RT/venv/bin/python -I -c import shutil; gone = [p for p in ('mosquitto', 'lsof', 'node') if not shutil.which(p)]; "
     "raise SystemExit(f'not found: {gone}' if gone else 0)"]
 
 
 def suite(name, tests, job=None):
-    return f"python: python -m pytest -q -rfEs -p no:cacheprovider {tests} -o faulthandler_timeout=300 -o faulthandler_exit_on_timeout=true --junitxml=RT/{job or name}-out/{name}-junit.xml"
+    return f"python: RT/venv/bin/python -m pytest -q -rfEs -p no:cacheprovider {tests} -o faulthandler_timeout=300 -o faulthandler_exit_on_timeout=true --junitxml=RT/{job or name}-out/{name}-junit.xml"
+
+
+# a good log of a suite, and the logs that must turn a job red: nothing passed, whatever else it says
+passed_log = ("12 passed, 3 skipped in 400.10s (0:06:40)",
+              ["15 skipped in 3.00s", "3 xfailed in 1.00s", "SKIPPED [1] t.py:1: 5 passed in 1.00s\n15 skipped in 3.00s", ""])
 
 
 def some_passed(name, job=None):
-    return {f"{job or name}-out/{name}-suite.txt": ("12 passed, 3 skipped in 400.10s (0:06:40)",
-                                           ["15 skipped in 3.00s", "3 xfailed in 1.00s", "SKIPPED [1] t.py:1: 5 passed in 1.00s\n15 skipped in 3.00s", ""])}
+    return {f"{job or name}-out/{name}-suite.txt": passed_log}
 
 
 # How `suite` and `limits` run tests of the checkout's own tests/ folder: no setting or module of the checkout changes what runs.
-ALONE = "python -I -B -m pytest -q -rfEs -p no:cacheprovider -c /dev/null --rootdir=. --noconftest --import-mode=importlib"
+ALONE = "RT/venv/bin/python -I -B -m pytest -q -rfEs -p no:cacheprovider -c /dev/null --rootdir=. --noconftest --import-mode=importlib"
 
 # "commands": every command the job gives to a stand-in, in order ("folder: command" when the folder is not the checkout's).
 # "logs": a file that a step reads -> (a good text, the texts that must turn the job red).
 HOSTED = {
     "suite": {"runs-on": "ubuntu-latest", "env": None, "logs": {}, "commands": [
         "python3 -I tests/leakcheck/negative_control.py --synthetic",
-        "python3 -m venv RT/venv", "pip install --quiet ./python/composebus pytest",
-        "python/composebus: python -m pytest -q -p no:cacheprovider tests",
-        "python -I -m pip install --quiet pyyaml", f"{ALONE} tests/test_merge_queue_render_gating.py"]},
+        "python3 -m venv RT/venv", "RT/venv/bin/pip install --quiet ./python/composebus pytest",
+        "python/composebus: RT/venv/bin/python -m pytest -q -p no:cacheprovider tests",
+        "RT/venv/bin/python -I -m pip install --quiet pyyaml", f"{ALONE} tests/test_merge_queue_render_gating.py"]},
+    "composebus-pythons": {"runs-on": "ubuntu-24.04", "env": {"PIP_DISABLE_PIP_VERSION_CHECK": "1"},
+                           "logs": {f"composebus-out/python-{v}.txt": passed_log for v in PYTHONS}, "commands": [
+        cmd for v in PYTHONS for cmd in (
+            f"python{v} -m venv RT/venv-{v}", f"RT/venv-{v}/bin/python -c import sys; assert sys.version_info[:2] == ({v.replace('.', ', ')}), sys.version",
+            f"RT/venv-{v}/bin/pip install --quiet ./python/composebus pytest",
+            f"python/composebus: RT/venv-{v}/bin/python -m pytest -q -rfEs -p no:cacheprovider tests")]},
     "render": {"runs-on": "ubuntu-24.04-arm", "env": HEADLESS,
                "logs": {"render-out/conformance-verify.txt": ("\n".join(GOLDEN), GOLDEN)},  # each line without the other is red
                "commands": [
-        "sudo apt-get update", f"{APT} libegl1 libgl1 libexpat1 zlib1g", *RENDER_INSTALL, "python -c import skia; print(skia.__version__)",
-        "python: python -m pytest -q -p no:cacheprovider tests/render --basetemp=RT/render-out/pytest --junitxml=RT/render-out/render-junit.xml",
-        "python: python -m composeio.render.conformance --verify --out-dir RT/render-out/conformance"]},
+        "sudo apt-get update", f"{APT} libegl1 libgl1 libexpat1 zlib1g", *RENDER_INSTALL, "RT/venv/bin/python -c import skia; print(skia.__version__)",
+        "python: RT/venv/bin/python -m pytest -q -p no:cacheprovider tests/render --basetemp=RT/render-out/pytest --junitxml=RT/render-out/render-junit.xml",
+        "python: RT/venv/bin/python -m composeio.render.conformance --verify --out-dir RT/render-out/conformance"]},
     "python": {"runs-on": "ubuntu-24.04-arm", "env": HEADLESS, "logs": some_passed("python"), "commands": [
         "sudo apt-get update", f"{APT} lsof libegl1 libgl1 libexpat1 zlib1g mosquitto", "sudo systemctl disable --now mosquitto",
         *RENDER_INSTALL, suite("python", "tests --ignore=tests/render")]},
     "macos": {"runs-on": "macos-15", "env": {**NO_BYTECODE, **HEADLESS},
               "logs": {**some_passed("python", "macos"), **some_passed("plugins", "macos")}, "commands": [
         "brew install --quiet python@3.13 mosquitto", "python3.13 -m venv RT/venv", *RENDER_INSTALL[1:],
-        "pip install --quiet -r python/compose_plugins/tests/requirements.txt psutil", "pip install --quiet paho-mqtt==1.6.1",
+        "RT/venv/bin/pip install --quiet -r python/compose_plugins/tests/requirements.txt psutil", "RT/venv/bin/pip install --quiet paho-mqtt==1.6.1",
         *MACOS_CHECKS, suite("python", "tests", "macos"), suite("plugins", "compose_plugins/tests", "macos")]},
     "plugins": {"runs-on": "ubuntu-24.04", "env": NO_BYTECODE, "logs": some_passed("plugins"), "commands": [
-        "sudo apt-get update", f"{APT} lsof", "node --version", "python3 -m venv RT/venv", "pip install --quiet ./python/composebus",
-        "pip install --quiet -e ./python[dev] -r python/compose_plugins/tests/requirements.txt psutil",
+        "sudo apt-get update", f"{APT} lsof", "node --version", "python3 -m venv RT/venv", "RT/venv/bin/pip install --quiet ./python/composebus",
+        "RT/venv/bin/pip install --quiet -e ./python[dev] -r python/compose_plugins/tests/requirements.txt psutil",
         suite("plugins", "compose_plugins/tests")]},
     "limits": {"runs-on": "ubuntu-24.04", "env": {"PIP_DISABLE_PIP_VERSION_CHECK": "1"}, "logs": {}, "commands": [
-        "python3 -I -m venv RT/venv", "python -I -m pip install --quiet ruff==0.17.5 pytest pyyaml",
+        "python3 -I -m venv RT/venv", "RT/venv/bin/python -I -m pip install --quiet ruff==0.17.5 pytest pyyaml",
         f"{ALONE} tests/test_function_limits.py tests/test_function_limits_gate.py"]},
 }
 RUNS_ON = {**{k: j["runs-on"] for k, j in HOSTED.items()}, ADVISORY: "ubuntu-latest", "leakcheck": RUNNER, "merge-gate": "ubuntu-latest"}
 JOB_ENV = {**{k: j["env"] for k, j in HOSTED.items()}, ADVISORY: HEADLESS}
 # The job `macos` runs both suites one after the other on a 3-core Mac (13 to 17 minutes on a fast one), in one job.
 MINUTES = {"macos": 90}
-NO_HISTORY = {"merge-gate", "plugins"}  # these check out one commit; the others take the whole history
-STEP_ENV["merge-gate", "decide"] = {"EVENT": "${{ github.event_name }}", **{k.upper(): f"${{{{ needs.{k}.result }}}}" for k in HOSTED},
+NO_HISTORY = {"merge-gate", "plugins", "composebus-pythons"}  # these check out one commit; the others take the whole history
+GATE_VAR = {k: k.split("-")[0].upper() for k in HOSTED}  # the variable the gate's `decide` step reads for each test job
+STEP_ENV["merge-gate", "decide"] = {"EVENT": "${{ github.event_name }}", **{GATE_VAR[k]: f"${{{{ needs.{k}.result }}}}" for k in HOSTED},
                                     "LEAK": "${{ needs.leakcheck.result }}", "TEXT_SAME": "${{ steps.text.outputs.same }}"}
 
 
@@ -198,7 +211,7 @@ GRID = tuple(sorted({c for a in STARTS for at in itertools.combinations(range(le
 @functools.lru_cache(maxsize=None)
 def passing(decide):
     """-> the set of combinations of GRID for which the `decide` step exits 0. Each runs in its own `set -e` subshell of one bash."""
-    driver = (f"while IFS='|' read -r EVENT {' '.join(HOSTED).upper()} LEAK TEXT_SAME; do\n"
+    driver = (f"while IFS='|' read -r EVENT {' '.join(GATE_VAR.values())} LEAK TEXT_SAME; do\n"
               '  ( set -e; . "$STEP" ) >/dev/null 2>&1\n  echo $?\ndone\n')
     with tempfile.TemporaryDirectory() as d:
         f = pathlib.Path(d, "decide.sh")
@@ -212,10 +225,12 @@ def passing(decide):
 
 # ---- the hosted test jobs -----------------------------------------------------------------------------------------------
 
-# A stand-in records "folder|PYTEST_ADDOPTS|name arguments", and call number $FAIL exits $CODE.
-STUB = ('#!/bin/bash\necho "$PWD|$PYTEST_ADDOPTS|${0##*/} $*" >> "$CALLS"\n'
+# A stand-in records "folder|PYTEST_ADDOPTS|path arguments", and call number $FAIL exits $CODE. The path says which environment
+# a command came from: a command of a virtual environment is recorded as RT/venv/bin/python, one of the runner's own as python3.
+STUB = ('#!/bin/bash\necho "$PWD|$PYTEST_ADDOPTS|$0 $*" >> "$CALLS"\n'
         'if [ "$(wc -l < "$CALLS" | tr -d " ")" = "$FAIL" ]; then exit "$CODE"; fi\n')
-STAND_INS = ["bin/python3", "bin/python3.13", "bin/brew", "bin/sudo", "bin/node", "bin/git", "bin/rm", "rt/venv/bin/python", "rt/venv/bin/pip"]
+STAND_INS = ["bin/python3", "bin/python3.10", "bin/python3.11", "bin/python3.13", "rt/venv-3.10/bin/python", "rt/venv-3.10/bin/pip",
+             "rt/venv-3.11/bin/python", "rt/venv-3.11/bin/pip", "bin/brew", "bin/sudo", "bin/node", "bin/git", "bin/rm", "rt/venv/bin/python", "rt/venv/bin/pip"]
 TESTS_FAILED, NONE_COLLECTED = 1, 5  # pytest's exit codes
 
 
@@ -241,6 +256,7 @@ def run_hosted(script, shell, folder, logs, fail=0, code=0):
         calls = []
         for ln in (root / "calls").read_text().splitlines():
             cwd, options, cmd = ln.replace(str(root / "rt"), "RT").split("|", 2)
+            cmd = cmd.removeprefix(f"{root / 'bin'}/")
             where = os.path.relpath(cwd, root / "repo")
             calls.append(("" if where == "." else f"{where}: ") + (f"PYTEST_ADDOPTS={options} " if options else "") + cmd)
         return r.returncode, tuple(calls), (root / "later").read_text()
@@ -265,6 +281,8 @@ def hosted_job_faults(name, job):
             continue
         if s.get("if") not in (None, "${{ !cancelled() }}"):
             out.append(f"{what}: it runs only if {s['if']!r}")
+        if "grep -qE" in s["run"] and s.get("if") is not None:
+            out.append(f"{what}: it runs after a step failed, and says that no test passed")
         if "| tee" in s["run"] and not s["run"].rstrip().endswith('exit "${PIPESTATUS[0]}"'):
             out.append(f"{what}: a piped command's own exit code is not the step's")
         if s.get("shell") not in SHELLS:
@@ -450,7 +468,8 @@ def shape_violations(wf):
             rule(set(s) <= STEP_KEYS, f"{what} sets {sorted(set(s) - STEP_KEYS)}")
             rule(s.get("shell") in SHELLS, f"{what} has the shell {s.get('shell')!r}")
             rule("env" not in s or (k, s.get("id")) in STEP_ENV or k == ADVISORY, f"{what} has an env")
-            rule(s.get("uses") in (None, CHECKOUT, UPLOAD), f"{what} uses an action or version that is not listed here")
+            listed = (None, CHECKOUT, UPLOAD, *((SETUP_PYTHON,) if k == "composebus-pythons" else ()))  # it changes which `python3` a step runs
+            rule(s.get("uses") in listed, f"{what} uses an action or version that is not listed here")
             if s.get("uses") == CHECKOUT:
                 options = {x: v for x, v in s["with"].items() if x != "ref"}
                 want = {"persist-credentials": False, **({} if k in NO_HISTORY else {"fetch-depth": 0})}
@@ -502,10 +521,12 @@ def violations(text, origin):
         rule(checkouts == [want], f"job {k} checks out {checkouts}, not {want}")
     secrets = re.findall(r"secrets\s*[.\[]\s*['\"]?(\w*)", text)
     rule(secrets == ["GITHUB_TOKEN"] and "github.token" not in text, f"secrets read: {secrets}")
-    for k in HOSTED:
+    for k in (k for k in HOSTED if k in jobs):  # a job that is missing is reported by the list of jobs above
         rule("if" not in jobs[k] and not needs(jobs[k]), f"job {k} does not run on both events")
         out += hosted_job_faults(k, jobs[k])
     out += own_step_faults(jobs)
+    pythons = [s.get("with") for s in jobs.get("composebus-pythons", {"steps": []})["steps"] if s.get("uses") == SETUP_PYTHON]
+    rule(pythons == [{"python-version": v} for v in PYTHONS], f"composebus-pythons sets up {pythons}, not Python {' and '.join(PYTHONS)}")
     out += advisory_violations(wf)
 
     leak, gate = jobs["leakcheck"], jobs["merge-gate"]
@@ -573,7 +594,12 @@ def test_the_grid_has_every_one_or_two_results_that_are_not_success():
 FAULTS = [
     ("skipped leakcheck accepted on merge_group", '[ "$LEAK" = success ] && [ "$TEXT_SAME" = true ]', '[ "$LEAK" != failure ] && [ "$TEXT_SAME" = true ]', "wrongly green"),
     ("changed PR text accepted", '[ "$LEAK" = success ] && [ "$TEXT_SAME" = true ]', '[ "$LEAK" = success ]', "wrongly green"),
-    ("suite not read", '[ "$SUITE" = success ] && [ "$RENDER"', '[ "$RENDER"', "wrongly green"),
+    ("suite not read", '[ "$SUITE" = success ] && [ "$COMPOSEBUS"', '[ "$COMPOSEBUS"', "wrongly green"),
+    ("composebus-pythons not read", '[ "$COMPOSEBUS" = success ] && ', "", "wrongly green"),
+    ("a skipped composebus-pythons accepted", '[ "$COMPOSEBUS" = success ]', '[ "$COMPOSEBUS" != failure ]', "wrongly green"),
+    ("a cancelled composebus-pythons accepted", '[ "$COMPOSEBUS" = success ]', '[[ "$COMPOSEBUS" = success || "$COMPOSEBUS" = cancelled ]]', "wrongly green"),
+    ("composebus-pythons dropped from needs", "needs: [suite, composebus-pythons, render", "needs: [suite, render", "merge-gate needs"),
+    ("the gate reads suite for composebus-pythons", "COMPOSEBUS: ${{ needs.composebus-pythons.result }}", "COMPOSEBUS: ${{ needs.suite.result }}", "merge-gate/decide env"),
     ("render not read", '[ "$RENDER" = success ] && ', "", "wrongly green"),
     ("python not read", '[ "$PYTHON" = success ] && ', "", "wrongly green"),
     ("plugins not read", ' && [ "$PLUGINS" = success ]', "", "wrongly green"),
@@ -589,9 +615,9 @@ FAULTS = [
     ("the verdict is printed, not returned", '          test "$verdict" = GREEN\n', "", "wrongly green"),
     ("leakcheck dropped from needs", ", leakcheck]", "]", "merge-gate needs"),
     ("the advisory job in needs", ", leakcheck]", ", leakcheck, render-x86-advisory]", "needs the advisory job"),
-    ("python dropped from needs", "needs: [suite, render, python", "needs: [suite, render", "merge-gate needs"),
+    ("python dropped from needs", "render, python, plugins", "render, plugins", "merge-gate needs"),
     ("macos dropped from needs", "limits, macos, leakcheck]", "limits, leakcheck]", "merge-gate needs"),
-    ("plugins dropped from needs", "needs: [suite, render, python, plugins", "needs: [suite, render, python", "merge-gate needs"),
+    ("plugins dropped from needs", "python, plugins, limits", "python, limits", "merge-gate needs"),
     ("limits dropped from needs", "plugins, limits, macos, leakcheck]", "plugins, macos, leakcheck]", "merge-gate needs"),
     ("the gate can be skipped (GitHub reads that as passed)", "if: always()", "if: success()", "merge-gate: name"),
     ("the gate reads the wrong job", "LEAK: ${{ needs.leakcheck.result }}", "LEAK: ${{ needs.suite.result }}", "merge-gate/decide env"),
@@ -641,6 +667,34 @@ JOB_FAULTS = [
     ("suite", "the tests of this workflow are not run", " \\\n            --import-mode=importlib tests/test_merge_queue_render_gating.py\n", " --version\n", "job suite runs"),
     ("suite", "the negative control is not run", "python3 -I tests/leakcheck/negative_control.py --synthetic", "echo skipped", "job suite runs"),
     ("suite", "a container runs the steps", "    timeout-minutes: 15\n", "    timeout-minutes: 15\n    container: someone/image\n", "job suite sets ['container']"),
+    ("composebus-pythons", "Python 3.11 is not set up", 'python-version: "3.11"', 'python-version: "3.12"', "sets up"),
+    ("composebus-pythons", "Python 3.10 is not set up", 'python-version: "3.10"', 'python-version: "3.12"', "sets up"),
+    ("composebus-pythons", "setup-python is not pinned by commit", "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0\n        with:\n          python-version: \"3.10\"",
+     "actions/setup-python@v5\n        with:\n          python-version: \"3.10\"", "not listed here"),
+    ("composebus-pythons", "the 3.11 leg runs the tests on another Python", "python3.11 -m venv", "python3.12 -m venv", "job composebus-pythons runs"),
+    ("composebus-pythons", "the 3.10 leg runs the tests on another Python", "python3.10 -m venv", "python3 -m venv", "job composebus-pythons runs"),
+    ("composebus-pythons", "the 3.11 leg does not check its version", "          \"$RUNNER_TEMP/venv-3.11/bin/python\" -c 'import sys; assert sys.version_info[:2] == (3, 11), sys.version'\n", "", "job composebus-pythons runs"),
+    ("composebus-pythons", "the 3.10 leg does not check its version", "          \"$RUNNER_TEMP/venv-3.10/bin/python\" -c 'import sys; assert sys.version_info[:2] == (3, 10), sys.version'\n", "", "job composebus-pythons runs"),
+    ("composebus-pythons", "the 3.11 tests are not run", ' -p no:cacheprovider tests 2>&1 | tee "$RUNNER_TEMP/composebus-out/python-3.11.txt"', ' -p no:cacheprovider --version 2>&1 | tee "$RUNNER_TEMP/composebus-out/python-3.11.txt"', "job composebus-pythons runs"),
+    ("composebus-pythons", "the 3.11 leg runs pytest from the 3.10 environment", '"$RUNNER_TEMP/venv-3.11/bin/python" -m pytest', '"$RUNNER_TEMP/venv-3.10/bin/python" -m pytest', "job composebus-pythons runs"),
+    ("composebus-pythons", "the 3.10 leg runs pytest from the 3.11 environment", '"$RUNNER_TEMP/venv-3.10/bin/python" -m pytest', '"$RUNNER_TEMP/venv-3.11/bin/python" -m pytest', "job composebus-pythons runs"),
+    ("composebus-pythons", "the 3.11 leg installs into the 3.10 environment", '"$RUNNER_TEMP/venv-3.11/bin/pip" install', '"$RUNNER_TEMP/venv-3.10/bin/pip" install', "job composebus-pythons runs"),
+    ("composebus-pythons", "the 3.10 leg installs into the 3.11 environment", '"$RUNNER_TEMP/venv-3.10/bin/pip" install', '"$RUNNER_TEMP/venv-3.11/bin/pip" install', "job composebus-pythons runs"),
+    ("composebus-pythons", "the 3.11 leg checks the version of the 3.10 environment", '"$RUNNER_TEMP/venv-3.11/bin/python" -c', '"$RUNNER_TEMP/venv-3.10/bin/python" -c', "job composebus-pythons runs"),
+    ("composebus-pythons", "the log check runs after a failed step", "each (pytest is green when every test was skipped)\n", "each (pytest is green when every test was skipped)\n        if: ${{ !cancelled() }}\n", "says that no test passed"),
+    ("composebus-pythons", "a failing 3.11 pytest is swallowed", 'python-3.11.txt"; exit "${PIPESTATUS[0]}"', 'python-3.11.txt"; exit 0', "own exit code is not the step's"),
+    ("composebus-pythons", "a failing 3.10 pytest is swallowed", 'python-3.10.txt"; exit "${PIPESTATUS[0]}"', 'python-3.10.txt" || true; exit "${PIPESTATUS[0]}"', "green although this failed"),
+    ("composebus-pythons", "the 3.11 leg only after a green 3.10 leg", "shows both results.\n        if: ${{ !cancelled() }}\n", "x\n        if: ${{ success() }}\n", "it runs only if"),
+    ("composebus-pythons", "no test needs to pass on 3.11", '|| { echo "composebus-pythons: no test passed on Python 3.11"; exit 1; }', "|| true", "green when composebus-out/python-3.11.txt says"),
+    ("composebus-pythons", "no test needs to pass on 3.10", '|| { echo "composebus-pythons: no test passed on Python 3.10"; exit 1; }', "|| true", "green when composebus-out/python-3.10.txt says"),
+    ("composebus-pythons", "it does not run on a merge group", "    name: composebus-pythons\n    runs-on", f"    name: composebus-pythons\n    if: {ON_PR}\n    runs-on", "job composebus-pythons does not run on both events"),
+    ("composebus-pythons", "its failure reads as success", "    name: composebus-pythons\n    runs-on", "    name: composebus-pythons\n    continue-on-error: true\n    runs-on", "continue-on-error"),
+    ("composebus-pythons", "a moving runner label", "runs-on: ubuntu-24.04", "runs-on: ubuntu-latest", "job composebus-pythons runs on ubuntu-latest"),
+    ("composebus-pythons", "another package index", "venv-3.11/bin/pip\" install --quiet ./python/composebus", "venv-3.11/bin/pip\" install --quiet --extra-index-url https://example.invalid ./python/composebus", "job composebus-pythons runs"),
+    ("suite", "setup-python is added to the suite's job", CHECKOUT_OPTIONS, CHECKOUT_OPTIONS + f"      - uses: {SETUP_PYTHON}\n        with:\n          python-version: \"3.12\"\n", "not listed here"),
+    ("limits", "setup-python is added to the limits job", CHECKOUT_OPTIONS, CHECKOUT_OPTIONS + f"      - uses: {SETUP_PYTHON}\n        with:\n          python-version: \"3.12\"\n", "not listed here"),
+    ("macos", "setup-python is added to the macos job", CHECKOUT_OPTIONS, CHECKOUT_OPTIONS + f"      - uses: {SETUP_PYTHON}\n        with:\n          python-version: \"3.12\"\n", "not listed here"),
+    (ADVISORY, "setup-python is added to the advisory render job", CHECKOUT_OPTIONS, CHECKOUT_OPTIONS + f"      - uses: {SETUP_PYTHON}\n        with:\n          python-version: \"3.12\"\n", "not listed here"),
     ("render", "the suite's exit code is dropped", 'render-suite.txt"' + PIPE_EXIT, 'render-suite.txt"\n', "own exit code is not the step's"),
     ("render", "the suite's exit code is dropped, without pipefail", 'render-suite.txt"' + PIPE_EXIT + "        shell: bash\n", 'render-suite.txt"\n', "green although this failed"),
     ("render", "the conformance check never runs", "shows both results.\n        if: ${{ !cancelled() }}\n", "shows both results.\n        if: ${{ failure() }}\n", "it runs only if"),
@@ -650,7 +704,7 @@ JOB_FAULTS = [
     ("python", "no limit for one test", "-o faulthandler_exit_on_timeout=true ", "", "job python runs"),
     ("python", "skips are not printed", "pytest -q -rfEs", "pytest -q", "job python runs"),
     ("python", "another skia-python than the render job's", f"skia-python=={SKIA}", "skia-python==144.0", "job python runs"),
-    ("python", "only failed tests are swallowed", '-junit.xml" 2>&1', '-junit.xml" 2>&1 || test $? = 1', "green although this failed (exit 1): python: python -m pytest"),
+    ("python", "only failed tests are swallowed", '-junit.xml" 2>&1', '-junit.xml" 2>&1 || test $? = 1', "green although this failed (exit 1): python: RT/venv/bin/python -m pytest"),
     ("python", "pytest takes options from the step's environment", '          mkdir -p "$RUNNER_TEMP/python-out"\n', '          export PYTEST_ADDOPTS=--collect-only; mkdir -p "$RUNNER_TEMP/python-out"\n', "job python runs ['python: PYTEST_ADDOPTS=--collect-only"),
     ("python", "pytest takes options from an earlier step", "          sudo apt-get update\n", '          echo "PYTEST_ADDOPTS=-k version" >> "$GITHUB_ENV"\n          sudo apt-get update\n', "the environment of later steps"),
     ("python", "main's files over the change's", "          sudo apt-get update\n", "          git checkout -q origin/main -- python || true\n          sudo apt-get update\n", "job python runs ['git checkout"),
@@ -723,6 +777,13 @@ def plant(text, old, new):
 def test_NEG_a_planted_fault_is_caught(origin, old, new, must_say):
     found = violations(plant(WORKFLOW.read_text(encoding="utf-8"), old, new), origin)
     assert any(must_say in v for v in found), found
+
+
+def test_NEG_the_job_composebus_pythons_removed_is_caught(origin):
+    parts = re.split(r"(?m)^(?=  [a-z][a-z0-9-]*:\n)", WORKFLOW.read_text(encoding="utf-8"))
+    [i] = [n for n, part in enumerate(parts) if part.startswith("  composebus-pythons:\n")]
+    found = violations("".join(parts[:i] + parts[i + 1:]), origin)
+    assert any("jobs are" in v for v in found), found
 
 
 @pytest.mark.parametrize("job,old,new,must_say", [(f[0], *f[2:]) for f in JOB_FAULTS], ids=[f"{f[0]}: {f[1]}" for f in JOB_FAULTS])

@@ -1,14 +1,15 @@
 # merge-queue: the checks behind GitHub's merge queue, the only route to main once the branch rules require `merge-gate`.
 #
 # WHAT RUNS WHEN. The branch rules require one check, the job `merge-gate`. It decides, and it names what it needs:
-#   pull_request   `suite`, `render`, `python`, `plugins`, `limits` and `macos` on the PR's head. All six must succeed before GitHub
-#                  lets the PR be queued. `leakcheck` is skipped by design. `render (x86_64, advisory)` runs here only, and gates
-#                  nothing.
+#   pull_request   `suite`, `composebus-pythons`, `render`, `python`, `plugins`, `limits` and `macos` on the PR's head. All seven must
+#                  succeed before GitHub lets the PR be queued. `leakcheck` is skipped by design. `render (x86_64, advisory)` runs
+#                  here only, and gates nothing.
 #   merge_group    GitHub has made the commit that would land (a merge of the PR onto main, on a gh-readonly-queue/ branch).
-#                  Those six and `leakcheck` run on that commit, all seven must succeed, and the PR's title and body must still
+#                  Those seven and `leakcheck` run on that commit, all eight must succeed, and the PR's title and body must still
 #                  be the text the leak check scanned. GitHub then moves main to that same commit.
 #   anything else  red. A skipped, cancelled, failed or missing result is never a yes.
-# The test folders: `suite` runs python/composebus/tests, `render` python/tests/render, `python` the rest of python/tests, and
+# The test folders: `suite` runs python/composebus/tests, `composebus-pythons` the same on Python 3.10 and on 3.11 (each leg
+# checks its own version), `render` python/tests/render, `python` the rest of python/tests, and
 # `plugins` python/compose_plugins/tests, all on Linux. `macos` runs python/tests and python/compose_plugins/tests whole, on Apple
 # silicon with Python 3.13 and the oldest paho-mqtt. The other suites (tests/, scripts/tests, services/, ...) run in the commit hook
 # only, except three files of tests/: `suite` runs the one that proves this workflow, `limits` the two that prove its own check. Each
@@ -74,6 +75,69 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" -I -m pip install --quiet pyyaml
           "$RUNNER_TEMP/venv/bin/python" -I -B -m pytest -q -rfEs -p no:cacheprovider -c /dev/null --rootdir=. --noconftest \
             --import-mode=importlib tests/test_merge_queue_render_gating.py
+
+  composebus-pythons:
+    # The composebus suite on the oldest Python the package allows (3.10) and on the first that refuses every dataclass default
+    # whose type has no hash, a read-only mapping included (3.11; 3.10 refuses only a list, a dict or a set). `suite` runs it only
+    # on the Python of the image, which is newer than both, so an import that 3.11 refuses went unnoticed on main. With such a default
+    # planted, a test of the dataclass defaults fails on 3.10, and on 3.11 the suite cannot start, because the import fails; so both
+    # run. actions/setup-python, pinned by commit, puts each Python on PATH: the image's tool cache has 3.11, and the action
+    # downloads 3.10 from GitHub's own builds (actions/python-versions). The label is fixed so that the image does not change when
+    # `ubuntu-latest` moves. Each leg checks that its virtual environment really is the version it is for, installs composebus alone
+    # (as `suite` does) and runs its tests.
+    name: composebus-pythons
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.10"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.11"
+      - name: composebus installs alone and its tests pass on Python 3.10
+        run: |
+          python3.10 -m venv "$RUNNER_TEMP/venv-3.10"
+          "$RUNNER_TEMP/venv-3.10/bin/python" -c 'import sys; assert sys.version_info[:2] == (3, 10), sys.version'
+          "$RUNNER_TEMP/venv-3.10/bin/pip" install --quiet ./python/composebus pytest
+          mkdir -p "$RUNNER_TEMP/composebus-out"
+          cd python/composebus
+          "$RUNNER_TEMP/venv-3.10/bin/python" -m pytest -q -rfEs -p no:cacheprovider tests 2>&1 | tee "$RUNNER_TEMP/composebus-out/python-3.10.txt"; exit "${PIPESTATUS[0]}"
+        shell: bash
+      - name: composebus installs alone and its tests pass on Python 3.11
+        # Runs even when the 3.10 leg failed, so one red run shows both results.
+        if: ${{ !cancelled() }}
+        run: |
+          python3.11 -m venv "$RUNNER_TEMP/venv-3.11"
+          "$RUNNER_TEMP/venv-3.11/bin/python" -c 'import sys; assert sys.version_info[:2] == (3, 11), sys.version'
+          "$RUNNER_TEMP/venv-3.11/bin/pip" install --quiet ./python/composebus pytest
+          mkdir -p "$RUNNER_TEMP/composebus-out"
+          cd python/composebus
+          "$RUNNER_TEMP/venv-3.11/bin/python" -m pytest -q -rfEs -p no:cacheprovider tests 2>&1 | tee "$RUNNER_TEMP/composebus-out/python-3.11.txt"; exit "${PIPESTATUS[0]}"
+        shell: bash
+      - name: at least one test passed on each (pytest is green when every test was skipped)
+        # No `if:`, as in `python`, `macos` and `plugins`: after a failed step this one does not run, and does not say that no test passed.
+        run: |
+          grep -qE '^[1-9][0-9]* passed.* in [0-9.]+s' "$RUNNER_TEMP/composebus-out/python-3.10.txt" \
+            || { echo "composebus-pythons: no test passed on Python 3.10"; exit 1; }
+          grep -qE '^[1-9][0-9]* passed.* in [0-9.]+s' "$RUNNER_TEMP/composebus-out/python-3.11.txt" \
+            || { echo "composebus-pythons: no test passed on Python 3.11"; exit 1; }
+      - name: upload the results
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: composebus-pythons
+          path: ${{ runner.temp }}/composebus-out
+          retention-days: 14
+          if-no-files-found: warn
 
   render:
     name: render
@@ -596,7 +660,7 @@ jobs:
   merge-gate:
     # The one required check. GitHub counts a SKIPPED required job as passed, so this job always runs and answers itself.
     name: merge-gate
-    needs: [suite, render, python, plugins, limits, macos, leakcheck]
+    needs: [suite, composebus-pythons, render, python, plugins, limits, macos, leakcheck]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -641,6 +705,7 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           SUITE: ${{ needs.suite.result }}
+          COMPOSEBUS: ${{ needs.composebus-pythons.result }}
           RENDER: ${{ needs.render.result }}
           PYTHON: ${{ needs.python.result }}
           PLUGINS: ${{ needs.plugins.result }}
@@ -657,7 +722,7 @@ jobs:
             *) text="no answer" ;;
           esac
           tests=RED
-          if [ "$SUITE" = success ] && [ "$RENDER" = success ] && [ "$PYTHON" = success ] && [ "$PLUGINS" = success ] && [ "$LIMITS" = success ] && [ "$MACOS" = success ]; then tests=GREEN; fi
+          if [ "$SUITE" = success ] && [ "$COMPOSEBUS" = success ] && [ "$RENDER" = success ] && [ "$PYTHON" = success ] && [ "$PLUGINS" = success ] && [ "$LIMITS" = success ] && [ "$MACOS" = success ]; then tests=GREEN; fi
           verdict=RED
           case "$EVENT" in
             pull_request)
@@ -666,5 +731,5 @@ jobs:
             merge_group)
               if [ "$tests" = GREEN ] && [ "$LEAK" = success ] && [ "$TEXT_SAME" = true ]; then verdict=GREEN; fi ;;
           esac
-          echo "merge-gate: $verdict on ${EVENT:-no event}: suite: $SUITE; render: $RENDER; python: $PYTHON; plugins: $PLUGINS; limits: $LIMITS; macos: $MACOS; leakcheck (main's checks): $LEAK; PR text: $text"
+          echo "merge-gate: $verdict on ${EVENT:-no event}: suite: $SUITE; composebus-pythons: $COMPOSEBUS; render: $RENDER; python: $PYTHON; plugins: $PLUGINS; limits: $LIMITS; macos: $MACOS; leakcheck (main's checks): $LEAK; PR text: $text"
           test "$verdict" = GREEN
