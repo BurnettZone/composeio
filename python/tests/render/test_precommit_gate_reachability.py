@@ -301,7 +301,7 @@ PLUGINS_JOB_LINE = ("compose_plugins/tests \\\n            -o faulthandler_timeo
 
 
 @pytest.mark.parametrize("old, new", [
-    ("needs: [suite, render, python, plugins, limits, macos, leakcheck]", "needs: [suite, render, python, limits, macos, leakcheck]"),
+    ("python, plugins, limits, macos, leakcheck]", "python, limits, macos, leakcheck]"),  # out of merge-gate's needs, whatever else it needs
     (PLUGINS_JOB_LINE, PLUGINS_JOB_LINE.replace("/tests", "/tests/test_wave2_web.py")),
     ("no:cacheprovider tests \\", "no:cacheprovider tests/maker \\"),
     ("PYTHONPATH as in `plugins`.\n        if: ${{ !cancelled() }}\n", "PYTHONPATH as in `plugins`.\n        if: ${{ failure() }}\n"),

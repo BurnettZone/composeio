@@ -29,7 +29,7 @@ Where the gates run besides by hand:
   always from main's copies of the tools, never the PR's (`docs/leakcheck/RUNNER.md`). They do not run when a PR is
   opened, so a PR's own checks being green says nothing about private terms. The branch rules require one check,
   `merge-gate`, which is green on a merge group only when the leak check succeeded there. It also needs the test jobs
-  `suite`, `render`, `python`, `plugins`, `limits` and `macos`, on the PR and on the merge group (the workflow's header says what each runs).
+  `suite`, `composebus-pythons`, `render`, `python`, `plugins`, `limits` and `macos`, on the PR and on the merge group (the workflow's header says what each runs).
 
 Neither replaces running all five gates by hand before the push.
 

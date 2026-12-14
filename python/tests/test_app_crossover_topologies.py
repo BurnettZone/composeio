@@ -149,7 +149,11 @@ def broker(tmp_path_factory):
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     conf = work / "m.conf"
-    conf.write_text(f"listener {port} 127.0.0.1\nallow_anonymous true\npersistence false\n")
+    conf.write_text(f"listener {port} 127.0.0.1\nallow_anonymous true\npersistence false\n"
+                    # a receiver must not lose messages to the broker's default
+                    # queue limit (1000) when a burst is faster than it reads:
+                    # that would be the test's loss, not the code's
+                    f"max_queued_messages 0\n")
     proc = subprocess.Popen(["mosquitto", "-c", str(conf)], stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
     try:
