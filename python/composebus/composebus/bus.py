@@ -19,7 +19,7 @@ import threading
 import time
 import logging
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Callable, Iterable, Mapping
 from composebus.namespace import (
@@ -156,10 +156,10 @@ class Attachments:
     * `protected`: the names ActuationGuards protect on the bus.
     """
 
-    bridges: Mapping[str, Callable[[str], bool]] = _EMPTY_MAP
-    transports: Mapping[str, Callable[..., bool]] = _EMPTY_MAP
+    bridges: Mapping[str, Callable[[str], bool]] = field(default_factory=lambda: _EMPTY_MAP)
+    transports: Mapping[str, Callable[..., bool]] = field(default_factory=lambda: _EMPTY_MAP)
     protected: frozenset = frozenset()
-    bridge_routes: Mapping[str, "Callable[[], tuple] | None"] = _EMPTY_MAP
+    bridge_routes: Mapping[str, "Callable[[], tuple] | None"] = field(default_factory=lambda: _EMPTY_MAP)
 
 
 def _transport_id_of(transport) -> str:
