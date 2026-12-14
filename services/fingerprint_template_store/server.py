@@ -242,12 +242,14 @@ class _ThreadingServer(ThreadingHTTPServer):
 
 
 def main() -> int:
-    host = os.environ.get("FINGERPRINT_TEMPLATE_STORE_HOST", "0.0.0.0")
+    from listen_policy import listen_host, warn_if_open  # sibling file; the script dir is on the path
+    host = listen_host(os.environ.get("FINGERPRINT_TEMPLATE_STORE_HOST"))  # this machine, unless the operator names another
     port = int(os.environ.get("FINGERPRINT_TEMPLATE_STORE_PORT", "8422"))
 
     ensure_dirs()
     server = _ThreadingServer((host, port), TemplateStoreHandler)
     logger.info(f"fingerprint_template_store listening on {host}:{port}")
+    warn_if_open("fingerprint_template_store", host, port, "FINGERPRINT_TEMPLATE_STORE_HOST")
     logger.info(f"Data directory: {DATA_DIR}  (SEPARATE from bus_storage's DATA_DIR)")
 
     try:

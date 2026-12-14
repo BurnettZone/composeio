@@ -19,6 +19,10 @@ If port 8433 is taken, check available ports:
 ssh mqtt-broker.local "ss -tlnp | grep '0.0.0.0' | awk '{print \$4}' | sed 's/.*://' | sort -n"
 ```
 
+## Who can reach it
+
+The server has no login, so by default it listens on this machine only (`MCP_HOST=127.0.0.1` in `docker-compose.yml`). The `curl` checks above from another machine need `MCP_HOST=0.0.0.0` (`MCP_HOST=0.0.0.0 docker compose up -d`). That opens it to every address of the host, and anything that can reach port 8433 can drive the Composer.
+
 ## Bus Identity
 
 Set `BUS_ID` in `docker-compose.yml` to the id of the bus this instance serves (default `composeio-dev`). Run one instance per bus, each on its own port. The MQTT client id is derived from it (`composer-mcp-<BUS_ID>-<host>-<pid>`).
@@ -57,7 +61,7 @@ ssh mqtt-broker.local "cd ~/composeio/services/composer_mcp && docker compose up
 # Check container is running
 ssh mqtt-broker.local "docker ps --filter name=composer-mcp"
 
-# Check logs (should show "MCP server listening on http://0.0.0.0:8433/sse")
+# Check logs (should show "MCP server listening on http://127.0.0.1:8433/sse"; with MCP_HOST=0.0.0.0 also one WARNING that it has no login)
 ssh mqtt-broker.local "docker logs composer-mcp 2>&1 | tail -5"
 
 # Test health endpoint (fallback mode only)
