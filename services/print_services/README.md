@@ -9,8 +9,8 @@ service speaks the same ComposeIO wire envelope every other peer speaks.
 ```
 # services/ on PYTHONPATH
 COMPOSEIO_MQTT_URL=mqtt://127.0.0.1:1883 PYTHONPATH=. python -m print_services
-# or
-python services/print_services/server.py
+# or, from the top folder of the repository
+python -m services.print_services.server
 ```
 
 ## Env config

@@ -37,12 +37,20 @@ This snapshot is deliberately scoped to the platform core; some demo apps and in
 
 ## Who can reach a service
 
-The services in `services/` have no login. Each one listens on this computer only (`127.0.0.1`)
-until you set its host (`COMPOSEIO_HOST`, `RELAY_HOST`, `FINGERPRINT_TEMPLATE_STORE_HOST`,
-`COMPOSEIO_HUB_HOST`, `PRINT_SERVICES_HOST`, `MCP_HOST`) to another address; `0.0.0.0` means every
-address the computer has. A service opened that way writes one WARNING line saying it has no login.
-In a container, the published port decides: `-p 127.0.0.1:8433:8433` keeps it on this computer
-(see `services/composer_mcp/`). Details: `python/README.md`.
+The programs in `services/` have no login. The ones that open a port listen on this computer only (`127.0.0.1`) until you set
+their host: `COMPOSEIO_HOST` (`bus_storage`), `RELAY_HOST` (`coordination_relay`), `FINGERPRINT_TEMPLATE_STORE_HOST`,
+`COMPOSEIO_HUB_HOST` (`service_hub`), `PRINT_SERVICES_HOST` and `MCP_HOST` (`composer_mcp`). Until then, a connection from another
+machine, a display board for example, is refused ("connection refused"). To let other machines in, set the host to one address
+of this computer, or to `0.0.0.0` for every address it has. The program then writes one WARNING line with its name, the address
+and the port, and says that it has no login. Do this only on a network you trust.
+
+Two parts don't follow this rule:
+
+- **Node-RED** (`services/node-red-composeio/`) is the image of another project. It opens port 1880 on every address of the computer, and it has no login as set up here: anyone who can reach that port can change the flows and run code in the container.
+- **Display boards** (`cyd/`): a board on a network serves the picture on its screen on port 80 (`/capture.bmp`) to anyone who can reach it, without a login. No build option leaves this out.
+
+In a container, the port that you publish decides who can reach a service: `-p 127.0.0.1:PORT:PORT` keeps it on this computer
+(`services/composer_mcp/Dockerfile` has an example). The parts of the Python package are described in `python/README.md`.
 
 ## Status
 
