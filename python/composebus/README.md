@@ -1,19 +1,169 @@
 # composebus
 
-The ComposeBus kernel: the bare, transport-agnostic ComposeIO bus
-(`ComposeIOBus`, namespaces, state engines, the transport contract, the
-in-process local transport, the plugin contract and the five default plugins a
-bare bus installs). One runtime dependency: `pydantic>=2.0`.
+A small message bus for Python programs. One part of a program publishes a value under a name, such as `room/light`, and
+every part that subscribed to the name is called when the value changes. No part has to know another. The same bus can link
+programs, on one computer or on several.
+
+It needs Python 3.10 or newer and one other package, pydantic.
+
+    pip install composebus
+
+## Start
 
 ```python
+# start.py
 from composebus.bus import ComposeIOBus
 
 bus = ComposeIOBus(bus_id="demo")
+bus.subscribe("room/light", lambda name, new, old: print(name, "was", old, "and is", new))
 bus.start()
+bus.publish_state("room/light", "on")
+bus.publish_state("room/light", "on")       # no change, so no call
+bus.publish_state("room/light", "off")
+bus.stop()
 ```
 
-Normative spec: `[SPEC:CXC-COMPOSEBUS-KERNEL]` §7 (the composebus distribution).
-Inside the ComposeIO monorepo every `composeio.<module>` for a moved module is
-the identical module object `composebus.<module>`.
+It prints:
 
-Tests: `pip install ./python/composebus[test]` then `pytest python/composebus/tests`.
+```text
+room/light was None and is on
+room/light was on and is off
+```
+
+## Do something again and again
+
+`composebus.tick` runs a function at an interval. An error in one round is logged, and the next round runs all the same.
+
+```python
+# measure.py
+import itertools
+import threading
+from composebus.bus import ComposeIOBus
+from composebus.tick import start_tick_thread
+
+bus = ComposeIOBus(bus_id="demo")
+bus.subscribe("room/temperature", lambda name, new, old: print(name, "is", new))
+bus.start()
+stop, readings = threading.Event(), itertools.count(20)     # the readings stand for a sensor
+
+def measure():
+    value = next(readings)
+    bus.publish_state("room/temperature", value)
+    if value == 22:
+        stop.set()
+
+start_tick_thread("thermometer", 0.5, measure, stop=stop).join()
+bus.stop()
+```
+
+It prints:
+
+```text
+room/temperature is 20
+room/temperature is 21
+room/temperature is 22
+```
+
+## Link two programs
+
+One program is the hub and listens. The others are edges and connect to it. Save both files, then run
+`python hub.py 8765` in one terminal and `python edge.py 8765` in another. Ctrl-C ends each.
+
+```python
+# hub.py
+import sys
+from composebus.bus import ComposeIOBus
+from composebus.peer import PeerHub
+from composebus.tick import park
+
+bus = ComposeIOBus(bus_id="house")
+bus.attach_connector(PeerHub("choose-your-own-token", port=int(sys.argv[1])))
+
+def light_changed(name, new, old):
+    print(name, "is", new)
+    bus.publish_state("house/mode", "night")
+
+bus.subscribe("kitchen/light", light_changed)
+bus.publish_state("house/mode", "evening")
+bus.start()
+park()                                      # until Ctrl-C
+bus.stop()
+```
+
+```python
+# edge.py
+import sys
+from composebus.bus import ComposeIOBus
+from composebus.peer import PeerLink
+from composebus.tick import park
+
+bus = ComposeIOBus(bus_id="kitchen")
+link = PeerLink("127.0.0.1", int(sys.argv[1]), ["house/*"], "choose-your-own-token", peer_id="kitchen")
+bus.attach_connector(link)
+bus.subscribe("house/mode", lambda name, new, old: print(name, "changed to", new))
+bus.start()
+link.wait_ready()
+print("house/mode was", link.resolve_state("house/mode").value)
+bus.publish_state("kitchen/light", "on")
+park()                                      # until Ctrl-C
+bus.stop()
+```
+
+The hub prints:
+
+```text
+kitchen/light is on
+```
+
+The edge prints:
+
+```text
+house/mode was evening
+house/mode changed to night
+```
+
+- **What crosses.** The edge gets the names in its list, here everything under `house/`. Every value that the edge
+  publishes goes to the hub, unless you declared its name local. Its events go there only when you name them in
+  `up_patterns`.
+- **What was there before.** When an edge connects, or connects again, the values that the hub already has are in the link:
+  read them with `link.resolve_state(name)`. Only later changes reach the edge's own bus and its subscribers.
+- **When the connection breaks,** the edge connects again by itself.
+- **Versions.** Both programs need composebus 0.1.6 or newer.
+
+### What is safe to open, and what is not
+
+A hub listens on its own computer only, until you give it an address: `PeerHub(token, host="0.0.0.0", port=8765)` opens it
+to every computer that can reach it, and a warning in the log says so. Do that only on a network you trust.
+
+- **Set a token.** Without one, anybody who can reach the hub can join it. Whoever joins can read and change every name on
+  the hub's bus, also one that you declared local there. To let a linked program switch a real device only with your
+  permission, use `ActuationGuard`.
+- **Nothing is encrypted.** The token, too, crosses the network readable.
+- **The number of connections has no limit.**
+- **There is no heartbeat.** When an edge vanishes without closing its connection (a pulled cable, a lost power supply), the
+  hub notices only when the system ends the connection.
+- **Watch the memory of the hub program.** What waits for an edge that is connected but has stopped reading, because its
+  program hangs for instance, is kept in memory without a limit. The sign: the hub program's memory goes on growing while
+  one edge is connected but takes nothing. (A healthy hub grows too after its start, but levels off.) End or restart that
+  edge, and the growth stops. The hub program keeps most of that memory even then: restart it to get the memory back. The
+  edges connect again by themselves.
+
+## What changed since 0.1.5
+
+- New: `composebus.peer` links programs, and `composebus.tick` runs a function at an interval. Both are above.
+- Two transports of the same kind on one bus each need an id of their own.
+- The numbers of the messages (`BusMessage.sequence`) count on their own for each source and name, no longer for the whole
+  bus.
+- The messages have fields for a bridge between buses, and the bus has a place to register one. The bridge itself comes in a
+  later version.
+
+**Before you upgrade,** read "What can break you" in the
+[changelog](https://github.com/BurnettZone/composeio/blob/main/python/composebus/CHANGELOG.md). Each version has its part
+there.
+
+## Read more
+
+- In Python: `help(composebus.bus.ComposeIOBus)`, `help(composebus.peer)` and `help(composebus.tick)`, each after its import.
+- The [source and the tests](https://github.com/BurnettZone/composeio/tree/main/python/composebus). The bus is the core of
+  [ComposeIO](https://github.com/BurnettZone/composeio), and works without it.
+- MIT licence.
