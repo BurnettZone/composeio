@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.1.4 (unreleased): listen on this machine by default
+
+A patch release on composeio 0.1.3. It needs composebus 0.1.5, the same as 0.1.3; the in-tree composebus 0.1.6 is not part of it.
+
+### Security
+
+- Every part of composeio that opens a network port now listens on this computer only (`127.0.0.1`) unless its
+  operator names another address, and writes one WARNING line (name, address, port, "no login") when it is opened to a
+  network. None of them has a login. Versions 0.1.0 to 0.1.3 bound `0.0.0.0` by default in these places: the
+  `composeio.plugins.bus_storage` plug-in (`http_host`, used when `serve_http` is true; off by default), the
+  `composeio.plugins.fingerprint_template_store` plug-in (`http_host`, with its HTTP face on by default) and
+  `composeio.web.WebBusModule` (`host`). The services in the source repository did the same: `bus_storage`,
+  `fingerprint_template_store`, `coordination_relay`, `service_hub`, `print_services` and `composer_mcp`.
+  The ComposeServer WebSocket endpoint and the MCP endpoint already defaulted to `127.0.0.1`; they now also log the
+  WARNING when given another address.
+- If you relied on the open default (a device or another computer reaches the service), set the host yourself:
+  `http_host: 0.0.0.0` in the plug-in's config, `WebBusModule(host="0.0.0.0")`, or for a service its environment
+  variable (`COMPOSEIO_HOST`, `FINGERPRINT_TEMPLATE_STORE_HOST`, `RELAY_HOST`, `COMPOSEIO_HUB_HOST`,
+  `PRINT_SERVICES_HOST`, `MCP_HOST`). Use the address of one network interface instead of `0.0.0.0` where you can.
+  Opening a service does not give it a login: put it on a network you trust.
+- Containers: a plug-in that listened on `0.0.0.0` inside a container and had its port published now listens on
+  `127.0.0.1` inside it, and the published port reaches nothing, with no error. Add `"http_host": "0.0.0.0"` to the
+  plug-in's `config` in the tenant manifest (and publish to this computer only where you can,
+  `-p 127.0.0.1:PORT:PORT`). The repository ships no manifest or compose example that sets these plug-ins up. A
+  service on this machine only now writes one INFO line that names the setting that opens it.
+- `composeio.listen_policy` is the one place that decides (`listen_host`, `is_loopback`, `warn_if_open`); the services
+  that are deployed on their own carry a verbatim copy, and a test fails when a copy differs or when a new listening
+  socket does not use it.
+- `services/composer_mcp`: the Dockerfile sets `MCP_HOST=0.0.0.0` (a process on `127.0.0.1` in a container cannot be
+  reached through a published port, so publish with `-p 127.0.0.1:8433:8433` to stay on this computer); the compose file
+  sets `MCP_HOST` itself, `127.0.0.1` unless you override it.
+
 ## 0.1.3 (2026-12-08)
 
 ### Changed
