@@ -320,7 +320,7 @@ run_fpexample=0       # examples/fingerprint/**.py changed -> pytest examples/fi
 run_scripts=0         # scripts/branch_hygiene.py OR scripts/*.sh changed -> pytest scripts/tests
 run_composebus=0      # python/composebus/** changed -> pytest python/composebus/tests (stacks with run_python)
 run_compose_plugins=0 # python/compose_plugins/** changed -> pytest python/compose_plugins/tests + python/tests
-run_workflows=0       # .github/workflows/*.yml changed -> the four tests that read merge-queue.yml
+run_workflows=0       # .github/workflows/*.yml changed -> the tests that read merge-queue.yml
 unmapped=""           # changed .py in a tree with NO suite mapping (reported, never silent)
 selftest_mods=""
 n_files=0             # every changed file — so a log reader can tell COVERAGE from VACUITY
@@ -422,7 +422,7 @@ while IFS= read -r f; do
   esac
 
   # .github/workflows/*.yml is read by tests, and a workflow is code: a change to one used to match
-  # no arm here ("no python changes -> pass") although four tests read merge-queue.yml and turn red
+  # no arm here ("no python changes -> pass") although tests read merge-queue.yml and turn red
   # when it is changed wrongly. A stacking block, as above, so it adds to whatever else changed.
   # The files named in section 1j are held to existing by
   # python/tests/render/test_precommit_gate_range.py.
@@ -473,7 +473,7 @@ plan=""
 [ "$run_scripts" -eq 1 ] && plan="$plan scripts/tests"
 [ "$run_composebus" -eq 1 ] && plan="$plan python/composebus/tests"
 [ "$run_compose_plugins" -eq 1 ] && plan="$plan python/compose_plugins/tests"
-[ "$run_workflows" -eq 1 ] && plan="$plan tests/test_merge_queue_render_gating.py tests/test_queue_leakcheck_reread.py tests/test_function_limits_gate.py python/tests/render/test_precommit_gate_reachability.py"
+[ "$run_workflows" -eq 1 ] && plan="$plan tests/test_merge_queue_render_gating.py tests/test_queue_leakcheck_reread.py tests/test_function_limits_gate.py tests/test_render_spec_ci_claim.py python/tests/render/test_precommit_gate_reachability.py"
 if [ -n "$plan" ]; then
   echo "pre-commit-tests: $source_desc: $n_files changed files, $n_python python ->$plan suite(s)"
 else
@@ -718,18 +718,18 @@ fi
 
 # 1j. The tests that read .github/workflows/merge-queue.yml. They read the YAML (and run its shell
 #     steps under stand-ins), so they are the only thing that says a change to a workflow file is
-#     wrong before GitHub does. Four files, one call, from REPO_ROOT as the top-level arm runs
+#     wrong before GitHub does. All of them in one call, from REPO_ROOT as the top-level arm runs
 #     tests/. The call has the shape that test_precommit_gate_reachability.py parses.
 if [ "$run_workflows" -eq 1 ]; then
   echo "  -> workflow tests (the tests that read .github/workflows/merge-queue.yml)"
   if [ "$DRY_RUN" -eq 1 ]; then
     echo "     (dry-run: not executed)"
   else
-    if ! ( cd "$REPO_ROOT" && "$PY" -m pytest tests/test_merge_queue_render_gating.py tests/test_queue_leakcheck_reread.py tests/test_function_limits_gate.py python/tests/render/test_precommit_gate_reachability.py -q -p no:cacheprovider ) ; then
+    if ! ( cd "$REPO_ROOT" && "$PY" -m pytest tests/test_merge_queue_render_gating.py tests/test_queue_leakcheck_reread.py tests/test_function_limits_gate.py tests/test_render_spec_ci_claim.py python/tests/render/test_precommit_gate_reachability.py -q -p no:cacheprovider ) ; then
       echo "  !! WORKFLOW TESTS FAILED"
       fail=1
     fi
-    ran="$ran tests/test_merge_queue_render_gating.py tests/test_queue_leakcheck_reread.py tests/test_function_limits_gate.py python/tests/render/test_precommit_gate_reachability.py"
+    ran="$ran tests/test_merge_queue_render_gating.py tests/test_queue_leakcheck_reread.py tests/test_function_limits_gate.py tests/test_render_spec_ci_claim.py python/tests/render/test_precommit_gate_reachability.py"
   fi
 fi
 

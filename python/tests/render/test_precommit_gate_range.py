@@ -457,16 +457,17 @@ def test_real_landing_range_selects_the_python_suite_where_cached_runs_nothing()
 #    was a docs-shaped change to the gate: "no python changes -> pass", with no test run.
 # --------------------------------------------------------------------------------------
 
-#: The four tests that read .github/workflows/merge-queue.yml.
+#: The tests that read .github/workflows/merge-queue.yml.
 WORKFLOW_TESTS = [
     "tests/test_merge_queue_render_gating.py",
     "tests/test_queue_leakcheck_reread.py",
     "tests/test_function_limits_gate.py",
+    "tests/test_render_spec_ci_claim.py",
     "python/tests/render/test_precommit_gate_reachability.py",
 ]
 
 
-def test_a_changed_workflow_file_selects_the_four_tests_that_read_it():
+def test_a_changed_workflow_file_selects_the_tests_that_read_it():
     with _fixture_repo() as (repo, script, shas):
         res = _run_script(
             ["--range", f"{shas['multitree']}..{shas['workflow']}", "--dry-run"], script=script
