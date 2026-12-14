@@ -171,7 +171,10 @@ read.
   `cfa313a`): `GET http://<ip>/capture.bmp` — triggers a live band re-render
   into a 24-bit BGR, top-down BMP streamed straight from the response (no SD,
   no buffering beyond one 720-byte row). `GET http://<ip>/` returns a
-  one-line status (scene title, heap, pointer to `/capture.bmp`).
+  one-line status (scene title, heap, pointer to `/capture.bmp`). It has no
+  login: anyone who can reach the board on port 80 can fetch the picture on
+  its screen. No build option leaves it out; a board whose configuration
+  needs no network does not start it.
 - **IMPORTANT**: on animated scenes, the exact failure this board once had
   (§4.1) was the framebuffer/render loop advancing normally while the glass
   stayed frozen — SPI writes kept ACKing `ESP_OK`. That means a healthy

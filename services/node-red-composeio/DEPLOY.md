@@ -4,6 +4,8 @@
 
 Node-RED runs on `mqtt-broker.local` as a Docker container with `network_mode: host`, co-located with the MQTT broker at port 1883. This matches the MCP server deployment pattern.
 
+**Who can reach it:** the container uses the host's network, so Node-RED opens port 1880 on every address of the machine, and this setup gives it no login. Anyone who can reach that port can change the flows and run code in the container. Use it only on a network you trust, or set a login (`adminAuth`) in Node-RED's `settings.js`.
+
 ## Prerequisites
 
 - SSH access to `mqtt-broker.local` as your deploy user. `build-and-deploy.sh` logs in as the

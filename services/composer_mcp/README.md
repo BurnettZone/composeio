@@ -57,16 +57,28 @@ More than one ComposeBus may exist. Each server instance serves exactly ONE bus,
 docker compose up -d
 ```
 
+The server then listens on port 8433 and answers only programs on the Docker host itself. A client on another machine gets
+"connection refused" until you set the host when you start it:
+
+```bash
+MCP_HOST=0.0.0.0 docker compose up -d
+```
+
+That opens it to every address of the Docker host. It has no login, so anyone who can reach port 8433 can drive the Composer.
+Use the address of one network interface instead of `0.0.0.0` where you can.
+
 ### 5. Configure Claude Code
 
-Add to your Claude Code MCP config (`~/.claude/settings.json` or project `.claude/settings.json`):
+Add to your Claude Code MCP config (`~/.claude/settings.json` or project `.claude/settings.json`). Use `localhost` when the server
+runs on the same machine; for another machine, first open the server as described above. The port is 8430 unless you set
+`MCP_PORT`, and 8433 with the compose file:
 
 ```json
 {
   "mcpServers": {
     "composer": {
       "type": "sse",
-      "url": "http://mqtt-broker.local:8430/sse"
+      "url": "http://localhost:8430/sse"
     }
   }
 }
