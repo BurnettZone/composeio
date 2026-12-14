@@ -45,6 +45,7 @@ from typing import Any
 from urllib.parse import urlparse, parse_qs
 
 from composeio.app import AppModule
+from composeio.listen_policy import listen_host, warn_if_open
 
 logger = logging.getLogger("composeio.web")
 
@@ -110,9 +111,9 @@ class WebBusModule(AppModule):
         "subscribes": [],  # Populated dynamically from watch list
     }
 
-    def __init__(self, host: str = "0.0.0.0", port: int = 8889):
+    def __init__(self, host: str = "127.0.0.1", port: int = 8889):
         super().__init__()
-        self.host = host
+        self.host = listen_host(host)
         self.port = port
 
         # Thread-safe SSE client list.
@@ -209,6 +210,7 @@ class WebBusModule(AppModule):
             self.port,
             len(self._watch_namespaces),
         )
+        warn_if_open("WebBusModule", self.host, self.port, "host")
 
     def on_stop(self) -> None:
         """Shut down the HTTP server and drop SSE clients."""

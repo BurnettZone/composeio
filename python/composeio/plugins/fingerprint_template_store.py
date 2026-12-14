@@ -55,6 +55,7 @@ from urllib.parse import unquote, urlsplit
 
 from pydantic import BaseModel, Field
 
+from composeio.listen_policy import listen_host, warn_if_open
 from composeio.plugin import (
     ComposePlugin,
     McpToolDecl,
@@ -345,9 +346,10 @@ class FingerprintTemplateStorePlugin(ComposePlugin):
                         "bus_storage's assets/). One file per opaque id.",
         )
         http_host: str = Field(
-            default="0.0.0.0",
+            default="127.0.0.1",
             description="HTTP bind host for the existing-caller REST surface. "
-                        "Matches the extant service's default.",
+                        "This machine only, unless you name another address; "
+                        "the surface has no login.",
         )
         http_port: int = Field(
             default=8422,
@@ -474,14 +476,16 @@ class FingerprintTemplateStorePlugin(ComposePlugin):
 
     def _start_http(self) -> None:
         handler = _make_http_handler(self._store)
-        self._http = _ThreadingHTTPServer(
-            (self.config.http_host, self.config.http_port), handler)
+        host = listen_host(self.config.http_host)
+        self._http = _ThreadingHTTPServer((host, self.config.http_port), handler)
         self._http_thread = threading.Thread(
             target=self._http.serve_forever, name="fp-template-store-http",
             daemon=True)
         self._http_thread.start()
         logger.info("fingerprint_template_store HTTP listening on %s",
                     self._http.server_address)
+        warn_if_open("fingerprint_template_store", host, self._http.server_address[1],
+                     "http_host")
 
     def stop(self) -> None:
         if self._bus is not None:

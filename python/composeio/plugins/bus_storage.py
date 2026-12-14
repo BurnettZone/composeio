@@ -51,6 +51,7 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
+from composeio.listen_policy import listen_host, warn_if_open
 from composeio.namespace import Scope as _Scope
 from composeio.plugin import (
     ComposePlugin,
@@ -266,8 +267,9 @@ class BusStoragePlugin(ComposePlugin):
         #: standalone HTTP service remains independently deployable for existing
         #: callers. See FINDING in the module header / report.
         serve_http: bool = False
-        #: HTTP bind host/port when serve_http is set (extant COMPOSEIO_HOST/PORT).
-        http_host: str = "0.0.0.0"
+        #: HTTP bind host/port when serve_http is set (extant COMPOSEIO_HOST/PORT). This
+        #: machine only, unless you name another address; the HTTP face has no login.
+        http_host: str = "127.0.0.1"
         http_port: int = 8420
 
     name = "bus_storage"
@@ -487,13 +489,14 @@ class BusStoragePlugin(ComposePlugin):
                 cn.DEFAULT_NAMESPACE, engine_config="json", scope=_Scope.GLOBAL)
             svc._NOTIFIER = cn.AssetChangeNotifier(
                 bus=self._bus, namespace=cn.DEFAULT_NAMESPACE)
+            host = listen_host(self.config.http_host)
             server = svc._ThreadingServer(
-                (self.config.http_host, self.config.http_port), svc.BusStorageHandler)
+                (host, self.config.http_port), svc.BusStorageHandler)
             self._http_server = server
             self._http_thread = threading.Thread(
                 target=server.serve_forever, name="bus_storage-http", daemon=True)
             self._http_thread.start()
-            logger.info("bus_storage HTTP face on %s:%s",
-                        self.config.http_host, self.config.http_port)
+            logger.info("bus_storage HTTP face on %s:%s", host, server.server_address[1])
+            warn_if_open("bus_storage", host, server.server_address[1], "http_host")
         except Exception:  # noqa: BLE001 - HTTP is additive, the bus face is not
             logger.exception("bus_storage HTTP face failed to start (bus face unaffected)")
