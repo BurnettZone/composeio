@@ -853,7 +853,8 @@ class _ThreadingServer(ThreadingHTTPServer):
 
 
 def main():
-    host = os.environ.get("COMPOSEIO_HOST", "0.0.0.0")
+    from listen_policy import listen_host, warn_if_open  # sibling file; the script dir is on the path
+    host = listen_host(os.environ.get("COMPOSEIO_HOST"))  # this machine, unless the operator names another address
     port = int(os.environ.get("COMPOSEIO_PORT", "8420"))
 
     ensure_dirs()
@@ -870,6 +871,7 @@ def main():
 
     server = _ThreadingServer((host, port), BusStorageHandler)
     logger.info(f"ComposeIO Bus Storage listening on {host}:{server.server_address[1]}")
+    warn_if_open("bus_storage", host, port, "COMPOSEIO_HOST")
     logger.info(f"Data directory: {DATA_DIR}")
 
     try:

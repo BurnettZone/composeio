@@ -33,10 +33,10 @@ pip install -r requirements.txt
 ### 3. Run
 
 ```bash
-# Default: 0.0.0.0:8430, MQTT on localhost:1883
+# Default: 127.0.0.1:8430 (this machine only), MQTT on localhost:1883
 python -m composer_mcp
 
-# With custom config
+# With custom config. --host 0.0.0.0 opens it to the network: it has no login
 python -m composer_mcp --host 0.0.0.0 --port 8430 --mqtt-broker 198.51.100.17
 
 # Or via environment variables

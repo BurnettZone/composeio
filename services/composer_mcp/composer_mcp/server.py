@@ -21,8 +21,9 @@ Two modes:
 2. Fallback mode: raw aiohttp SSE + JSON-RPC 2.0 message handling
 
 Usage:
-    python -m composer_mcp
+    python -m composer_mcp                      # listens on this machine only (127.0.0.1)
     python -m composer_mcp --host 0.0.0.0 --port 8430 --bus-id composeio-dev
+        # opens it to the network: other machines can reach it and it has no login
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ from typing import Any
 
 # ComposeIO imports
 from composeio.app import ComposeApp
+from composeio.listen_policy import listen_host, warn_if_open
 
 from .intelligence import IntelligenceSession
 from .tools import ToolExecutor, get_tool_definitions
@@ -52,7 +54,7 @@ logger = logging.getLogger("composeio.mcp.server")
 # Configuration from environment
 # ---------------------------------------------------------------------------
 
-DEFAULT_HOST = "0.0.0.0"
+DEFAULT_HOST = "127.0.0.1"  # this machine only; an operator who wants more sets MCP_HOST or --host
 DEFAULT_PORT = 8430
 DEFAULT_MQTT_BROKER = "localhost"
 DEFAULT_MQTT_PORT = 1883
@@ -65,7 +67,7 @@ APP_ID = "composer-mcp"
 def get_config() -> dict:
     """Read configuration from environment variables."""
     return {
-        "host": os.environ.get("MCP_HOST", DEFAULT_HOST),
+        "host": listen_host(os.environ.get("MCP_HOST")),
         "port": int(os.environ.get("MCP_PORT", str(DEFAULT_PORT))),
         "mqtt_broker": os.environ.get("MQTT_BROKER", DEFAULT_MQTT_BROKER),
         "mqtt_port": int(os.environ.get("MQTT_PORT", str(DEFAULT_MQTT_PORT))),
@@ -510,6 +512,7 @@ def main():
     compose_app = create_compose_app(config)
     compose_app.start()
     logger.info("ComposeApp started (MQTT transport connected)")
+    warn_if_open("composer_mcp", config["host"], config["port"], "MCP_HOST or --host")
 
     # Try MCP SDK first, fall back to aiohttp
     if not _try_mcp_sdk_server(compose_app, config):

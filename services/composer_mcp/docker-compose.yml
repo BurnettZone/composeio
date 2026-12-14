@@ -6,6 +6,9 @@ services:
       - MQTT_BROKER=localhost
       - MQTT_PORT=1883
       - MCP_PORT=8433
+      # Where it listens. This machine only, unless you set MCP_HOST. With network_mode: host,
+      # MCP_HOST=0.0.0.0 opens it to every address of the host, and it has no login.
+      - MCP_HOST=${MCP_HOST:-127.0.0.1}
       # Id of the bus this instance serves. Run one instance per bus.
       - BUS_ID=composeio-dev
     restart: always

@@ -299,10 +299,12 @@ def render_ui() -> str:
 
 
 def main():
-    host = os.environ.get("RELAY_HOST", "0.0.0.0")
+    from listen_policy import listen_host, warn_if_open  # sibling file; the script dir is on the path
+    host = listen_host(os.environ.get("RELAY_HOST"))  # this machine, unless the operator names another address
     port = int(os.environ.get("RELAY_PORT", "8422"))
     server = _ThreadingServer((host, port), RelayHandler)
     logger.info(f"Coordination Relay listening on {host}:{server.server_address[1]}")
+    warn_if_open("coordination_relay", host, port, "RELAY_HOST")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
