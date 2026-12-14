@@ -337,7 +337,7 @@ EXEMPT = {
     "python/compose_plugins/compose_plugins/host.py": "binds 127.0.0.1 itself, to find a free port, and releases it",
     "python/composeio/peer/socketcan.py": "a CAN socket, not a network address",
     "services/can_mqtt_bridge/stress.py": "a CAN socket, not a network address",
-    "python/composebus/composebus/peer/hub.py": "defaults to 127.0.0.1 and asks for a token; composebus is a separate package",
+    "python/composeio/peer/hub.py": "defaults to 127.0.0.1 and asks for a token when one is set (PeerHub lives in composeio in 0.1.x)",
     "python/composeio/render/dom/server.py": "demo, left out of the wheel (setup.py), host defaults to 127.0.0.1",
     "python/composeio/render/dom/demo_composeserver.py": "demo, left out of the wheel (setup.py), host defaults to 127.0.0.1",
 }
