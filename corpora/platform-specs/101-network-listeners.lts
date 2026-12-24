@@ -1,0 +1,37 @@
+---
+scope: "Rules for the network listeners the platform starts: the HTTP faces of ComposeServer plug-ins and of the standalone services (bus_storage, fingerprint_template_store, print_services, coordination_relay, service_hub), and the composeio web and DOM servers. This file is the home of the listener rules; the first is the name lookup at HTTP bind. Home: corpora/platform-specs/101-network-listeners.lts."
+audience: "A builder who writes or changes an HTTP server class, and the author of a test that starts a host or service as a subprocess and then connects to it."
+boundary: "IN: what an HTTP server does between bind and listen, and how a test learns the port a child server bound. OUT: the plug-in lifecycle and the ComposeServer contract (spec 85, [SPEC:CXC-COMPOSESERVER]); the bus transports and their ports; authentication and exposure of a face (a security decision, not made here)."
+not-this: "Not a security spec and not a ratified one: every node is status proposed until the owner ratifies it. It adds no check on who may connect; it only says the listener is reachable as soon as its port is bound."
+depends-on: [85-composeserver-plugin-contract.lts]
+domain: plt.cux
+confidentiality: public
+artifact-readiness: concept-capture
+status: draft
+created: 2026-12-24
+updated: 2026-12-24
+---
+# Network listeners: what the platform's servers do when they bind [SPEC:CXC-NETWORK-LISTENERS]
+
+> A server the platform starts is reachable the moment its port is bound. Between `bind()` and `listen()` it does nothing that can wait on the network, and a test that starts a server as a child process learns the port from the server itself.
+
+---
+
+## 1. HTTP servers
+
+### [CXC-NL-HTTP-BIND-NAME-LOOKUP] Name lookup at HTTP server bind, and how a test learns a child server's port
+
+- requirement: every HTTP server class the platform defines or uses MUST bind and listen without a name lookup. It uses `composeio.http_nolookup` (`NoLookupHTTPServer`, `NoLookupThreadingHTTPServer`); a standalone service that cannot import composeio carries an identical `server_bind` override that stores `server_name, server_port = server_address[:2]` and calls no resolver. A new `HTTPServer` or `ThreadingHTTPServer` subclass MUST do one or the other.
+- requirement: a test that starts a host or service as a subprocess MUST NOT choose the port by binding port 0 and closing the socket. It configures port 0; the server binds it and REPORTS the port it got (the `HTTP face on <host>:<port>` log line carries the bound port); the test reads the child's output, fails at once if the child exits or logs `HTTP face failed to start`, and includes the child's output in every failure message. A test that binds the server itself in its own process may still pick a port by bind-0-and-close.
+- reason: the stdlib `HTTPServer.server_bind` calls `socket.getfqdn(host)` between `bind()` and `listen()`, and the result is read by nothing in this repository. While that lookup runs the port is bound but not listening, and macOS answers a connect to such a port with silence, not a refusal. On a CI runner with a slow resolver a client sees `<urlopen error timed out>` for as long as the lookup takes, and the start looks like a hang. Measured on macOS 15: a port that is bound but not listening gives `URLError(TimeoutError)` after the whole timeout; a port nobody holds gives `ConnectionRefusedError` at once.
+- scenario:
+  - when: the system name resolver stalls (a reverse lookup takes tens of seconds) while an HTTP face starts, and a client connects to the configured port straight after the start line is logged
+  - then: the connect is accepted at once, because the server never asks the resolver for a name, and a test that read the port from the child's log line does not time out
+- scenario:
+  - when: a foreign socket already holds the port a child server was asked to bind
+  - then: the child logs `HTTP face failed to start` with the cause, and the test fails within seconds and shows that line, rather than waiting out a connect timeout
+- enforced-by: python/tests/test_http_servers_do_no_name_lookup.py (a behavioural probe over every server class, and a static guard that fails on a server class that is neither listed nor safe) and python/tests/test_composeserver_host_smoke.py
+- basis: defect investigation of a flaky macOS CI test (`test_subprocess_sigterm_clean_exit_and_port_freed`: three runs failed with `/health never became healthy: <urlopen error timed out>`); the same mechanism was found earlier in the compose_plugins UI probe
+- status: proposed
+- part-of: [SPEC:CXC-NETWORK-LISTENERS]
+- see-also: [SPEC:CXC-COMPOSESERVER]
