@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.4 (UNRELEASED): listen on this machine by default
+## 0.1.4 (2026-12-24): listen on this machine by default
 
 A patch release on composeio 0.1.3. It needs composebus 0.1.5, as 0.1.3 does.
 

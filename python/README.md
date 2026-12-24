@@ -94,7 +94,8 @@ plug-ins, the `WebBusModule` page, the WebSocket and MCP endpoints of a `Compose
 only the machines that send it.
 
 So each one listens on **this computer only** (`127.0.0.1`) until you give it another address. A blank
-host, or `None`, counts as not given. Until then, a connection from another machine is refused
+host, or `None`, counts as not given, except at the MCP endpoint, which refuses a blank host and `None` and does not
+start. Until then, a connection from another machine is refused
 ("connection refused").
 
 To let other machines in, set the host: `http_host` in the plug-in's config, `WebBusModule(host=...)`,
