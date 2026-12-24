@@ -133,11 +133,8 @@ class _StoreOnBus:
 
     def __exit__(self, *exc):
         if self.proc:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=5)
-            except Exception:
-                self.proc.kill()
+            # stops the child; a failure in the test body is re-raised WITH the child's output ([CXC-NL-HTTP-BIND-NAME-LOOKUP])
+            return self._out.__exit__(*exc)
 
 
 class _MqttCollector:
@@ -334,11 +331,8 @@ class _StoreOnBusNoAcn:
 
     def __exit__(self, *exc):
         if self.proc:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=5)
-            except Exception:
-                self.proc.kill()
+            # stops the child; a failure in the test body is re-raised WITH the child's output ([CXC-NL-HTTP-BIND-NAME-LOOKUP])
+            return self._out.__exit__(*exc)
 
 
 # --------------------------------------------------------------------------- #

@@ -25,6 +25,10 @@ class ChildPortError(RuntimeError):
     """The child did not report a port. The message carries the child's output."""
 
 
+class ChildFailure(AssertionError):
+    """A failure while the child ran (an assertion, a timeout, a refused connection ...), re-raised with the child's output."""
+
+
 def spawn(argv, *, env=None, cwd=None) -> subprocess.Popen:
     """Start ``argv`` with stdout and stderr merged into one pipe (read it with ``ChildPort``)."""
     return subprocess.Popen(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
@@ -58,13 +62,31 @@ class ChildPort:
         m = self._re.search(self.output())
         return int(m.group(1)) if m else None
 
-    def wait_port(self, timeout: float = 20.0) -> int:
-        """The port the child reported. Fails at once if the child exits first; never returns a guess."""
+    def __enter__(self) -> "ChildPort":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        """THE ONE MECHANISM for ruling "every failure shows the child's output": leave the ``with`` block (or call this
+        from a helper's own ``__exit__``) and the child is stopped; if any exception was in flight it is re-raised as a
+        ``ChildFailure`` whose message holds the original and everything the child printed. A failure that already carries
+        the output (``ChildPortError``, ``ChildFailure``) passes through unchanged."""
+        stop(self.proc)
+        self._thread.join(2.0)
+        if isinstance(exc, Exception) and not isinstance(exc, (ChildPortError, ChildFailure)):
+            raise ChildFailure(f"{type(exc).__name__}: {exc}\n--- the child's output ---\n{self.output()}") from exc
+        return False
+
+    def wait_port(self, timeout: float = 20.0, fail_on: str | None = None) -> int:
+        """The port the child reported. Fails at once if the child exits first, or if its output matches ``fail_on`` (a
+        regex for a line that says the start failed although the child lives on); never returns a guess."""
+        fail = re.compile(fail_on) if fail_on else None
         deadline = time.monotonic() + timeout
         while True:
             port = self._find()
             if port is not None:
                 return port
+            if fail and fail.search(self.output()):
+                raise ChildPortError(f"the child reported a failed start (/{fail_on}/); its output:\n{self.output()}")
             rc = self.proc.poll()
             if rc is not None:
                 self._thread.join(2.0)

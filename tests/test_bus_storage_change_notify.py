@@ -25,7 +25,6 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-import subprocess
 import sys
 import time
 import urllib.error
@@ -208,43 +207,47 @@ def _wait_health(base_url, tries=80, delay=0.2):
     return False
 
 
-def _start_server(tmp_path, port, extra_env):
+# the shared child-port helper, registered by tests/conftest.py (one copy; see tests/_child_port.py)
+_cp = sys.modules["_composeio_child_port"]
+_PORT_RE = r"listening on [\w.:-]+:(\d+)"
+
+
+def _start_server(tmp_path, extra_env):
+    """Start bus_storage as a child on port 0 and read the port it bound from its own log line
+    ([CXC-NL-HTTP-BIND-NAME-LOOKUP]). Returns (child output, port); use the output in a ``with`` block: it stops the
+    child, and any failure in the block is re-raised with the child's output."""
     env = os.environ.copy()
     env["COMPOSEIO_DATA_DIR"] = str(tmp_path)
-    env["COMPOSEIO_PORT"] = str(port)
+    env["COMPOSEIO_PORT"] = "0"
     env["COMPOSEIO_HOST"] = "127.0.0.1"
     # the producer needs `composeio` importable when a broker is configured
     env["PYTHONPATH"] = str(_REPO / "python") + os.pathsep + env.get("PYTHONPATH", "")
     env.update(extra_env)
-    return subprocess.Popen(
-        [sys.executable, str(_SERVER)],
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
+    proc = _cp.spawn([sys.executable, str(_SERVER)], env=env)
+    out = _cp.ChildPort(proc, _PORT_RE)
+    try:
+        return out, out.wait_port()
+    except Exception:
+        _cp.stop(proc)
+        raise
 
 
 class TestBrokerUnreachable:
     def test_A5_put_succeeds_and_failure_is_loud(self, tmp_path):
-        port = 18424
-        base_url = f"http://127.0.0.1:{port}"
         # a fast-refusing, definitely-unreachable broker target
-        proc = _start_server(
+        child, port = _start_server(
             tmp_path,
-            port,
             {"COMPOSEUX_MQTT_BROKER": "127.0.0.1", "COMPOSEUX_MQTT_PORT": "47654"},
         )
-        try:
+        base_url = f"http://127.0.0.1:{port}"
+        with child:   # stops the server; a failure in the block carries its output
             assert _wait_health(base_url), "server did not become healthy (broker-connect wait?)"
             # PUT new bytes must still succeed while the broker is down
             r1 = _put_asset(base_url, "flip/config.yaml", b"first-bytes")
             assert r1.status == 201
             r2 = _put_asset(base_url, "flip/config.yaml", b"second-different-bytes")
             assert r2.status == 201
-        finally:
-            proc.terminate()
-            out = proc.stdout.read().decode(errors="replace")
-            proc.wait(timeout=5)
+        out = child.output()
         # the publish failure must be LOUD, not swallowed
         loud = ("could NOT connect" in out) or ("DISCONNECTED bus" in out) or ("LOCAL-ONLY" in out)
         assert loud, f"expected a loud degrade log, server output was:\n{out}"
@@ -284,63 +287,58 @@ class TestRetainAgainstLiveBroker:
         # ephemeral namespace so the production topic's retained value is untouched
         ns = f"bus_storage/asset/changed_test_{uuid.uuid4().hex[:12]}"
         topic = f"composeio/global/{ns}"
-        srv_port = 18425
-        base_url = f"http://127.0.0.1:{srv_port}"
-
-        proc = _start_server(
+        child, srv_port = _start_server(
             tmp_path,
-            srv_port,
             {
                 "COMPOSEUX_MQTT_BROKER": host,
                 "COMPOSEUX_MQTT_PORT": str(port),
                 "BUS_STORAGE_CHANGE_NAMESPACE": ns,
             },
         )
+        base_url = f"http://127.0.0.1:{srv_port}"
         received = []
         sub = None
-        try:
-            assert _wait_health(base_url), "server did not become healthy"
-            # A create then a change -> the retained value is the latest {old,new}.
-            assert _put_asset(base_url, "flip/scene.yaml", b"scene-A").status == 201
-            time.sleep(0.5)
-            assert _put_asset(base_url, "flip/scene.yaml", b"scene-B").status == 201
-            time.sleep(1.0)  # let the retained publish settle on the broker
+        with child:   # stops the server; a failure in the block carries its output
+            try:
+                assert _wait_health(base_url), "server did not become healthy"
+                # A create then a change -> the retained value is the latest {old,new}.
+                assert _put_asset(base_url, "flip/scene.yaml", b"scene-A").status == 201
+                time.sleep(0.5)
+                assert _put_asset(base_url, "flip/scene.yaml", b"scene-B").status == 201
+                time.sleep(1.0)  # let the retained publish settle on the broker
 
-            # a FRESH subscriber that joins AFTER both writes must still see the latest.
-            from composeio.paho_compat import new_paho_client  # paho 1.x and 2.x
-            sub = new_paho_client(mqtt=mqtt, client_id=f"acn-test-sub-{uuid.uuid4().hex[:8]}", protocol=mqtt.MQTTv5)
-            sub.on_message = lambda c, u, m: received.append((m.topic, m.payload, m.retain))
-            sub.connect(host, port, keepalive=30)
-            sub.loop_start()
-            sub.subscribe(topic, qos=1)
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline and not received:
-                time.sleep(0.05)
-        finally:
-            if sub is not None:
-                # clear the retained value so the ephemeral topic leaves no trace
-                try:
-                    sub.publish(topic, payload=b"", qos=1, retain=True)
-                    time.sleep(0.3)
-                except Exception:
-                    pass
-                sub.loop_stop()
-                sub.disconnect()
-            proc.terminate()
-            out = proc.stdout.read().decode(errors="replace")
-            proc.wait(timeout=5)
+                # a FRESH subscriber that joins AFTER both writes must still see the latest.
+                from composeio.paho_compat import new_paho_client  # paho 1.x and 2.x
+                sub = new_paho_client(mqtt=mqtt, client_id=f"acn-test-sub-{uuid.uuid4().hex[:8]}", protocol=mqtt.MQTTv5)
+                sub.on_message = lambda c, u, m: received.append((m.topic, m.payload, m.retain))
+                sub.connect(host, port, keepalive=30)
+                sub.loop_start()
+                sub.subscribe(topic, qos=1)
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not received:
+                    time.sleep(0.05)
+            finally:
+                if sub is not None:
+                    # clear the retained value so the ephemeral topic leaves no trace
+                    try:
+                        sub.publish(topic, payload=b"", qos=1, retain=True)
+                        time.sleep(0.3)
+                    except Exception:
+                        pass
+                    sub.loop_stop()
+                    sub.disconnect()
 
-        assert received, f"late subscriber received nothing (retain failed). server:\n{out}"
-        rtopic, payload, retain_flag = received[0]
-        assert rtopic == topic
-        assert retain_flag, "message was not delivered as RETAINED to a late subscriber"
-        body = json.loads(payload)
-        val = body["val"]
-        # latest event: old = hash(scene-A), new = hash(scene-B)
-        assert val["old"] == cn.content_hash(b"scene-A")
-        assert val["new"] == cn.content_hash(b"scene-B")
-        # NO asset id/name anywhere on the wire
-        assert "scene.yaml" not in payload.decode(errors="replace")
-        assert "flip" not in payload.decode(errors="replace")
-        # payload within the 512 B device cap
-        assert len(payload) <= cn.PAYLOAD_CAP_BYTES
+            assert received, "late subscriber received nothing (retain failed)"
+            rtopic, payload, retain_flag = received[0]
+            assert rtopic == topic
+            assert retain_flag, "message was not delivered as RETAINED to a late subscriber"
+            body = json.loads(payload)
+            val = body["val"]
+            # latest event: old = hash(scene-A), new = hash(scene-B)
+            assert val["old"] == cn.content_hash(b"scene-A")
+            assert val["new"] == cn.content_hash(b"scene-B")
+            # NO asset id/name anywhere on the wire
+            assert "scene.yaml" not in payload.decode(errors="replace")
+            assert "flip" not in payload.decode(errors="replace")
+            # payload within the 512 B device cap
+            assert len(payload) <= cn.PAYLOAD_CAP_BYTES

@@ -187,6 +187,72 @@ def _wedged_test(name, port, wedge_bytes, probe_fn, n=20):
 
 # ---------------------------------------------------------------------------
 
+def _bus_storage_parallel_throughput(base):
+    """20 PUT+GET pairs on distinct paths at once: no serialization."""
+    def put_get(i):
+        p = f"{base}/api/v1/assets/pool/asset_{i}.bin"
+        _req("PUT", p, body=f"body-{i}".encode())
+        st, b = _req("GET", p)
+        assert st == 200 and b == f"body-{i}".encode()
+    t0 = time.time()
+    with ThreadPoolExecutor(max_workers=20) as ex:
+        list(ex.map(put_get, range(20)))
+    print(f"  [bus_storage] 20 parallel PUT+GET on distinct paths in {time.time()-t0:.2f}s -> PASS")
+
+
+def _same_path_writer(target, versions, stop, errors):
+    i = 0
+    while not stop.is_set():
+        try:
+            _req("PUT", target, body=versions[i % 2], timeout=10)
+        except Exception as e:  # noqa
+            errors.append(repr(e))
+        i += 1
+
+
+def _same_path_reader(target, versions, stop, seen):
+    """``seen`` collects what the readers saw: {"errors": [...], "torn": [sizes], "reads": count}."""
+    while not stop.is_set():
+        try:
+            _, b = _req("GET", target, timeout=10)
+        except Exception as e:  # noqa
+            seen["errors"].append(repr(e))
+            continue
+        seen["reads"] += 1
+        if b not in versions:
+            seen["torn"].append(len(b))
+
+
+def _bus_storage_torn_reads(base):
+    """Concurrent PUTs to the SAME path plus concurrent GETs: every read is one COMPLETE version, never torn."""
+    target = f"{base}/api/v1/assets/shared/same.bin"
+    # two distinct whole-file versions of very different sizes
+    versions = (b"A" * 200_000, b"B" * 350_000)
+    _req("PUT", target, body=versions[0])  # seed
+    stop = threading.Event()
+    seen = {"errors": [], "torn": [], "reads": 0}
+    ths = [threading.Thread(target=_same_path_writer, args=(target, versions, stop, seen["errors"])) for _ in range(3)] + \
+          [threading.Thread(target=_same_path_reader, args=(target, versions, stop, seen)) for _ in range(5)]
+    for th in ths:
+        th.start()
+    time.sleep(2.0)
+    stop.set()
+    for th in ths:
+        th.join()
+    assert not seen["errors"], f"bus_storage: request errors under load: {seen['errors'][:3]}"
+    assert not seen["torn"], f"bus_storage: {len(seen['torn'])} TORN reads observed, sizes={seen['torn'][:5]}"
+    print(f"  [bus_storage] concurrent same-path PUT + {seen['reads']} GETs: "
+          f"0 torn reads -> PASS")
+
+
+def _bus_storage_wedged(port, base):
+    """A wedged request (a body that never arrives) must not stall other requests."""
+    wedge = (b"PUT /api/v1/assets/wedge/stall.bin HTTP/1.1\r\n"
+             b"Host: x\r\nContent-Length: 100000000\r\n\r\n")
+    _wedged_test("bus_storage", port, wedge,
+                 lambda i: _req("GET", f"{base}/api/v1/status"))
+
+
 def test_bus_storage():
     data = tempfile.mkdtemp(prefix="bus_")
     script = HERE / "bus_storage" / "server.py"
@@ -194,67 +260,9 @@ def test_bus_storage():
     with Service("bus_storage", script, env, _RE_LISTENING) as svc:
         port = svc.port
         base = f"http://{HOST}:{port}"
-
-        # --- parallel throughput (no serialization) ---
-        def put_get(i):
-            p = f"{base}/api/v1/assets/pool/asset_{i}.bin"
-            _req("PUT", p, body=f"body-{i}".encode())
-            st, b = _req("GET", p)
-            assert st == 200 and b == f"body-{i}".encode()
-        t0 = time.time()
-        with ThreadPoolExecutor(max_workers=20) as ex:
-            list(ex.map(put_get, range(20)))
-        print(f"  [bus_storage] 20 parallel PUT+GET on distinct paths in {time.time()-t0:.2f}s -> PASS")
-
-        # --- torn-read test: concurrent PUTs to SAME path + concurrent GETs ---
-        target = f"{base}/api/v1/assets/shared/same.bin"
-        # two distinct whole-file versions of very different sizes
-        va = b"A" * 200_000
-        vb = b"B" * 350_000
-        _req("PUT", target, body=va)  # seed
-        stop = threading.Event()
-        torn = []
-        rw_errors = []
-        reads_done = [0]
-
-        def writer():
-            i = 0
-            while not stop.is_set():
-                try:
-                    _req("PUT", target, body=(va if i % 2 == 0 else vb), timeout=10)
-                except Exception as e:  # noqa
-                    rw_errors.append(repr(e))
-                i += 1
-
-        def reader():
-            while not stop.is_set():
-                try:
-                    _, b = _req("GET", target, timeout=10)
-                except Exception as e:  # noqa
-                    rw_errors.append(repr(e))
-                    continue
-                reads_done[0] += 1
-                # every read must be one COMPLETE prior/new version, never torn
-                if b not in (va, vb):
-                    torn.append(len(b))
-        ths = [threading.Thread(target=writer) for _ in range(3)] + \
-              [threading.Thread(target=reader) for _ in range(5)]
-        for th in ths:
-            th.start()
-        time.sleep(2.0)
-        stop.set()
-        for th in ths:
-            th.join()
-        assert not rw_errors, f"bus_storage: request errors under load: {rw_errors[:3]}"
-        assert not torn, f"bus_storage: {len(torn)} TORN reads observed, sizes={torn[:5]}"
-        print(f"  [bus_storage] concurrent same-path PUT + {reads_done[0]} GETs: "
-              f"0 torn reads -> PASS")
-
-        # --- wedged request proof ---
-        wedge = (b"PUT /api/v1/assets/wedge/stall.bin HTTP/1.1\r\n"
-                 b"Host: x\r\nContent-Length: 100000000\r\n\r\n")
-        _wedged_test("bus_storage", port, wedge,
-                     lambda i: _req("GET", f"{base}/api/v1/status"))
+        _bus_storage_parallel_throughput(base)
+        _bus_storage_torn_reads(base)
+        _bus_storage_wedged(port, base)
 
 
 def test_coordination_relay():
