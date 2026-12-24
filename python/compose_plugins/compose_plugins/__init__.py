@@ -18,7 +18,7 @@ contract 0.3 adds ``OperatorDeclined``, ``PolicyRefused`` and ``WarningAckRefuse
 ([CXC-PC-V03-STORES-COMPAT] manager-signatures).
 """
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 from .consent import eula_text_shown  # noqa: E402
 from .errors import (  # noqa: E402

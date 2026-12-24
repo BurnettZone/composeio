@@ -1,8 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.6.1 (2026-12-24)
 
-- Needs `composebus==0.1.6`.
+Contract 0.6, as in 0.6.0: a plug-in and a manifest written for 0.6.0 work as they are. This release moves the composebus
+pin and changes how a host puts a plug-in's messages on its bus.
+
+- Needs `composebus==0.1.6` (0.6.0 needs 0.1.5).
 - **A plug-in child's frames enter the host bus stamped.** The host attaches one transport per plug-in in its own process,
   `PluginTransport` (kind `plugin`, id `plugin-<domain>`, no actuation consent), and puts each frame of the child on the
   bus with composebus's `publish_entry` under that id: the frame takes the whole local publish path as before (publish
