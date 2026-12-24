@@ -217,6 +217,13 @@ def _scrub(env=None) -> dict:
     e = dict(env if env is not None else os.environ)
     for k in _GIT_AMBIENT:
         e.pop(k, None)
+    # A caller's `git -c key=value ...` rides in GIT_CONFIG_PARAMETERS (older git) or in
+    # GIT_CONFIG_COUNT with GIT_CONFIG_KEY_<n> / GIT_CONFIG_VALUE_<n> (newer git). Either form
+    # beats the fixture's own local config, so it goes too.
+    for k in list(e):
+        if k in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT") or k.startswith(
+                ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+            e.pop(k)
     return e
 
 
@@ -449,3 +456,42 @@ def test_bypass_remains_possible_and_is_deliberate(tmp_path):
     env = _env()
     env["SKIP_LTS_PROPERTY_GATE"] = "1"
     assert _git(repo, "commit", "-m", "wip2", env=env).returncode == 0
+
+
+# --------------------------------------------------------------------------------------
+# A caller's `git -c core.hooksPath=.githooks commit` exports GIT_CONFIG_PARAMETERS (and, on a
+# newer git, GIT_CONFIG_COUNT / GIT_CONFIG_KEY_<n> / GIT_CONFIG_VALUE_<n>) into the hook. Those
+# BEAT the fixture repository's own local config, so a fixture commit inherited the caller's
+# `core.hooksPath`, ran NO hook, and a bad commit was allowed.
+# --------------------------------------------------------------------------------------
+_CONFIG_LEAK = {
+    "GIT_CONFIG_PARAMETERS": "'core.hookspath'='/nonexistent'",
+    "GIT_CONFIG_COUNT": "1",
+    "GIT_CONFIG_KEY_0": "core.hooksPath",
+    "GIT_CONFIG_VALUE_0": "/nonexistent",
+}
+
+
+def test_scrub_drops_every_git_config_variable():
+    """The scrub is by NAME PATTERN for the numbered pair, so a second or tenth pair goes too."""
+    env = dict(_CONFIG_LEAK, GIT_CONFIG_KEY_12="a.b", GIT_CONFIG_VALUE_12="c", KEEP_ME="1")
+    out = _scrub(env)
+    assert out == {"KEEP_ME": "1"}, f"left behind: {sorted(out)}"
+
+
+def test_hook_still_runs_when_the_caller_exports_git_config(tmp_path, monkeypatch):
+    """The fixture hook must run whatever the CALLER's git configuration says. The caller's
+    `core.hooksPath` points nowhere; the fixture sets its own in its local config, and the
+    bad commit is still refused."""
+    for k, v in _CONFIG_LEAK.items():
+        monkeypatch.setenv(k, v)
+    repo = _make_repo(tmp_path)
+    local = _git(repo, "config", "--local", "--get", "core.hooksPath").stdout.strip()
+    assert local == str(_REPO / ".githooks"), f"the fixture does not set its own hooksPath: {local!r}"
+    before = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    body = ["- kind: finding"] + [line for line, _ in DEFECTIVE.values()]
+    res = _commit(repo, "corpora/x.lts", _doc(body))
+    out = res.stdout + res.stderr
+    assert res.returncode != 0, f"the commit was ALLOWED (no hook ran). output:\n{out}"
+    assert gate.BLOCK_HEADER in out, f"refused, but not by this gate:\n{out}"
+    assert _git(repo, "rev-parse", "HEAD").stdout.strip() == before

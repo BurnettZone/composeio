@@ -27,11 +27,42 @@
 #   scripts/pre-commit-tests.sh --cached                 # explicit form of the default
 #   scripts/pre-commit-tests.sh --range <base>..<head>   # gate a LANDING (cherry-pick, merge, PR)
 #   scripts/pre-commit-tests.sh --range <b>..<h> --dry-run   # classify + report, execute nothing
+#   scripts/pre-commit-tests.sh --print-python           # name the interpreter and the paths, run the
+#                                                        # tree check below, then exit (runs no suite)
 #
 # EXIT CODES — three outcomes, never two:
 #   0 = gated and green (or legitimately nothing to gate)
 #   1 = a test FAILED (block)
 #   2 = the gate could not DETERMINE what to test (block, loudly). Never a pass.
+# ---------------------------------------------------------------------------------------------
+#
+# THE GATE TESTS THE TREE IT IS GATING. Which interpreter runs the tests, and which `composebus`
+# and `composeio` that interpreter imports, decide what is actually tested; a gate that imports an
+# older installed copy tests the wrong bytes and reads green or red for the wrong reason.
+#   * INTERPRETER, in this order: $PYTHON if set; else <tree>/.venv/bin/python if executable;
+#     else `python3` on PATH. The opening output names the one chosen and where it came from.
+#   * PATH, per arm (the caller's own PYTHONPATH always follows the tree's entries, except in the
+#     compose_plugins arm):
+#       - the python arm and the selftests (cwd python/): python/composebus first. A regular
+#         `composebus` package anywhere on sys.path beats the bare folder python/composebus (a
+#         namespace folder), so without this entry an installed older copy is imported against
+#         this tree. `composeio` resolves from the working directory.
+#       - the arms run from the repository root: python/composebus:python.
+#       - the composebus arm: its own `-o pythonpath=.`; PYTHONPATH is the caller's.
+#       - the compose_plugins arm: exactly python/compose_plugins:python/composebus, as CI sets it
+#         (CI installs no composeio for those tests). The caller's PYTHONPATH is NOT inherited:
+#         a test that passes only because `composeio` happens to be importable passes for the
+#         wrong reason.
+#   * TREE CHECK (not in --dry-run): before the first suite, the chosen interpreter, with the
+#     python arm's path, must import `composebus` and `composeio` from files under this tree.
+#     Otherwise the gate says what it found and where, and exits 2: could not determine, never a
+#     pass.
+#   * GIT VARIABLES: git exports GIT_INDEX_FILE (a temporary index under `git commit -a` or
+#     `git commit <path>`) and, under `git -c k=v commit`, GIT_CONFIG_PARAMETERS (or GIT_CONFIG_COUNT
+#     with GIT_CONFIG_KEY_<n> / GIT_CONFIG_VALUE_<n>) into the hook. The change set is computed
+#     first with them in place; the test children then run without GIT_DIR, GIT_WORK_TREE,
+#     GIT_INDEX_FILE, GIT_COMMON_DIR, GIT_OBJECT_DIRECTORY, GIT_PREFIX and the GIT_CONFIG_* family,
+#     so a git command inside a test sees the repository and configuration it makes for itself.
 # ---------------------------------------------------------------------------------------------
 #
 # WHY --range EXISTS (2026-08-08 — the THIRD hole found in this one script). `git cherry-pick`
@@ -88,7 +119,54 @@ set -uo pipefail
 # Repo root = parent of this script's dir (scripts/..). Works from any cwd / git worktree.
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYDIR="$REPO_ROOT/python"
-PY="${PYTHON:-python3}"
+
+# The interpreter: $PYTHON, else the tree's own .venv, else python3 on PATH (see the header).
+if [ -n "${PYTHON:-}" ]; then
+  PY="$PYTHON"; PY_ORIGIN='$PYTHON, set by the caller'
+elif [ -x "$REPO_ROOT/.venv/bin/python" ]; then
+  PY="$REPO_ROOT/.venv/bin/python"; PY_ORIGIN='.venv of this tree ($PYTHON is not set)'
+else
+  PY="python3"; PY_ORIGIN='python3 on PATH (no $PYTHON, no .venv in this tree)'
+fi
+
+# PYTHONPATH entries per arm: this tree's own, ahead of anything the caller exported.
+PY_ARM_PATH="$PYDIR/composebus"                 # the python arm and the selftests (cwd python/)
+ROOT_ARM_PATH="$PYDIR/composebus:$PYDIR"        # the arms run from the repository root
+PLUGINS_ARM_PATH="$PYDIR/compose_plugins:$PYDIR/composebus"   # exactly as CI sets it
+CALLER_PYTHONPATH="${PYTHONPATH:-}"
+
+# Give the next arm its own PYTHONPATH: the tree's entries, then the caller's.
+use_path() {
+  export PYTHONPATH="$1${CALLER_PYTHONPATH:+:$CALLER_PYTHONPATH}"
+}
+# Give the next arm the caller's PYTHONPATH exactly as it was (the composebus arm).
+use_caller_path() {
+  if [ -n "$CALLER_PYTHONPATH" ]; then export PYTHONPATH="$CALLER_PYTHONPATH"; else unset PYTHONPATH; fi
+}
+
+read -r -d '' TREE_CHECK_PY <<'PYEOF' || true
+import os, sys
+root = os.path.realpath(sys.argv[1]) + os.sep
+bad = 0
+for name in ("composebus", "composeio"):
+    try:
+        mod = __import__(name)
+    except Exception as exc:
+        print("%s: cannot be imported (%s: %s)" % (name, type(exc).__name__, exc))
+        bad = 1
+        continue
+    f = getattr(mod, "__file__", None)
+    if not f:
+        print("%s: only a bare folder was found (no __init__.py), searched %s" % (name, list(getattr(mod, "__path__", []))))
+        bad = 1
+        continue
+    f = os.path.realpath(f)
+    print("%s=%s" % (name, f))
+    if not f.startswith(root):
+        print("  ^ %s is NOT under %s" % (name, root))
+        bad = 1
+sys.exit(2 if bad else 0)
+PYEOF
 
 
 usage() {
@@ -110,9 +188,11 @@ fatal() {
 MODE="cached"
 RANGE=""
 DRY_RUN=0
+PRINT_PYTHON=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --cached)  MODE="cached"; shift ;;
+    --print-python) PRINT_PYTHON=1; shift ;;
     --range)
       [ $# -ge 2 ] || fatal "--range requires an argument: --range <base>..<head>"
       # Never swallow a following FLAG as if it were a revision: `--range --dry-run` would
@@ -128,6 +208,32 @@ while [ $# -gt 0 ]; do
     *) fatal "unknown argument: '$1' (see --help)" ;;
   esac
 done
+
+# SAY WHICH INTERPRETER, AND WHERE IT CAME FROM, FIRST: every suite below runs under it.
+echo "pre-commit-tests: python interpreter: $PY (origin: $PY_ORIGIN)"
+
+# THE TREE CHECK (see the header). With the chosen interpreter and the python arm's path, both
+# packages must come from files under THIS tree. Exit 2, never a pass, when they do not.
+tree_check() {
+  local found rc
+  found="$( cd "$PYDIR" && PYTHONPATH="$PY_ARM_PATH${CALLER_PYTHONPATH:+:$CALLER_PYTHONPATH}" \
+            "$PY" -c "$TREE_CHECK_PY" "$REPO_ROOT" 2>&1 )"
+  rc=$?
+  if [ $rc -ne 0 ]; then
+    echo "pre-commit-tests: !! the interpreter $PY does not import this tree's packages:" >&2
+    printf '%s\n' "$found" | sed 's/^/pre-commit-tests: !!   /' >&2
+    echo "pre-commit-tests: !! PYTHONPATH used: $PY_ARM_PATH${CALLER_PYTHONPATH:+:$CALLER_PYTHONPATH}  (cwd $PYDIR)" >&2
+    fatal "the tests would not run against $REPO_ROOT (tree check exited $rc)"
+  fi
+  echo "pre-commit-tests: tree check: $(printf '%s' "$found" | tr '\n' ' ')"
+}
+
+if [ "$PRINT_PYTHON" -eq 1 ]; then
+  echo "pre-commit-tests: python arm PYTHONPATH:       $PY_ARM_PATH"
+  echo "pre-commit-tests: repository-root arm PYTHONPATH: $ROOT_ARM_PATH"
+  tree_check
+  exit 0
+fi
 
 # ---------------------------------------------------------------------------------------------
 # ARM 0 — THE .lts PROPERTY RECONCILIATION GATE  (LAYER 3 of [SPEC:AUTH-PATH] §5)
@@ -512,6 +618,24 @@ fi
 
 selftest_mods="$(printf '%s' "$selftest_mods" | sort -u | sed '/^$/d')"
 
+# THE TEST CHILDREN SEE NO AMBIENT GIT VARIABLES (see the header). The change set above was read
+# with them in place (`--cached` needs the temporary index git exports); from here on only test
+# children run, and nothing below calls git.
+for _v in GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_PREFIX \
+          GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT $(compgen -v | grep -E '^GIT_CONFIG_(KEY|VALUE)_') ; do
+  unset "$_v"
+done
+
+# NO TEST CHILD WRITES BYTECODE, as CI sets it (.github/workflows/merge-queue.yml, the `env` of
+# the macos and plugins jobs: PYTHONDONTWRITEBYTECODE: "1"). Without it a test that compares
+# the bytes of a folder a child imported from finds a __pycache__ there, and is red only here.
+export PYTHONDONTWRITEBYTECODE=1
+
+# THE TREE CHECK runs before the first suite (never in --dry-run, which executes nothing).
+if [ "$DRY_RUN" -eq 0 ]; then
+  tree_check
+fi
+
 # ---------------------------------------------------------------------------------------------
 # HEADLESS BY DEFAULT (2026-08-12). This gate runs the render suite, whose display-guarded tests
 # create REAL `SkiaWindow`s when SDL has a real video driver. Because the hook fires inside
@@ -552,6 +676,7 @@ if [ "$run_python" -eq 1 ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
     echo "     (dry-run: not executed)"
   else
+    use_path "$PY_ARM_PATH"
     if ! ( cd "$PYDIR" && "$PY" -m pytest tests -q -p no:cacheprovider ) ; then
       echo "  !! PYTHON SUITE FAILED"
       fail=1
@@ -568,6 +693,7 @@ if [ "$run_intelligence" -eq 1 ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
     echo "     (dry-run: not executed)"
   else
+    use_path "$ROOT_ARM_PATH"
     if ! ( cd "$REPO_ROOT" && "$PY" -m pytest compose_projects/intelligence -q -p no:cacheprovider ) ; then
       echo "  !! INTELLIGENCE SUITE FAILED"
       fail=1
@@ -586,6 +712,7 @@ if [ "$run_toplevel" -eq 1 ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
     echo "     (dry-run: not executed)"
   else
+    use_path "$ROOT_ARM_PATH"
     if ! ( cd "$REPO_ROOT" && "$PY" -m pytest tests -q -p no:cacheprovider ) ; then
       echo "  !! TOP-LEVEL SUITE FAILED"
       fail=1
@@ -600,6 +727,7 @@ if [ "$run_listen" -eq 1 ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
     echo "     (dry-run: not executed)"
   else
+    use_path "$ROOT_ARM_PATH"
     if ! ( cd "$REPO_ROOT" && "$PY" -m pytest tests/test_listen_register.py -q -p no:cacheprovider ) ; then
       echo "  !! A FILE THAT COULD OPEN A PORT IS NOT AS THE REGISTER SAYS"
       fail=1
@@ -619,6 +747,7 @@ if [ "$run_fpstorage" -eq 1 ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
     echo "     (dry-run: not executed)"
   else
+    use_path "$ROOT_ARM_PATH"
     if ! ( cd "$REPO_ROOT" && "$PY" -m pytest services/fingerprint_service/tests -q -p no:cacheprovider ) ; then
       echo "  !! FINGERPRINT_SERVICE SUITE FAILED"
       fail=1
@@ -632,6 +761,7 @@ if [ "$run_timeservice" -eq 1 ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
     echo "     (dry-run: not executed)"
   else
+    use_path "$ROOT_ARM_PATH"
     if ! ( cd "$REPO_ROOT" && "$PY" -m pytest services/time_service/tests -q -p no:cacheprovider ) ; then
       echo "  !! TIME_SERVICE SUITE FAILED"
       fail=1
@@ -645,6 +775,7 @@ if [ "$run_storagemon" -eq 1 ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
     echo "     (dry-run: not executed)"
   else
+    use_path "$ROOT_ARM_PATH"
     if ! ( cd "$REPO_ROOT" && "$PY" -m pytest services/storage_monitor/tests -q -p no:cacheprovider ) ; then
       echo "  !! STORAGE_MONITOR SUITE FAILED"
       fail=1
@@ -658,6 +789,7 @@ if [ "$run_composermcp" -eq 1 ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
     echo "     (dry-run: not executed)"
   else
+    use_path "$ROOT_ARM_PATH"
     if ! ( cd "$REPO_ROOT" && "$PY" -m pytest services/composer_mcp/tests -q -p no:cacheprovider ) ; then
       echo "  !! COMPOSER_MCP SUITE FAILED"
       fail=1
@@ -677,6 +809,7 @@ if [ "$run_fpexample" -eq 1 ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
     echo "     (dry-run: not executed)"
   else
+    use_path "$ROOT_ARM_PATH"
     if ! ( cd "$REPO_ROOT" && "$PY" -m pytest examples/fingerprint -q -p no:cacheprovider ) ; then
       echo "  !! FINGERPRINT HARNESS SUITE FAILED"
       fail=1
@@ -697,6 +830,7 @@ if [ "$run_scripts" -eq 1 ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
     echo "     (dry-run: not executed)"
   else
+    use_path "$ROOT_ARM_PATH"
     if ! ( cd "$REPO_ROOT" && "$PY" -m pytest scripts/tests -q -p no:cacheprovider ) ; then
       echo "  !! SCRIPTS HYGIENE SUITE FAILED"
       fail=1
@@ -715,6 +849,7 @@ if [ "$run_composebus" -eq 1 ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
     echo "     (dry-run: not executed)"
   else
+    use_caller_path
     if ! ( cd "$PYDIR" && "$PY" -m pytest composebus/tests -q -p no:cacheprovider -o pythonpath=. ) ; then
       echo "  !! COMPOSEBUS KERNEL SUITE FAILED"
       fail=1
@@ -734,7 +869,7 @@ if [ "$run_compose_plugins" -eq 1 ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
     echo "     (dry-run: not executed)"
   else
-    if ! ( export PYTHONPATH="$PYDIR/compose_plugins:$PYDIR/composebus${PYTHONPATH:+:$PYTHONPATH}"
+    if ! ( export PYTHONPATH="$PLUGINS_ARM_PATH"
            ( cd "$PYDIR" && "$PY" -m pytest compose_plugins/tests -q -p no:cacheprovider ) ) ; then
       echo "  !! COMPOSE_PLUGINS SUITE FAILED"
       fail=1
@@ -752,6 +887,7 @@ if [ "$run_workflows" -eq 1 ]; then
   if [ "$DRY_RUN" -eq 1 ]; then
     echo "     (dry-run: not executed)"
   else
+    use_path "$ROOT_ARM_PATH"
     if ! ( cd "$REPO_ROOT" && "$PY" -m pytest tests/test_merge_queue_render_gating.py tests/test_queue_leakcheck_reread.py tests/test_function_limits_gate.py tests/test_render_spec_ci_claim.py python/tests/render/test_precommit_gate_reachability.py -q -p no:cacheprovider ) ; then
       echo "  !! WORKFLOW TESTS FAILED"
       fail=1
@@ -769,6 +905,7 @@ if [ -n "$selftest_mods" ]; then
       echo "     (dry-run: not executed)"
       continue
     fi
+    use_path "$PY_ARM_PATH"
     if ! ( cd "$PYDIR" && "$PY" -m "$mod" ) ; then
       echo "  !! SELFTEST FAILED: $mod"
       fail=1
