@@ -34,6 +34,10 @@ from composeio.docstore import DocStore  # noqa: E402
 
 MOSQUITTO = shutil.which("mosquitto")
 
+# the shared child-port helper, registered by tests/conftest.py (one copy; see tests/_child_port.py)
+_cp = sys.modules["_composeio_child_port"]
+_PORT_RE = r"listening on [\w.:-]+:(\d+)"
+
 
 def _free_port() -> int:
     with socket.socket() as s:
@@ -90,23 +94,27 @@ class _StoreOnBus:
 
     def __init__(self, data_dir: Path, broker_port: int):
         self.data_dir = data_dir
-        self.port = _free_port()
-        self.base = f"http://127.0.0.1:{self.port}"
+        self.port: int | None = None   # learned from the child, which binds port 0 ([CXC-NL-HTTP-BIND-NAME-LOOKUP])
+        self.base = ""
         self.broker_port = broker_port
         self.proc: subprocess.Popen | None = None
 
     def __enter__(self):
         env = dict(
             os.environ,
-            COMPOSEIO_HOST="127.0.0.1", COMPOSEIO_PORT=str(self.port),
+            COMPOSEIO_HOST="127.0.0.1", COMPOSEIO_PORT="0",
             COMPOSEIO_DATA_DIR=str(self.data_dir),
             COMPOSEUX_MQTT_BROKER="127.0.0.1", COMPOSEUX_MQTT_PORT=str(self.broker_port),
             PYTHONPATH=str(REPO / "python"),
         )
-        self.proc = subprocess.Popen(
-            [sys.executable, str(SERVER)], env=env,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-        )
+        self.proc = _cp.spawn([sys.executable, str(SERVER)], env=env)
+        self._out = _cp.ChildPort(self.proc, _PORT_RE)
+        try:
+            self.port = self._out.wait_port()
+        except Exception:
+            _cp.stop(self.proc)
+            raise
+        self.base = f"http://127.0.0.1:{self.port}"
         import urllib.request
         deadline = time.time() + 10
         up = False
@@ -119,7 +127,7 @@ class _StoreOnBus:
             except Exception:
                 time.sleep(0.05)
         if not up:
-            raise RuntimeError("bus_storage did not come up")
+            raise RuntimeError(f"bus_storage did not come up; its output:\n{self._out.output()}")
         resolve.BUS_STORAGE_URL = self.base
         return self
 
@@ -297,15 +305,21 @@ class _StoreOnBusNoAcn:
 
     def __init__(self, data_dir: Path):
         self.data_dir = data_dir
-        self.port = _free_port()
-        self.base = f"http://127.0.0.1:{self.port}"
+        self.port: int | None = None   # learned from the child, which binds port 0 ([CXC-NL-HTTP-BIND-NAME-LOOKUP])
+        self.base = ""
         self.proc: subprocess.Popen | None = None
 
     def __enter__(self):
-        env = dict(os.environ, COMPOSEIO_HOST="127.0.0.1", COMPOSEIO_PORT=str(self.port),
+        env = dict(os.environ, COMPOSEIO_HOST="127.0.0.1", COMPOSEIO_PORT="0",
                    COMPOSEIO_DATA_DIR=str(self.data_dir))
-        self.proc = subprocess.Popen([sys.executable, str(SERVER)], env=env,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.proc = _cp.spawn([sys.executable, str(SERVER)], env=env)
+        self._out = _cp.ChildPort(self.proc, _PORT_RE)
+        try:
+            self.port = self._out.wait_port()
+        except Exception:
+            _cp.stop(self.proc)
+            raise
+        self.base = f"http://127.0.0.1:{self.port}"
         import urllib.request
         for _ in range(100):
             try:
@@ -315,7 +329,7 @@ class _StoreOnBusNoAcn:
             except Exception:
                 time.sleep(0.05)
         else:
-            raise RuntimeError("bus_storage did not come up")
+            raise RuntimeError(f"bus_storage did not come up; its output:\n{self._out.output()}")
         return self
 
     def __exit__(self, *exc):

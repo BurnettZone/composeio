@@ -302,7 +302,7 @@ def main():
     host = os.environ.get("RELAY_HOST", "0.0.0.0")
     port = int(os.environ.get("RELAY_PORT", "8422"))
     server = _ThreadingServer((host, port), RelayHandler)
-    logger.info(f"Coordination Relay listening on {host}:{port}")
+    logger.info(f"Coordination Relay listening on {host}:{server.server_address[1]}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

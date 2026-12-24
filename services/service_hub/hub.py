@@ -1175,7 +1175,7 @@ class ServiceHub:
         self._http_server = _ThreadingServer((HUB_HOST, HUB_PORT), handler_class)
         self._http_thread = Thread(target=self._http_server.serve_forever, daemon=True)
         self._http_thread.start()
-        logger.info(f"Hub API listening on port {HUB_PORT}")
+        logger.info(f"Hub API listening on port {self._http_server.server_address[1]}")
 
     def supervise_loop(self):
         """Main supervision loop — check workloads (2s) and apps (5s cycle).

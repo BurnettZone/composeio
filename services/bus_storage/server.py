@@ -869,7 +869,7 @@ def main():
         logger.error("asset-change producer init failed — serving without it: %s", exc)
 
     server = _ThreadingServer((host, port), BusStorageHandler)
-    logger.info(f"ComposeIO Bus Storage listening on {host}:{port}")
+    logger.info(f"ComposeIO Bus Storage listening on {host}:{server.server_address[1]}")
     logger.info(f"Data directory: {DATA_DIR}")
 
     try:

@@ -28,7 +28,6 @@ from __future__ import annotations
 import http.client
 import json
 import os
-import socket
 import subprocess
 import sys
 import time
@@ -40,10 +39,9 @@ SERVER = REPO / "services" / "bus_storage" / "server.py"
 HOST = "127.0.0.1"
 
 
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind((HOST, 0))
-        return s.getsockname()[1]
+# the shared child-port helper, registered by tests/conftest.py (one copy; see tests/_child_port.py)
+_cp = sys.modules["_composeio_child_port"]
+_PORT_RE = r"listening on [\w.:-]+:(\d+)"
 
 
 class _Server:
@@ -51,15 +49,21 @@ class _Server:
 
     def __init__(self, data_dir: Path):
         self.data_dir = data_dir
-        self.port = _free_port()
-        self.base = f"http://{HOST}:{self.port}"
+        self.port: int | None = None   # learned from the child, which binds port 0 ([CXC-NL-HTTP-BIND-NAME-LOOKUP])
+        self.base = ""
         self.proc: subprocess.Popen | None = None
 
     def __enter__(self):
-        env = dict(os.environ, COMPOSEIO_HOST=HOST, COMPOSEIO_PORT=str(self.port),
+        env = dict(os.environ, COMPOSEIO_HOST=HOST, COMPOSEIO_PORT="0",
                    COMPOSEIO_DATA_DIR=str(self.data_dir))
-        self.proc = subprocess.Popen([sys.executable, str(SERVER)], env=env,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.proc = _cp.spawn([sys.executable, str(SERVER)], env=env)
+        self._out = _cp.ChildPort(self.proc, _PORT_RE)
+        try:
+            self.port = self._out.wait_port()
+        except Exception:
+            _cp.stop(self.proc)
+            raise
+        self.base = f"http://{HOST}:{self.port}"
         for _ in range(100):
             try:
                 with urllib.request.urlopen(f"{self.base}/health", timeout=1) as r:
@@ -68,7 +72,7 @@ class _Server:
             except Exception:
                 time.sleep(0.05)
         else:
-            raise RuntimeError("bus_storage did not come up")
+            raise RuntimeError(f"bus_storage did not come up; its output:\n{self._out.output()}")
         return self
 
     def __exit__(self, *exc):

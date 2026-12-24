@@ -31,23 +31,24 @@ HERE = Path(__file__).resolve().parent
 HOST = "127.0.0.1"
 
 
-def _free_port() -> int:
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.bind((HOST, 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
+def _load_child_port():
+    """tests/_child_port.py, by explicit path (no sys.path entry): the port a child server BOUND, from its own log line."""
+    import importlib.util
+    name = "_composeio_child_port"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, HERE.parent / "tests" / "_child_port.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 
-def _wait_for_port(port: int, timeout: float = 15.0):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            with socket.create_connection((HOST, port), timeout=0.5):
-                return
-        except OSError:
-            time.sleep(0.05)
-    raise RuntimeError(f"server never came up on {port}")
+_cp = _load_child_port()
+
+# What each service logs once its socket is bound AND listening; group 1 is the port it got (the tests ask for port 0).
+_RE_LISTENING = r"listening on [\w.:-]+:(\d+)"
+_RE_HUB = r"Hub API listening on port (\d+)"
 
 
 class HttpError(Exception):
@@ -112,11 +113,12 @@ def _open_wedged_connection(port: int, request_line_and_headers: bytes) -> socke
 
 
 class Service:
-    def __init__(self, name, script, env, port):
+    def __init__(self, name, script, env, port_re):
         self.name = name
         self.script = script
         self.env = env
-        self.port = port
+        self.port_re = port_re
+        self.port = None   # learned from the child, which binds port 0 ([CXC-NL-HTTP-BIND-NAME-LOOKUP])
         self.proc = None
 
     def __enter__(self):
@@ -132,7 +134,7 @@ class Service:
             env=env, stdout=self._log, stderr=subprocess.STDOUT,
         )
         try:
-            _wait_for_port(self.port)
+            self.port = _cp.wait_port_in_file(self.proc, self._log.name, self.port_re)
         except Exception:
             self.dump_log()
             raise
@@ -186,11 +188,11 @@ def _wedged_test(name, port, wedge_bytes, probe_fn, n=20):
 # ---------------------------------------------------------------------------
 
 def test_bus_storage():
-    port = _free_port()
     data = tempfile.mkdtemp(prefix="bus_")
     script = HERE / "bus_storage" / "server.py"
-    env = {"COMPOSEIO_HOST": HOST, "COMPOSEIO_PORT": str(port), "COMPOSEIO_DATA_DIR": data}
-    with Service("bus_storage", script, env, port):
+    env = {"COMPOSEIO_HOST": HOST, "COMPOSEIO_PORT": "0", "COMPOSEIO_DATA_DIR": data}
+    with Service("bus_storage", script, env, _RE_LISTENING) as svc:
+        port = svc.port
         base = f"http://{HOST}:{port}"
 
         # --- parallel throughput (no serialization) ---
@@ -256,10 +258,10 @@ def test_bus_storage():
 
 
 def test_coordination_relay():
-    port = _free_port()
     script = HERE / "coordination_relay" / "server.py"
-    env = {"RELAY_HOST": HOST, "RELAY_PORT": str(port)}
-    with Service("coordination_relay", script, env, port):
+    env = {"RELAY_HOST": HOST, "RELAY_PORT": "0"}
+    with Service("coordination_relay", script, env, _RE_LISTENING) as svc:
+        port = svc.port
         base = f"http://{HOST}:{port}"
 
         # --- concurrent POSTs: unique ids, correct count ---
@@ -293,11 +295,11 @@ def test_bus_storage_blob():
     """The UNIFIED-store doc-as-blob face ([SPEC:CXC-STORE]) under concurrency —
     the regression value the retired document_store concurrency test carried, moved
     onto the surviving store's `bus://<collection>/<id>.json` blob route."""
-    port = _free_port()
     data = tempfile.mkdtemp(prefix="blob_")
     script = HERE / "bus_storage" / "server.py"
-    env = {"COMPOSEIO_HOST": HOST, "COMPOSEIO_PORT": str(port), "COMPOSEIO_DATA_DIR": data}
-    with Service("bus_storage", script, env, port):
+    env = {"COMPOSEIO_HOST": HOST, "COMPOSEIO_PORT": "0", "COMPOSEIO_DATA_DIR": data}
+    with Service("bus_storage", script, env, _RE_LISTENING) as svc:
+        port = svc.port
         base = f"http://{HOST}:{port}"
 
         # --- concurrent writers to DIFFERENT doc-blobs + a concurrent reader ---
@@ -352,19 +354,19 @@ def test_bus_storage_blob():
 
 
 def test_service_hub():
-    port = _free_port()
     hub_dir = tempfile.mkdtemp(prefix="hub_")
     apps_dir = Path(hub_dir) / "apps"
     script = HERE / "service_hub" / "hub.py"
     env = {
         "COMPOSEIO_HUB_HOST": HOST,
-        "COMPOSEIO_HUB_PORT": str(port),
+        "COMPOSEIO_HUB_PORT": "0",
         "COMPOSEIO_HUB_DIR": hub_dir,
         # Point bus storage at a dead port so the hub's startup fetch fails fast
         # (connection refused) and falls back to local dirs — no external dep.
         "COMPOSEIO_STORAGE_URL": "http://127.0.0.1:9",
     }
-    with Service("service_hub", script, env, port):
+    with Service("service_hub", script, env, _RE_HUB) as svc:
+        port = svc.port
         base = f"http://{HOST}:{port}"
 
         # --- parallel throughput (no serialization) on the status endpoint ---

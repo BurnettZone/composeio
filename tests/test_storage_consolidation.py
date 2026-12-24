@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import os
-import socket
 import sqlite3
 import subprocess
 import sys
@@ -29,10 +28,9 @@ sys.path.insert(0, str(REPO / "python"))
 from composeio import resolve  # noqa: E402
 
 
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+# the shared child-port helper, registered by tests/conftest.py (one copy; see tests/_child_port.py)
+_cp = sys.modules["_composeio_child_port"]
+_PORT_RE = r"listening on [\w.:-]+:(\d+)"
 
 
 class _Server:
@@ -40,16 +38,22 @@ class _Server:
 
     def __init__(self, data_dir: Path):
         self.data_dir = data_dir
-        self.port = _free_port()
-        self.base = f"http://127.0.0.1:{self.port}"
+        self.port: int | None = None   # learned from the child, which binds port 0 ([CXC-NL-HTTP-BIND-NAME-LOOKUP])
+        self.base = ""
         self.proc: subprocess.Popen | None = None
 
     def __enter__(self):
         env = dict(os.environ,
-                   COMPOSEIO_HOST="127.0.0.1", COMPOSEIO_PORT=str(self.port),
+                   COMPOSEIO_HOST="127.0.0.1", COMPOSEIO_PORT="0",
                    COMPOSEIO_DATA_DIR=str(self.data_dir))
-        self.proc = subprocess.Popen([sys.executable, str(SERVER)], env=env,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.proc = _cp.spawn([sys.executable, str(SERVER)], env=env)
+        self._out = _cp.ChildPort(self.proc, _PORT_RE)
+        try:
+            self.port = self._out.wait_port()
+        except Exception:
+            _cp.stop(self.proc)
+            raise
+        self.base = f"http://127.0.0.1:{self.port}"
         for _ in range(100):
             try:
                 with urllib.request.urlopen(f"{self.base}/health", timeout=1) as r:
@@ -58,7 +62,7 @@ class _Server:
             except Exception:
                 time.sleep(0.05)
         else:
-            raise RuntimeError("bus_storage did not come up")
+            raise RuntimeError(f"bus_storage did not come up; its output:\n{self._out.output()}")
         # Point the client seams at this instance.
         resolve.BUS_STORAGE_URL = self.base
         return self
