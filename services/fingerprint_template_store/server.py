@@ -254,7 +254,7 @@ def main() -> int:
 
     ensure_dirs()
     server = _ThreadingServer((host, port), TemplateStoreHandler)
-    logger.info(f"fingerprint_template_store listening on {host}:{port}")
+    logger.info(f"fingerprint_template_store listening on {host}:{server.server_address[1]}")
     logger.info(f"Data directory: {DATA_DIR}  (SEPARATE from bus_storage's DATA_DIR)")
 
     try:

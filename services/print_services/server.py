@@ -263,8 +263,8 @@ def main():
     hb.start()
 
     httpd = _ThreadingServer((host, port), _Handler)
-    logger.info("print_services HTTP on %s:%s | MQTT %s | backends=%s",
-                host, port, _SERVICE.mqtt_url, list(_SERVICE.backends))
+    logger.info("print_services listening on %s:%s (HTTP) | MQTT %s | backends=%s",
+                host, httpd.server_address[1], _SERVICE.mqtt_url, list(_SERVICE.backends))
 
     def _sig(_signum, _frame):
         logger.info("signal received — shutting down")
