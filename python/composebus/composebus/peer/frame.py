@@ -97,6 +97,7 @@ REJECT_AUTH = "auth"
 REJECT_VERSION = "peer-version-mismatch"
 REJECT_PEER_ID_IN_USE = "peer-id-in-use"
 REJECT_BAD_PEER_ID = "bad-peer-id"
+REJECT_BAD_SUBS = "bad-subs"
 
 
 class VersionRefusal(NamedTuple):
@@ -569,6 +570,8 @@ class MuxConn:
             if not self._alive:
                 return
             self._alive = False
+            self._hi.clear()        # nobody sends what still waits, and it can be much: give the memory back
+            self._lo.clear()
             self._cv.notify_all()
         _close_socket(self._sock)
         if self._on_close:

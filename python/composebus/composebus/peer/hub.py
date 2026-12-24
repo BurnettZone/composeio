@@ -49,10 +49,14 @@ the handshake too, and closes the session.
 The hub forwards critical traffic transparently: it fans the ``crit`` frame down
 and the returning ``ack`` back, and never synthesizes an ``ok``. ``inject_drop``
 and ``sever_all`` model a dropped hop for tests.
+
+A hub is for a network you trust: ``help(composebus.peer)`` says what it does
+not protect against.
 """
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import socket
@@ -65,6 +69,7 @@ from composebus.bus import pattern_matches
 from composebus.freshness import is_unknown
 from composebus.peer import frame as F
 from composebus.peer.buffer import OutageBuffer
+from composebus.peer.listen_policy import listen_host, warn_if_open
 from composebus.transport import (ActuationAllowMixin, BusMessage, MessageType,
                                   Transport)
 from composebus.transport_contract import (FarSide, TransportProfile,
@@ -79,6 +84,19 @@ def _check_positive(value, what: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
         raise ValueError(f"{what} must be a positive number of seconds, got {value!r}")
     return float(value)
+
+
+def _check_port(port) -> int:
+    """A port to listen on; 0 lets the system choose a free one."""
+    if isinstance(port, bool) or not isinstance(port, int) or not 0 <= port <= 65535:
+        raise ValueError(f"port must be an int from 0 to 65535, got {port!r}")
+    return port
+
+
+def _same_token(theirs, ours) -> bool:
+    """True when an edge's token is the hub's. Compared as the wire carries them, in a
+    time that does not say how much of a wrong token was right."""
+    return hmac.compare_digest(json.dumps(theirs).encode(), json.dumps(ours).encode())
 
 
 def _normalise_hub_table(table) -> Mapping[str, tuple]:
@@ -190,7 +208,7 @@ class PeerHub(Transport):
 
     def __init__(self, auth_token: str = "",
                  resolver: Callable[[str], bytes | None] | None = None,
-                 host: str = "127.0.0.1", port: int = 0, peer_id: str = "hub", **kwargs):
+                 host: str | None = "127.0.0.1", port: int = 0, peer_id: str = "hub", **kwargs):
         """``PeerHub(auth_token="", resolver=None, host="127.0.0.1", port=0,
         peer_id="hub", *, clock_shared=None, actuation_allow=None,
         event_buffer_cap=1024, event_max_age_s=60, max_send_msgs_per_s=1000,
@@ -203,8 +221,8 @@ class PeerHub(Transport):
         self._configure(opts)
         self.auth_token = auth_token
         self.resolver = resolver
-        self._host = host
-        self._req_port = port
+        self._host = listen_host(host)
+        self._req_port = _check_port(port)
         self._port = port
         self._init_session_state()
         self._init_counts()
@@ -304,8 +322,9 @@ class PeerHub(Transport):
                        for s in self._sessions)
 
     def bind_bus(self, bus) -> None:
-        """Give the hub read access to the master bus for the join index (the
-        current values of scoped namespaces)."""
+        """Give the hub read access to the master bus for the join index: the
+        current values of the names in an edge's scope that the bus would send
+        this hub live. A hub that isn't attached to the bus is sent none."""
         self._bus = bus
 
     def on_attach(self, bus) -> None:
@@ -575,10 +594,15 @@ class PeerHub(Transport):
         if self._running:
             return
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((self._host, self._req_port))
-        srv.listen(8)
-        self._port = srv.getsockname()[1]
+        try:
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind((self._host, self._req_port))
+            srv.listen(8)
+            self._port = srv.getsockname()[1]
+            warn_if_open("PeerHub", self._host, self._port, "host", token_set=bool(self.auth_token))
+        except Exception:
+            srv.close()
+            raise
         self._server = srv
         self._running = True
         self._accept_thread = threading.Thread(target=self._accept_loop, name="hub-accept",
@@ -627,7 +651,7 @@ class PeerHub(Transport):
 
     def _handle_hello(self, sess: _HubSession, fr: dict) -> None:
         token = fr.get("token", "")
-        if self.auth_token and token != self.auth_token:
+        if self.auth_token and not _same_token(token, self.auth_token):
             # Reject at connect: NO partial sync, NO mirror.
             logger.warning("hub: peer rejected: auth token mismatch")
             self._reject(sess, F.REJECT_AUTH)
@@ -655,7 +679,10 @@ class PeerHub(Transport):
             return
         subs = fr.get("subs", [])
         if not isinstance(subs, list) or not all(isinstance(p, str) for p in subs):
-            subs = []
+            logger.warning("hub %r: edge %r refused at the handshake: its subs must be a list "
+                           "of texts, got %.80r", self.transport_id, peer_id, subs)
+            self._reject(sess, F.REJECT_BAD_SUBS)
+            return
         with self._sess_lock:
             if any(s is not sess and s.authed and s.peer_id == peer_id and s.conn.alive
                    for s in self._sessions):
@@ -750,6 +777,8 @@ class PeerHub(Transport):
         for ns_name, ns_obj in self._bus.namespaces.items():
             if ns_name == "_bus/time" or ns_obj.command:
                 continue    # a COMMAND is never handed to a joining peer
+            if not self._bus._would_send_to(self, ns_obj):
+                continue    # nor a name whose changes the bus does not send here (LOCAL)
             if not any(pattern_matches(pat, ns_name) for pat in subs):
                 continue
             value = ns_obj.value
