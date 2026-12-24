@@ -50,7 +50,7 @@ versions are unchanged.
   listening and a client's connect timed out. The bus_storage plug-in logs the port the server bound (this differs
   from the configured port only when the configured port is 0).
 
-## 0.1.4 (UNRELEASED): listen on this machine by default
+## 0.1.4 (2026-12-24): listen on this machine by default
 
 composeio 0.1.4 is a patch release on 0.1.3 that carries this change and nothing else. It needs composebus 0.1.5, as 0.1.3
 does. `PeerHub`, which is in composeio up to 0.1.4 and in composebus from 0.1.6, gets the same change in both: see "A blank
