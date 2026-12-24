@@ -1,11 +1,35 @@
 # Changelog
 
-## Unreleased (composebus 0.1.6: gateway identity)
+## 0.1.5 (2026-12-24): composebus 0.1.6, gateway identity
 
-Built on composebus 0.1.6 (see `python/composebus/CHANGELOG.md`). composeio and compose-plugins now pin
-`composebus==0.1.6` (the in-tree kernel's version, as `tests/test_composebus_pin_matches_tree.py` requires).
-compose-plugins keeps its version; composeio's is now 0.1.5.dev0, the development version after the 0.1.4 release
-below.
+composeio 0.1.5 needs `composebus==0.1.6` (0.1.4 needs 0.1.5), and its `plugins` extra (also in `all`) needs
+`compose-plugins==0.6.1` (0.1.4 needs 0.6.0), which needs the same composebus. It carries the change of 0.1.4 below,
+"listen on this machine by default", unchanged: 0.1.4 was a patch release on 0.1.3, and 0.1.5 is the next release
+from the main line, which has that change too. The kernel's own changes are in `python/composebus/CHANGELOG.md`.
+
+### Upgrading
+
+- **A peer segment upgrades together.** `PeerHub` and `PeerLink` now send their composebus version in the handshake and
+  refuse a peer older than composebus 0.1.6, or one that sends none (reason `peer-version-mismatch`). A hub or an edge on
+  composeio 0.1.4 or older cannot talk to one on 0.1.5: upgrade every machine of a segment.
+- **The peer transport now lives in composebus.** `composeio.peer.hub`, `link`, `frame`, `buffer`, `mirror`, `critical`
+  and `provenance` are now the modules of `composebus.peer` under their old names (the same objects, not copies), so
+  existing imports keep working. `composeio.peer` also exports `Consent`, `is_relayed`, `with_gateway`,
+  `namespace_hash` and `claim_namespace_hash`. `composeio.source_bus` still offers `guarded_tick`, `park` and
+  `start_tick_thread`, now from `composebus.tick`. The CAN adapters (`canbridge`, `canmap`, `frag`, `socketcan`,
+  `mockcan`, `candecode`) stay in `composeio.peer`.
+- **What crosses a peer link changed.** A frame carries the whole message, and the far bus records which link it came
+  through (`arrived_via`); the old `relayed` and `peer` marks and the `peer:<id>/` source prefix are no longer written.
+  Events now cross a link: from the hub to an edge within the session's scope, and from an edge to the hub only for names in
+  `up_patterns` (none by default). While a link is down, a command or a critical write is refused at once instead of
+  being held. `ActuationGuard` no longer has `opt_in`. The details are in the composebus changelog, "The peer transport
+  and the tick helpers".
+- **A CAN acknowledgement has the acker's own name as its source.** The ack `CanBridge` delivers for a critical write
+  now has the designated acker's module id as its source (for example `can-ecu`), where 0.1.4 wrote
+  `peer:<node>/<acker>`. `CriticalAckOrigin` matches it unchanged. Code that matched the `peer:` form must match the
+  plain id.
+
+### Changed
 
 - Each built-in transport has a `kind`, and so a default `transport_id` that is unique per bus: `mqtt`
   (MQTTTransport), `can` (CANTransport), `uart` (UARTTransport), `canbridge` (CanBridge), and `ws` on WSPeer. Two
