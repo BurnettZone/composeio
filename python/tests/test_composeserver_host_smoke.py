@@ -14,11 +14,8 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import socket
-import subprocess
 import sys
-import threading
 import time
 import urllib.error
 import urllib.request
@@ -34,6 +31,22 @@ for _p in (str(_PY), str(_SERVICES)):
         sys.path.insert(0, _p)
 
 from composeio.composeserver_host import ManifestError, load_manifest_file, main, run
+
+
+def _load_child_port():
+    """tests/_child_port.py, by explicit path (no sys.path entry): the port a child server BOUND, from its own log line."""
+    import importlib.util
+    name = "_composeio_child_port"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, _REPO / "tests" / "_child_port.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_cp = _load_child_port()
 
 
 def _free_port() -> int:
@@ -215,74 +228,51 @@ def test_down_connector_does_not_block_plugin_load(tmp_path):
 # (f) THE REAL SIGTERM path — a subprocess host exits 0 and frees the port.
 # --------------------------------------------------------------------------- #
 class _HostChild:
-    """A ComposeServer host subprocess whose output is ALWAYS kept and shown on failure, and whose HTTP-face port is
-    learned from the SERVER ([CXC-NL-HTTP-BIND-NAME-LOOKUP] test-rule): the manifest asks for port 0, the server binds it,
-    and the bus_storage plugin logs ``HTTP face on <host>:<bound port>`` once the socket LISTENS. No free-port guess,
-    so no race with any other socket on the machine, and a face that failed to bind is told apart from a slow start."""
-
-    _FACE = re.compile(r"bus_storage HTTP face on \S+:(\d+)")
+    """A ComposeServer host subprocess whose output is ALWAYS kept and shown on EVERY failure while it runs, and whose
+    HTTP-face port is learned from the SERVER ([CXC-NL-HTTP-BIND-NAME-LOOKUP] test-rule): the manifest asks for port 0, the
+    server binds it, and the bus_storage plugin logs ``HTTP face on <host>:<bound port>`` once the socket LISTENS. No
+    free-port guess, so no race with any other socket on the machine, and a face that failed to bind is told apart from a
+    slow start. The mechanism is tests/_child_port.py: use the child in a ``with`` block and any exception in the block
+    (an assertion, a timeout, an ignored SIGTERM) is re-raised with the child's output."""
 
     def __init__(self, manifest: Path):
         env = dict(os.environ)
         # extend, never replace: the conftest put the tree's composebus and compose_plugins first, so the
         # child proves THIS tree and not an installed (possibly older) distribution
         env["PYTHONPATH"] = os.pathsep.join([str(_PY), str(_SERVICES), env.get("PYTHONPATH", "")])
-        self.lines: list[str] = []
-        self.proc = subprocess.Popen(
-            [sys.executable, "-m", "composeio.composeserver_host", str(manifest)],
-            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        self._reader = threading.Thread(target=self._pump, daemon=True)
-        self._reader.start()
-
-    def _pump(self) -> None:
-        for line in self.proc.stdout:  # type: ignore[union-attr]
-            self.lines.append(line.rstrip("\n"))
+        self.proc = _cp.spawn([sys.executable, "-m", "composeio.composeserver_host", str(manifest)], env=env)
+        self.out = _cp.ChildPort(self.proc, r"bus_storage HTTP face on \S+:([1-9]\d*)")
 
     def output(self) -> str:
-        return "\n".join(self.lines[-60:])
+        return self.out.output()
 
     def face_port(self, timeout: float = 30.0) -> int:
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            for line in list(self.lines):
-                m = self._FACE.search(line)
-                if m and int(m.group(1)) > 0:
-                    return int(m.group(1))
-                if "HTTP face failed to start" in line:
-                    raise AssertionError(f"the HTTP face failed to start:\n{self.output()}")
-            if self.proc.poll() is not None:
-                raise AssertionError(f"host exited rc={self.proc.returncode} before its face was up:\n{self.output()}")
-            time.sleep(0.05)
-        raise AssertionError(f"no 'HTTP face on host:port' line within {timeout}s:\n{self.output()}")
+        return self.out.wait_port(timeout, fail_on=r"HTTP face failed to start")
 
-    def finish(self) -> None:
-        if self.proc.poll() is None:
-            self.proc.kill()
-            self.proc.wait(timeout=5)
-        self._reader.join(timeout=5)
+    def __enter__(self) -> "_HostChild":
+        return self
+
+    def __exit__(self, *exc):
+        return self.out.__exit__(*exc)
 
 
 def test_subprocess_sigterm_clean_exit_and_port_freed(tmp_path):
     import signal
     manifest = _write_manifest(tmp_path, bus_port=0, fp_dir=tmp_path / "fp")
-    host = _HostChild(manifest)
-    port = None
-    try:
+    with _HostChild(manifest) as host:
         port = host.face_port()
         # SIGTERM the INSTANT the face is up — the startup race window (handler
         # must be installed BEFORE run() serves, else default disposition exits
         # 143/-15). No cushion, so a regression of that ordering fails here.
         _wait_http(f"http://127.0.0.1:{port}/health", timeout=15, context=host.output)
         host.proc.send_signal(signal.SIGTERM)
-        rc = host.proc.wait(timeout=15)
-        assert rc == 0, f"SIGTERM should exit 0 (clean), got {rc}\n{host.output()}"
-    finally:
-        host.finish()
-    for _ in range(60):
-        if _port_is_bindable("127.0.0.1", port):
-            break
-        time.sleep(0.05)
-    assert _port_is_bindable("127.0.0.1", port), "SIGTERM left the port bound"
+        rc = host.proc.wait(timeout=15)   # a child that ignores SIGTERM raises here, and the block adds its output
+        assert rc == 0, f"SIGTERM should exit 0 (clean), got {rc}"
+        for _ in range(60):
+            if _port_is_bindable("127.0.0.1", port):
+                break
+            time.sleep(0.05)
+        assert _port_is_bindable("127.0.0.1", port), "SIGTERM left the port bound"
 
 
 def test_a_face_that_cannot_bind_is_reported_at_once_with_the_host_output(tmp_path):
@@ -294,16 +284,13 @@ def test_a_face_that_cannot_bind_is_reported_at_once_with_the_host_output(tmp_pa
     try:
         held = holder.getsockname()[1]
         manifest = _write_manifest(tmp_path, bus_port=held, fp_dir=tmp_path / "fp")
-        host = _HostChild(manifest)
-        try:
+        with _HostChild(manifest) as host:
             t0 = time.time()
-            with pytest.raises(AssertionError) as ei:
+            with pytest.raises(_cp.ChildPortError) as ei:
                 host.face_port(timeout=30)
             assert time.time() - t0 < 25
             assert "HTTP face failed to start" in str(ei.value)
             assert "Address already in use" in str(ei.value)
-        finally:
-            host.finish()
     finally:
         holder.close()
 

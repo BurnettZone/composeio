@@ -5,7 +5,7 @@ runs ``socket.getfqdn(host)`` BETWEEN ``bind()`` and ``listen()``. On a runner w
 NOT LISTENING for as long as the lookup takes, and macOS answers a connect to such a port with silence, not a refusal:
 ``<urlopen error timed out>`` (measured in the NEGATIVE control below). The name is never read by any caller.
 
-Spec: [CXC-NL-HTTP-BIND-NAME-LOOKUP] in corpora/platform-specs/85-composeserver-plugin-contract.lts.
+Spec: [CXC-NL-HTTP-BIND-NAME-LOOKUP] in corpora/platform-specs/101-network-listeners.lts.
 
 Negative controls (an instrument that can only say yes is not one):
   * ``test_the_stdlib_server_is_unreachable_while_its_lookup_stalls`` shows the probe FAILS on the stdlib class;
@@ -31,7 +31,13 @@ for _p in (str(_REPO / "python"), str(_SERVICES)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-_STDLIB_BASES = {"HTTPServer", "ThreadingHTTPServer"}
+# What the guard treats as the stdlib server that asks a resolver for a name between bind() and listen(), by its canonical
+# dotted name (an alias is resolved from the file's own import statements, below). WSGIServer is an HTTPServer subclass
+# whose server_bind calls HTTPServer.server_bind; make_server builds one.
+_STDLIB_SERVERS = {
+    "http.server.HTTPServer", "http.server.ThreadingHTTPServer", "wsgiref.simple_server.WSGIServer",
+}
+_STDLIB_FACTORIES = {"wsgiref.simple_server.make_server"}
 _SHARED_BASES = {"NoLookupHTTPServer", "NoLookupThreadingHTTPServer", "_NoLookup"}
 
 
@@ -130,37 +136,75 @@ def test_the_face_accepts_connections_while_a_name_lookup_stalls(name, monkeypat
 
 
 def test_the_stdlib_server_is_unreachable_while_its_lookup_stalls(monkeypatch):
-    """NEGATIVE CONTROL: the probe must be able to say no. The stdlib class is the defect; it must read 'timed out'
-    (the CI signature), not 'accepting'."""
+    """NEGATIVE CONTROL: the probe must be able to say no. The stdlib class is the defect; while its lookup stalls the port
+    is bound but not listening, so a client must NOT be accepted. What it sees instead depends on the OS: macOS drops the
+    connect and the client times out ('timed out', the CI signature of the defect); Linux answers a connect to a bound,
+    not listening port at once with a reset ('refused'). Both are the port being unreachable; only 'accepting' would mean
+    the probe cannot tell the defect from a healthy server."""
     class Stdlib(ThreadingHTTPServer):
         pass
-    assert _probe_while_lookup_stalls(Stdlib, monkeypatch) == "timed out"
+    seen = _probe_while_lookup_stalls(Stdlib, monkeypatch)
+    assert seen != "accepting", "the probe accepted a connect while the stdlib server's lookup stalled: it cannot fail"
+    assert seen in {"timed out", "refused"}, seen
+
+
+#: the shipping trees: every Python file the platform ships that could start an HTTP server
+_SHIPPING_TREES = ("services", "python/composeio", "python/compose_plugins")
 
 
 def _production_files():
-    for root in (_REPO / "services", _REPO / "python" / "composeio"):
-        for p in sorted(root.rglob("*.py")):
+    for tree in _SHIPPING_TREES:
+        for p in sorted((_REPO / tree).rglob("*.py")):
             rel = p.relative_to(_REPO).as_posix()
             if "/tests/" in rel or p.name.startswith("test_") or "node-red" in rel:
                 continue
             yield rel, p
 
 
-def _base_name(node) -> str:
-    return node.attr if isinstance(node, ast.Attribute) else getattr(node, "id", "")
+def _import_table(tree) -> dict[str, str]:
+    """{local name: canonical dotted name} from the file's own import statements (aliases included)."""
+    table: dict[str, str] = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                if a.asname:
+                    table[a.asname] = a.name
+                else:   # `import http.server` binds `http`
+                    table[a.name.split(".")[0]] = a.name.split(".")[0]
+        elif isinstance(n, ast.ImportFrom) and n.module and not n.level:
+            for a in n.names:
+                table[a.asname or a.name] = f"{n.module}.{a.name}"
+    return table
+
+
+def _canonical(node, table: dict[str, str]) -> str:
+    """The canonical dotted name an expression (a Name or an attribute chain) refers to, or ''."""
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return ""
+    root = table.get(node.id, node.id)
+    return ".".join([root, *reversed(parts)])
 
 
 def _scan(src: str):
-    """-> (subclass findings [(class, overrides_server_bind, shared_base)], direct-instantiation lines)."""
+    """-> (subclass findings [(class, overrides_server_bind, shared_base)], direct-instantiation lines).
+    A base or a call is the stdlib server when its name, resolved through the file's imports, is one of the stdlib names:
+    an alias (`from http.server import HTTPServer as S`), a module alias (`import http.server as hs`) and a package
+    import (`from http import server`) all resolve. NOT resolved: a name fetched at run time (importlib, getattr)."""
     tree = ast.parse(src)
+    table = _import_table(tree)
     subs, direct = [], []
     for n in ast.walk(tree):
         if isinstance(n, ast.ClassDef):
-            bases = {_base_name(b) for b in n.bases}
-            if bases & (_STDLIB_BASES | _SHARED_BASES):
+            bases = [_canonical(b, table) for b in n.bases]
+            shared = any(b.split(".")[-1] in _SHARED_BASES for b in bases)
+            if shared or any(b in _STDLIB_SERVERS for b in bases):
                 has_bind = any(isinstance(f, ast.FunctionDef) and f.name == "server_bind" for f in n.body)
-                subs.append((n.name, has_bind, bool(bases & _SHARED_BASES)))
-        elif isinstance(n, ast.Call) and _base_name(n.func) in _STDLIB_BASES:
+                subs.append((n.name, has_bind, shared))
+        elif isinstance(n, ast.Call) and _canonical(n.func, table) in (_STDLIB_SERVERS | _STDLIB_FACTORIES):
             direct.append(n.lineno)
     return subs, direct
 
@@ -190,3 +234,33 @@ def test_the_static_guard_can_fail():
         "class S(ThreadingHTTPServer):\n    allow_reuse_address = True\n"
         "def f():\n    return ThreadingHTTPServer(('', 0), None)\n")
     assert subs == [("S", False, False)] and direct == [5]
+
+
+@pytest.mark.parametrize("src, subs, direct", [
+    ("from http.server import ThreadingHTTPServer as _TS\nclass A(_TS):\n    pass\n", [("A", False, False)], []),
+    ("import http.server as hs\nclass A(hs.HTTPServer):\n    pass\n", [("A", False, False)], []),
+    ("import http.server\nclass A(http.server.ThreadingHTTPServer):\n    pass\n", [("A", False, False)], []),
+    ("from http import server as s\nclass A(s.HTTPServer):\n    pass\n", [("A", False, False)], []),
+    ("from wsgiref.simple_server import WSGIServer\nclass A(WSGIServer):\n    pass\n", [("A", False, False)], []),
+    ("from wsgiref.simple_server import make_server\ndef f(app):\n    return make_server('', 0, app)\n", [], [3]),
+    ("import wsgiref.simple_server as w\ndef f(app):\n    return w.make_server('', 0, app)\n", [], [3]),
+    ("import http.server as hs\ndef f():\n    return hs.ThreadingHTTPServer(('', 0), None)\n", [], [3]),
+    # the safe forms stay safe: an override, or a shared base
+    ("from http.server import HTTPServer as S\nclass A(S):\n    def server_bind(self):\n        pass\n", [("A", True, False)], []),
+    ("from composeio.http_nolookup import NoLookupHTTPServer as N\nclass A(N):\n    pass\n", [("A", False, True)], []),
+    # a name that merely looks the same is not the stdlib one
+    ("class HTTPServer:\n    pass\nclass A(HTTPServer):\n    pass\n", [], []),
+])
+def test_the_static_guard_resolves_aliases_and_the_wsgiref_servers(src, subs, direct):
+    assert _scan(src) == (subs, direct)
+
+
+def test_the_guard_scans_every_shipping_tree():
+    """NEGATIVE CONTROL for the reach of the guard: each shipping tree yields files, so a tree that moves cannot make the
+    guard scan nothing."""
+    seen = {t: 0 for t in _SHIPPING_TREES}
+    for rel, _p in _production_files():
+        for t in seen:
+            if rel.startswith(t + "/"):
+                seen[t] += 1
+    assert all(seen.values()), seen
