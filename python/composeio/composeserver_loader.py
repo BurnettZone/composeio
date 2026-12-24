@@ -187,6 +187,18 @@ def validate_config(config_model, payload) -> "list[str]":
 # --------------------------------------------------------------------------- #
 # The entry point ([CXC-CSL-LOADER-INTERFACE]).
 # --------------------------------------------------------------------------- #
+def _park_reasons(exc: Exception) -> "list[str]":
+    """The park items for a plug-in host's refusal of an installed plug-in. A
+    refusal of its config carries one ``config:<field>`` reason per invalid field,
+    and they are recorded as they are; anything else is one ``resolve:`` item."""
+    from composeio.composeserver_plugins import PluginContractRefusal
+
+    reasons = getattr(exc, "reasons", None)
+    if isinstance(exc, PluginContractRefusal) and reasons:
+        return list(reasons)
+    return [f"resolve:{type(exc).__name__}: {exc}"]
+
+
 def load_tenant_manifest(
     server: "ComposeServer",
     tenant_id: str,
@@ -227,7 +239,10 @@ def load_tenant_manifest(
     (a ``ComposeIOPluginHost``), an entry whose ``plugin`` is a bare DOMAIN (not
     in ``registry``, no ``:``) names an INSTALLED plug-in: its stored config is
     set from the entry and it is enabled through the host AFTER the tenant
-    exists, at the host's isolation level. A domain with no install record
+    exists, at the host's isolation level. A config that the plug-in's schema
+    refuses is not stored, and the domain parks with one
+    ``config:<field>`` reason per invalid field (a config that is refused at
+    ``configure`` never reaches ``enable``). A domain with no install record
     parks with ``resolve:no install record for domain '<domain>'`` and is never
     imported. Without ``plugin_host`` the behaviour is unchanged.
     """
@@ -294,7 +309,7 @@ def load_tenant_manifest(
             if plugin_host.manager.state(domain) != "enabled":
                 plugin_host.manager.enable(domain)
         except Exception as exc:  # a named park, never a crash of the loader
-            config_parked[domain] = [f"resolve:{type(exc).__name__}: {exc}"]
+            config_parked[domain] = _park_reasons(exc)
 
     if config_parked:
         server.merge_parked(tenant_id, config_parked)

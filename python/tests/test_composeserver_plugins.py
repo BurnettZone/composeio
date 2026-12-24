@@ -9,8 +9,10 @@ from __future__ import annotations
 import os
 
 import io
+import json
 import logging
 import secrets
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -257,6 +259,48 @@ def test_tenant_manifest_domain_with_an_install_record_is_enabled(tmp_path, leve
         assert status["status"] == "running" and status["contract"] == CONTRACT
     finally:
         host.manager.disable("hello_world")
+
+
+def _two_field_package(tmp_path):
+    """hello-world v1 with a second config field, so that two fields can be invalid."""
+    src = tmp_path / "pkg-two-fields"
+    shutil.copytree(package_dir("v1"), src, ignore=shutil.ignore_patterns("__pycache__"))
+    plugin = src / "hello_world" / "plugin.py"
+    was = plugin.read_text()
+    now = was.replace('greeting: str = "hello"\n', 'greeting: str = "hello"\n        count: int = 0\n')
+    assert now != was
+    plugin.write_text(now)
+    manifest = json.loads((src / "manifest.json").read_text())
+    manifest["config_schema"]["properties"]["count"] = {
+        "default": 0, "title": "Count", "type": "integer"}
+    (src / "manifest.json").write_text(json.dumps(manifest))
+    return src
+
+
+@pytest.mark.parametrize("level", ["inprocess", "subprocess"])
+@pytest.mark.parametrize("restart", [False, True], ids=["first-load", "after-restart"])
+def test_tenant_manifest_config_the_schema_refuses_parks_with_config_reasons(
+        tmp_path, level, restart):
+    server, host = _server_with_host(tmp_path, level)
+    src = _two_field_package(tmp_path)
+    p = host.manager.prepare_install(src)
+    host.manager.install(src, consented_sha256=p.manifest_sha256,
+                         operator="dave", accepted=True)
+
+    def load(config):
+        return load_tenant_manifest(server, "t1", {"plugins": [
+            {"plugin": "hello_world", "config": config}]}, plugin_host=host)
+
+    good = {"greeting": "good", "count": 1}
+    if restart:
+        assert load(good).config_parked == {}
+        host.manager.close()
+        server, host = _server_with_host(tmp_path, level)
+    reasons = load({"greeting": 42, "count": "many"}).config_parked["hello_world"]
+    assert [r.split(": ")[0] for r in reasons] == ["config:greeting", "config:count"]
+    status = server.tenant_bus("t1").get_state("_server/plugins/hello_world/status")
+    assert status == {"status": "parked", "unmet": reasons}
+    assert host.manager.configs.get("hello_world") == (good if restart else {})
 
 
 def test_without_plugin_host_the_loader_is_unchanged(tmp_path):

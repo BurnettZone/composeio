@@ -15,18 +15,19 @@ script (``conformance``) with its hello-world fixtures. See README.md.
 
 Contract 0.2 adds these exports ([CXC-PC-V02-STORES-COMPAT] manager-signatures);
 contract 0.3 adds ``OperatorDeclined``, ``PolicyRefused`` and ``WarningAckRefused``
-([CXC-PC-V03-STORES-COMPAT] manager-signatures).
+([CXC-PC-V03-STORES-COMPAT] manager-signatures). ``ConfigRefused`` is what
+``configure`` raises for a config that the plug-in's schema refuses.
 """
 
 __version__ = "0.6.1"
 
 from .consent import eula_text_shown  # noqa: E402
 from .errors import (  # noqa: E402
-    EulaShaMismatch, InstallLogRefused, OperatorDeclined, PolicyRefused, PromptNotPrepared,
+    ConfigRefused, EulaShaMismatch, InstallLogRefused, OperatorDeclined, PolicyRefused, PromptNotPrepared,
     PromptStale, WarningAckRefused,
 )
 from .store import InstallLog, InstallLogFinding  # noqa: E402
 
-__all__ = ["EulaShaMismatch", "InstallLog", "InstallLogFinding", "InstallLogRefused",
+__all__ = ["ConfigRefused", "EulaShaMismatch", "InstallLog", "InstallLogFinding", "InstallLogRefused",
            "OperatorDeclined", "PolicyRefused", "PromptNotPrepared", "PromptStale",
            "WarningAckRefused", "__version__", "eula_text_shown"]

@@ -55,8 +55,9 @@ class InstallStore:
 
 
 class ConfigStore:
-    """Stored config per domain, kept exactly as given ([CXC-PC-LIFECYCLE-CONFIG]:
-    it is validated before instantiation, never on write)."""
+    """Stored config per domain, kept exactly as given. This store validates
+    nothing: ``PluginManager.configure`` validates before it writes here, and a
+    start validates again ([CXC-PC-LIFECYCLE-CONFIG])."""
 
     def __init__(self, root: "str | Path"):
         self.root = Path(root)

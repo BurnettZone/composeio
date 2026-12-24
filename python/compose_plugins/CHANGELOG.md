@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- **`configure` validates before it stores.** A config that the plug-in's schema refuses raises `ConfigRefused` (a
+  `ValueError` and a `PluginContractRefusal`) naming each field as `config:<field>`; the web manager answers 409.
+  Nothing is stored or logged and a running plug-in is not touched. Before, the value was stored and the next start
+  parked. A drifted plug-in is refused with `DriftRefused`, running or not. A value that is not JSON is refused
+  naming the first item that isn't. `configure` never imports plug-in code into the host: a plug-in running in the
+  host's process is checked with the class it already loaded, and any other in the probe child, whatever its level.
+  An in-process plug-in must import in a fresh interpreter (the probe child), as `compose-plugin build` already
+  requires; one that imports only with the host's runtime sys.path is refused at configure. Note: a `configure` of a
+  stopped in-process plug-in starts the probe child, and holds that plug-in's operation lock for up to the probe's
+  60 s timeout.
+- **A refusal names its operation.** `DriftRefused` from `configure` reads `configure REFUSED`, and an entry that does
+  not import is reported as that, with the error, not as drift.
+- **A ComposeServer tenant manifest with a config the schema refuses** parks an installed plug-in with its
+  `config:<field>` reasons, one per invalid field.
+
 ## 0.6.1 (2026-12-24)
 
 Contract 0.6, as in 0.6.0: a plug-in and a manifest written for 0.6.0 work as they are. This release moves the composebus

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **A plug-in config that is refused parks with `config:` reasons.** When a ComposeServer tenant manifest carries a
+  config that an installed plug-in's schema refuses, the loader parks that plug-in with one `config:<field>` reason per
+  invalid field, not with a `resolve:` reason. This needs a compose-plugins whose `configure` raises `ConfigRefused`,
+  so composeio's next release pins a compose-plugins later than 0.6.1.
+
 ## 0.1.5 (2026-12-24): composebus 0.1.6, gateway identity
 
 composeio 0.1.5 needs `composebus==0.1.6` (0.1.4 needs 0.1.5), and its `plugins` extra (also in `all`) needs
