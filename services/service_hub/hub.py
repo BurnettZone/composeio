@@ -31,6 +31,7 @@ import subprocess
 import sys
 import threading
 import time
+import socketserver
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from threading import Thread
@@ -881,6 +882,12 @@ class _ThreadingServer(ThreadingHTTPServer):
     request_queue_size = 128
     allow_reuse_address = True
 
+    def server_bind(self):
+        # No name lookup: HTTPServer.server_bind runs socket.getfqdn() between bind() and listen(); on a slow
+        # resolver the port is bound-but-not-listening and macOS clients time out ([CXC-NL-HTTP-BIND-NAME-LOOKUP]).
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
 
 # ---------------------------------------------------------------------------
 # ServiceHub — extended to manage both workloads and ComposeApps
@@ -1168,7 +1175,7 @@ class ServiceHub:
         self._http_server = _ThreadingServer((HUB_HOST, HUB_PORT), handler_class)
         self._http_thread = Thread(target=self._http_server.serve_forever, daemon=True)
         self._http_thread.start()
-        logger.info(f"Hub API listening on port {HUB_PORT}")
+        logger.info(f"Hub API listening on port {self._http_server.server_address[1]}")
 
     def supervise_loop(self):
         """Main supervision loop — check workloads (2s) and apps (5s cycle).

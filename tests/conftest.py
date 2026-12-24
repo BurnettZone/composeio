@@ -39,6 +39,10 @@ _hermetic = _load_sibling_policy("_hermetic_policy.py", "_composeio_hermetic_pol
 _hermetic_register = _hermetic.register
 _hermetic_gate = _hermetic.announce_and_gate
 
+# The helper that lets a test learn the port a CHILD server bound, from the child's own log line ([CXC-NL-HTTP-BIND-NAME-LOOKUP]).
+# Registered under its module name so a test module takes it with `sys.modules["_composeio_child_port"]`: one copy, no sys.path entry.
+sys.modules["_composeio_child_port"] = _load_sibling_policy("_child_port.py", "_composeio_child_port")
+
 
 def pytest_configure(config):
     _glass_register(config)

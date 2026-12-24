@@ -32,7 +32,9 @@ import json
 import os
 import threading
 from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import SimpleHTTPRequestHandler
+
+from composeio.http_nolookup import NoLookupThreadingHTTPServer
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field, model_validator
@@ -186,7 +188,7 @@ async def _ws_main(host: str, port: int) -> None:
 
 def _serve_static(host: str, port: int) -> None:
     handler = partial(SimpleHTTPRequestHandler, directory=_DOM_DIR)
-    httpd = ThreadingHTTPServer((host, port), handler)
+    httpd = NoLookupThreadingHTTPServer((host, port), handler)
     print(f"[dom-demo] static on http://{host}:{port}/demo/demo.html")
     httpd.serve_forever()
 

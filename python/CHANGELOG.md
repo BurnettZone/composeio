@@ -44,6 +44,11 @@ versions are unchanged.
   (`http-relay`), MCPConnector (`mcp`) and WSConnector (`ws`) have kinds of their own instead of the base `transport`.
 - CANTransport refuses an oversize message before it claims the name's hash, so a message it never sends no longer
   holds a hash a later colliding name could have used.
+- Every HTTP server the package starts (the bus_storage and fingerprint_template_store plug-in faces, the web module,
+  the DOM demo servers) now binds and listens without a name lookup (`composeio.http_nolookup`). The stdlib server asks
+  a resolver for the host's name between `bind()` and `listen()`; on a slow resolver the port was bound but not
+  listening and a client's connect timed out. The bus_storage plug-in logs the port the server bound (this differs
+  from the configured port only when the configured port is 0).
 
 ## 0.1.3 (2026-12-08)
 

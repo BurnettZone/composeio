@@ -30,6 +30,7 @@ import socket
 import subprocess
 import threading
 import time
+import socketserver
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import unquote, urlsplit, parse_qs
@@ -844,6 +845,12 @@ class _ThreadingServer(ThreadingHTTPServer):
     request_queue_size = 128
     allow_reuse_address = True
 
+    def server_bind(self):
+        # No name lookup: HTTPServer.server_bind runs socket.getfqdn() between bind() and listen(); on a slow
+        # resolver the port is bound-but-not-listening and macOS clients time out ([CXC-NL-HTTP-BIND-NAME-LOOKUP]).
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
 
 def main():
     host = os.environ.get("COMPOSEIO_HOST", "0.0.0.0")
@@ -862,7 +869,7 @@ def main():
         logger.error("asset-change producer init failed — serving without it: %s", exc)
 
     server = _ThreadingServer((host, port), BusStorageHandler)
-    logger.info(f"ComposeIO Bus Storage listening on {host}:{port}")
+    logger.info(f"ComposeIO Bus Storage listening on {host}:{server.server_address[1]}")
     logger.info(f"Data directory: {DATA_DIR}")
 
     try:

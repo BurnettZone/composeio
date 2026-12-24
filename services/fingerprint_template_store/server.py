@@ -34,6 +34,7 @@ import os
 import re
 import threading
 import time
+import socketserver
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -240,6 +241,12 @@ class _ThreadingServer(ThreadingHTTPServer):
     request_queue_size = 128
     allow_reuse_address = True
 
+    def server_bind(self):
+        # No name lookup: HTTPServer.server_bind runs socket.getfqdn() between bind() and listen(); on a slow
+        # resolver the port is bound-but-not-listening and macOS clients time out ([CXC-NL-HTTP-BIND-NAME-LOOKUP]).
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
 
 def main() -> int:
     host = os.environ.get("FINGERPRINT_TEMPLATE_STORE_HOST", "0.0.0.0")
@@ -247,7 +254,7 @@ def main() -> int:
 
     ensure_dirs()
     server = _ThreadingServer((host, port), TemplateStoreHandler)
-    logger.info(f"fingerprint_template_store listening on {host}:{port}")
+    logger.info(f"fingerprint_template_store listening on {host}:{server.server_address[1]}")
     logger.info(f"Data directory: {DATA_DIR}  (SEPARATE from bus_storage's DATA_DIR)")
 
     try:

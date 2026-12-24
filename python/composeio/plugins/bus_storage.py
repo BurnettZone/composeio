@@ -493,7 +493,9 @@ class BusStoragePlugin(ComposePlugin):
             self._http_thread = threading.Thread(
                 target=server.serve_forever, name="bus_storage-http", daemon=True)
             self._http_thread.start()
+            # the port the SERVER bound (config 0 = "any free port"): a test or operator learns it from here,
+            # never from a free-port guess ([CXC-NL-HTTP-BIND-NAME-LOOKUP]). Logged only once the socket LISTENS.
             logger.info("bus_storage HTTP face on %s:%s",
-                        self.config.http_host, self.config.http_port)
+                        self.config.http_host, server.server_address[1])
         except Exception:  # noqa: BLE001 - HTTP is additive, the bus face is not
             logger.exception("bus_storage HTTP face failed to start (bus face unaffected)")

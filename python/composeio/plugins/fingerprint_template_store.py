@@ -48,7 +48,9 @@ import os
 import re
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+
+from composeio.http_nolookup import NoLookupThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
 from urllib.parse import unquote, urlsplit
@@ -285,7 +287,7 @@ def _make_http_handler(store: TemplateStore):
     return TemplateStoreHandler
 
 
-class _ThreadingHTTPServer(ThreadingHTTPServer):
+class _ThreadingHTTPServer(NoLookupThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 128
     allow_reuse_address = True

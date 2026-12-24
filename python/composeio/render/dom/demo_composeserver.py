@@ -21,7 +21,9 @@ from __future__ import annotations
 import os
 import threading
 from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import SimpleHTTPRequestHandler
+
+from composeio.http_nolookup import NoLookupThreadingHTTPServer
 
 from composeio.composeserver import ComposeServer
 
@@ -42,7 +44,7 @@ def main() -> int:
     conn = srv.attach_ws_endpoint(host=host, port=ws_port)
 
     handler = partial(SimpleHTTPRequestHandler, directory=_DOM_DIR)
-    httpd = ThreadingHTTPServer((host, http_port), handler)
+    httpd = NoLookupThreadingHTTPServer((host, http_port), handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
     url = (f"http://{host}:{http_port}/demo/demo.html"
