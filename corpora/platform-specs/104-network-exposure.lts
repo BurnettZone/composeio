@@ -30,7 +30,7 @@ updated: 2026-12-24
 - outside: firmware (`cyd/`, `firmware/`). A display board has no other way to be reached, and its capture server serves the picture on its own screen; docs/board-bringup/cyd.md and README.md say that it has no login. Outside too: the image of another project that a compose file of this repository starts (Node-RED); README.md and its DEPLOY.md say that it is open and has no login.
 - rationale: the services shipped binding 0.0.0.0 with no login ([CXC-BUSSTORE-PRE-AUTH] records the missing login as an open question; containment of paths, [CXC-BUSSTORE-CONTAINMENT], is not a login). A default that is open to the network turns every install into an open service. The agent interface already refuses such a bind ([CXC-MCP-BOUNDARIES] row 11, MCP-V10); this node brings the same care to every listener, and a refusal there stays a refusal.
 - provenance: defect (services listen on every address by default); direction approved by the operator, 2026-12-24
-- part-of: [SPEC:CXC-COMPOSESERVER]
+- part-of: [SPEC:CXC-NETWORK-EXPOSURE]
 
 ### [REQ-NET-LISTEN-LOCAL-DEFAULT] A service listens on this machine only, unless its operator sets an address
 
@@ -171,7 +171,7 @@ updated: 2026-12-24
 
 - when: the WS connector is started with a blank host, and then with a host that opens it to a network
 - then: with the blank host it reads the host as not set and listens on 127.0.0.1; when opened it warns
-- x-verify-machine: EMPTY (the source names no test for this case)
+- x-verify-machine: tests/test_listen_on_this_machine.py `test_a_part_listens_on_this_machine_only_until_a_host_is_set` and `test_a_part_opened_to_the_network_says_so_once`, the "WebSocket connector" cases of each; both read the listening address from the operating system
 - part-of: [CXC-NET-LISTEN-WS-CONNECTOR]
 
 ### [CXC-NET-LISTEN-AGENT-ENDPOINT] The agent endpoint row of the MCP boundaries
@@ -184,7 +184,7 @@ updated: 2026-12-24
 
 - when: the agent endpoint is started on a network address that is not the wildcard
 - then: it logs the WARNING
-- x-verify-machine: EMPTY (the source names no test for this case)
+- x-verify-machine: tests/test_listen_on_this_machine.py `test_the_agent_endpoint_on_a_network_address_says_so_once`; it skips on a machine that has no address besides loopback, and without the mcp package
 - part-of: [CXC-NET-LISTEN-AGENT-ENDPOINT]
 
 ---
