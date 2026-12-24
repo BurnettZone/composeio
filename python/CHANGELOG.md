@@ -19,11 +19,19 @@ from the main line, which has that change too. The kernel's own changes are in `
   `start_tick_thread`, now from `composebus.tick`. The CAN adapters (`canbridge`, `canmap`, `frag`, `socketcan`,
   `mockcan`, `candecode`) stay in `composeio.peer`.
 - **What crosses a peer link changed.** A frame carries the whole message, and the far bus records which link it came
-  through (`arrived_via`); the old `relayed` and `peer` marks and the `peer:<id>/` source prefix are no longer written.
-  Events now cross a link: from the hub to an edge within the session's scope, and from an edge to the hub only for names in
-  `up_patterns` (none by default). While a link is down, a command or a critical write is refused at once instead of
-  being held. `ActuationGuard` no longer has `opt_in`. The details are in the composebus changelog, "The peer transport
-  and the tick helpers".
+  through (`arrived_via`); a peer link no longer writes the old `relayed` and `peer` marks or the `peer:<id>/` source
+  prefix. `CanBridge` still writes both marks and the prefix on a state it receives from CAN, and both marks on its
+  acknowledgement. Events now cross a link: from the hub to an edge within the session's scope, and from an edge to the
+  hub only for names in `up_patterns` (none by default). While a link is down, a command or a critical write is refused
+  at once instead of being held. `ActuationGuard` no longer has `opt_in`. The details are in the composebus changelog,
+  "The peer transport and the tick helpers".
+- **An actuation guard refuses transport input unless you allow it.** In 0.1.4 `ActuationGuard` drove a protected name
+  from any state not marked as relayed, such as one from MQTT. Now a state that the bus received from an attached
+  transport drives it only when that transport's `actuation_allow` covers the name (on a `PeerHub`, the entry for the
+  sending session); this replaces `opt_in` on a peer link too. A plug-in child's frames never do. Input that a
+  component puts on the bus with a plain publish call is still taken as the host's own and drives it, as in 0.1.4: for
+  example a WebSocket client's frames (`WSPeer`), an MCP tool call, and what a `ComposeApp` crossover forwards from
+  its other bus.
 - **A CAN acknowledgement has the acker's own name as its source.** The ack `CanBridge` delivers for a critical write
   now has the designated acker's module id as its source (for example `can-ecu`), where 0.1.4 wrote
   `peer:<node>/<acker>`. `CriticalAckOrigin` matches it unchanged. Code that matched the `peer:` form must match the

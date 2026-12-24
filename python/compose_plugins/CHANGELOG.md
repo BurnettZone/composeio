@@ -10,8 +10,9 @@ pin and changes how a host puts a plug-in's messages on its bus.
   `PluginTransport` (kind `plugin`, id `plugin-<domain>`, no actuation consent), and puts each frame of the child on the
   bus with composebus's `publish_entry` under that id: the frame takes the whole local publish path as before (publish
   whitelist, post-publish hooks, message log, global connectors), and every local delivery reads `arrived_via
-  "plugin-<domain>"`, so an actuation guard does not take it for the host's own. `apply_to_bus` now takes only a
-  `plugin:<name>` source; the child replays the host's frames with `replay_in_child`.
+  "plugin-<domain>"`, so an actuation guard does not take it for the host's own. The guard refuses it, so a plug-in's
+  message never drives a protected name on that bus. `apply_to_bus` now takes only a `plugin:<name>` source; the child
+  replays the host's frames with `replay_in_child`.
 
 ## 0.6.0 (2026-12-05)
 
