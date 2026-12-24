@@ -3,8 +3,9 @@
 ## Unreleased (composebus 0.1.6: gateway identity)
 
 Built on composebus 0.1.6 (see `python/composebus/CHANGELOG.md`). composeio and compose-plugins now pin
-`composebus==0.1.6` (the in-tree kernel's version, as `tests/test_composebus_pin_matches_tree.py` requires); their own
-versions are unchanged.
+`composebus==0.1.6` (the in-tree kernel's version, as `tests/test_composebus_pin_matches_tree.py` requires).
+compose-plugins keeps its version; composeio's is now 0.1.5.dev0, the development version after the 0.1.4 release
+below.
 
 - Each built-in transport has a `kind`, and so a default `transport_id` that is unique per bus: `mqtt`
   (MQTTTransport), `can` (CANTransport), `uart` (UARTTransport), `canbridge` (CanBridge), and `ws` on WSPeer. Two
