@@ -40,7 +40,8 @@ import logging
 import os
 import threading
 import time
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler
+from composeio.http_nolookup import NoLookupHTTPServer
 from typing import Any
 from urllib.parse import urlparse, parse_qs
 
@@ -123,7 +124,7 @@ class WebBusModule(AppModule):
         self._watch_namespaces: list[str] = []
 
         # The HTTP server and its thread are created in on_ready().
-        self._httpd: HTTPServer | None = None
+        self._httpd: NoLookupHTTPServer | None = None
         self._server_thread: threading.Thread | None = None
 
     # ------------------------------------------------------------------
@@ -196,7 +197,7 @@ class WebBusModule(AppModule):
             def do_POST(self):
                 module_ref._dispatch(self, "POST")
 
-        self._httpd = HTTPServer((self.host, self.port), _Handler)
+        self._httpd = NoLookupHTTPServer((self.host, self.port), _Handler)
         self._server_thread = threading.Thread(
             target=self._httpd.serve_forever, daemon=True
         )

@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -212,29 +214,70 @@ def test_down_connector_does_not_block_plugin_load(tmp_path):
 # --------------------------------------------------------------------------- #
 # (f) THE REAL SIGTERM path — a subprocess host exits 0 and frees the port.
 # --------------------------------------------------------------------------- #
+class _HostChild:
+    """A ComposeServer host subprocess whose output is ALWAYS kept and shown on failure, and whose HTTP-face port is
+    learned from the SERVER ([CXC-NL-HTTP-BIND-NAME-LOOKUP] test-rule): the manifest asks for port 0, the server binds it,
+    and the bus_storage plugin logs ``HTTP face on <host>:<bound port>`` once the socket LISTENS. No free-port guess,
+    so no race with any other socket on the machine, and a face that failed to bind is told apart from a slow start."""
+
+    _FACE = re.compile(r"bus_storage HTTP face on \S+:(\d+)")
+
+    def __init__(self, manifest: Path):
+        env = dict(os.environ)
+        # extend, never replace: the conftest put the tree's composebus and compose_plugins first, so the
+        # child proves THIS tree and not an installed (possibly older) distribution
+        env["PYTHONPATH"] = os.pathsep.join([str(_PY), str(_SERVICES), env.get("PYTHONPATH", "")])
+        self.lines: list[str] = []
+        self.proc = subprocess.Popen(
+            [sys.executable, "-m", "composeio.composeserver_host", str(manifest)],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self._reader = threading.Thread(target=self._pump, daemon=True)
+        self._reader.start()
+
+    def _pump(self) -> None:
+        for line in self.proc.stdout:  # type: ignore[union-attr]
+            self.lines.append(line.rstrip("\n"))
+
+    def output(self) -> str:
+        return "\n".join(self.lines[-60:])
+
+    def face_port(self, timeout: float = 30.0) -> int:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            for line in list(self.lines):
+                m = self._FACE.search(line)
+                if m and int(m.group(1)) > 0:
+                    return int(m.group(1))
+                if "HTTP face failed to start" in line:
+                    raise AssertionError(f"the HTTP face failed to start:\n{self.output()}")
+            if self.proc.poll() is not None:
+                raise AssertionError(f"host exited rc={self.proc.returncode} before its face was up:\n{self.output()}")
+            time.sleep(0.05)
+        raise AssertionError(f"no 'HTTP face on host:port' line within {timeout}s:\n{self.output()}")
+
+    def finish(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait(timeout=5)
+        self._reader.join(timeout=5)
+
+
 def test_subprocess_sigterm_clean_exit_and_port_freed(tmp_path):
     import signal
-    port = _free_port()
-    manifest = _write_manifest(tmp_path, bus_port=port, fp_dir=tmp_path / "fp")
-    env = dict(os.environ)
-    # extend, never replace: the conftest put the tree's composebus and compose_plugins first, so the
-    # child proves THIS tree and not an installed (possibly older) distribution
-    env["PYTHONPATH"] = os.pathsep.join([str(_PY), str(_SERVICES), env.get("PYTHONPATH", "")])
-    proc = subprocess.Popen(
-        [sys.executable, "-m", "composeio.composeserver_host", str(manifest)],
-        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    manifest = _write_manifest(tmp_path, bus_port=0, fp_dir=tmp_path / "fp")
+    host = _HostChild(manifest)
+    port = None
     try:
+        port = host.face_port()
         # SIGTERM the INSTANT the face is up — the startup race window (handler
         # must be installed BEFORE run() serves, else default disposition exits
         # 143/-15). No cushion, so a regression of that ordering fails here.
-        _wait_http(f"http://127.0.0.1:{port}/health", timeout=15)
-        proc.send_signal(signal.SIGTERM)
-        rc = proc.wait(timeout=15)
-        assert rc == 0, f"SIGTERM should exit 0 (clean), got {rc}"
+        _wait_http(f"http://127.0.0.1:{port}/health", timeout=15, context=host.output)
+        host.proc.send_signal(signal.SIGTERM)
+        rc = host.proc.wait(timeout=15)
+        assert rc == 0, f"SIGTERM should exit 0 (clean), got {rc}\n{host.output()}"
     finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=5)
+        host.finish()
     for _ in range(60):
         if _port_is_bindable("127.0.0.1", port):
             break
@@ -242,7 +285,30 @@ def test_subprocess_sigterm_clean_exit_and_port_freed(tmp_path):
     assert _port_is_bindable("127.0.0.1", port), "SIGTERM left the port bound"
 
 
-def _wait_http(url: str, timeout: float = 10.0) -> None:
+def test_a_face_that_cannot_bind_is_reported_at_once_with_the_host_output(tmp_path):
+    """NEGATIVE control for the helper above (and for the old flake's two causes, which look identical from the
+    client side — a connect that times out): a configured port held by a foreign socket makes the face fail to
+    start; the test must say so within seconds and show the child's own words, not wait 15 s for a timeout."""
+    holder = socket.socket()
+    holder.bind(("127.0.0.1", 0))   # bound, not listening: what a foreign socket looks like to a connect
+    try:
+        held = holder.getsockname()[1]
+        manifest = _write_manifest(tmp_path, bus_port=held, fp_dir=tmp_path / "fp")
+        host = _HostChild(manifest)
+        try:
+            t0 = time.time()
+            with pytest.raises(AssertionError) as ei:
+                host.face_port(timeout=30)
+            assert time.time() - t0 < 25
+            assert "HTTP face failed to start" in str(ei.value)
+            assert "Address already in use" in str(ei.value)
+        finally:
+            host.finish()
+    finally:
+        holder.close()
+
+
+def _wait_http(url: str, timeout: float = 10.0, context=None) -> None:
     deadline = time.time() + timeout
     last = None
     while time.time() < deadline:
@@ -253,4 +319,5 @@ def _wait_http(url: str, timeout: float = 10.0) -> None:
         except Exception as exc:  # noqa: BLE001
             last = exc
         time.sleep(0.1)
-    raise AssertionError(f"{url} never became healthy: {last}")
+    extra = f"\n--- host output ---\n{context()}" if context else ""
+    raise AssertionError(f"{url} never became healthy: {last}{extra}")

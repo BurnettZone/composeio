@@ -31,6 +31,7 @@ import subprocess
 import sys
 import threading
 import time
+import socketserver
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from threading import Thread
@@ -880,6 +881,12 @@ class _ThreadingServer(ThreadingHTTPServer):
     # request can't fill the accept queue and strand other callers.
     request_queue_size = 128
     allow_reuse_address = True
+
+    def server_bind(self):
+        # No name lookup: HTTPServer.server_bind runs socket.getfqdn() between bind() and listen(); on a slow
+        # resolver the port is bound-but-not-listening and macOS clients time out ([CXC-NL-HTTP-BIND-NAME-LOOKUP]).
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 # ---------------------------------------------------------------------------
