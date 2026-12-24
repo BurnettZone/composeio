@@ -85,7 +85,7 @@ SKIA = "144.0.post2"
 RENDER_INSTALL = [
     "python3 -m venv RT/venv", "RT/venv/bin/pip install --quiet ./python/composebus",
     f"RT/venv/bin/pip install --quiet -e ./python[render,mqtt,terminal,ws,uart,mcp,dev] skia-python=={SKIA} pillow pysdl2-dll",
-    "RT/venv/bin/pip install --quiet factlattice @ git+https://github.com/BurnettZone/factlattice@19fd34c50f380a914894ccd2dfa4eef4d533fcf4",
+    "RT/venv/bin/pip install --quiet factlattice @ git+https://github.com/BurnettZone/factlattice@f568da63b365c273f0d36256c2459e96db253ff6",
     "RT/venv/bin/python -c import factlattice, factlattice_engine.tools, factlattice_engine.lint, composeio.decision_ops.core; print('factlattice import ok')",
     "RT/venv/bin/python -c import skia, platform; print('skia-python', skia.__version__, platform.system(), platform.machine())"]
 GOLDEN = [f"# platform key: linux-aarch64-skia-python-{SKIA}", f"pattern_translucent_xform ok golden=platform/linux-aarch64-skia-python-{SKIA}"]
