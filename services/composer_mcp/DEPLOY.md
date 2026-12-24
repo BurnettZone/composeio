@@ -4,7 +4,7 @@
 
 - SSH access to `mqtt-broker.local` as your deploy user (`$USER` in the commands below; passwordless sudo)
 - Docker running on the target (verified: Docker 29.2.1)
-- Mosquitto MQTT broker on port 1883 (systemd service, configured with `allow_anonymous true` on `0.0.0.0`)
+- Mosquitto MQTT broker on port 1883 (systemd service, configured with `allow_anonymous true` on `0.0.0.0`: it has no login, so anyone who can reach port 1883 can read and write everything on the bus)
 
 ## Port Assignment
 
@@ -18,6 +18,10 @@ If port 8433 is taken, check available ports:
 ```bash
 ssh mqtt-broker.local "ss -tlnp | grep '0.0.0.0' | awk '{print \$4}' | sed 's/.*://' | sort -n"
 ```
+
+## Who can reach it
+
+The server has no login, so `docker-compose.yml` starts it on the target machine only (`MCP_HOST=127.0.0.1`). A client on another machine gets "connection refused". To use it from another machine, start it with `MCP_HOST=0.0.0.0`, as in step 3 below. That opens it to every address of the target, and anyone who can reach port 8433 can then drive the Composer.
 
 ## Bus Identity
 
@@ -47,8 +51,16 @@ ssh mqtt-broker.local "cd ~/composeio/services/composer_mcp && bash build.sh"
 
 ### 3. Deploy
 
+For clients on the target itself:
+
 ```bash
 ssh mqtt-broker.local "cd ~/composeio/services/composer_mcp && docker compose up -d"
+```
+
+For clients on other machines, which steps 4 and 5 assume:
+
+```bash
+ssh mqtt-broker.local "cd ~/composeio/services/composer_mcp && MCP_HOST=0.0.0.0 docker compose up -d"
 ```
 
 ### 4. Verify
@@ -57,9 +69,10 @@ ssh mqtt-broker.local "cd ~/composeio/services/composer_mcp && docker compose up
 # Check container is running
 ssh mqtt-broker.local "docker ps --filter name=composer-mcp"
 
-# Check logs (should show "MCP server listening on http://0.0.0.0:8433/sse")
-ssh mqtt-broker.local "docker logs composer-mcp 2>&1 | tail -5"
+# Check logs: "composer_mcp listens on 127.0.0.1:8433 (this machine only)", or one WARNING with 0.0.0.0:8433 and "no login"
+ssh mqtt-broker.local "docker logs composer-mcp 2>&1 | grep 'composer_mcp listens on'"
 
+# From your machine (needs MCP_HOST=0.0.0.0). "Connection refused" means that the server listens on the target only.
 # Test health endpoint (fallback mode only)
 curl -s http://mqtt-broker.local:8433/health
 
@@ -96,7 +109,7 @@ rsync -av --exclude='__pycache__' --exclude='*.pyc' \
 ssh mqtt-broker.local "cd ~/composeio/services/composer_mcp && \
   bash build.sh && \
   docker compose down && \
-  docker compose up -d"
+  MCP_HOST=0.0.0.0 docker compose up -d"   # without MCP_HOST it listens on the target only
 ```
 
 ## Troubleshooting

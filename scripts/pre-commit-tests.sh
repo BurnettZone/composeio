@@ -321,6 +321,7 @@ run_scripts=0         # scripts/branch_hygiene.py OR scripts/*.sh changed -> pyt
 run_composebus=0      # python/composebus/** changed -> pytest python/composebus/tests (stacks with run_python)
 run_compose_plugins=0 # python/compose_plugins/** changed -> pytest python/compose_plugins/tests + python/tests
 run_workflows=0       # .github/workflows/*.yml changed -> the tests that read merge-queue.yml
+run_listen=0          # any *.py, YAML or container file changed -> tests/test_listen_register.py (unless all of tests/ runs)
 unmapped=""           # changed .py in a tree with NO suite mapping (reported, never silent)
 selftest_mods=""
 n_files=0             # every changed file — so a log reader can tell COVERAGE from VACUITY
@@ -351,6 +352,12 @@ while IFS= read -r f; do
     examples/fingerprint/*.py) run_fpexample=1 ;;
     scripts/branch_hygiene.py|scripts/tests/*.py) run_scripts=1 ;;
     *.py)              unmapped="$unmapped  $f"$'\n' ;;
+  esac
+
+  # A PORT CAN BE OPENED FROM ANY FILE, so the register of listeners (tests/test_listen_register.py, about 4 s, no service is
+  # started) guards every Python and container file, and the copies of python/composeio/listen_policy.py. A stacking block.
+  case "$f" in
+    *.py|*.pyw|*.yml|*.yaml|*[Dd]ockerfile*|*[Cc]ontainerfile*|tests/listen_register.json) run_listen=1 ;;
   esac
 
   # scripts/ HYGIENE SCRIPTS — the tree that shipped UNCOVERED. branch_hygiene.py is
@@ -461,7 +468,13 @@ EOF
 # cannot be told apart from a no-op by its own output is the thing being fixed — and a gate that
 # names a suite ("render") narrower than the tree it claims to cover is how the maker hole hid.
 # Name the PATH pytest is actually given, so the output cannot outrun the coverage.
+[ "$run_toplevel" -eq 1 ] && run_listen=0  # it runs the whole folder
+if [ "$run_listen" -eq 1 ] && [ ! -f "$REPO_ROOT/tests/test_listen_register.py" ]; then
+  echo "pre-commit-tests: tests/test_listen_register.py is not here: the register of listeners was NOT checked. GitHub checks it."
+  run_listen=0
+fi
 plan=""
+[ "$run_listen" -eq 1 ] && plan="$plan tests/test_listen_register.py"
 [ "$run_python" -eq 1 ] && plan="$plan python/tests"
 [ "$run_intelligence" -eq 1 ] && plan="$plan compose_projects/intelligence"
 [ "$run_toplevel" -eq 1 ] && plan="$plan tests"
@@ -487,7 +500,7 @@ if [ -n "$unmapped" ]; then
   echo "pre-commit-tests: !! add a tree mapping in scripts/pre-commit-tests.sh if these deserve a suite."
 fi
 
-if [ "$run_python" -eq 0 ] && [ "$run_intelligence" -eq 0 ] && [ "$run_toplevel" -eq 0 ] && [ "$run_fpstorage" -eq 0 ] && [ "$run_timeservice" -eq 0 ] && [ "$run_storagemon" -eq 0 ] && [ "$run_fpexample" -eq 0 ] && [ "$run_scripts" -eq 0 ] && [ "$run_composebus" -eq 0 ] && [ "$run_compose_plugins" -eq 0 ] && [ "$run_workflows" -eq 0 ]; then
+if [ "$run_python" -eq 0 ] && [ "$run_intelligence" -eq 0 ] && [ "$run_toplevel" -eq 0 ] && [ "$run_fpstorage" -eq 0 ] && [ "$run_timeservice" -eq 0 ] && [ "$run_storagemon" -eq 0 ] && [ "$run_fpexample" -eq 0 ] && [ "$run_scripts" -eq 0 ] && [ "$run_composebus" -eq 0 ] && [ "$run_compose_plugins" -eq 0 ] && [ "$run_workflows" -eq 0 ] && [ "$run_listen" -eq 0 ]; then
   # Legitimate pass: the file set was DETERMINED (non-empty) and holds nothing this gate maps.
   if [ -n "$unmapped" ]; then
     echo "pre-commit-tests: no MAPPED python in $source_desc ($n_files files) -> pass (nothing run; see the unmapped list above)"
@@ -578,6 +591,20 @@ if [ "$run_toplevel" -eq 1 ]; then
       fail=1
     fi
     ran="$ran tests"
+  fi
+fi
+
+# 1c. The register of listeners: every file that could open a port stands in it, and every listener calls the shared decision.
+if [ "$run_listen" -eq 1 ]; then
+  echo "  -> the register of listeners (tests/test_listen_register.py)"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "     (dry-run: not executed)"
+  else
+    if ! ( cd "$REPO_ROOT" && "$PY" -m pytest tests/test_listen_register.py -q -p no:cacheprovider ) ; then
+      echo "  !! A FILE THAT COULD OPEN A PORT IS NOT AS THE REGISTER SAYS"
+      fail=1
+    fi
+    ran="$ran tests/test_listen_register.py"
   fi
 fi
 

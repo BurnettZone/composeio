@@ -9,8 +9,8 @@ service speaks the same ComposeIO wire envelope every other peer speaks.
 ```
 # services/ on PYTHONPATH
 COMPOSEIO_MQTT_URL=mqtt://127.0.0.1:1883 PYTHONPATH=. python -m print_services
-# or
-python services/print_services/server.py
+# or, from the top folder of the repository
+python -m services.print_services.server
 ```
 
 ## Env config
@@ -18,7 +18,7 @@ python services/print_services/server.py
 |---|---|---|
 | `COMPOSEIO_MQTT_URL` | `mqtt://127.0.0.1:1883` | broker (local broker for on-buildhost use) |
 | `PRINT_SERVICES_PORT` | `8425` | HTTP `/api/v1/status` port (8420-8423 taken on buildhost) |
-| `PRINT_SERVICES_HOST` | `0.0.0.0` | HTTP bind host |
+| `PRINT_SERVICES_HOST` | `127.0.0.1` | HTTP bind host: this machine only. `0.0.0.0` opens it to the network (it has no login; one WARNING says so) |
 | `PRINT_SERVICES_DAILY_CAP` | `100` | per-period page cap (print-freely, cap-safely) |
 | `PRINT_SERVICES_HEARTBEAT` | `30` | registry heartbeat / status refresh seconds |
 | `PRINT_SERVICES_HP_IP` | `192.0.2.77` | HP printer IP |

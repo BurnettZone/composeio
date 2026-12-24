@@ -51,6 +51,7 @@ from typing import Any, Callable, Optional, Protocol, runtime_checkable
 from composeio.bus import is_pattern, pattern_matches, validate_pattern
 from composeio.connector_replay import egress_allowed as _egress_allowed
 from composeio.connector_replay import replay_retained, wire_scope as _wire_scope
+from composeio.listen_policy import listen_host, warn_if_open
 from composeio.transport import BusMessage, MessageType
 
 logger = logging.getLogger(__name__)
@@ -311,6 +312,8 @@ class WSPeer:
 # `peers` collection and an accept loop instead of send/subscribe.
 # --------------------------------------------------------------------------- #
 class WSConnector:
+    #: How long `start()` waits for the port, a name lookup included.
+    start_timeout_s = 5.0
     #: composebus 0.1.6: its kind, and so its default transport_id where it is
     #: attached to a bus ([REQ-TRANSPORT-ID]). It is not a
     #: composebus Transport: `transport_id` is a plain attribute, None for the kind.
@@ -318,7 +321,7 @@ class WSConnector:
 
     def __init__(
         self,
-        host: str = "127.0.0.1",
+        host: Optional[str] = "127.0.0.1",
         port: int = 8430,
         registry: Optional[TenantRegistry] = None,
         *,
@@ -326,7 +329,7 @@ class WSConnector:
         transport_id: Optional[str] = None,
     ):
         self.transport_id = transport_id
-        self.host = host
+        self.host = listen_host(host)
         self.port = port
         self._registry = registry
         # [DD-WS-DEEPLINK-URL] is OPEN: candidate (a) `/bus/<tenant_id>` is the
@@ -394,6 +397,8 @@ class WSConnector:
     def start(self) -> None:
         if self._thread is not None:
             return
+        self._ready.clear()  # what an earlier start left here
+        self._bind_error = None
         self._thread = threading.Thread(
             target=self._run, name=f"ws-connector-{self.port}", daemon=True)
         self._thread.start()
@@ -401,26 +406,29 @@ class WSConnector:
         # permission) MUST degrade LOUDLY, naming the substrate and reason —
         # `_ready` is set on EITHER outcome, so a failed bind surfaces
         # immediately (not after the full timeout) with the real OSError.
-        if not self._ready.wait(timeout=5.0):
+        if not self._ready.wait(timeout=self.start_timeout_s):
+            self.stop()  # or the port would open later, behind this error
             raise RuntimeError(
-                f"WS connector failed to bind {self.host}:{self.port} in 5s "
+                f"WS connector failed to bind {self.host}:{self.port} in {self.start_timeout_s:g}s "
                 f"(no response from accept-loop thread)")
         if self._bind_error is not None:
+            self._thread.join(timeout=5.0)  # it is closing what it had opened
             self._thread = None
             raise RuntimeError(
                 f"WS connector failed to bind {self.host}:{self.port}: "
                 f"{self._bind_error}") from self._bind_error
 
+    async def _close_server(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+
     def stop(self) -> None:
         loop = self._loop
-        if loop is None:
+        if loop is None or loop.is_closed():  # never started, or the start failed and closed what it had opened
             return
-        async def _shutdown():
-            if self._server is not None:
-                self._server.close()
-                await self._server.wait_closed()
         try:
-            fut = asyncio.run_coroutine_threadsafe(_shutdown(), loop)
+            fut = asyncio.run_coroutine_threadsafe(self._close_server(), loop)
             fut.result(timeout=5.0)
         except Exception as exc:
             logger.debug("ws shutdown: %s", exc)
@@ -446,6 +454,7 @@ class WSConnector:
                 logger.error(
                     "ws connector failed to bind %s:%s: %s",
                     self.host, self.port, exc)
+                loop.run_until_complete(self._close_server())
                 self._bind_error = exc
                 self._ready.set()
                 return
@@ -467,6 +476,7 @@ class WSConnector:
                 break
         except Exception:
             self._bound_port = self.port
+        warn_if_open("ws_endpoint", self.host, self._bound_port, "host")
         self._started.set()
         self._ready.set()
 
@@ -557,7 +567,7 @@ def _ws(spec: dict, app_id: str) -> WSConnector:
     `bind_registry()` post-build if it did not pass one in `spec`.
     """
     return WSConnector(
-        host=str(spec.get("host", "127.0.0.1")),
+        host=spec.get("host"),
         port=int(spec.get("port", 8430)),
         registry=spec.get("registry"),
         deeplink_parser=spec.get("deeplink_parser"),

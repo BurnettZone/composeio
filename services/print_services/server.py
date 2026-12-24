@@ -11,7 +11,7 @@ Run:  python -m print_services            (services/ on PYTHONPATH)
 Env:
   COMPOSEIO_MQTT_URL         broker URL (default mqtt://127.0.0.1:1883)
   PRINT_SERVICES_PORT        HTTP status port (default 8425)
-  PRINT_SERVICES_HOST        HTTP bind host (default 0.0.0.0)
+  PRINT_SERVICES_HOST        HTTP bind host (default 127.0.0.1: this machine only)
   PRINT_SERVICES_DAILY_CAP   per-period page cap (default 100)
   PRINT_SERVICES_HEARTBEAT   registry heartbeat seconds (default 30)
   PRINT_SERVICES_HP_IP       HP printer IP (default 192.0.2.77)
@@ -36,6 +36,7 @@ from pathlib import Path
 
 from .bus import BusClient
 from .cap import PageCap
+from .listen_policy import listen_host, warn_if_open
 from .backends import HpBackend, Elegoo3dBackend
 
 logging.basicConfig(level=logging.INFO,
@@ -254,7 +255,7 @@ def main():
     global _SERVICE
     _SERVICE = PrintServices()
 
-    host = os.environ.get("PRINT_SERVICES_HOST", "0.0.0.0")
+    host = listen_host(os.environ.get("PRINT_SERVICES_HOST"))  # this machine, unless the operator names another address
     port = int(os.environ.get("PRINT_SERVICES_PORT", "8425"))
 
     _SERVICE.start_bus()
@@ -263,8 +264,10 @@ def main():
     hb.start()
 
     httpd = _ThreadingServer((host, port), _Handler)
+    port = httpd.server_address[1]  # the one that was bound: for port 0 the system picks it
     logger.info("print_services listening on %s:%s (HTTP) | MQTT %s | backends=%s",
-                host, httpd.server_address[1], _SERVICE.mqtt_url, list(_SERVICE.backends))
+                host, port, _SERVICE.mqtt_url, list(_SERVICE.backends))
+    warn_if_open("print_services", host, port, "PRINT_SERVICES_HOST")
 
     def _sig(_signum, _frame):
         logger.info("signal received — shutting down")

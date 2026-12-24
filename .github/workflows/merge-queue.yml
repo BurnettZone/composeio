@@ -12,8 +12,9 @@
 # checks its own version), `render` python/tests/render, `python` the rest of python/tests, and
 # `plugins` python/compose_plugins/tests, all on Linux. `macos` runs python/tests and python/compose_plugins/tests whole, on Apple
 # silicon with Python 3.13 and the oldest paho-mqtt. The other suites (tests/, scripts/tests, services/, ...) run in the commit hook
-# only, except four files of tests/: `suite` runs the one that proves this workflow and the one that proves the gate's re-read of the
-# PR text, `limits` the two that prove its own check. Each of these two jobs also proves that the other one runs its tests.
+# only, except six files of tests/: `suite` runs the one that proves this workflow, the one that proves the gate's re-read of the
+# PR text and the register of listeners (every file that could open a port), `python` starts every listener and reads its address,
+# and `limits` runs the two that prove its own check. `suite` and `limits` each prove that the other one runs its tests.
 #
 # THE LIMITS (docs/function-limits.md): `limits` holds every function that the change adds or touches to five limits. The rules
 # that judge, which are the files in its list, are those of the commit the change starts from, not the change's own.
@@ -69,12 +70,12 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet ./python/composebus pytest
           cd python/composebus && "$RUNNER_TEMP/venv/bin/python" -m pytest -q -p no:cacheprovider tests
-      - name: the tests of this workflow
+      - name: the register of listeners, and the tests of this workflow
         # The options are those of the tests in `limits`.
         run: |
           "$RUNNER_TEMP/venv/bin/python" -I -m pip install --quiet pyyaml
           "$RUNNER_TEMP/venv/bin/python" -I -B -m pytest -q -rfEs -p no:cacheprovider -c /dev/null --rootdir=. --noconftest \
-            --import-mode=importlib tests/test_merge_queue_render_gating.py
+            --import-mode=importlib tests/test_listen_register.py tests/test_merge_queue_render_gating.py
       - name: the tests of the leak check's re-read of the PR text
         # As the step above (its options, and pyyaml from it): these tests run the `text` step of `merge-gate` from this file.
         run: |
@@ -361,6 +362,12 @@ jobs:
         run: |
           grep -qE '^[1-9][0-9]* passed.* in [0-9.]+s' "$RUNNER_TEMP/python-out/python-suite.txt" \
             || { echo "python: no test passed"; exit 1; }
+      - name: every listener is on this machine only until a host is set (each is started, and lsof reads its address)
+        # A run of its own, because tests/ is not under python/. On GitHub a missing lsof fails these tests and does not skip them.
+        # aiohttp is what composer_mcp serves with when the MCP package is not there.
+        run: |
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet "aiohttp>=3.9"
+          "$RUNNER_TEMP/venv/bin/python" -m pytest -q -rfEs -p no:cacheprovider tests/test_listen_on_this_machine.py
       - name: upload the results
         if: ${{ failure() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

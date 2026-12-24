@@ -31,10 +31,11 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 from composeio.bus import ComposeIOBus
 from composeio.bus_clock import shared_clock
+from composeio.listen_policy import listen_host
 from composeio.namespace import Scope
 from composeio.plugin import ComposePlugin, Isolation
 
@@ -575,7 +576,7 @@ class ComposeServer:
 
     def attach_ws_endpoint(
         self,
-        host: str = "127.0.0.1",
+        host: Optional[str] = "127.0.0.1",
         port: int = 8430,
         *,
         deeplink_parser=None,
@@ -603,7 +604,7 @@ class ComposeServer:
         """
         from composeio import transport_registry
         conn = transport_registry.build(
-            {"type": "ws", "host": host, "port": port,
+            {"type": "ws", "host": listen_host(host), "port": port,
              "deeplink_parser": deeplink_parser},
             app_id="composeserver",
         )
@@ -639,6 +640,7 @@ class ComposeServer:
         ([DD-MCP-AUTH-GATE]) and the network-transport choice makes that guard
         load-bearing. ADDITIVE: touches no ``standup``/``add_tenant`` path."""
         from composeio import transport_registry
+        listen_host(host)  # a host that is no text is the caller's error, so it is raised here
         conn = transport_registry.build(
             {"type": "mcp", "host": host, "port": port, "wire": wire},
             app_id="composeserver",

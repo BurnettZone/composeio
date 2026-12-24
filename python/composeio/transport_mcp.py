@@ -48,8 +48,10 @@ the published/queried fact and stops ([CXC-MCP-INVOKE-READ]).
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import re
+import socket
 import threading
 import uuid
 import weakref
@@ -59,6 +61,7 @@ from typing import Any, Optional, Protocol, runtime_checkable
 from pydantic import BaseModel, ValidationError
 
 from composeio.freshness import is_unknown
+from composeio.listen_policy import listen_host, warn_if_open
 from composeio.plugin import ComposePlugin, ReadMode, ToolDirection
 from composeio.transport_registry import TransportPolicyError
 
@@ -574,14 +577,24 @@ class MCPPeer:
 # accepts inbound sessions rather than dialing one fabric, so it exposes a
 # `sessions` collection and a peer factory instead of send/subscribe.
 # --------------------------------------------------------------------------- #
-def _validate_bind_host(host: str) -> str:
+def _means_every_address(host: str, flags: int = 0) -> bool:
+    """What the operating system makes of `host`, not how it is written: `0`, `0x0` and `::0` are every address too."""
+    try:
+        found = socket.getaddrinfo(host.strip("[]").partition("%")[0], None, type=socket.SOCK_STREAM, flags=flags)
+    except (OSError, UnicodeError):
+        return host == "*"  # no address at all: the bind says so
+    addresses = [ipaddress.ip_address(entry[4][0].partition("%")[0]) for entry in found]
+    return any((getattr(a, "ipv4_mapped", None) or a).is_unspecified for a in addresses)
+
+
+def _validate_bind_host(host: Optional[str]) -> str:
     """Refuse a world-facing bind — v1 has no auth ([DD-MCP-AUTH-GATE]).
 
     `0.0.0.0`/`::`/empty exposes the surface beyond the trusted LAN; that MUST
     be a loud refusal, never a silent default that bypasses the deferred gate
     ([CXC-MCP-BOUNDARIES] row 11)."""
-    h = (host or "").strip()
-    if h in ("", "0.0.0.0", "::", "*"):
+    h = listen_host(host)  # a TypeError for what is no text
+    if not (host or "").strip() or _means_every_address(h, socket.AI_NUMERICHOST):
         raise UnsafeBindError(
             f"refusing to bind MCP listen surface to {host!r}: v1 ships no auth "
             f"([DD-MCP-AUTH-GATE]); bind the trusted LAN interface explicitly "
@@ -590,6 +603,8 @@ def _validate_bind_host(host: str) -> str:
 
 
 class MCPConnector:
+    #: How long `start()` waits for the port, a name lookup included.
+    start_timeout_s = 10.0
     #: composebus 0.1.6: its kind, and so its default transport_id where it is
     #: attached to a bus ([REQ-TRANSPORT-ID]). It is not a
     #: composebus Transport: `transport_id` is a plain attribute, None for the kind.
@@ -735,11 +750,13 @@ class MCPConnector:
         # permission) MUST degrade LOUDLY, naming the substrate and reason —
         # `_ready` is set on EITHER outcome, so a failed bind surfaces
         # immediately, not after the full timeout.
-        if not self._ready.wait(timeout=10.0):
+        if not self._ready.wait(timeout=self.start_timeout_s):
+            self.stop()  # or the port would open later, behind this error
             raise RuntimeError(
-                f"MCP connector failed to bind {self.host}:{self.port} in 10s "
+                f"MCP connector failed to bind {self.host}:{self.port} in {self.start_timeout_s:g}s "
                 f"(no response from accept-loop thread)")
         if self._bind_error is not None:
+            self._thread.join(timeout=5.0)  # it is closing what it had opened
             self._thread = None
             raise RuntimeError(
                 f"MCP connector failed to bind {self.host}:{self.port}: "
@@ -823,6 +840,7 @@ class MCPConnector:
             except Exception as exc:  # noqa: BLE001
                 logger.error(
                     "mcp connector failed to bind %s:%s: %s", self.host, self.port, exc)
+                loop.run_until_complete(self._close_server())
                 self._bind_error = exc
                 self._ready.set()
                 return
@@ -840,6 +858,8 @@ class MCPConnector:
         served by uvicorn, at `POST/GET /mcp` — the SDK's own convention. Runs
         to completion of `startup()` only; `run_forever()` (called by
         `_run_loop`) keeps the accept loop and `main_loop()` alive afterward."""
+        if await asyncio.to_thread(_means_every_address, self.host):  # a name, looked up as the bind will
+            raise UnsafeBindError(f"refusing to bind MCP listen surface to {self.host!r}: the name means every address")
         import uvicorn
         from starlette.applications import Starlette
         from starlette.routing import Mount
@@ -857,7 +877,7 @@ class MCPConnector:
         config = uvicorn.Config(
             app, host=self.host, port=self.port, log_level="warning", lifespan="on")
         self._uvicorn_server = uvicorn.Server(config)
-        self._serve_task = asyncio.ensure_future(self._uvicorn_server.serve())
+        self._serve_task = asyncio.ensure_future(self._serve_until_stopped())
         # wait for uvicorn to either bind (`.started`) or die trying
         while not self._uvicorn_server.started and not self._serve_task.done():
             await asyncio.sleep(0.01)
@@ -872,27 +892,36 @@ class MCPConnector:
             self._bound_port = sock.getsockname()[1]
         except Exception:  # noqa: BLE001
             self._bound_port = self.port
+        warn_if_open("mcp_endpoint", self.host, self._bound_port, "host")
+
+    async def _serve_until_stopped(self) -> None:
+        try:
+            await self._uvicorn_server.serve()
+        except SystemExit as exc:  # how uvicorn says that the port is taken; it would end this thread without a word
+            raise OSError("the port could not be opened; the line above from uvicorn says why") from exc
+
+    async def _close_server(self) -> None:
+        if self._serve_task is None:
+            return
+        self._uvicorn_server.should_exit = True
+        try:
+            await asyncio.wait_for(self._serve_task, timeout=5.0)
+        except Exception:  # noqa: BLE001
+            pass
+        # a short grace period lets nested cleanup callbacks scheduled
+        # during shutdown (e.g. sse_starlette's per-session watcher
+        # tasks) actually run before the loop stops, rather than being
+        # torn down mid-flight ("Task was destroyed but it is pending").
+        for _ in range(5):
+            await asyncio.sleep(0.02)
 
     def stop(self) -> None:
         for peer in self.sessions:
             self.drop_peer(peer)
         loop = self._loop
-        if loop is not None and self._uvicorn_server is not None:
-            async def _shutdown():
-                self._uvicorn_server.should_exit = True
-                if self._serve_task is not None:
-                    try:
-                        await asyncio.wait_for(self._serve_task, timeout=5.0)
-                    except Exception:  # noqa: BLE001
-                        pass
-                # a short grace period lets nested cleanup callbacks scheduled
-                # during shutdown (e.g. sse_starlette's per-session watcher
-                # tasks) actually run before the loop stops, rather than being
-                # torn down mid-flight ("Task was destroyed but it is pending").
-                for _ in range(5):
-                    await asyncio.sleep(0.02)
+        if loop is not None and not loop.is_closed():
             try:
-                fut = asyncio.run_coroutine_threadsafe(_shutdown(), loop)
+                fut = asyncio.run_coroutine_threadsafe(self._close_server(), loop)
                 fut.result(timeout=10.0)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("mcp shutdown: %s", exc)
@@ -939,7 +968,7 @@ def _mcp(spec: dict, app_id: str) -> MCPConnector:
     `start()`, so this factory succeeds (and `known_types()` reports `mcp`) even
     with the SDK absent."""
     return MCPConnector(
-        host=str(spec.get("host", "127.0.0.1")),
+        host=spec.get("host", "127.0.0.1"),
         port=int(spec.get("port", 8431)),
         registry=spec.get("registry"),
         wire=str(spec.get("wire", "streamable-http")),

@@ -21,8 +21,9 @@ Two modes:
 2. Fallback mode: raw aiohttp SSE + JSON-RPC 2.0 message handling
 
 Usage:
-    python -m composer_mcp
+    python -m composer_mcp                      # listens on this machine only (127.0.0.1)
     python -m composer_mcp --host 0.0.0.0 --port 8430 --bus-id composeio-dev
+        # opens it to the network: other machines can reach it and it has no login
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ from typing import Any
 
 # ComposeIO imports
 from composeio.app import ComposeApp
+from composeio.listen_policy import listen_host, warn_if_open
 
 from .intelligence import IntelligenceSession
 from .tools import ToolExecutor, get_tool_definitions
@@ -52,7 +54,7 @@ logger = logging.getLogger("composeio.mcp.server")
 # Configuration from environment
 # ---------------------------------------------------------------------------
 
-DEFAULT_HOST = "0.0.0.0"
+DEFAULT_HOST = "127.0.0.1"  # this machine only; an operator who wants more sets MCP_HOST or --host
 DEFAULT_PORT = 8430
 DEFAULT_MQTT_BROKER = "localhost"
 DEFAULT_MQTT_PORT = 1883
@@ -65,7 +67,7 @@ APP_ID = "composer-mcp"
 def get_config() -> dict:
     """Read configuration from environment variables."""
     return {
-        "host": os.environ.get("MCP_HOST", DEFAULT_HOST),
+        "host": listen_host(os.environ.get("MCP_HOST")),
         "port": int(os.environ.get("MCP_PORT", str(DEFAULT_PORT))),
         "mqtt_broker": os.environ.get("MQTT_BROKER", DEFAULT_MQTT_BROKER),
         "mqtt_port": int(os.environ.get("MQTT_PORT", str(DEFAULT_MQTT_PORT))),
@@ -221,6 +223,11 @@ def build_mcp_sdk_server(app: ComposeApp, config: dict):
     return mcp_server, sessions, _current_session_id, _get_session
 
 
+def _say_where(config: dict, port: int) -> None:
+    """Once the port is bound, in both modes."""
+    warn_if_open("composer_mcp", config["host"], port, "MCP_HOST or --host")
+
+
 def _try_mcp_sdk_server(app: ComposeApp, config: dict) -> bool:
     """Attempt to run using the MCP Python SDK. Returns False if not available."""
     try:
@@ -264,7 +271,14 @@ def _try_mcp_sdk_server(app: ComposeApp, config: dict) -> bool:
     )
 
     logger.info(f"Starting MCP server (SDK mode) on {config['host']}:{config['port']}")
-    uvicorn.run(starlette_app, host=config["host"], port=config["port"])
+
+    class Server(uvicorn.Server):
+        async def startup(self, sockets=None):
+            await super().startup(sockets)  # it ends the program itself when the port is taken
+            if self.started:
+                _say_where(config, self.servers[0].sockets[0].getsockname()[1])
+
+    Server(uvicorn.Config(starlette_app, host=config["host"], port=config["port"])).run()
     return True
 
 
@@ -283,6 +297,27 @@ class MCPSession:
         self.message_queue: asyncio.Queue = asyncio.Queue()
         self.messages_endpoint = f"/messages/{session_id}"
         self.created_at = time.time()
+
+
+async def _run_site(runner, config: dict) -> None:
+    from aiohttp import web
+
+    await runner.setup()
+    site = web.TCPSite(runner, config["host"], config["port"])
+    await site.start()
+    _say_where(config, runner.addresses[0][1])
+
+    logger.info(
+        f"MCP server (fallback mode) listening on "
+        f"http://{config['host']}:{config['port']}/sse"
+    )
+
+    try:
+        await asyncio.Event().wait()  # until the program is stopped
+    except asyncio.CancelledError:
+        pass
+    finally:
+        await runner.cleanup()
 
 
 async def run_fallback_server(app: ComposeApp, config: dict) -> None:
@@ -390,24 +425,7 @@ async def run_fallback_server(app: ComposeApp, config: dict) -> None:
     web_app.router.add_post("/messages/{session_id}", handle_messages)
     web_app.router.add_get("/health", handle_health)
 
-    runner = web.AppRunner(web_app)
-    await runner.setup()
-    site = web.TCPSite(runner, config["host"], config["port"])
-    await site.start()
-
-    logger.info(
-        f"MCP server (fallback mode) listening on "
-        f"http://{config['host']}:{config['port']}/sse"
-    )
-
-    # Run forever
-    try:
-        while True:
-            await asyncio.sleep(3600)
-    except asyncio.CancelledError:
-        pass
-    finally:
-        await runner.cleanup()
+    await _run_site(web.AppRunner(web_app), config)
 
 
 async def _handle_jsonrpc(
@@ -494,7 +512,7 @@ def main():
     # Build config from env vars + CLI overrides
     config = get_config()
     if args.host:
-        config["host"] = args.host
+        config["host"] = listen_host(args.host)
     if args.port:
         config["port"] = args.port
     if args.mqtt_broker:

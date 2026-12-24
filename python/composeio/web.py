@@ -46,6 +46,7 @@ from typing import Any
 from urllib.parse import urlparse, parse_qs
 
 from composeio.app import AppModule
+from composeio.listen_policy import listen_host, warn_if_open
 
 logger = logging.getLogger("composeio.web")
 
@@ -111,9 +112,9 @@ class WebBusModule(AppModule):
         "subscribes": [],  # Populated dynamically from watch list
     }
 
-    def __init__(self, host: str = "0.0.0.0", port: int = 8889):
+    def __init__(self, host: str | None = "127.0.0.1", port: int = 8889):
         super().__init__()
-        self.host = host
+        self.host = listen_host(host)
         self.port = port
 
         # Thread-safe SSE client list.
@@ -197,7 +198,14 @@ class WebBusModule(AppModule):
             def do_POST(self):
                 module_ref._dispatch(self, "POST")
 
-        self._httpd = NoLookupHTTPServer((self.host, self.port), _Handler)
+        httpd = NoLookupHTTPServer((self.host, self.port), _Handler)
+        port = httpd.server_address[1]  # the one that was bound: for port 0 the system picks it
+        try:
+            warn_if_open("WebBusModule", self.host, port, "host")
+        except Exception:
+            httpd.server_close()
+            raise
+        self._httpd = httpd
         self._server_thread = threading.Thread(
             target=self._httpd.serve_forever, daemon=True
         )
@@ -207,7 +215,7 @@ class WebBusModule(AppModule):
             "(watching %d namespaces)",
             self.MODULE_NAME,
             self.host,
-            self.port,
+            port,
             len(self._watch_namespaces),
         )
 

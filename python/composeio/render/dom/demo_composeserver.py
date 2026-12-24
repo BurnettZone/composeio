@@ -26,12 +26,13 @@ from http.server import SimpleHTTPRequestHandler
 from composeio.http_nolookup import NoLookupThreadingHTTPServer
 
 from composeio.composeserver import ComposeServer
+from composeio.listen_policy import listen_host, warn_if_open
 
 _DOM_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 def main() -> int:
-    host = os.environ.get("DOM_DEMO_HOST", "127.0.0.1")
+    host = listen_host(os.environ.get("DOM_DEMO_HOST"))
     http_port = int(os.environ.get("DOM_DEMO_HTTP_PORT", "8900"))
     ws_port = int(os.environ.get("DOM_DEMO_WS_PORT", "8430"))
 
@@ -45,6 +46,8 @@ def main() -> int:
 
     handler = partial(SimpleHTTPRequestHandler, directory=_DOM_DIR)
     httpd = NoLookupThreadingHTTPServer((host, http_port), handler)
+    http_port = httpd.server_address[1]
+    warn_if_open("dom_demo (page)", host, http_port, "DOM_DEMO_HOST")
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
     url = (f"http://{host}:{http_port}/demo/demo.html"

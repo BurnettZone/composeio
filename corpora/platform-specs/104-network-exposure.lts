@@ -1,0 +1,195 @@
+---
+title: "Network exposure: where the platform's published services listen"
+domain: plt.cux
+doctype: SPEC
+scope: "The policy for the listeners of the programs this repository publishes: the address a service binds when its operator set none, how an operator opens one to a network, what an opened service writes to its log, the one shared place that decides, and the files that publish a container port. Home: corpora/platform-specs/104-network-exposure.lts."
+audience: "A builder who adds or changes a program that opens a listening socket or a container file that publishes a port, and an operator who wants to open a service to a network."
+boundary: "IN: exposure, that is, where a published service listens by default and how its operator opens it. OUT: the mechanism of binding, that is, how an HTTP server binds and listens without a name lookup and how a test learns the port a child server bound; that is spec 101 (101-network-listeners.lts, [SPEC:CXC-NETWORK-LISTENERS]). The other direction: spec 101 puts exposure of a face out of its scope, and this file is where that is decided. Also OUT: a login (a separate decision), and firmware."
+not-this: "Not the listener mechanics (spec 101) and not an authentication spec: it adds no login and no check on who may connect. It decides only the address a service binds and what it says when that address is open. Every requirement is approved: the operator approved this behaviour on 2026-12-24."
+depends-on: [85-composeserver-plugin-contract.lts]
+see-also: [101-network-listeners.lts]
+confidentiality: public
+artifact-readiness: concept-capture
+status: draft
+created: 2026-12-24
+updated: 2026-12-24
+---
+# Network exposure: where the platform's published services listen [SPEC:CXC-NETWORK-EXPOSURE]
+
+> A published service listens on its own machine only, until its operator names another address. This spec is the policy; spec 101 is the mechanism by which a server binds and listens.
+
+- see-also: [SPEC:CXC-NETWORK-LISTENERS], [CXC-BUSSTORE-PRE-AUTH], [CXC-CBK-PKG-CONTENTS]
+
+---
+
+## 1. Where a service listens
+
+### [CXC-NET-LISTEN] Where a ComposeIO service listens
+
+- definition: every program of this repository that runs on a computer and opens a listening network socket (a standalone service, a plug-in that serves HTTP, a connector that accepts sessions, a module that serves a page, the hub of the peer transport, a demo server) decides the address it binds in ONE shared place, and that decision is: this machine, unless the operator names another address. The requirements below are part-of this node.
+- outside: firmware (`cyd/`, `firmware/`). A display board has no other way to be reached, and its capture server serves the picture on its own screen; docs/board-bringup/cyd.md and README.md say that it has no login. Outside too: the image of another project that a compose file of this repository starts (Node-RED); README.md and its DEPLOY.md say that it is open and has no login.
+- rationale: the services shipped binding 0.0.0.0 with no login ([CXC-BUSSTORE-PRE-AUTH] records the missing login as an open question; containment of paths, [CXC-BUSSTORE-CONTAINMENT], is not a login). A default that is open to the network turns every install into an open service. The agent interface already refuses such a bind ([CXC-MCP-BOUNDARIES] row 11, MCP-V10); this node brings the same care to every listener, and a refusal there stays a refusal.
+- provenance: defect (services listen on every address by default); direction approved by the operator, 2026-12-24
+- part-of: [SPEC:CXC-NETWORK-EXPOSURE]
+
+### [REQ-NET-LISTEN-LOCAL-DEFAULT] A service listens on this machine only, unless its operator sets an address
+
+- status: approved
+- definition: a service MUST bind 127.0.0.1 when its operator has set no address. "Set" means a non-blank value in the service's own host setting (environment variable, command-line option or plug-in `http_host`); a blank value, or None where a program passes the host, counts as not set, with one exception by name: the agent endpoint refuses a blank host and None ([REQ-NET-LISTEN-AGENT-REFUSES]). A host is a text or None: any other value that reaches the decision MUST raise TypeError with a message in plain words, BEFORE a socket is opened. A plug-in's `http_host` is read by the plug-in's config first: a list or a number is refused there, and the plug-in does not load; bytes are turned into the text that they spell, so they mean what that text means, the WARNING of an opened service included. A service MUST NOT choose 0.0.0.0, `::` or any other address that is not loopback on its own.
+- rationale: opening a service to a network is the operator's choice, made with the knowledge that the service has no login.
+- x-verify-machine: tests/test_listen_on_this_machine.py `test_a_program_listens_on_this_machine_only_until_a_host_is_set`, `test_a_part_listens_on_this_machine_only_until_a_host_is_set` and `test_a_host_that_is_no_text_opens_nothing`: each starts the real listener (not set, blank, None, 127.0.0.1, a value that is no text) and reads the listening address from the operating system (lsof), never from the code.
+- part-of: [CXC-NET-LISTEN]
+- see-also: [SCEN-NET-LISTEN-NO-SETTINGS], [SCEN-NET-LISTEN-BLANK], [SCEN-NET-LISTEN-NO-TEXT], [SCEN-NET-LISTEN-PLUGIN-BYTES], [REQ-NET-LISTEN-ONE-PLACE], [REQ-NET-LISTEN-AGENT-REFUSES]
+
+#### [SCEN-NET-LISTEN-NO-SETTINGS] A service started with no settings
+
+- when: a service is started with no host setting, on a free port
+- then: the operating system lists the service as listening on 127.0.0.1 (or ::1) and on no other address
+- part-of: [REQ-NET-LISTEN-LOCAL-DEFAULT]
+
+#### [SCEN-NET-LISTEN-BLANK] A blank host
+
+- when: a listener other than the agent endpoint is started with a host of blanks only, or None
+- then: the operating system lists it on 127.0.0.1 and on no other address
+- part-of: [REQ-NET-LISTEN-LOCAL-DEFAULT]
+
+#### [SCEN-NET-LISTEN-NO-TEXT] A host that is no text
+
+- when: a program gives a listener that is not a plug-in a list of hosts, bytes or a number as its host; or a plug-in's `http_host` is a list or a number
+- then: the program gets a TypeError that says the host must be a text or None; the plug-in does not load, and the server runs without it; in both cases the process listens on no new address
+- part-of: [REQ-NET-LISTEN-LOCAL-DEFAULT]
+
+#### [SCEN-NET-LISTEN-PLUGIN-BYTES] Bytes as a plug-in's host
+
+- when: a plug-in's `http_host` is the bytes `b"0.0.0.0"`
+- then: the config reads them as the text 0.0.0.0: the plug-in listens on every address and writes the one WARNING line of [REQ-NET-LISTEN-OPEN-SAYS-SO]
+- x-verify-machine: EMPTY (tests/test_listen_on_this_machine.py skips this case, with the reason; a review measured it)
+- part-of: [REQ-NET-LISTEN-LOCAL-DEFAULT]
+
+### [REQ-NET-LISTEN-NO-LEFTOVER] A start that fails leaves no port open
+
+- status: approved
+- definition: when a listener's start ends in an error, whatever the cause (the port is taken, a name lookup that takes too long, an error after the bind), the process MUST NOT listen on that address afterwards, also not later. Stopping such a listener MUST NOT raise.
+- rationale: an operator who reads "failed to start" believes that the port is closed.
+- x-verify-machine: tests/test_listen_on_this_machine.py `test_an_error_after_the_port_is_open_closes_it`, `test_a_start_that_failed_can_be_stopped_and_tried_again` and `test_a_start_that_gave_up_waiting_does_not_open_the_port_later`.
+- part-of: [CXC-NET-LISTEN]
+- see-also: [SCEN-NET-LISTEN-FAILED-START]
+
+#### A start that fails [SCEN-NET-LISTEN-FAILED-START]
+
+- when: a listener's start ends in an error: an error after its port is open, a port that another socket holds, or a name lookup that answers only after the start gave up waiting
+- then: the start raises; the process listens on no address it did not listen on before, also a second later; stopping the listener does not raise, and once the port is free a new start listens on it
+- x-verify-machine: tests/test_listen_on_this_machine.py `test_an_error_after_the_port_is_open_closes_it` (every listening part), `test_a_page_that_failed_to_start_can_be_stopped`, and `test_a_start_that_failed_can_be_stopped_and_tried_again` and `test_a_start_that_gave_up_waiting_does_not_open_the_port_later` (the WebSocket connector and the agent endpoint); each reads the listening addresses from the operating system
+- part-of: [REQ-NET-LISTEN-NO-LEFTOVER]
+
+### [REQ-NET-LISTEN-AGENT-REFUSES] The agent endpoint refuses every address, however it is written
+
+- status: approved
+- definition: the agent (MCP) endpoint MUST refuse a host that the operating system reads as "every address", and MUST decide by the address, not by its spelling (`0`, `0x0`, `::0`, `::ffff:0.0.0.0`, and a name that resolves to one of them). It MUST refuse a blank host and None too: this is the one exception to "a blank counts as not set" of [REQ-NET-LISTEN-LOCAL-DEFAULT]. A written address is refused when the endpoint is made; a name is looked up when it starts, before a port is open.
+- rationale: [CXC-MCP-BOUNDARIES] row 11 relies on this refusal while the endpoint has no login. Its refusal of a blank host is older than this node, is public and is stricter, and an endpoint that refuses to start exposes nothing.
+- x-verify-machine: tests/test_listen_on_this_machine.py `test_the_agent_endpoint_refuses_every_address` and `test_the_agent_endpoint_refuses_a_name_that_means_every_address`.
+- part-of: [CXC-NET-LISTEN]
+- see-also: [SCEN-NET-LISTEN-AGENT-EVERY-ADDRESS]
+
+#### The agent endpoint asked to listen on every address [SCEN-NET-LISTEN-AGENT-EVERY-ADDRESS]
+
+- when: the agent endpoint is made with a host that means every address, however it is written (blank, None, `*`, `0.0.0.0`, `0`, `0x0`, `::`, `[::]`, `::0`, `::ffff:0.0.0.0` and the other spellings the test lists), or is started with a name that the lookup answers with 0.0.0.0
+- then: a written address is refused when the endpoint is made, with UnsafeBindError; the name is refused when the endpoint starts, before a port is open, and the process listens on no new address
+- x-verify-machine: tests/test_listen_on_this_machine.py `test_the_agent_endpoint_refuses_every_address` (one case per spelling) and `test_the_agent_endpoint_refuses_a_name_that_means_every_address`
+- part-of: [REQ-NET-LISTEN-AGENT-REFUSES]
+
+### [REQ-NET-LISTEN-OPEN-SAYS-SO] A service opened to a network says so once, in a WARNING
+
+- status: approved
+- definition: when a service starts listening on an address that is not loopback, it MUST write exactly ONE log line at level WARNING for each port, naming the service, the address and the port that was BOUND (so after the bind, also when the system chose the port). The line says that the service has no login, except when a token is set (the hub of the peer transport): then it says that a token is all it asks for, and never the token itself. A service on a loopback address MUST NOT write that line.
+- rationale: the operator who opened it, and the person who reads the log later, see that the choice was made and what it means.
+- x-verify-machine: tests/test_listen_on_this_machine.py `test_a_program_opened_to_the_network_says_so_once_for_each_port`, `test_a_part_opened_to_the_network_says_so_once`, `test_the_agent_endpoint_on_a_network_address_says_so_once` and `test_a_peer_hub_with_a_token_warns_and_does_not_say_that_it_has_no_login`; the system picks every port, so a line with the port asked for is red.
+- part-of: [CXC-NET-LISTEN]
+- see-also: [SCEN-NET-LISTEN-OPENED], [SCEN-NET-LISTEN-LOCAL-QUIET]
+
+#### [SCEN-NET-LISTEN-OPENED] The operator opens a service to the network
+
+- when: a service is started with its host setting 0.0.0.0 (or the address of a network interface of the machine), on a free port
+- then: the operating system lists the address the operator named; the log holds exactly one WARNING line that holds the service's name, that address, the port and the words "no login"
+- part-of: [REQ-NET-LISTEN-OPEN-SAYS-SO]
+
+#### [SCEN-NET-LISTEN-LOCAL-QUIET] The operator names this machine
+
+- when: a service is started with its host setting 127.0.0.1
+- then: it listens on 127.0.0.1 and the log holds no WARNING line about a login
+- part-of: [REQ-NET-LISTEN-OPEN-SAYS-SO]
+
+### [REQ-NET-LISTEN-ONE-PLACE] One shared place decides; no listener decides alone
+
+- status: approved
+- definition: the decision of [REQ-NET-LISTEN-LOCAL-DEFAULT] and the line of [REQ-NET-LISTEN-OPEN-SAYS-SO] live in one source file, `python/composeio/listen_policy.py`, which uses the standard library only. A program that is deployed apart from the `composeio` package carries a verbatim copy of that file (a sibling file, or a block in a single-file program), and a test MUST fail when a copy differs, or when a file makes a decision of its own under the same names. Every Python file (`.py`, `.pyw`) outside the test folders, and inside them where the folder is in a package that people install, that holds a word of opening a port (bind, listen, serve, a name that ends in Server, uvicorn and the like; in names and texts, not in comments), and every container file that publishes a port or sets a host, MUST stand in a register, tests/listen_register.json, with its words, how often each occurs, one line that says what they are, and `listens`: true when the file opens a port that another program can reach, else false. `listens` MUST be there; a line without it MUST fail a test. A new file, or a new word in a registered file, MUST fail a test until a person has looked and has written the line, and the failure MUST say what to check before it shows the line to add. A file with `listens` true MUST call the shared decision and the shared warning; that is read from the syntax tree.
+- rationale: six copies of a default drift apart; one reviewed place, copied byte for byte and checked, does not. A scan for the known ways to open a socket always misses one (a review planted twelve that it missed), so the register asks for a person's look at every file that could, and promises no more than that.
+- known-limit: the register does not read, and its own text MUST say so: a Python program whose name does not end in `.py` or `.pyw`; a file in a folder named test or tests, except inside a package that people install; a shell script, and any other file that is neither Python nor a container file; text that a program puts together while it runs. It does not judge what a person writes: a `listens` false that is not true, or a listener that calls the shared decision and binds another address, passes.
+- x-verify-machine: tests/test_listen_register.py; it runs in the merge queue's job `suite` and in the commit hook on every changed Python, YAML or container file.
+- part-of: [CXC-NET-LISTEN]
+- see-also: [SCEN-NET-LISTEN-UNLISTED]
+
+#### [SCEN-NET-LISTEN-UNLISTED] A new service nobody listed
+
+- when: a file is added that holds a word of opening a port, or a registered file gets one more
+- then: the test names that file, what to check in it and what it holds, and fails; it passes when the file stands in the register with a line that says what it is and whether it listens and, for a listener, calls the shared decision
+- part-of: [REQ-NET-LISTEN-ONE-PLACE]
+
+### [REQ-NET-LISTEN-CONTAINER] A container is opened where it is published, and the file shows it
+
+- status: approved
+- definition: a process that listens on 127.0.0.1 inside a container cannot be reached through a published port, so an image MAY set the host setting to 0.0.0.0 in its own file, with a comment that says what that means. The choice of WHO can reach it is then made where the port is published (`-p 127.0.0.1:P:P` for this machine, `-p P:P` for every address of the host) or, with host networking, in the compose file, which MUST set the host setting itself and default it to 127.0.0.1.
+- rationale: the container must still work, and the open choice must be readable in the file an operator reads.
+- x-verify-machine: the register holds the lines of each container file that publish a port or set a host, so a changed address is a new line (tests/test_listen_register.py). That the container can be reached is not tested by machine: no container runtime is used in the test run.
+- part-of: [CXC-NET-LISTEN]
+- see-also: [SCEN-NET-LISTEN-CONTAINER-FILE]
+
+#### A container file that publishes a port or sets a host [SCEN-NET-LISTEN-CONTAINER-FILE]
+
+- when: a compose file or a Dockerfile publishes a port or sets a host, or such a line changes its address (for example `127.0.0.1:80:80` becomes `80:80`)
+- then: the register test sees each such line; a changed address is a new line, and the test fails until a person has looked and updated the register
+- x-verify-machine: tests/test_listen_register.py `test_a_published_port_or_a_host_in_a_container_file_is_seen_and_a_changed_address_is_new` (planted files) and `test_every_file_that_could_open_a_port_is_in_the_register` (the repository's own container files). Not tested by machine: that a container started from the image can be reached, and that a compose file with host networking defaults its host setting to 127.0.0.1; no container runtime is used in the test run.
+- part-of: [REQ-NET-LISTEN-CONTAINER]
+
+### [RISK-NET-LISTEN-NO-LOGIN] A service opened to a network still has no login
+
+- definition: this node makes the open choice visible; it adds no login. A service the operator opens is reachable by anything that can reach its port. A login is a separate decision ([CXC-BUSSTORE-PRE-AUTH], [DD-MCP-AUTH-GATE], [DD-WS-AUTH-GATE]).
+- invalidating_assumption: that the operator reads the log or the README before opening a service.
+- part-of: [CXC-NET-LISTEN]
+
+---
+
+## 2. Existing nodes that go with it
+
+### [CXC-NET-LISTEN-WS-CONNECTOR] The WebSocket connector and its auth gate
+
+- definition: [CXC-WS-IDENTITY-POLICY] / [DD-WS-AUTH-GATE]: no change; the WS connector already defaulted to 127.0.0.1; it now warns when opened, and reads a blank host as not set (it opened every address before).
+- part-of: [CXC-NET-LISTEN]
+- see-also: [CXC-WS-IDENTITY-POLICY], [DD-WS-AUTH-GATE], [SCEN-NET-LISTEN-WS-BLANK-HOST]
+
+#### [SCEN-NET-LISTEN-WS-BLANK-HOST] The WebSocket connector with a blank host, and opened
+
+- when: the WS connector is started with a blank host, and then with a host that opens it to a network
+- then: with the blank host it reads the host as not set and listens on 127.0.0.1; when opened it warns
+- x-verify-machine: tests/test_listen_on_this_machine.py `test_a_part_listens_on_this_machine_only_until_a_host_is_set` and `test_a_part_opened_to_the_network_says_so_once`, the "WebSocket connector" cases of each; both read the listening address from the operating system
+- part-of: [CXC-NET-LISTEN-WS-CONNECTOR]
+
+### [CXC-NET-LISTEN-AGENT-ENDPOINT] The agent endpoint row of the MCP boundaries
+
+- definition: [CXC-MCP-BOUNDARIES] row 11: no change; the refusal of 0.0.0.0/::/"" stays ([REQ-NET-LISTEN-AGENT-REFUSES]) and covers every spelling of them; a network address that is not the wildcard logs the WARNING.
+- part-of: [CXC-NET-LISTEN]
+- see-also: [CXC-MCP-BOUNDARIES], [REQ-NET-LISTEN-AGENT-REFUSES], [SCEN-NET-LISTEN-AGENT-NETWORK-ADDRESS]
+
+#### [SCEN-NET-LISTEN-AGENT-NETWORK-ADDRESS] The agent endpoint on a network address that is not the wildcard
+
+- when: the agent endpoint is started on a network address that is not the wildcard
+- then: it logs the WARNING
+- x-verify-machine: tests/test_listen_on_this_machine.py `test_the_agent_endpoint_on_a_network_address_says_so_once`; it skips on a machine that has no address besides loopback, and without the mcp package
+- part-of: [CXC-NET-LISTEN-AGENT-ENDPOINT]
+
+---
+
+## Relationships
+- [REQ-NET-LISTEN-LOCAL-DEFAULT] RELATED_TO [CXC-MCP-BOUNDARIES]
+- [CXC-NET-LISTEN] RELATED_TO [CXC-BUSSTORE-PRE-AUTH]
+- [CXC-NET-LISTEN] RELATED_TO [CXC-STORE-PRE-SECRETS]
