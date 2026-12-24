@@ -1,0 +1,19 @@
+---
+lts: "1.1"
+title: "ComposeIO frame: who uses it, where it runs, what is trusted, what counts as harm"
+domain: plt.cio
+doctype: SPEC
+generated-by: factlattice lts_add_node (create=true)
+---
+
+# ComposeIO frame, quoted whole in every brief [CXC-FRAME]
+
+- status: approved by the operator, 2026-12-24
+- who-uses-it: One person runs the live system: the operator, with the agents he launches, for his own displays, devices and apps. It is published as open source under the MIT licence. Others may run their own copy, and other programs use composebus and compose-plugins as libraries. So a library change must be right for a host program its author has never seen. Nobody is served by the operator's own copy.
+- where-it-runs: On the operator's machines and boards at home: Macs, small Linux computers that hold the message broker and ComposeServer, and microcontroller boards that draw screens, read sensors and drive outputs. The links between them differ widely: the same process, MQTT, CAN with 8 bytes a frame, a serial line, WebSocket. They can be slow, lose messages, or go away and come back. The published packages must run on Linux and macOS, and on every Python version they declare. Windows is not tested.
+- what-is-trusted: The operator, fully. His agents and his own devices are trusted as honest, but able to be wrong, stale, slow, or restarted at a bad moment. The design guards against mistakes and faults, not against an enemy inside the home network. A plug-in is code that the operator agreed to: the consent screen tells him what it asks for, and it is not a sandbox. A message that arrives from another bus may move something physical only over a route or link that was declared for it. What comes from outside is data and is not trusted: a web page, a package, a file made elsewhere.
+- what-counts-as-harm: Worst first. 1. Something that cannot be undone: data with no copy lost, something private published, a bad release that others have installed. 2. A physical output that moves when it should not: a relay, a motor or a heater driven by a stale, repeated or misdirected command. 3. The wrong board flashed. 4. A wrong value shown as if it were right, above all an old value shown as live. 5. A message lost without a trace, or a host program hung or stopped by the library. 6. The operator's attention or the token budget spent for nothing.
+- what-it-is-not-for: Not for safety: nothing here may be the only thing that keeps a person from being hurt, so a heater or a motor needs its own cut-off. Not for several users or tenants. Not for a hosted service. Not for hostile devices on the same network. A finding that needs one of these is out of scope. One limit stays: what a stranger gets by installing a published package must be safe for him. On a computer, a setting that opens a service to a network ships off, and each operator turns it on for himself. A display board is the exception: on a network it shows the picture on its own screen to anyone who can reach it, and the documentation says so.
+- accepted-risks: The operator chose each of these, for his own home only. The message broker, the storage services and the test bench have no login: anyone on his home network can read and write them. A declared route is all the consent a bridged command needs. A plug-in runs with his own rights once he has agreed to it.
+- security-position: The security position of the operator's projects governs, and is quoted beside this page; this page does not repeat it.
+- see-also: [CXC-FOUNDATION], [CXC-VISION]
