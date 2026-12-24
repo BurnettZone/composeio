@@ -139,8 +139,8 @@ HOSTED = {
         "python: RT/venv/bin/python -m composeio.render.conformance --verify --out-dir RT/render-out/conformance"]},
     "python": {"runs-on": "ubuntu-24.04-arm", "env": HEADLESS, "logs": some_passed("python"), "commands": [
         "sudo apt-get update", f"{APT} lsof libegl1 libgl1 libexpat1 zlib1g mosquitto", "sudo systemctl disable --now mosquitto",
-        *RENDER_INSTALL, suite("python", "tests --ignore=tests/render"), "pip install --quiet aiohttp>=3.9",
-        "python -m pytest -q -rfEs -p no:cacheprovider tests/test_listen_on_this_machine.py"]},
+        *RENDER_INSTALL, suite("python", "tests --ignore=tests/render"), "RT/venv/bin/pip install --quiet aiohttp>=3.9",
+        "RT/venv/bin/python -m pytest -q -rfEs -p no:cacheprovider tests/test_listen_on_this_machine.py"]},
     "macos": {"runs-on": "macos-15", "env": {**NO_BYTECODE, **HEADLESS},
               "logs": {**some_passed("python", "macos"), **some_passed("plugins", "macos")}, "commands": [
         "brew install --quiet python@3.13 mosquitto", "python3.13 -m venv RT/venv", *RENDER_INSTALL[1:],
