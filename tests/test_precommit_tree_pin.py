@@ -14,7 +14,8 @@ What is held here:
     `git -c ... commit` exported into the hook, while the change set is still computed from
     the exported (temporary) index;
   * each arm's PYTHONPATH: the tree's entries first, the caller's after, and the
-    compose_plugins arm exactly the two entries CI uses.
+    compose_plugins arm exactly the two entries CI uses;
+  * every arm's test child sees PYTHONDONTWRITEBYTECODE=1, as CI sets it.
 
 To prove a test can fail, run the file against an earlier script:
     PRECOMMIT_TREE_PIN_SCRIPT=<path to the earlier script> pytest tests/test_precommit_tree_pin.py
@@ -43,6 +44,7 @@ if [ "$1" = "-m" ] && [ "$2" = "pytest" ]; then
     echo "ARGS $*"
     echo "CWD $(pwd -P)"
     echo "PYTHONPATH ${PYTHONPATH-<unset>}"
+    echo "NOBYTECODE ${PYTHONDONTWRITEBYTECODE-<unset>}"
     env | sed -n 's/^\\(GIT_[A-Za-z0-9_]*\\)=.*/GITVAR \\1/p'
     printf 'BUS '
     "$REAL_PYTHON" -c 'import composebus; print(composebus.__file__)'
@@ -417,3 +419,21 @@ def test_the_register_of_listeners_gets_the_root_arms_path(rig):
     assert got[arm]["pythonpath"] == f"{py}/composebus:{py}:/caller/one:/caller/two"
     assert got[arm]["bus"].startswith(str(tree.resolve())), got[arm]["bus"]
     assert sorted(got[arm]["gitvars"]) == _KEPT, got[arm]["gitvars"]
+    assert got[arm]["nobytecode"] == "1", got[arm]
+
+
+# --------------------------------------------------------------------------------------
+# No test child writes bytecode.
+# --------------------------------------------------------------------------------------
+def test_no_test_child_writes_bytecode(rig):
+    """Some tests compare the bytes of a folder a child imported from: a __pycache__ written
+    there turns them red here although they pass in CI."""
+    tmp, env, stub = rig
+    env.update(PYTHON=str(stub))
+    assert "PYTHONDONTWRITEBYTECODE" not in env, "the caller must not be what sets it"
+    tree = _tree(tmp, env)
+    done = _run(tree, env, "--range", _land(tree, env))
+    assert done.returncode == 0, done.stdout + done.stderr
+    got = _by_arm(_records(tmp), tree)
+    assert len(got) >= 6, f"expected one record per arm, got {sorted(got)}:\n{done.stdout}"
+    assert {arm: r["nobytecode"] for arm, r in got.items()} == dict.fromkeys(got, "1")

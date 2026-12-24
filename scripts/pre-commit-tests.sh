@@ -626,6 +626,11 @@ for _v in GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTO
   unset "$_v"
 done
 
+# NO TEST CHILD WRITES BYTECODE, as CI sets it (.github/workflows/merge-queue.yml, the `env` of
+# the macos and plugins jobs: PYTHONDONTWRITEBYTECODE: "1"). Without it a test that compares
+# the bytes of a folder a child imported from finds a __pycache__ there, and is red only here.
+export PYTHONDONTWRITEBYTECODE=1
+
 # THE TREE CHECK runs before the first suite (never in --dry-run, which executes nothing).
 if [ "$DRY_RUN" -eq 0 ]; then
   tree_check
