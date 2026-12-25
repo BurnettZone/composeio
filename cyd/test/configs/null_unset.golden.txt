@@ -1,0 +1,120 @@
+# What both engines must show, step by step (read by cyd/test/null_unset_host.cpp and python/tests/render/test_bus_null_parity.py).
+#   '> name value'  publish: value is null, true, false, a number or a "text"
+#   '= f=v ...'     the listed fields must read exactly so (txt, plain, ex: label text; num, bare: gauge value;
+#                   col: rect fill as #RRGGBBAA; vis: 1 or 0; lamp: led state)
+#   '@fresh'        a new scene, nothing published
+# `ex` (an expression on a/text) is left out of the first line: before any word the board shows the declared default
+# and the desktop engine has already evaluated the expression; after any word both read the name as unset.
+
+@fresh
+# never seen: the declared defaults
+= txt=idle plain= num=25 bare=0 col=#0000FFFF vis=0 lamp=off
+# every name speaks
+> a/text "x"
+> a/plain "y"
+> a/num 50
+> a/bare 70
+> a/col "#FF0000"
+> a/vis true
+> a/lamp "on"
+= txt=x plain=y ex=yes num=50 bare=70 col=#FF0000FF vis=1 lamp=on
+# every name says null: as if never set
+> a/text null
+> a/plain null
+> a/num null
+> a/bare null
+> a/col null
+> a/vis null
+> a/lamp null
+= txt=idle plain= ex=no num=25 bare=0 col=#0000FFFF vis=0 lamp=off
+# and speaks again, then null again
+> a/text "x"
+> a/plain "y"
+> a/num 50
+> a/bare 70
+> a/col "#FF0000"
+> a/vis true
+> a/lamp "on"
+= txt=x plain=y ex=yes num=50 bare=70 col=#FF0000FF vis=1 lamp=on
+> a/text null
+> a/plain null
+> a/num null
+> a/bare null
+> a/col null
+> a/vis null
+> a/lamp null
+= txt=idle plain= ex=no num=25 bare=0 col=#0000FFFF vis=0 lamp=off
+
+@fresh
+# a null first (a retained null at connect), then a value, then null
+> a/text null
+> a/plain null
+> a/num null
+> a/bare null
+> a/col null
+> a/vis null
+> a/lamp null
+= txt=idle plain= ex=no num=25 bare=0 col=#0000FFFF vis=0 lamp=off
+> a/text "x"
+> a/plain "y"
+> a/num 50
+> a/bare 70
+> a/col "#FF0000"
+> a/vis true
+> a/lamp "on"
+= txt=x plain=y ex=yes num=50 bare=70 col=#FF0000FF vis=1 lamp=on
+> a/text null
+> a/plain null
+> a/num null
+> a/bare null
+> a/col null
+> a/vis null
+> a/lamp null
+= txt=idle plain= ex=no num=25 bare=0 col=#0000FFFF vis=0 lamp=off
+
+@fresh
+# falsy values are values: 0, false, the empty text, off
+> a/text ""
+> a/plain ""
+> a/num 0
+> a/bare 0
+> a/col "#000000"
+> a/vis false
+> a/lamp "off"
+= txt= plain= ex=no num=0 bare=0 col=#000000FF vis=0 lamp=off
+> a/text null
+> a/plain null
+> a/num null
+> a/bare null
+> a/col null
+> a/vis null
+> a/lamp null
+= txt=idle plain= ex=no num=25 bare=0 col=#0000FFFF vis=0 lamp=off
+
+@fresh
+# one null leaves the other names alone
+> a/text "x"
+> a/plain "y"
+> a/num 50
+> a/bare 70
+> a/col "#FF0000"
+> a/vis true
+> a/lamp "on"
+= txt=x plain=y ex=yes num=50 bare=70 col=#FF0000FF vis=1 lamp=on
+> a/num null
+= txt=x plain=y ex=yes num=25 bare=70 col=#FF0000FF vis=1 lamp=on
+> a/col null
+= txt=x plain=y ex=yes num=25 bare=70 col=#0000FFFF vis=1 lamp=on
+> a/text null
+= txt=idle plain=y ex=no num=25 bare=70 col=#0000FFFF vis=1 lamp=on
+> a/vis null
+= vis=0 lamp=on bare=70
+> a/bare null
+= bare=0 plain=y
+> a/num 7
+= num=7 bare=0
+> a/num null
+> a/num null
+= num=25
+> a/num 7
+= num=7

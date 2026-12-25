@@ -1,0 +1,23 @@
+# Every attribute the board lets a name bind, with no declared default (host test null_unset_host.cpp, rows).
+design: {title: Null rows, width: 320, height: 700, background: "#000000"}
+
+widgets:
+  - {id: label_text, x: 0, y: 0, h: 24, type: label, text: {namespace: r/ltext}, font_size: 16}
+  - {id: label_color, x: 0, y: 28, h: 24, type: label, text: Hi, color: {namespace: r/lcol}, font_size: 16}
+  - {id: gauge_value, x: 0, y: 56, h: 40, type: gauge, value: {namespace: r/gval}, w: 120}
+  - {id: gauge_label, x: 0, y: 100, h: 40, type: gauge, value: 50, label: {namespace: r/glab}, w: 120}
+  - {id: gauge_unit, x: 0, y: 144, h: 40, type: gauge, value: 50, unit: {namespace: r/gunit}, w: 120}
+  - {id: led_state, x: 0, y: 188, h: 40, type: led, state: {namespace: r/lstate}}
+  - {id: led_label, x: 0, y: 232, h: 40, type: led, state: on, label: {namespace: r/llab}}
+  - {id: led_color, x: 0, y: 276, h: 40, type: led, state: on, color: {namespace: r/lcolor}}
+  - {id: rect_fill, x: 0, y: 320, h: 24, type: rect, w: 60, fill_color: {namespace: r/rfill}}
+  - {id: rect_stroke, x: 0, y: 348, h: 24, type: rect, w: 60, stroke_width: 4, stroke_color: {namespace: r/rstroke}}
+  - {id: rect_x, y: 376, h: 24, type: rect, w: 30, x: {namespace: r/rx}}
+  - {id: rect_w, x: 0, y: 404, h: 24, type: rect, w: {namespace: r/rw}}
+  - {id: circle_fill, x: 0, y: 432, h: 24, type: circle, w: 24, fill_color: {namespace: r/cfill}}
+  - {id: circle_stroke, x: 0, y: 460, h: 24, type: circle, w: 24, stroke_width: 4, stroke_color: {namespace: r/cstroke}}
+  - {id: checkbox, x: 0, y: 488, h: 30, type: checkbox, label: ok, value: {namespace: r/chk}}
+  - {id: monitor, x: 0, y: 522, h: 60, type: bus_monitor, label: {namespace: r/mon}, w: 200}
+  - {id: callout, x: 0, y: 586, h: 40, type: callout, text: {namespace: r/call}, w: 80}
+  - {id: relay, x: 0, y: 630, h: 40, type: relay, value: {namespace: r/rel}}
+  - {id: shown, x: 0, y: 674, h: 24, type: rect, w: 60, visible: r/shown}

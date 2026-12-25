@@ -25,6 +25,8 @@ public:
         _stroke_r = r; _stroke_g = g; _stroke_b = b; _stroke_a = a;
         _has_stroke = true;
     }
+    void clear_stroke() { _has_stroke = false; }          /* no stroke, as built without stroke_color */
+    void fill_rgba(uint8_t out[4]) const { out[0] = _fill_r; out[1] = _fill_g; out[2] = _fill_b; out[3] = _fill_a; }
     void set_stroke_width(float w) { _stroke_width = w; }
 
     /* -- Widget interface ------------------------------------------ */

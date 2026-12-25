@@ -1,0 +1,19 @@
+# A bus null reads as an unset name: the scene both engines read for the parity transcript
+# (null_unset.golden.txt).  The names and attributes here are the ones the two engines share.
+#   board engine : cd cyd && pio run -e native_null_unset && .pio/build/native_null_unset/program
+#   desktop engine: python -m pytest python/tests/render/test_bus_null_parity.py
+design:
+  title: Null reads as unset
+  width: 320
+  height: 240
+  background: "#000000"
+
+widgets:
+  - {type: label, id: txt, x: 0, y: 0, w: 100, h: 20, text: {namespace: a/text, default: idle}}
+  - {type: label, id: plain, x: 0, y: 20, w: 100, h: 20, text: {namespace: a/plain}}
+  - {type: label, id: ex, x: 0, y: 40, w: 100, h: 20, text: {expr: "ns('a/text') ? 'yes' : 'no'", default: d}}
+  - {type: gauge, id: num, x: 0, y: 60, w: 60, h: 60, value: {namespace: a/num, default: 25}}
+  - {type: gauge, id: bare, x: 60, y: 60, w: 60, h: 60, value: {namespace: a/bare}}
+  - {type: rect, id: col, x: 120, y: 60, w: 40, h: 40, fill_color: {namespace: a/col, default: "#0000FF"}}
+  - {type: rect, id: vis, x: 160, y: 60, w: 40, h: 40, visible: a/vis}
+  - {type: led, id: lamp, x: 200, y: 60, w: 40, h: 40, state: {namespace: a/lamp}}

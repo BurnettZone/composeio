@@ -90,6 +90,16 @@ public:
         _sink_user = user;
     }
 
+    /* Fired for a bare-namespace binding whose name has just been set to null (on_bus_null): the output has no
+     * value, it reads as a name that was never set.  Without this sink on_bus_null does nothing, so a core
+     * that does not use it is unchanged. */
+    using UnsetSink = void (*)(void* user, const char* output_ns);
+
+    void set_unset_sink(UnsetSink sink, void* user) {
+        _unset_sink = sink;
+        _unset_user = user;
+    }
+
     /* Declare a binding: *source* is either
      *   "expr: <dsl source>"   the [CXC-DSL-SITES] value-expr site,
      *                          compiled by the canonical DSL, or
@@ -111,6 +121,12 @@ public:
      * *ns*; changed results fire the sink, write back to the store, and
      * cascade.  Returns the number of outputs fired (incl. cascades). */
     int on_bus_value(const char* ns, const CoreValue& value, double t);
+
+    /* An EXTERNAL null arrived for *ns*: the name reads as unset from now on.  An expression that reads it sees
+     * the name as never set (it is evaluated again, and a changed result fires the sink as usual).  A bare binding
+     * on it does not fire the value sink: it fires the unset sink, and forgets its last result so that the same
+     * value arriving next fires again.  Returns the number of outputs fired (0 with no unset sink set). */
+    int on_bus_null(const char* ns, double t);
 
     /* Store read (tests / serial dump).  nullptr when never seen. */
     const CoreValue* get(const char* ns) const;
@@ -138,6 +154,7 @@ private:
     void _note_subscriptions(const Binding& b);
     void _store(const char* ns, const CoreValue& value);
     int _arrival(const char* ns, const CoreValue& value, int depth);
+    void _begin_tick(double t);
     bool _evaluate(Binding& b, DslValue& out);
     static bool _same(const DslValue& a, const DslValue& b);
 
@@ -149,6 +166,8 @@ private:
     std::vector<std::string> _subscriptions;
     OutputSink _sink = nullptr;
     void* _sink_user = nullptr;
+    UnsetSink _unset_sink = nullptr;
+    void* _unset_user = nullptr;
     std::string _error;
     std::string _eval_error;
     size_t _eval_count = 0;
