@@ -341,6 +341,12 @@ The codes, in a reason (`pm-reason-<code>`) or in a refusal (`<code>: <what is a
 | `FetchRefused` | `not-runnable`, `artifact-host`, `sha-mismatch`, `manifest-mismatch`, `not-a-wheel`, or a `TransportError` code |
 | `SourcesRefused` | `bad-sources` |
 
+An `unreachable` that came from an exception says which one: `TransportError`, `ListUnreadable` and
+`FetchRefused` hold its class and message in `cause` (for example `SSLCertVerificationError: ...
+Hostname mismatch ...`), `str()` is then `<code>: <cause> (<what is at fault>)`, and the logger
+`compose_plugins.plugin_list` writes a warning with the host's name and the cause. A URL's user part
+and query are cut from the cause.
+
 ## The conformance script
 
 The contract is authoritative, and the conformance script is the arbiter

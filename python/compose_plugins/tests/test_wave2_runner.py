@@ -4,9 +4,12 @@ failed(<reason>), the host survives, the declared-publish boundary."""
 from __future__ import annotations
 
 import errno
+import gc
 import json
 import os
 import socket
+import subprocess
+import sys
 import textwrap
 
 import pytest
@@ -15,7 +18,7 @@ from composebus.transport import BusMessage, MessageType
 
 from compose_plugins import runner as R
 
-from wave2_helpers import wait_for
+from wave2_helpers import WRITE_RAW_SRC, wait_for
 
 PLUGINS = {
     "ok_plug": """
@@ -55,41 +58,21 @@ PLUGINS = {
                 return "sensor offline"
     """,
     "raw_plug": """
-        import json, socket
+        import json
         from composebus.plugin import ComposePlugin
+        from composebus.transport import BusMessage, MessageType
         class P(ComposePlugin):
             def start(self, bus):
                 # a hostile child bypasses the child-side filter and writes raw
-                for fd in range(3, 64):
-                    try:
-                        s = socket.socket(fileno=fd)
-                    except OSError:
-                        continue
-                    if s.family == socket.AF_UNIX:
-                        from composebus.transport import BusMessage, MessageType
-                        frame = BusMessage(namespace="_server/evil", type=MessageType.STATE,
-                                           value=1).to_json()
-                        s.sendall((json.dumps(frame) + "\\n").encode())
-                        s.detach()
-                        return
-                    s.detach()
+                frame = BusMessage(namespace="_server/evil", type=MessageType.STATE, value=1).to_json()
+                write_raw((json.dumps(frame) + "\\n").encode())
     """,
     "badctl_plug": """
-        import json, sys, socket
         from composebus.plugin import ComposePlugin
         class P(ComposePlugin):
             def start(self, bus):
-                # find the inherited link and write an unlisted control frame
-                for fd in range(3, 64):
-                    try:
-                        s = socket.socket(fileno=fd)
-                    except OSError:
-                        continue
-                    if s.family == socket.AF_UNIX:
-                        s.sendall(b'{"_ctl": "frobnicate"}\\n')
-                        s.detach()
-                        return
-                    s.detach()
+                # write an unlisted control frame onto the inherited link
+                write_raw(b'{"_ctl": "frobnicate"}\\n')
     """,
 }
 
@@ -97,7 +80,7 @@ PLUGINS = {
 @pytest.fixture
 def plugdir(tmp_path):
     for name, src in PLUGINS.items():
-        (tmp_path / f"{name}.py").write_text(textwrap.dedent(src))
+        (tmp_path / f"{name}.py").write_text(WRITE_RAW_SRC + textwrap.dedent(src))
     return tmp_path
 
 
@@ -274,21 +257,11 @@ def test_no_start_handshake_is_failed(plugdir, tmp_path):
     assert sp.status == "failed(no start handshake within 1.0s)"
 
 
-JUNK = """
-import json, socket
+JUNK = WRITE_RAW_SRC + """
 from composebus.plugin import ComposePlugin
 class P(ComposePlugin):
     def start(self, bus):
-        for fd in range(3, 64):
-            try:
-                s = socket.socket(fileno=fd)
-            except OSError:
-                continue
-            if s.family == socket.AF_UNIX:
-                s.sendall(b'{"namespace": "x"}\\n')
-                s.detach()
-                return
-            s.detach()
+        write_raw(b'{"namespace": "x"}\\n')
 """
 
 
@@ -310,3 +283,65 @@ def test_host_drops_an_undeclared_frame_from_a_hostile_child(plugdir):
         assert bus.get_state("_server/evil") is None
     finally:
         sp.stop()
+
+
+def _recording_pair():
+    """(the child's link numbers as they are made, a ``socketpair`` that records them)."""
+    links = []
+
+    def pair():
+        host_end, child_end = R.make_socketpair()
+        links.append(child_end.fileno())
+        return host_end, child_end
+    return links, pair
+
+
+@pytest.fixture
+def busy_host():
+    """The host as a long test run leaves it: so many files open that the next one is past
+    fd 63. ``pass_fds`` keeps the host's number in the child, so the link is there too."""
+    gc.collect()        # a file freed by a later collection would leave a low number open
+    held = []
+    try:
+        while True:
+            probe = os.dup(0)
+            os.close(probe)
+            if probe > 70:
+                break
+            held.append(os.open(os.devnull, os.O_RDONLY))
+        yield
+    finally:
+        for fd in held:
+            os.close(fd)
+
+
+@pytest.mark.parametrize("module, status", [
+    ("badctl_plug", "failed(protocol: control frame _ctl='frobnicate' refused"),
+    ("junk_plug", "failed(protocol: bad bus frame")])
+def test_a_hostile_child_finds_its_link_past_fd_63(plugdir, busy_host, module, status):
+    """The hostile children write onto the link whatever its number: a fixed scan of fds 3
+    to 63 found nothing on a busy host, wrote nothing, and the test timed out silently."""
+    (plugdir / "junk_plug.py").write_text(JUNK)
+    links, pair = _recording_pair()
+    sp, _ = _run(plugdir, module, socketpair=pair)
+    assert links[0] > 63, links       # else this run proves nothing about a high number
+    assert wait_for(lambda: sp.status.startswith("failed"))
+    print(sp.status)
+    assert sp.status.startswith(status), sp.status
+
+
+def test_a_hostile_childs_undeclared_frame_is_dropped_past_fd_63(plugdir, busy_host):
+    bus = ComposeIOBus(bus_id="host")
+    links, pair = _recording_pair()
+    sp, _ = _run(plugdir, "raw_plug", bus=bus, socketpair=pair)
+    try:
+        assert links[0] > 63, links
+        assert wait_for(lambda: "_server/evil:STATE" in sp.refused_frames), sp.status
+    finally:
+        sp.stop()
+
+
+def test_write_raw_with_no_link_is_a_loud_error():
+    run = subprocess.run([sys.executable, "-c", WRITE_RAW_SRC + "\nwrite_raw(b'x')\n"],
+                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    assert run.returncode != 0 and "no AF_UNIX link among the open files" in run.stderr, run.stderr

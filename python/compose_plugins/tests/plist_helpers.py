@@ -122,12 +122,14 @@ authorityKeyIdentifier = keyid,issuer
 """
 
 
-def make_ca(folder: Path) -> "tuple[Path, Path, Path]":
-    """(CA certificate, server certificate, server key) for 127.0.0.1, made by openssl."""
-    tool = shutil.which("openssl")
+def make_ca(folder: Path, tool: "str | None" = None,
+            name: str = "compose-plugins plist test CA") -> "tuple[Path, Path, Path]":
+    """(CA certificate, server certificate, server key) for 127.0.0.1, made by openssl
+    (``tool``, else the first on PATH), under a CA whose common name is ``name``."""
+    tool = tool or shutil.which("openssl")
     if tool is None:
         raise AssertionError("the plug-in list's https tests need the openssl program, and it is not here")
-    (folder / "ca.cnf").write_text(_CA_CNF)
+    (folder / "ca.cnf").write_text(_CA_CNF.replace("CN = compose-plugins plist test CA", f"CN = {name}"))
     (folder / "srv.cnf").write_text(_SRV_CNF)
 
     def run(*args: str) -> None:

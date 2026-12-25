@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import logging
 import os
 import re
 import socket
@@ -46,6 +47,8 @@ from .package import (
     _reject_duplicate_keys, read_manifest,
 )
 from .version import HOST_CONTRACT, check_contract
+
+logger = logging.getLogger(__name__)
 
 LIST_TIMEOUT_S = 10.0
 FETCH_TIMEOUT_S = 60.0
@@ -119,31 +122,60 @@ def _short(value: object) -> str:
 # --------------------------------------------------------------------------- #
 # Refusals
 # --------------------------------------------------------------------------- #
+def _safe_cause(text: object) -> str:
+    """``text`` on one line, without a URL's user part or query: either may be a credential."""
+    s = re.sub(r"[^\s/'\"(]*@", "", one_line(text))
+    return re.sub(r"\?[^\s'\")]+", "?...", s)[:200]
+
+
+def _cause_of(exc: BaseException) -> str:
+    """The class and message of ``exc``, for an ``unreachable`` outcome. A bad status line
+    or protocol version is quoted by its message in the server's own bytes, so those give
+    the class alone."""
+    name = type(exc).__name__
+    quoting = (http.client.BadStatusLine, http.client.UnknownProtocol)
+    if isinstance(exc, quoting) and not isinstance(exc, http.client.RemoteDisconnected):
+        return name
+    try:
+        message = str(exc)
+    except Exception:                   # noqa: BLE001 - a transport's own exception class
+        return name
+    return _safe_cause(f"{name}: {message}" if message else name)
+
+
+def _refusal_text(code: str, part: str, cause: str) -> str:
+    return f"{code}: {cause} ({part})" if cause else f"{code}: {part}"
+
+
 class TransportError(Exception):
     """A transport failure. ``code`` is one of :data:`TRANSPORT_CODES`; ``part``
-    is one line naming the address or the limit."""
+    is one line naming the address or the limit; ``cause``, when the code is
+    ``unreachable`` because of an exception, is that exception's class and message."""
 
-    def __init__(self, code: str, part: object):
-        self.code, self.part = code, one_line(part)
-        super().__init__(f"{code}: {self.part}")
+    def __init__(self, code: str, part: object, cause: str = ""):
+        self.code, self.part, self.cause = code, one_line(part), _safe_cause(cause)
+        super().__init__(_refusal_text(code, self.part, self.cause))
 
 
 class ListUnreadable(PluginContractRefusal):
     """A list could not be read: a TransportError code, or ``not-json``,
-    ``bad-shape``, ``list-version``. ``str()`` is ``<code>: <part at fault>``."""
+    ``bad-shape``, ``list-version``. ``str()`` is ``<code>: <part at fault>``, or
+    ``<code>: <cause> (<part at fault>)`` when the TransportError had a cause."""
 
-    def __init__(self, code: str, part: object):
-        self.code, self.part = code, one_line(part)
-        super().__init__(f"{code}: {self.part}")
+    def __init__(self, code: str, part: object, cause: str = ""):
+        self.code, self.part, self.cause = code, one_line(part), _safe_cause(cause)
+        super().__init__(_refusal_text(code, self.part, self.cause))
 
 
 class FetchRefused(PluginContractRefusal):
     """``fetch`` refused: ``not-runnable`` (``reasons`` says why), ``artifact-host``,
     ``sha-mismatch``, ``manifest-mismatch``, ``not-a-wheel``, or a TransportError code."""
 
-    def __init__(self, code: str, part: object, reasons: "tuple[Reason, ...]" = ()):
+    def __init__(self, code: str, part: object, reasons: "tuple[Reason, ...]" = (),
+                 cause: str = ""):
         self.code, self.part, self.reasons = code, one_line(part), tuple(reasons)
-        super().__init__(f"{code}: {self.part}")
+        self.cause = _safe_cause(cause)
+        super().__init__(_refusal_text(code, self.part, self.cause))
 
 
 class SourcesRefused(PluginContractRefusal):
@@ -407,7 +439,7 @@ def _one_request(ctx, url: str, sink: Callable, max_bytes: int, deadline: _Deadl
     except (OSError, http.client.HTTPException, ValueError) as exc:
         if deadline.fired or isinstance(exc, TimeoutError):
             raise TransportError("timeout", f"no answer in time from {url}") from None
-        raise TransportError("unreachable", url) from None
+        raise TransportError("unreachable", url, cause=_cause_of(exc)) from None
     finally:
         conn.close()
 
@@ -458,9 +490,12 @@ def _transfer(transport: Callable, url: str, sink: Callable, kind: str) -> str:
                          max_redirects=MAX_REDIRECTS)
     except TransportError as exc:
         code = exc.code if exc.code in TRANSPORT_CODES else "unreachable"
-        raise refusal(code, exc.part) from None
-    except Exception:                   # noqa: BLE001 - any other failure of the transport
-        raise refusal("unreachable", url) from None
+        failed, part, cause = code, exc.part, exc.cause
+    except Exception as exc:            # noqa: BLE001 - any other failure of the transport
+        failed, part, cause = "unreachable", url, _cause_of(exc)
+    if cause:       # the host's name only: a path or a query may hold a signature
+        logger.warning("plug-in %s from %s: %s: %s", kind, urlsplit(url).hostname, failed, cause)
+    raise refusal(failed, part, cause=cause)
 
 
 # --------------------------------------------------------------------------- #

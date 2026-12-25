@@ -10,6 +10,33 @@ from compose_plugins.lifecycle import PluginManager
 
 PING, PONG = "plugins/hello_world/ping", "plugins/hello_world/pong"
 
+#: The source of ``write_raw(data)``, for a hostile test plug-in to include in its own: past the
+#: child's filter, right onto the inherited link. The link is found among the files the child
+#: has open, whatever their numbers: ``pass_fds`` keeps the host's number, and after a long
+#: test run that is past any fixed bound (a scan of fds 3 to 63 then wrote nothing, and the
+#: test waited out its timeout). No link at all is a loud error, not a silent return.
+#: The one copy: test_wave2_runner.py and phost_helpers.py both include it, before the class.
+WRITE_RAW_SRC = '''
+
+def write_raw(data):
+    import os as _os
+    import socket as _socket
+    for fd in sorted(int(n) for n in _os.listdir("/dev/fd")):
+        if fd < 3:
+            continue
+        try:
+            link = _socket.socket(fileno=fd)
+        except OSError:
+            continue
+        try:
+            if link.family == _socket.AF_UNIX:
+                link.sendall(data)
+                return
+        finally:
+            link.detach()
+    raise RuntimeError("write_raw: no AF_UNIX link among the open files")
+'''
+
 
 class TestHost(Host):
     __test__ = False

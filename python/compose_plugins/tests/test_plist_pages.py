@@ -281,7 +281,9 @@ def test_SCEN_PLIST_PAGE_MISSING_UNREACHABLE(tmp_path, monkeypatch):
         assert st == "200 OK" and f"/plugin/{D}'>{D}</a>" in page
         (line,) = re.findall(r'class="pm-list-missing">([^<]*)<', page)
         assert html.unescape(line).startswith('The list "maker" could not be read: unreachable: ')
-        assert "Traceback" not in page and "ConnectionRefusedError" not in page and len(line) <= 200
+        assert html.unescape(line).startswith(
+            'The list "maker" could not be read: unreachable: ConnectionRefusedError (')
+        assert "Traceback" not in page and len(line) <= 200
     assert net.count(source().address) == 1
     clock["t"] += plugin_list.LIST_FAILURE_TTL_S          # negative control: read again after the TTL
     wsgi(app, "", "/")

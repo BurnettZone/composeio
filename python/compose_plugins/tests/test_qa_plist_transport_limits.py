@@ -10,9 +10,9 @@ from __future__ import annotations
 import gc
 import json
 import os
+import shutil
 import socket
 import ssl
-import subprocess
 import threading
 import time
 import warnings
@@ -22,6 +22,7 @@ import pytest
 
 from compose_plugins import plugin_list as pl
 from compose_plugins.plugin_list import ListSource, ListUnreadable, TransportError
+from plist_helpers import make_ca
 
 MAX = 1048576
 
@@ -29,26 +30,23 @@ MAX = 1048576
 # --------------------------------------------------------------------------- #
 # fixtures: a test CA and a raw server whose every byte the test times
 # --------------------------------------------------------------------------- #
+def qa_pki(d: Path, tool: "str | None" = None) -> Path:
+    """ca.pem, srv.pem and srv.key for 127.0.0.1, and other.pem (an unrelated CA), in ``d``.
+
+    Made by the one generator of the plug-in list's tests, :func:`plist_helpers.make_ca`,
+    which names every extension itself: a certificate left to the openssl program's
+    defaults lacks the Authority Key Identifier with OpenSSL 1.1.1, LibreSSL and OpenSSL 4,
+    and Python 3.13's strict default context then refuses it (test_plist_test_pki.py)."""
+    make_ca(d, tool)
+    (d / "other").mkdir()
+    unrelated = make_ca(d / "other", tool, "compose-plugins plist unrelated CA")[0]
+    shutil.copyfile(unrelated, d / "other.pem")   # negative control
+    return d
+
+
 @pytest.fixture(scope="session")
 def pki(tmp_path_factory):
-    d = tmp_path_factory.mktemp("pki")
-    (d / "srv.ext").write_text("subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n"
-                               "keyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n")
-    (d / "ca.ext").write_text("basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n"
-                              "subjectKeyIdentifier=hash\n")
-
-    def run(*a):
-        subprocess.run(["openssl", *a], cwd=d, check=True, capture_output=True, timeout=60)
-    run("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-days", "2",
-        "-subj", "/CN=qa-delta-ca", "-addext", "basicConstraints=critical,CA:TRUE",
-        "-addext", "keyUsage=critical,keyCertSign,cRLSign")
-    run("req", "-newkey", "rsa:2048", "-nodes", "-keyout", "srv.key", "-out", "srv.csr", "-subj", "/CN=127.0.0.1")
-    run("x509", "-req", "-in", "srv.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
-        "-out", "srv.pem", "-days", "2", "-extfile", "srv.ext")
-    # a second, unrelated CA (negative control for verification)
-    run("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "other.key", "-out", "other.pem", "-days", "2",
-        "-subj", "/CN=qa-other-ca", "-addext", "basicConstraints=critical,CA:TRUE")
-    return d
+    return qa_pki(tmp_path_factory.mktemp("pki"))
 
 
 @pytest.fixture
@@ -679,6 +677,8 @@ def test_default_context_refuses_test_ca_and_wrong_ca(pki, ctx):
         with pytest.raises(ListUnreadable) as e:
             pl.read_list(ListSource("qa", srv.url()), transport=t)
         assert e.value.code == "unreachable"
+        assert e.value.cause.startswith("SSLCertVerificationError: "), e.value.cause
+        assert "unable to get local issuer certificate" in e.value.cause, e.value.cause   # unknown CA
     assert isinstance(read(srv.url(), ctx), pl.ParsedList)        # control
     srv.close()
 
@@ -689,6 +689,8 @@ def test_hostname_checked(pki, ctx):
     with pytest.raises(ListUnreadable) as e:
         read(f"https://localhost:{srv.port}/l", ctx)
     assert e.value.code == "unreachable"
+    assert e.value.cause.startswith("SSLCertVerificationError: "), e.value.cause
+    assert "Hostname mismatch" in e.value.cause, e.value.cause
     srv.close()
 
 
