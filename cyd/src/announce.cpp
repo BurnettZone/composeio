@@ -345,7 +345,7 @@ void announce_tick(uint32_t now_ms) {
     if (s_have_published && !s_full_due) {
         if (sample_transport(bus) != s_last_transport ||
             s_scene_hash != s_last_scene ||
-            sample_health(bus) != s_last_health)
+            ann_health_changed(s_last_health, sample_health(bus)))
             s_full_due = true;
     }
 

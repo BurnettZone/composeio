@@ -52,6 +52,7 @@
 #include "widgets/sprite.h"
 #include "widgets/button.h"
 #include "capture_http.h"
+#include "config_fallback.h"
 #include "bus_transport.h"
 #include "config_bus.h"
 #include "config_source.h"
@@ -378,18 +379,36 @@ static void announce_on_glass(const char* line) {
  * strategies, and NOTHING above this line knows which one ran — the scene
  * builder, the widgets and the canvas are handed identical bytes whichever
  * path delivered them.  Returns malloc'd text (caller frees) or nullptr. */
-static char* config_obtain(size_t* out_len) {
+static char* config_obtain(size_t* out_len, bool* live) {
     if (out_len) *out_len = 0;
+    if (live) *live = false;
     switch (config_source()) {
         case ConfigSource::Http: {
             size_t len = 0;
+            static bool s_had_scene = false;          /* a scene of this run exists (from the store or the cache) */
+            static uint32_t s_fetch_fail_run = 0;     /* failed fetches in a row */
             char* text = config_fetch(&len);
+            if (!text && config_use_cache_now(s_had_scene, ++s_fetch_fail_run, bus_binding_active_is_trial())) {
+                /* Store away at boot (a power cut, the store's host not back yet): run the scene the board kept, marked stale; a
+                 * later fetch that works replaces it.  Without this the board sat on a splash until the store came back. */
+                text = config_cache_load(&len);
+                if (text) {
+                    ESP_LOGW(TAG, "scene store unreachable at boot: running the cached scene");
+                    config_set_stale(true);
+                    s_had_scene = true;
+                    if (out_len) *out_len = len;
+                    return text;
+                }
+            }
             if (text) {
+                s_had_scene = true; s_fetch_fail_run = 0;
                 /* Every successful fetch refreshes the cache, whatever the
                  * strategy, so `config: cached` is a fallback that EXISTS
                  * rather than one somebody has to provision. */
                 config_cache_store(text, len);
-                config_set_stale(false);
+                /* The stale mark is NOT cleared here: only try_fetch_scene knows whether the board runs a scene built from
+                 * these bytes (config_stale_after_fetch). */
+                if (live) *live = true;
                 /* [CXC-REPOINT-CONFIRM] a 200 + non-empty body from the ACTIVE
                  * tier's store is the STORE plane of a commit-confirmed trial. */
                 bus_binding_note_store_ok();
@@ -463,20 +482,26 @@ static char* config_obtain(size_t* out_len) {
 static Scene* try_fetch_scene(ESP32Canvas& canvas, const PanelGeometry& geo,
                               bool force) {
     size_t len = 0;
-    char* text = config_obtain(&len);
+    bool live = false;     /* the bytes came from the store just now (not from the cache) */
+    char* text = config_obtain(&len, &live);
     if (!text) return nullptr;
 
     if (!force && s_config_text && len == s_config_len &&
         memcmp(text, s_config_text, len) == 0) {
         free(text);
+        /* The store has the bytes the board runs: the mark goes (sync_stale_mark tells the announcer and the glass). */
+        if (live) config_set_stale(config_stale_after_fetch(config_is_stale(), true, false));
         return nullptr;    /* unchanged */
     }
 
     Scene* scene = scene_build(text, len, canvas, geo);
     if (!scene) {
         free(text);
+        /* New bytes that do not build: the scene that runs stays, and so does the mark. */
+        if (live) config_set_stale(config_stale_after_fetch(config_is_stale(), false, false));
         return nullptr;
     }
+    if (live) config_set_stale(config_stale_after_fetch(config_is_stale(), false, true));
     free(s_config_text);
     s_config_text = text;
     s_config_len = len;
@@ -494,6 +519,28 @@ static Scene* try_fetch_scene(ESP32Canvas& canvas, const PanelGeometry& geo,
  * a member function directly. */
 static void bus_publish_state(const char* ns, const char* value) {
     bus_transport().publish_state(ns, value);
+}
+
+/* The stale mark as last given to the announcer (wire_scene sets it with every scene it wires). */
+static bool s_stale_published = false;
+
+/* Rows 0..kStaleBadgeRows-1 hold the CACHED badge (draw_stale_badge: y 2..18). */
+static constexpr int kStaleBadgeRows = 19;
+
+/* The poll found the SAME scene bytes, so wire_scene did not run.  The mark may still have changed: the store came back with the
+ * bytes the board kept, which is what a power cut usually leaves.  Tell the announcer, and redraw the rows of the badge when the
+ * scene is not one that redraws the whole frame every pass.  Takes the render lock itself; call it outside the lock. */
+static void sync_stale_mark(ESP32Canvas& canvas, Scene* scene) {
+    const bool now = config_is_stale();
+    ConfigStaleSync r = config_stale_sync(s_stale_published, now, scene_has_animation(scene));
+    if (!r.publish) return;
+    announce_set_config_stale(now);
+    s_stale_published = now;
+    if (r.repaint) {
+        capture_http_lock();
+        canvas.render_bands(draw_scene_cb, scene, 0, (kStaleBadgeRows - 1) / kDirtyBandHeight);
+        capture_http_unlock();
+    }
 }
 
 /* Point the bus subscriptions + capture server + publish hook at a
@@ -575,6 +622,7 @@ static void wire_scene(Scene* scene) {
             ? config_content_hash((const uint8_t*)s_config_text, s_config_len)
             : 0);
     announce_set_config_stale(config_is_stale());
+    s_stale_published = config_is_stale();
 
     ESP_LOGI(TAG, "[CXC-ER-RENDER] scene '%s' wired: %d bindings, "
              "%u bus subscriptions", scene_title(scene),
@@ -1555,6 +1603,8 @@ extern "C" void app_main(void) {
                 wire_scene(scene);
                 canvas.render_frame(draw_scene_cb, scene);
                 capture_http_unlock();
+            } else {
+                sync_stale_mark(canvas, scene);
             }
         }
 

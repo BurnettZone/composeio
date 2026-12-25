@@ -70,7 +70,7 @@ const char* MODULE_ID = "cio-ESP1";
 
 // --- WiFi ---
 void setupWiFi() {
-    Serial.printf("Connecting to WiFi: %s\n", WIFI_SSID);
+    Serial.println("Connecting to WiFi (login not logged)");
     WiFi.mode(WIFI_STA);
     WiFi.begin(WIFI_SSID, WIFI_PASS);
 
