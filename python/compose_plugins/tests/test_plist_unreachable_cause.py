@@ -1,6 +1,7 @@
-"""An ``unreachable`` outcome of the plug-in list says why: the error object's ``cause`` is the
-exception's class and message, and the page and the log show it. The cause never holds a URL's
-user part or query, nor bytes the server sent."""
+"""An ``unreachable`` outcome of the plug-in list says why: the error object's ``cause`` names
+the exception (its class, and the listed fields of the standard library's own), and the page and
+the log show it. It never holds a transport's own message, a URL's user part or query, or bytes
+the server sent."""
 from __future__ import annotations
 
 import html
@@ -70,8 +71,9 @@ def test_a_refused_fetch_carries_the_cause(tmp_path, caplog):
     (row,) = pm.mark(plugin_list.ParsedList(source(), (entry("0" * 64),)))
     with pytest.raises(FetchRefused) as exc:
         pm.fetch(row.entry, transport=FakeNet({artifact(): OSError("the wire is cut")}))
-    assert exc.value.code == "unreachable" and exc.value.cause == "OSError: the wire is cut"
-    assert "OSError: the wire is cut" in str(exc.value) and "fetch" in _logged(caplog)
+    assert exc.value.code == "unreachable" and exc.value.cause == "OSError"
+    assert "unreachable: OSError (" in str(exc.value) and "fetch" in _logged(caplog)
+    assert "wire" not in str(exc.value) + _logged(caplog)
 
 
 _SECRET_TEXT = "proxy https://someone:pa55word@proxy.invalid:8080/x?token=t0ken99 refused"
@@ -84,7 +86,10 @@ _SECRET_TEXT = "proxy https://someone:pa55word@proxy.invalid:8080/x?token=t0ken9
 def test_no_credential_or_query_in_the_cause_or_the_log(fault, caplog):
     address = "https://lists.invalid/p.json?key=qu3ry77"
     got = _read(address, FakeNet({address: fault()}))
-    assert "proxy.invalid:8080/x" in got.cause, got.cause       # the rest of the message stays
+    assert got.cause in ("OSError", "TransportError"), got.cause
+    net = TransportError("unreachable", "a.invalid", cause=_SECRET_TEXT)          # the second net
+    assert "proxy.invalid:8080/x" in net.cause, net.cause       # the rest of the message stays
+    assert not any(secret in net.cause for secret in ("pa55word", "someone", "t0ken99"))
     for secret in ("pa55word", "someone", "t0ken99"):
         assert secret not in got.cause and secret not in str(got)
     for secret in ("pa55word", "someone", "t0ken99", "qu3ry77"):

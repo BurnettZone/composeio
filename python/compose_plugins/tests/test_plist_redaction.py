@@ -40,6 +40,10 @@ def _clean(caplog, *texts) -> None:
         assert SECRET not in text, text
 
 
+#: an exception whose class name alone is longer than the page line
+_LongName = type("E" * 300, (Exception,), {})
+
+
 def _said(exc) -> tuple:
     return str(exc), exc.part, getattr(exc, "cause", "")
 
@@ -148,27 +152,29 @@ def test_the_page_line_shows_code_cause_and_host_and_no_secret(tmp_path, caplog)
     _, pm = make(tmp_path, auth=lambda env: env.get("_ident"))
     host = "a-rather-long-host-name.lists.example.invalid"
     address = f"https://{host}/a/long/path/to/the/list/of/plug-ins/plugins.json?{SIGNED}"
-    cause = f"cannot open {address} " + "and more words " * 20
     app = make_app(pm, list_sources=(ListSource("m" * 40, address),),
-                   list_transport=FakeNet({address: OSError(cause)}))
+                   list_transport=FakeNet({address: _LongName(f"cannot open {address}")}))
     page = wsgi(app, "", "/")[2]
     line = _missing_line(page)
-    assert line.startswith(f'The list "{"m" * 40}" could not be read: unreachable: OSError: ')
+    assert line.startswith(f'The list "{"m" * 40}" could not be read: unreachable: EEEE')
     assert line.endswith(f"... ({host})") and len(line) <= 200, line
     (record,) = [r for r in caplog.records if r.name == "compose_plugins.plugin_list"]
-    assert "and more words and more words" in record.getMessage()       # the log keeps the cause
+    assert "E" * 150 in record.getMessage()                             # the log keeps the cause
     _clean(caplog, page)
 
 
-def test_the_page_line_names_the_host_the_redirect_led_to(tmp_path, caplog):
+def test_the_page_line_names_the_host_the_redirect_led_to(ca, tmp_path, caplog):
     _, pm = make(tmp_path, auth=lambda env: env.get("_ident"))
-    address = f"https://lists.invalid/p.json?{SIGNED}"
-
-    def transport(url, **kw):
-        raise TransportError("unreachable", f"https://cdn.invalid/p?{SIGNED}", cause="OSError: cut")
-    app = make_app(pm, list_sources=(ListSource("maker", address),), list_transport=transport)
-    page = wsgi(app, "", "/")[2]
-    assert _missing_line(page).endswith("unreachable: OSError: cut (cdn.invalid)")
+    srv = RawTLS(ca[1], ca[2], lambda s_, s, p: answer(
+        s, 302, [("Location", f"https://localhost:9/p?{SIGNED}"), ("Content-Length", "0")]))
+    try:
+        app = make_app(pm, list_sources=(ListSource("maker", srv.url(f"/p.json?{SIGNED}")),),
+                       list_transport=transport_for(ca[0]))
+        page = wsgi(app, "", "/")[2]
+    finally:
+        srv.close()
+    line = _missing_line(page)
+    assert "unreachable: ConnectionRefusedError: " in line and line.endswith("(localhost)"), line
     _clean(caplog, page)
 
 
@@ -234,7 +240,7 @@ def test_redacting_twice_changes_nothing():
 # --------------------------------------------------------------------------- #
 def test_a_user_part_that_straddles_the_cut_is_removed(caplog):
     cause = "a" * 172 + f" u:{SECRET}" + "b" * 30 + "@h.invalid"      # the '@' is past character 200
-    got = _refusal(source().address, FakeNet({source().address: OSError(cause)}))
+    got = TransportError("unreachable", source().address, cause=cause)     # the second net
     assert len(got.cause) <= 200
     _clean(caplog, *_said(got))
 
@@ -245,8 +251,7 @@ def test_a_user_part_that_straddles_the_cut_is_removed(caplog):
 @pytest.mark.parametrize("around", ["auth u:{}@h.invalid failed", "connect to 'u:{}@h.invalid:443' failed"],
                          ids=["bare", "quoted"])
 def test_a_user_part_without_a_scheme_is_removed_whole(password, around, caplog):
-    got = _refusal(source().address,
-                   FakeNet({source().address: OSError(around.format(password))}))
+    got = TransportError("unreachable", source().address, cause=around.format(password))
     assert "<user removed>h.invalid" in got.cause and "u:" not in got.cause, got.cause
     _clean(caplog, *_said(got))
 
@@ -272,9 +277,9 @@ def test_a_redirect_to_another_scheme_is_named_only_as_removed(ca, location, cap
     _clean(caplog, *_said(got))
 
 
-def test_a_direct_read_hides_every_word_of_a_password_with_spaces(caplog):
+def test_a_direct_read_removes_an_address_with_spaces_whole(caplog):
     got = _refusal(f"https://u:one {SECRET} three@h.invalid/x")
-    assert got.part == '"https://<user removed>h.invalid/x"'
+    assert got.part == '"<address removed>"'
     _clean(caplog, *_said(got))
 
 
@@ -311,7 +316,7 @@ def test_the_page_line_never_cuts_the_host(tmp_path, labels, caplog):
     host = ("h" * 60 + ".") * labels + "lists.example.invalid"
     address = f"https://{host}/p.json"
     app = make_app(pm, list_sources=(ListSource("m" * 40, address),),
-                   list_transport=FakeNet({address: OSError("x" * 300)}))
+                   list_transport=FakeNet({address: _LongName()}))
     line = _missing_line(wsgi(app, "", "/")[2])
     assert line.endswith(f"... ({host})"), line
     assert labels or len(line) == 200, line

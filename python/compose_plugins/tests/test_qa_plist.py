@@ -630,7 +630,8 @@ def test_qa_unreadable_source_one_line_others_show(tmp_path):
     install(pm, fixture_copy(tmp_path, "v1"))
     st, _, page = wsgi(app, "", "/")
     assert st == "200 OK" and page.count('class="pm-list-missing"') == 1
-    assert '<p class="pm-list-missing">The list &quot;b&quot; could not be read: unreachable: b down</p>' in page
+    assert '<p class="pm-list-missing">The list &quot;b&quot; could not be read: unreachable: https://b.invalid/p.json</p>' in page
+    assert "b down" not in page        # a transport's own text is never shown
     assert page.count("<article ") == 2 and "hello_world" in page.split('class="pm-available"')[0]
     for bad in ("Traceback", "TransportError", "ListUnreadable"):
         assert bad not in page

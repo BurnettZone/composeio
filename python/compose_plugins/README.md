@@ -342,21 +342,44 @@ The codes, in a reason (`pm-reason-<code>`) or in a refusal (`<code>: <what is a
 | `FetchRefused` | `not-runnable`, `artifact-host`, `sha-mismatch`, `manifest-mismatch`, `not-a-wheel`, or a `TransportError` code |
 | `SourcesRefused` | `bad-sources` |
 
-An `unreachable` that came from an exception says which one: `TransportError`, `ListUnreadable` and
-`FetchRefused` hold its class and message in `cause` (for example `SSLCertVerificationError: ...
-Hostname mismatch ...`), `str()` is then `<code>: <cause> (<what is at fault>)`, and the logger
-`compose_plugins.plugin_list` writes a warning with the host's name and the cause. The page's line
-shows the code, the cause (cut to fit) and the host, which is never cut; the log keeps the cause,
-cut at 200 characters.
+An `unreachable` that came from an exception says which one, in `cause` on `TransportError`,
+`ListUnreadable` and `FetchRefused`; `str()` is then `<code>: <cause> (<what is at fault>)`, and the
+logger `compose_plugins.plugin_list` writes a warning with the host's name and the cause. The default
+transport gives the class name of the standard library's exception with these fields only: `errno`
+and `strerror` of an `OSError` or a `socket.gaierror`; `library`, `reason` and `verify_message` of an
+`ssl.SSLError` (for example `SSLCertVerificationError: [SSL: CERTIFICATE_VERIFY_FAILED] Hostname
+mismatch ...`). The page's line shows the code, the cause (cut to fit) and the host, which is never
+cut; the log keeps the cause, cut at 200 characters.
 
-No credential or signed query is ever shown or logged, with one exception: the host's `style_url` is
-linked as given, query included, because it is the operator's own stylesheet link and the page must
-use it (one with a user part is refused). In a refusal's `str()`, `part` and `cause`, on
-the page and in the log, a URL keeps its scheme, host, port and path; its user part, query and
-fragment are each replaced by a marker (`<user removed>`, `?<query removed>`,
-`#<fragment removed>`). An address whose host and port cannot be told from a user part is replaced
-whole (`<address removed>`). `plugin_list.safe_url` does this for one address. One limit: in free
-text written by a host's own transport, a password with spaces keeps its middle words.
+No credential or signed query is ever shown or logged by a refusal, because no text of a refusal
+(`str()`, `repr()`, `args`, `part`, `cause`, `reasons`, the page's line, the 409 page, the log) quotes
+free text. It is built only from:
+
+- the code, the library's own words and the numbers it measured;
+- addresses as `plugin_list.safe_url` renders them;
+- the class name of an underlying exception, the standard library's fields above and the HTTP status
+  code (never the reason phrase);
+- the source's configured name, on the page's line and in a `list/fetch` refusal;
+- of a list, an entry or a wheel's manifest, only a value that has the form of its field (an unknown
+  key of a list is named only when it is a plain word).
+
+A custom transport's own message is not shown, only its class name, because the library cannot tell
+what a text it did not build holds; a `TransportError` it raises keeps its code, and its `part`
+becomes the address that was asked for. A refusal is raised `from None`, so a logged traceback holds
+no original exception. A list's own texts (names, descriptions, the reasons of an invalid entry) are
+shown on the page as its content.
+
+`safe_url` keeps the scheme, host, port and path of an address and replaces its user part, query and
+fragment by markers (`<user removed>`, `?<query removed>`, `#<fragment removed>`). It replaces the
+whole address (`<address removed>`) when it does not render cleanly: it is neither
+`scheme://host[:port][path]` nor a path that starts with one `/`; it holds a space or another
+character RFC 3986 forbids (non-ASCII included); its host is longer than 253 characters; its host and
+port cannot be told from a user part; or its path holds another URL with a user part. One limit:
+`https://u:12/abc@host/x` is, by the rules of URLs, the host `u`, port 12 and a path, and is shown
+as one.
+
+The one thing shown as given is the host's `style_url`, linked on the page, query included, because
+it is the operator's own stylesheet link and the page must use it (one with a user part is refused).
 
 ## The conformance script
 
