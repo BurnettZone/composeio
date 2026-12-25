@@ -1,0 +1,27 @@
+{
+  "_comment": "Example tenant manifest for the container. Copy it to tenant.json and edit. `broker` is the name your broker goes by INSIDE the container; docker-compose.yml maps that name (BROKER_NAME, default mqtt-broker.local) to an address. If your broker wants a login, add \"username\" and \"password\" to the connector (tenant.json is not committed; keep it readable by you only). `http_host` 0.0.0.0 makes bus_storage listen on every address of the machine it runs on: right inside the container, where docker-compose.yml decides who can reach it (127.0.0.1 only, by default), but if you run it outside Docker it is open to every network of that computer; use 127.0.0.1 there.",
+  "tenant": "example",
+  "connectors": [
+    {
+      "type": "mqtt",
+      "broker": "mqtt-broker.local",
+      "port": 1883,
+      "app_id": "composeserver-example"
+    }
+  ],
+  "plugins": [
+    {
+      "plugin": "composeio.plugins.bus_storage:BusStoragePlugin",
+      "config": {
+        "data_dir": "/var/lib/composeio",
+        "serve_http": true,
+        "http_host": "0.0.0.0",
+        "http_port": 8420
+      }
+    },
+    {
+      "plugin": "time_service.plugin:TimeBasePublisherPlugin",
+      "config": {}
+    }
+  ]
+}

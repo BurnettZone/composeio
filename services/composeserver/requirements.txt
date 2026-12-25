@@ -1,0 +1,4 @@
+# What a ComposeServer container needs at run time. Not the render stack.
+paho-mqtt>=1.6.1,<3
+pydantic>=2.0
+PyYAML

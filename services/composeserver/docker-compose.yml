@@ -1,0 +1,68 @@
+# ComposeServer in a container.
+#
+#   cp .env.example .env ; cp tenant.example.json tenant.json     (then edit both)
+#   cd services/composeserver && docker compose up -d --build
+#
+# Settings come from .env beside this file (see .env.example); all have a default.
+services:
+  composeserver:
+    build:
+      # The repository root, so the image gets python/ and services/.
+      context: ../..
+      dockerfile: services/composeserver/Dockerfile
+    image: composeserver:local
+    container_name: ${CONTAINER_NAME:-composeserver}
+
+    # Must match the owner of STORE_DIR (the image's own user is 1000:1000).
+    user: "1000:1000"
+
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 20s
+
+    # The ports the plug-ins listen on, published. They have no login: 127.0.0.1 (the default) keeps them on this
+    # computer; set BIND_ADDRESS=0.0.0.0 in .env to let other computers in. A plug-in whose manifest opens another
+    # port (for example fingerprint_template_store, 8423) needs a line here too.
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:8420:8420"
+
+    # THE BROKER. A name ending in .local (mDNS) does not resolve inside a container, so the name your manifest
+    # gives the broker is mapped to an address here:
+    #   BROKER_ADDRESS=host-gateway (the default): the broker runs on this computer. The container reaches it by
+    #     Docker's host address (the bridge), which stays when the computer's own address changes or its link drops.
+    #     The broker must listen on that address too: not only on 127.0.0.1 (Mosquitto: a `listener 1883 127.0.0.1`
+    #     line AND a `listener 1883 <bridge address>` line, the bridge address being <docker-bridge-address>: see README.md, "The broker", for how to find it and for the
+    #     start order: a listener on an address that does not exist yet stops the whole broker).
+    #     Mosquitto 2 REFUSES anonymous clients on any listener you configure, unless you set `allow_anonymous true`
+    #     or give a `password_file` (and the user name and password in tenant.json). See README.md, "The broker".
+    #   BROKER_ADDRESS=<an address>: the broker is on another computer.
+    extra_hosts:
+      - "${BROKER_NAME:-mqtt-broker.local}:${BROKER_ADDRESS:-host-gateway}"
+
+    # Container logs: five files of 10 MB at most, the oldest dropped. Without this Docker keeps them without limit.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+    # Is ComposeServer answering? bus_storage's /health must reply 200. It does not need the broker, so a lost broker
+    # alone does not make the container unhealthy (ComposeServer reconnects by itself). A failed check only MARKS the
+    # container "unhealthy" (docker ps, docker inspect); Docker does not restart it for that. Keep the port equal to
+    # the bus_storage `http_port` in tenant.json. To mark a lost bus too, see "Health" in README.md.
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8420/health', timeout=5)"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
+
+    volumes:
+      # The store: documents, images, configs, the SQLite files.
+      - "${STORE_DIR:-./store}:/var/lib/composeio"
+      # The tenant manifest, read-only (any file name: set TENANT_FILE).
+      - "${TENANT_FILE:-./tenant.json}:/etc/composeio/tenant.json:ro"

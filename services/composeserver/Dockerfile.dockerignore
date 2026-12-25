@@ -1,0 +1,25 @@
+# What the build may see. Docker reads this file for services/composeserver/Dockerfile (BuildKit, the default of
+# `docker compose`); the last pattern that matches a path wins.
+# Everything is out of the build context, then the three trees the image needs are let back in, then the user's own
+# files (settings, tenant manifest, store, backups, overrides, keys, certificates, secrets, a virtualenv) are put out again wherever they lie.
+**
+!python/composeio
+!python/composebus
+!services
+services/composeserver
+!services/composeserver/requirements.txt
+**/__pycache__
+**/*.pyc
+**/.env
+**/.env.*
+**/tenant.json
+**/*tenant*.json
+!**/tenant.example.json
+**/store
+**/backups
+**/docker-compose.override.yml
+**/*.key
+**/*.pem
+**/secrets.yaml
+**/*.creds
+**/.venv

@@ -75,7 +75,7 @@ jobs:
         run: |
           "$RUNNER_TEMP/venv/bin/python" -I -m pip install --quiet pyyaml
           "$RUNNER_TEMP/venv/bin/python" -I -B -m pytest -q -rfEs -p no:cacheprovider -c /dev/null --rootdir=. --noconftest \
-            --import-mode=importlib tests/test_listen_register.py tests/test_merge_queue_render_gating.py
+            --import-mode=importlib tests/test_listen_register.py tests/test_composeserver_backup.py tests/test_merge_queue_render_gating.py
       - name: the tests of the leak check's re-read of the PR text
         # As the step above (its options, and pyyaml from it): these tests run the `text` step of `merge-gate` from this file.
         run: |
