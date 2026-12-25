@@ -97,7 +97,7 @@ def test_CXC_PC_V02_T_VERSION_GATES_THE_NEW_KEYS_constant_and_schema():
     assert "license" in s["properties"] and "eula" in s["properties"]
     assert "license" not in s["required"] and "eula" not in s["required"]
     assert "defined from contract 0.2" in s["description"]
-    assert cp().__version__ == "0.6.0"      # [CXC-PC-V05-VERSION-0-5] rule (7)
+    assert cp().__version__ == "0.6.1"      # [CXC-PC-V05-VERSION-0-5] rule (7)
 
 
 # =========================================================================== #
