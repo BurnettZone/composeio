@@ -229,6 +229,8 @@ bool config_source_on_bus_value(const char* ns, int kind, double num, bool b,
 /* The cache                                                           */
 /* ------------------------------------------------------------------ */
 
+static CacheTrust s_trust;   /* a write of the copy failed in this boot (config_cache_rule.h) */
+
 bool config_cache_store(const char* text, size_t len) {
     if (!text) return false;
     if (len == 0 || len > kConfigCacheMax) {
@@ -242,7 +244,10 @@ bool config_cache_store(const char* text, size_t len) {
     }
     ensure_nvs();
     nvs_handle_t h;
-    if (nvs_open(CXC_NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) return false;
+    if (nvs_open(CXC_NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) {
+        s_trust.stored(false);
+        return false;
+    }
     esp_err_t e = nvs_set_blob(h, CXC_NVS_KEY_CACHE, text, len);
     if (e == ESP_OK)
         e = nvs_set_u32(h, CXC_NVS_KEY_CACHE_HASH,
@@ -250,6 +255,7 @@ bool config_cache_store(const char* text, size_t len) {
     if (e == ESP_OK) e = nvs_set_u32(h, CXC_NVS_KEY_CACHE_BOOT, s_boots);
     if (e == ESP_OK) e = nvs_commit(h);
     nvs_close(h);
+    s_trust.stored(e == ESP_OK);
     if (e != ESP_OK) {
         ESP_LOGW(TAG, "config cache write failed (%s) — the board still runs, "
                  "but `config: cached` has nothing fresh to load",
@@ -279,9 +285,10 @@ static bool cache_bytes_equal(nvs_handle_t h, const char* text, size_t len) {
 }
 
 /* Does the stored copy hold these bytes, and was it confirmed at this boot?  Length and hash decide first (three small reads).
- * The bytes themselves are compared only when the copy is about to be confirmed again (not yet confirmed this boot: once per
- * boot): a copy confirmed this boot was either written from these bytes or compared then, and a claim that the copy is the
- * same must not rest on a 16-bit hash alone. */
+ * The bytes themselves are compared when the copy is about to be confirmed again (not yet confirmed this boot: once per boot)
+ * and while a write of the copy has failed in this boot and no write or compare has succeeded since (s_trust): a copy that a
+ * write or a compare confirmed this boot is the same bytes, and a claim that the copy is the same must not rest on a 16-bit hash
+ * alone. */
 static void cache_probe(const char* text, size_t len, bool* holds, bool* stamped) {
     *holds = false;
     *stamped = false;
@@ -293,7 +300,11 @@ static void cache_probe(const char* text, size_t len, bool* holds, bool* stamped
         nvs_get_u32(h, CXC_NVS_KEY_CACHE_HASH, &hash) == ESP_OK &&
         hash == config_content_hash((const uint8_t*)text, len)) {
         *stamped = nvs_get_u32(h, CXC_NVS_KEY_CACHE_BOOT, &boot) == ESP_OK && boot == s_boots;
-        *holds = *stamped || cache_bytes_equal(h, text, len);
+        *holds = !s_trust.compare_needed(*stamped);
+        if (!*holds) {
+            *holds = cache_bytes_equal(h, text, len);
+            s_trust.compared(*holds);
+        }
     }
     nvs_close(h);
 }

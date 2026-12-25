@@ -38,7 +38,8 @@ static constexpr uint32_t kConfigCacheAfterFailures = 2;
  * and, only if that file is missing, for the default file.  The answers:
  *   scene   an answer 200 with at least one byte that is not white space
  *   empty   an answer 200 with no body, or a body of nothing but white space (a lone newline)
- *   failed  anything else: 404, 500 or any other status, or no answer at all
+ *   failed  anything else: 404, 500 or any other status, no answer at all, or an answer 200 whose body could not be read (over the
+ *           32 KB limit of config_fetch.cpp, no memory for it, or a read error); http_fetch gives nothing for all of these
  * An empty answer is not a scene: it counts as a failed fetch (toward the fallback in config_use_cache_now), it does not confirm a
  * trial's store check (bus_binding_note_store_ok) and it is never built.  The store HAS the board's own file and it is empty, so
  * the default file is NOT asked: a generic scene must not replace the one that runs, nor be stored over its good copy.  Only a
@@ -52,6 +53,9 @@ static constexpr uint32_t kConfigCacheAfterFailures = 2;
  *   failed         empty / white  nothing (failed)     unchanged       unchanged     unchanged    not confirmed ("store-http-200")
  *   failed         failed         nothing (failed)     unchanged       unchanged     unchanged    not confirmed ("store-http-<status>"
  *                                                                                                  or "store-unreachable")
+ *   200, body not  asked           as the three "failed" rows above, by what the default file answers.  Today this is a failed
+ *   readable                       fetch that goes on to the default file, as for a missing own file, although the store HAS the
+ *                                  file; it is stated as it is and is expected to change.
  *
  * "Nothing (failed)" at boot (no scene yet) counts toward kConfigCacheAfterFailures: after two in a row the stored copy runs,
  * marked stale (not during a trial).  While a scene runs, nothing happens: the poll keeps what runs.  "Rule h" is
