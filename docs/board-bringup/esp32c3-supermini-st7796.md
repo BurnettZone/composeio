@@ -453,8 +453,10 @@ boards share, and three of them are not on the bench.
 
 ### 3. A full NVS partition starves everything, and the error names the wrong thing
 
-`config_cache_store()` writes the **whole scene** into NVS on every successful fetch — boot and every
-60 s re-poll. This board's scene is 8,139 B; the shared `partitions.csv` gives `nvs` 0x6000 = **24 KB**
+`config_cache_store()` stores the **whole scene** in NVS when a fetched scene builds and differs from the
+scene that runs, and at the first fetch of each boot (NVS itself skips a write whose value equals the
+stored one). When this was found it was handed over at every successful fetch, boot and every 60 s
+re-poll. This board's scene is 8,139 B; the shared `partitions.csv` gives `nvs` 0x6000 = **24 KB**
 (six pages) which also holds WiFi calibration. It filled and never recovered.
 
 The message was benign-sounding and accurate:
