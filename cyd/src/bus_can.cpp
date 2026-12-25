@@ -349,6 +349,12 @@ static void deliver(const twai_message_t& m) {
             ev.num = 0;
             break;
         case BusValueKind::None:
+            /* DLC == 0 on a STATE is a null (the value codec's empty value; Python decodes it to None): its own
+             * kind of event, which skips the restart intercept below.  Any other message type has no state: */
+            if (type == BusMessageType::State) {
+                ev.kind = BusEvent::Kind::Null;
+                break;
+            }
             /* DLC == 0: no value bytes at all.  COUNTED and said out loud —
              * until this line, a value the leaf discarded and a value never
              * sent were indistinguishable from every instrument on the board.
@@ -379,7 +385,8 @@ static void deliver(const twai_message_t& m) {
             return;
     }
 
-    if (restart_on_bus_value(ev.ns, (int)ev.kind, ev.num, ev.b, ev.str,
+    if (ev.kind != BusEvent::Kind::Null &&
+        restart_on_bus_value(ev.ns, (int)ev.kind, ev.num, ev.b, ev.str,
                              (uint32_t)(esp_timer_get_time() / 1000)))
         return;
 

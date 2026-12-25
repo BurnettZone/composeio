@@ -3,10 +3,12 @@
  *
  * What a null is on the way from a transport to a consumer: its own kind, kept by the one-event copy, kept by the
  * mailbox (the last word on a name wins, and the last word may be a null), and never a value.  The scene's answer to
- * a null is native_null_unset; the receive code of the transports is chip code (compiled, not run here).
+ * a null is native_null_unset; the receive code of the transports is chip code (compiled, not run here); what the
+ * framed wire's empty value decodes to, next to the values it must not be taken for, is checked below.
  *
  *   pio run -e native_bus_null && .pio/build/native_bus_null/program      Exit 0 = every check passed.
  */
+#include "bus_frame.h"
 #include "bus_mailbox.h"
 #include "bus_transport.h"
 #include "compose_scene.h"
@@ -90,6 +92,19 @@ int main() {
         }
         CHECK(!m.post(make<BusEvent>("n/extra", BusEvent::Kind::Null)));
         CHECK(m.dropped() == 1);
+    }
+    /* the framed wire (UART, CAN): the null is the empty value, and it is told apart from the values next to it.
+     * bus_uart.cpp and bus_can.cpp deliver a State with an empty value as a Null event; any other decode is as before. */
+    {
+        double num = -1;
+        char str[16] = "keep";
+        CHECK(bus_value_decode(nullptr, 0, &num, str, sizeof str) == BusValueKind::None);   /* Python: encode_value(None) = b"" */
+        const uint8_t unknown[] = {0xFD};
+        CHECK(bus_value_decode(unknown, 1, &num, str, sizeof str) == BusValueKind::Unknown);   /* "I do not know" is not a null */
+        const uint8_t zero[] = {0x00};
+        CHECK(bus_value_decode(zero, 1, &num, str, sizeof str) == BusValueKind::Number && num == 0);   /* 0 is a value */
+        const uint8_t hello[] = {5, 'h', 'e', 'l', 'l', 'o'};
+        CHECK(bus_value_decode(hello, sizeof hello, &num, str, sizeof str) == BusValueKind::String && !strcmp(str, "hello"));
     }
     printf("%d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;

@@ -447,6 +447,13 @@ static void deliver(const BusFrame& f) {
             ev.num = 0;
             break;
         case BusValueKind::None:
+            /* An empty value on a STATE is a null (Python: encode_value(None) is b"" and decode_value(b"") is
+             * None): it is delivered as its own kind of event and skips the restart intercept below.  Any other
+             * message type with an empty value has no state to deliver: */
+            if (f.type == BusMessageType::State) {
+                ev.kind = BusEvent::Kind::Null;
+                break;
+            }
             /* Python decodes an empty value to None — no state to deliver.
              * COUNTED AND SAID OUT LOUD, because until this line a value the
              * leaf discarded and a value never sent looked identical from
@@ -484,7 +491,8 @@ static void deliver(const BusFrame& f) {
      * restart command is consumed at RECEIVE time so the boot-loop guard
      * sees the true arrival time and a restart works even if the render
      * loop is wedged. */
-    if (restart_on_bus_value(ev.ns, (int)ev.kind, ev.num, ev.b, ev.str,
+    if (ev.kind != BusEvent::Kind::Null &&
+        restart_on_bus_value(ev.ns, (int)ev.kind, ev.num, ev.b, ev.str,
                              (uint32_t)(esp_timer_get_time() / 1000)))
         return;
 
