@@ -32,6 +32,7 @@
 
 #include "bus_mailbox.h"
 #include "bus_value_span.h"
+#include "bus_text_refusal.h"
 
 static const char* TAG = "bus_mqtt";
 
@@ -126,25 +127,19 @@ static const char* json_value(const char* s, const char* key) {
     return nullptr;
 }
 
-/* Copy a JSON string literal at *p* into buf (unescaping \" \\ \/;
- * other escapes copied through).  Returns false if not a string. */
-static bool json_string(const char* p, char* buf, size_t cap) {
-    if (!p || *p != '"' || cap == 0) return false;
-    p++;
-    size_t n = 0;
-    while (*p && *p != '"' && n + 1 < cap) {
-        char c = *p;
-        if (c == '\\' && p[1]) {
-            p++;
-            c = *p;
-            if (c == 'n') c = '\n';
-            else if (c == 't') c = '\t';
-        }
-        buf[n++] = c;
-        p++;
-    }
-    buf[n] = '\0';
-    return *p == '"';
+/* Copy a JSON string literal into buf (bus_text_refusal.h); too_long: it did not fit, and is refused, never cut. */
+static bool json_string(const char* p, char* buf, size_t cap, bool* too_long = nullptr) {
+    return bus_json_string(p, buf, cap, too_long);
+}
+
+/* A text longer than the room of an event is dropped whole (the board keeps its last value).  It is counted and said:
+ * the first time and then at most once every 10 seconds, with the total, so a sender cannot fill the log. */
+static BusTextRefusals s_refused;
+static void note_text_refused(const char* ns, size_t room) {
+    if (!s_refused.note(esp_timer_get_time())) return;
+    ESP_LOGW(TAG, "%s: text longer than the %u bytes this board holds - dropped, the last value stays "
+             "(%lu refused in total; one line every 10 s at most)",
+             ns, (unsigned)room, (unsigned long)s_refused.total);
 }
 
 /* Extract the ComposeBus namespace from a (topic, payload): the payload `ns`
@@ -344,7 +339,11 @@ static void handle_data(const char* topic, int topic_len,
     const char* val = json_value(payload, "val");
     if (!val) return;
     if (*val == '"') {
-        if (!json_string(val, ev.str, sizeof(ev.str))) return;
+        bool too_long = false;
+        if (!json_string(val, ev.str, sizeof(ev.str), &too_long)) {
+            if (too_long) note_text_refused(ev.ns, sizeof(ev.str) - 1);
+            return;
+        }
         ev.kind = BusEvent::Kind::String;
     } else if (strncmp(val, "true", 4) == 0) {
         ev.kind = BusEvent::Kind::Bool;
@@ -364,8 +363,7 @@ static void handle_data(const char* topic, int topic_len,
         const BusSpan sp = bus_structured_span(val, sizeof(ev.str), &n);
         if (sp == BusSpan::Unbalanced) return;  /* unbalanced — not a state */
         if (sp == BusSpan::Oversize) {
-            ESP_LOGW(TAG, "structured val too large (%u > %u) — %s dropped",
-                     (unsigned)n, (unsigned)sizeof(ev.str) - 1, ev.ns);
+            note_text_refused(ev.ns, sizeof(ev.str) - 1);
             return;
         }
         memcpy(ev.str, val, n);

@@ -161,8 +161,8 @@ BusValueKind bus_value_decode(const uint8_t* v, size_t n,
      * `str_len == len(data) - 1` branch). */
     if ((size_t)v[0] == n - 1 && utf8_valid(v + 1, n - 1)) {
         if (str && str_cap) {
-            size_t m = n - 1;
-            if (m > str_cap - 1) m = str_cap - 1;
+            const size_t m = n - 1;
+            if (m > str_cap - 1) return BusValueKind::Oversize;   /* refused, never cut */
             memcpy(str, v + 1, m);
             str[m] = '\0';
         }

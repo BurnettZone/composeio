@@ -368,6 +368,11 @@ static void deliver(const twai_message_t& m) {
                 }
             }
             return;
+        case BusValueKind::Oversize:
+            /* A frame carries 7 text bytes and the cap is at least 8 (bus_transport.h): not reachable.  Refused,
+             * never cut, if a build ever makes it so. */
+            ESP_LOGW(TAG, "%s: text of %u bytes does not fit - dropped", ns, (unsigned)m.data_length_code - 1);
+            return;
         case BusValueKind::Raw:
             ESP_LOGW(TAG, "%s: %u value bytes this codec will not guess at — "
                      "dropped", ns, (unsigned)m.data_length_code);

@@ -151,6 +151,22 @@ VALUE_TAG_FLOAT32 = 0xFF
 VALUE_TAG_UNKNOWN = 0xFD
 
 
+# The longest text a UART board takes, in UTF-8 bytes, with the default build: its event holds 96 bytes with the
+# terminator (CXC_BUS_STR_CAP_DEFAULT in cyd/src/bus_transport.h; a board built for more says so with its own
+# CXC_BUS_EVENT_STR_CAP_UART). A longer text is not cut by the board: it is refused whole, counted, and the board keeps
+# the value it had. The wire form itself carries up to 200 bytes (encode_value), so a sender that wants to be heard by a
+# default board keeps to this.
+UART_TEXT_LIMIT = 95
+
+
+def text_over_limit(value: Any, limit: int = UART_TEXT_LIMIT) -> bool:
+    """Is `value` a text whose UTF-8 form is longer than `limit` bytes (a board of the default build refuses it)?
+
+    Only str counts: numbers, bools, bytes (config chunks) and unknown are never text on the wire.
+    """
+    return isinstance(value, str) and len(value.encode("utf-8")) > limit
+
+
 def fits_small_int(value: int) -> bool:
     """Does this integer take the ONE-BYTE fast path?
 

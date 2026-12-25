@@ -59,7 +59,8 @@ import time
 
 from composeio.config_chunk import UART_CONTENT_BYTES
 from composeio.transport import BusMessage, MessageType
-from composeio.transport_uart import UARTTransport, register_namespace_hash, _reverse_hash
+from composeio.transport_uart import (UARTTransport, UART_TEXT_LIMIT, register_namespace_hash, _reverse_hash,
+                                      text_over_limit)
 from composeio.transport_mqtt import MQTTTransport
 
 from .config_server import BusStorageScenes, ConfigServer, config_namespace
@@ -71,6 +72,10 @@ UART_SOURCE = "uart"
 
 
 class UartMqttBridge:
+    #: Text bytes the slaved board takes (--text-limit). A longer text is still sent, and the board refuses it whole
+    #: and keeps its last value, so the bridge says so at the source.
+    text_limit = UART_TEXT_LIMIT
+
     def __init__(self, port: str, baud: int, broker: str, mqtt_port: int,
                  namespaces: list[str], app_id: str = "uart-bridge",
                  config_devices: list[str] | None = None,
@@ -83,6 +88,8 @@ class UartMqttBridge:
         self.up = 0        # UART -> MQTT
         self.down = 0      # MQTT -> UART
         self.unresolved = 0
+        self.too_long = 0   # MQTT -> UART texts over text_limit
+        self._warned_long: set[str] = set()
 
         # [SPEC:CXC-CONFIG-BUS] — the head-side config server, mounted INSIDE
         # the bridge rather than beside it. It has to be here: the leaf's
@@ -155,12 +162,25 @@ class UartMqttBridge:
         if msg.namespace not in self.namespaces:
             return                      # not wired across this link
         self.down += 1
+        self._note_long_text(msg)
         log.info("MQTT -> UART  %-24s = %-12r (src=%s)",
                  msg.namespace, msg.value, msg.source)
         try:
             self.uart.send(msg)
         except Exception:
             log.exception("failed to relay downward: %s", msg.namespace)
+
+    def _note_long_text(self, msg: BusMessage) -> None:
+        """Say, once per namespace, that a text is longer than the board takes: the board refuses it whole."""
+        if not text_over_limit(msg.value, self.text_limit):
+            return
+        self.too_long += 1
+        if msg.namespace in self._warned_long:
+            return
+        self._warned_long.add(msg.namespace)
+        log.warning("%s: a text of %d bytes is longer than the %d the board takes; the board will refuse it and keep "
+                    "its last value (said once for this namespace)", msg.namespace,
+                    len(msg.value.encode("utf-8")), self.text_limit)
 
     # -- lifecycle -------------------------------------------------------
 
@@ -202,8 +222,8 @@ class UartMqttBridge:
             self.uart.stop()
         finally:
             self.mqtt.stop()
-        log.info("bridge down. relayed up=%d down=%d unresolved=%d",
-                 self.up, self.down, self.unresolved)
+        log.info("bridge down. relayed up=%d down=%d unresolved=%d texts-too-long=%d",
+                 self.up, self.down, self.unresolved, self.too_long)
         if self.config is not None:
             # SILENCE IS IN THE SUMMARY. `ok`/`bad` between them can only
             # report a leaf that SPOKE; a transfer that went unanswered has to
@@ -256,6 +276,9 @@ def main() -> int:
                     help="delay between config frames (leaf rx-ring headroom)")
     ap.add_argument("--config-poll-sec", type=float, default=15.0,
                     help="how often to re-read scenes and push on change")
+    ap.add_argument("--text-limit", type=int, default=UART_TEXT_LIMIT, metavar="BYTES",
+                    help="the longest text, in UTF-8 bytes, the board takes (default %(default)s, a default build); "
+                         "a longer one is still sent, with a warning, and the board refuses it")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args()
 
@@ -277,6 +300,8 @@ def main() -> int:
                             bus_storage=args.bus_storage,
                             config_pace_ms=args.config_pace_ms,
                             config_poll_sec=args.config_poll_sec)
+
+    bridge.text_limit = args.text_limit
 
     def _sig(_signum, _frame):
         bridge._stop.set()

@@ -26,6 +26,7 @@
 #include "nvs.h"
 
 #include "bus_mailbox.h"
+#include "bus_text_refusal.h"
 
 static const char* TAG = "bus_uart";
 
@@ -239,6 +240,11 @@ static volatile uint32_t s_rx_frame_errors = 0;
  * one would make a healthy link report errors and would devalue the counter
  * that detects a real baud mismatch. */
 static volatile uint32_t s_rx_empty_values = 0;
+
+/* A text longer than the room of an event is refused whole, never cut: the board keeps its last value.  Counted, and
+ * said the first time and then at most once every 10 s with the total (bus_text_refusal.h).  Not a link fault, and
+ * not folded into s_rx_frame_errors for the same reason as the empty value above. */
+static BusTextRefusals s_refused;
 
 static const char* ns_for_hash(uint16_t h) {
     for (int i = 0; i < s_sub_count; i++)
@@ -460,6 +466,13 @@ static void deliver(const BusFrame& f) {
                              ns, (unsigned long)s_rx_empty_values);
                 }
             }
+            return;
+        case BusValueKind::Oversize:
+            if (s_refused.note(esp_timer_get_time()))
+                ESP_LOGW(TAG, "%s: text of %u bytes is longer than the %u this board holds - dropped, the last value "
+                         "stays (%lu refused in total; one line every 10 s at most)",
+                         ns, (unsigned)f.value_len - 1, (unsigned)sizeof(ev.str) - 1,
+                         (unsigned long)s_refused.total);
             return;
         case BusValueKind::Raw:
             ESP_LOGW(TAG, "%s: %u value bytes this codec will not guess "

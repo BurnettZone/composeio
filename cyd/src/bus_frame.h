@@ -129,9 +129,15 @@ enum class BusValueKind : uint8_t {
     String,   /* length-prefixed UTF-8                                  */
     Raw,      /* something this codec will not guess at — drop and log  */
     Unknown,  /* an explicit [0xFD] — "alive, and I do not know"        */
+    Oversize, /* a well-formed string longer than the room the caller   */
+              /* gave (str_cap - 1 bytes): refused whole, nothing written */
 };
 
-/* Decodes in PYTHON'S ORDER: a 5-byte TAGGED int32/float32 first (exact,
+/* A string that does not fit `str_cap - 1` bytes (and a terminator) is REFUSED: the result is `Oversize` and `str` is
+ * not touched.  It is never cut, because a cut text is a different text (and can end inside a multi-byte character).
+ * A caller that passes no buffer (`str` null or `str_cap` 0) does not ask for the text and gets `String` as before.
+ *
+ * Decodes in PYTHON'S ORDER: a 5-byte TAGGED int32/float32 first (exact,
  * never guessed); then 1 byte -> number; then a length-prefix that exactly
  * spans the rest and is valid UTF-8 -> string; else Raw.
  *

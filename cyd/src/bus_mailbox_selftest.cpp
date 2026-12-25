@@ -28,6 +28,7 @@
 #include "bus_mailbox.h"
 #include "bus_frame.h"
 #include "bus_value_span.h"
+#include "bus_text_refusal.h"
 
 #include <atomic>
 #include <cstdio>
@@ -361,44 +362,77 @@ static void test_plain_layout() {
 }
 
 /* ------------------------------------------------------------------ */
-/* (h) the limit of each transport: one byte under, at, over; a cut inside a UTF-8 character */
+/* (h) the limit of each transport: one byte under, at, over; a multi-byte character over the edge */
 /* ------------------------------------------------------------------ */
 /* The text a framed transport (UART, CAN) delivers comes from bus_value_decode(): it stores at most cap-1 bytes and a
- * terminator.  A string longer than that is cut at cap-1 bytes, with no flag and no log line, and the cut can fall
- * inside a multi-byte character.  That is what the code did before the cap became a setting; this test pins today's
- * behaviour so that a change of cap moves the cut and nothing else.  It is not a rule this test endorses: an
- * over-long string is better refused, which would change every UART board and is left for its own change.
- * The length byte of the wire form is one byte: no string is longer than 255. */
-static size_t decode_text(size_t len, size_t cap, std::string* out, BusValueKind* kind, bool utf8_straddle = false) {
+ * terminator.  A string longer than that is REFUSED (Oversize), never cut: nothing is written to the buffer, so a
+ * half text cannot reach a label, and no character is split.  The length byte of the wire form is one byte: no
+ * string is longer than 255. */
+static size_t decode_text(size_t len, size_t cap, std::string* out, BusValueKind* kind, bool utf8_straddle = false,
+                          bool* untouched = nullptr) {
     std::vector<uint8_t> v(len + 1, 'a');
     v[0] = (uint8_t)len;
     if (utf8_straddle && len >= 3) {            /* put a 3-byte character (U+20AC) so that it straddles byte cap-1 */
-        const size_t at = cap - 3;              /* text bytes cap-3, cap-2, cap-1: the cut after cap-1 bytes leaves two of the three */
+        const size_t at = cap - 3;              /* text bytes cap-3, cap-2, cap-1: the edge falls inside it */
         v[1 + at] = 0xE2; v[2 + at] = 0x82; v[3 + at] = 0xAC;
     }
     std::vector<char> buf(cap + 8, 'Q');
     double num = 0;
     *kind = bus_value_decode(v.data(), v.size(), &num, buf.data(), cap);
+    if (untouched) *untouched = (std::string(buf.data(), buf.size()) == std::string(buf.size(), 'Q'));
     *out = (*kind == BusValueKind::String) ? std::string(buf.data()) : std::string();
     return (*kind == BusValueKind::String) ? strlen(buf.data()) : 0;
 }
 static void test_framed_limits() {
     BusValueKind k;
     std::string t;
+    bool untouched = false;
     for (size_t cap : {(size_t)BUS_EVENT_STR_CAP_UART, (size_t)BUS_EVENT_STR_CAP_CAN, (size_t)32}) {
         /* one byte under, at, and over the room (cap-1 text bytes) */
         CHECK(decode_text(cap - 2, cap, &t, &k) == cap - 2 && k == BusValueKind::String, "cap %zu: one under fits whole", cap);
         CHECK(decode_text(cap - 1, cap, &t, &k) == cap - 1 && k == BusValueKind::String, "cap %zu: at the limit fits whole", cap);
+        CHECK(t == std::string(cap - 1, 'a'), "cap %zu: the text at the limit is whole", cap);
         if (cap + 1 <= 255) {
-            CHECK(decode_text(cap, cap, &t, &k) == cap - 1 && k == BusValueKind::String, "cap %zu: one over is cut to cap-1 (today's behaviour)", cap);
-            CHECK(t == std::string(cap - 1, 'a'), "cap %zu: the cut text is the head", cap);
+            decode_text(cap, cap, &t, &k, false, &untouched);
+            CHECK(k == BusValueKind::Oversize, "cap %zu: one over is refused", cap);
+            CHECK(untouched, "cap %zu: a refused text writes nothing", cap);
+            decode_text(cap + 50 <= 255 ? cap + 50 : 255, cap, &t, &k, false, &untouched);
+            CHECK(k == BusValueKind::Oversize && untouched, "cap %zu: far over is refused too", cap);
         }
-        /* a character that straddles the cut: the text ends inside it (today's behaviour), terminated, never longer than cap-1 */
+        /* a multi-byte character over the edge: refused whole, the buffer is not written, no half character */
         if (cap >= 8 && cap + 1 <= 255) {
-            const size_t n = decode_text(cap + 1, cap, &t, &k, true);
-            CHECK(k == BusValueKind::String && n == cap - 1, "cap %zu: straddling char: cut at cap-1 (%zu)", cap, n);
-            CHECK((uint8_t)t[cap - 3] == 0xE2 && (uint8_t)t[cap - 2] == 0x82 && t.size() == cap - 1, "cap %zu: the cut is inside the character", cap);
+            decode_text(cap + 1, cap, &t, &k, true, &untouched);
+            CHECK(k == BusValueKind::Oversize && untouched, "cap %zu: a character over the edge: refused, nothing written", cap);
+            /* and the same character wholly inside the room is kept whole */
+            const size_t at = cap - 4;
+            std::vector<uint8_t> v(cap, 'a'); v[0] = (uint8_t)(cap - 1);
+            v[1 + at] = 0xE2; v[2 + at] = 0x82; v[3 + at] = 0xAC;
+            std::vector<char> buf(cap, 'Q'); double num;
+            CHECK(bus_value_decode(v.data(), v.size(), &num, buf.data(), cap) == BusValueKind::String
+                  && (uint8_t)buf[at] == 0xE2 && (uint8_t)buf[at + 2] == 0xAC && strlen(buf.data()) == cap - 1,
+                  "cap %zu: a character inside the room is whole", cap);
         }
+        /* a short text after a long one: the long one left nothing behind */
+        {
+            std::vector<uint8_t> big(cap + 1, 'b'); big[0] = (uint8_t)cap;
+            const uint8_t small[4] = {3, 'o', 'k', '!'};
+            std::vector<char> buf(cap, 'Q'); double num;
+            CHECK(bus_value_decode(big.data(), big.size(), &num, buf.data(), cap) == BusValueKind::Oversize, "cap %zu: long one refused", cap);
+            CHECK(bus_value_decode(small, 4, &num, buf.data(), cap) == BusValueKind::String && !strcmp(buf.data(), "ok!"),
+                  "cap %zu: the short one after it is exactly itself", cap);
+        }
+    }
+    /* a caller that gives no buffer does not ask for the text: nothing to refuse */
+    {
+        std::vector<uint8_t> v(201, 'a'); v[0] = 200; double num;
+        CHECK(bus_value_decode(v.data(), v.size(), &num, nullptr, 0) == BusValueKind::String, "no buffer: the string is still a string");
+        char one[1];
+        CHECK(bus_value_decode(v.data(), v.size(), &num, one, 0) == BusValueKind::String, "no room given: still a string");
+    }
+    /* a string that is not valid UTF-8 stays Raw, long or not (the refusal comes after the shape is known) */
+    {
+        std::vector<uint8_t> v(201, 'a'); v[0] = 200; v[5] = 0xFF; char buf[96]; double num;
+        CHECK(bus_value_decode(v.data(), v.size(), &num, buf, sizeof buf) == BusValueKind::Raw, "a long invalid string is Raw, not Oversize");
     }
     /* the wire form cannot carry more than 255 text bytes, whatever the cap */
     {
@@ -413,6 +447,43 @@ static void test_framed_limits() {
         const uint8_t f[8] = {7, 'a','b','c','d','e','f','g'};
         char buf[BUS_EVENT_STR_CAP_CAN]; double num;
         CHECK(bus_value_decode(f, 8, &num, buf, sizeof buf) == BusValueKind::String && !strcmp(buf, "abcdefg"), "a full CAN frame");
+    }
+}
+
+/* (i) the MQTT string reader and the refusal count: the same edge, the same treatment */
+static void test_text_refusal() {
+    const size_t cap = BUS_EVENT_STR_CAP_MQTT;
+    for (size_t len : {cap - 2, cap - 1, cap, cap + 1, cap + 40}) {
+        std::string lit = "\"" + std::string(len, 'a') + "\"";
+        std::vector<char> buf(cap + 8, 'Q');
+        bool too_long = true;
+        const bool ok = bus_json_string(lit.c_str(), buf.data(), cap, &too_long);
+        if (len <= cap - 1) CHECK(ok && !too_long && strlen(buf.data()) == len, "mqtt string of %zu (cap %zu): taken whole", len, cap);
+        else CHECK(!ok && too_long, "mqtt string of %zu (cap %zu): refused and said to be too long", len, cap);
+    }
+    {   /* a literal that never ends is not "too long": it is malformed */
+        std::string lit = "\"" + std::string(cap - 3, 'a');
+        std::vector<char> buf(cap, 'Q'); bool too_long = true;
+        CHECK(!bus_json_string(lit.c_str(), buf.data(), cap, &too_long) && !too_long, "an unterminated string that fits is not too long");
+    }
+    {   /* a multi-byte character over the edge: refused too */
+        std::string lit = "\"" + std::string(cap - 2, 'a') + "\xE2\x82\xAC\"";
+        std::vector<char> buf(cap, 'Q'); bool too_long = false;
+        CHECK(!bus_json_string(lit.c_str(), buf.data(), cap, &too_long) && too_long, "a character over the edge: refused");
+    }
+    {   /* an escaped quote is one byte of text, as the wire gets it */
+        std::string lit = "\"" + std::string(cap - 2, 'a') + "\\\"\"";
+        std::vector<char> buf(cap, 'Q'); bool too_long = true;
+        CHECK(bus_json_string(lit.c_str(), buf.data(), cap, &too_long) && !too_long && strlen(buf.data()) == cap - 1, "an escaped quote counts as one byte");
+    }
+    {   /* the count: every refusal is counted; the line is for the first and then one in 10 s */
+        BusTextRefusals r;
+        CHECK(r.note(1000) && r.total == 1, "the first refusal is said");
+        CHECK(!r.note(2000) && !r.note(9999999) && r.total == 3, "the next ones within 10 s are counted, not said");
+        CHECK(r.note(1000 + kBusRefusalLogIntervalUs) && r.total == 4, "10 s after the line: said again, with the total");
+        CHECK(!r.note(1000 + kBusRefusalLogIntervalUs + 5) && r.total == 5, "and quiet again");
+        BusTextRefusals z;     /* a clock that starts at 0 must still say the first one */
+        CHECK(z.note(0) && !z.note(5) && z.total == 2, "the first is said at time 0, the next is not");
     }
 }
 
@@ -480,6 +551,7 @@ int main() {
     test_plain_layout();
     test_per_transport_caps();
     test_framed_limits();
+    test_text_refusal();
     test_profile_mix();
     test_two_tier();
     printf("\n%d passed, %d failed\n", s_pass, s_fail);
