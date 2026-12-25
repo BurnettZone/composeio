@@ -20,7 +20,8 @@
 // mDNS removed — requires IDF component registry in ESP-IDF v5.x
 // Device accessible via IP address (logged on connect)
 
-static const char* TAG = "wifi";
+/* NOT "wifi": that is the IDF driver's own tag, and wifi_init quiets it below.  This file's lines (the IP above all) must still print. */
+static const char* TAG = "wifi_link";
 
 /* Event group bits */
 #define WIFI_CONNECTED_BIT  BIT0
@@ -86,6 +87,11 @@ void wifi_init(void)
     }
     s_initialized = true;
 
+    /* The network name and password are credentials: keep them out of every log.  The IDF
+     * driver prints the SSID at INFO ("connected with <ssid>"), so quiet its tag first.
+     * That also quiets the driver's state and disconnect-reason lines; this file's own lines use TAG "wifi_link". */
+    esp_log_level_set("wifi", ESP_LOG_WARN);
+
     /* NVS is required by the WiFi driver */
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -132,7 +138,7 @@ void wifi_init(void)
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
 
-    ESP_LOGI(TAG, "WiFi station started — connecting to \"%s\"...", WIFI_SSID);
+    ESP_LOGI(TAG, "WiFi station started — connecting (login from wifi_config.h, not logged)...");
 
     /* Wait for connection (up to ~10s) */
     EventBits_t bits = xEventGroupWaitBits(

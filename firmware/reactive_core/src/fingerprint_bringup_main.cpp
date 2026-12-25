@@ -612,7 +612,7 @@ static void onMqttMessage(char* topic, uint8_t* payload, unsigned int length) {
 /* --- ONLINE setup: WiFi + MQTT, blocking with a bounded retry, exactly the
  * connectivity shape main.cpp already uses on the C3/other S3 envs. --------- */
 static bool connectWiFiBlocking(uint32_t timeout_ms = 15000) {
-    Serial.printf("[wifi] connecting to \"%s\"...\n", WIFI_SSID);
+    Serial.println("[wifi] connecting (login not logged)...");
     WiFi.mode(WIFI_STA);
     WiFi.begin(WIFI_SSID, WIFI_PASS);
     uint32_t t0 = millis();
