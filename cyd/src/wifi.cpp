@@ -7,6 +7,7 @@
  */
 
 #include "wifi.h"
+#include "wifi_retry.h"
 #include "wifi_config.h"
 
 #include <cstring>
@@ -16,6 +17,7 @@
 #include "esp_netif.h"
 #include "esp_event.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "nvs_flash.h"
 // mDNS removed — requires IDF component registry in ESP-IDF v5.x
 // Device accessible via IP address (logged on connect)
@@ -30,8 +32,12 @@ static const char* TAG = "wifi_link";
 static EventGroupHandle_t s_wifi_event_group = nullptr;
 static bool s_connected = false;
 static char s_ip_str[16] = "0.0.0.0";
-static int s_retry_count = 0;
+static WifiRetryState s_retry = {0, 0};
 static constexpr int kMaxRetries = 10;
+/* Fires a delayed reconnect (wifi_retry.h); null when it could not be created, then every attempt is made at once. */
+static esp_timer_handle_t s_retry_timer = nullptr;
+
+static void retry_timer_cb(void*) { esp_wifi_connect(); }
 
 /* ------------------------------------------------------------------ */
 /* Event handler                                                       */
@@ -44,19 +50,20 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
         esp_wifi_connect();
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         s_connected = false;
-        if (s_retry_count < kMaxRetries) {
-            esp_wifi_connect();
-            s_retry_count++;
-            ESP_LOGI(TAG, "Retrying connection (%d/%d)...", s_retry_count, kMaxRetries);
-        } else {
-            xEventGroupSetBits(s_wifi_event_group, WIFI_FAIL_BIT);
-            ESP_LOGE(TAG, "Failed to connect after %d retries", kMaxRetries);
-        }
+        /* Never give up: a link that is lost, or not there at boot, must come back by itself.  The policy (wifi_retry.h, host-tested)
+         * says how soon.  The FAIL bit only ends the boot-time wait.  This handler must not block, so a delayed attempt is a
+         * one-shot timer, not a sleep. */
+        const WifiRetryAction act = wifi_retry_on_disconnect(&s_retry, kMaxRetries);
+        if (act.delay_ms > 0 && s_retry_timer) esp_timer_start_once(s_retry_timer, (uint64_t)act.delay_ms * 1000);
+        else esp_wifi_connect();
+        if (act.log_retry) ESP_LOGI(TAG, "Retrying connection (%d/%d)...", act.attempt, kMaxRetries);
+        if (act.signal_failed) xEventGroupSetBits(s_wifi_event_group, WIFI_FAIL_BIT);
+        if (act.log_giving_up) ESP_LOGE(TAG, "No connection after %d retries; still trying in the background", kMaxRetries);
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         auto* event = static_cast<ip_event_got_ip_t*>(event_data);
         snprintf(s_ip_str, sizeof(s_ip_str), IPSTR, IP2STR(&event->ip_info.ip));
         ESP_LOGI(TAG, "Connected — IP: %s", s_ip_str);
-        s_retry_count = 0;
+        wifi_retry_on_connected(&s_retry);
         s_connected = true;
         xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
     }
@@ -101,6 +108,14 @@ void wifi_init(void)
     ESP_ERROR_CHECK(ret);
 
     s_wifi_event_group = xEventGroupCreate();
+
+    esp_timer_create_args_t retry_args = {};
+    retry_args.callback = &retry_timer_cb;
+    retry_args.name = "wifi_retry";
+    if (esp_timer_create(&retry_args, &s_retry_timer) != ESP_OK) {
+        s_retry_timer = nullptr;
+        ESP_LOGW(TAG, "no retry timer: reconnect attempts will follow each other without a pause");
+    }
 
     /* Network interface */
     ESP_ERROR_CHECK(esp_netif_init());
