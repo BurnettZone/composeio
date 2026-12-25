@@ -64,6 +64,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable, Deque, Dict, List, Optional, Tuple
+from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
@@ -96,7 +97,8 @@ class BusStorageScenes:
     per-device asset answers 404 — so `config: bus` and `config: http` deliver
     byte-identical scenes and a board cannot render differently depending on
     how its config reached it.  Any other failure of the per-device asset (another
-    status, no answer) gives nothing: the default file is not asked.
+    status, no answer, a 200 whose body cannot be read) gives nothing: the default
+    file is not asked, and no exception leaves `__call__`.
     """
 
     def __init__(self, base_url: str = "http://mqtt-broker.local:8420",
@@ -122,6 +124,12 @@ class BusStorageScenes:
             # say so and keep running (transport_registry.py's second rule).
             log.error("bus_storage UNREACHABLE at %s (%s) — this device's "
                       "config cannot be served until it is back", url, e)
+            return None, False
+        except HTTPException as e:
+            # A 200 whose body ends early (IncompleteRead), a reply that is not
+            # HTTP, a line too long: the answer cannot be read.  A failed fetch,
+            # like the board's own read error on a 200: never "missing".
+            log.warning("GET %s: the answer could not be read (%s: %s)", url, type(e).__name__, e)
             return None, False
 
     def __call__(self, device_id: str) -> Optional[bytes]:

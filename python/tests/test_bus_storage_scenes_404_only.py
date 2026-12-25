@@ -7,6 +7,7 @@ The store is faked at urlopen: no network.
 from __future__ import annotations
 
 import sys
+from http.client import BadStatusLine, IncompleteRead, LineTooLong
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 
@@ -24,10 +25,10 @@ DEF = "displays/default.compose.yaml"
 
 
 class _Resp:
-    status = 200
-
-    def __init__(self, body: bytes):
+    def __init__(self, body: bytes, status: int = 200, read_raises: Exception | None = None):
         self._b = body
+        self.status = status
+        self._raises = read_raises
 
     def __enter__(self):
         return self
@@ -36,6 +37,8 @@ class _Resp:
         return False
 
     def read(self):
+        if self._raises is not None:
+            raise self._raises
         return self._b
 
 
@@ -49,6 +52,8 @@ def _store(monkeypatch, answers):
         a = answers.get(path, 404)
         if isinstance(a, bytes):
             return _Resp(a)
+        if isinstance(a, _Resp):
+            return a
         if isinstance(a, Exception):
             raise a
         raise HTTPError(url, a, "x", None, None)
@@ -85,3 +90,32 @@ def test_a_failed_default_gives_nothing(monkeypatch, failure):
     asked = _store(monkeypatch, {OWN: 404, DEF: failure})
     assert _fetch() is None
     assert asked == [OWN, DEF]
+
+
+# A 200 whose body cannot be read is a failed fetch, not "missing" and not an exception that escapes: the default file
+# is not asked (the board's own read error on a 200 does the same, native_config_fetch).
+_UNREADABLE = [IncompleteRead(b"par", 40), BadStatusLine("not http"), LineTooLong("header line"), OSError("reset"),
+               ConnectionResetError("reset")]
+
+
+@pytest.mark.parametrize("error", _UNREADABLE, ids=lambda e: type(e).__name__)
+def test_an_unreadable_200_for_the_own_file_is_a_failed_fetch(monkeypatch, caplog, error):
+    asked = _store(monkeypatch, {OWN: _Resp(b"", read_raises=error), DEF: b"default"})
+    with caplog.at_level("WARNING", logger="uart_mqtt_bridge.config"):
+        assert _fetch() is None
+    assert asked == [OWN]
+    assert any("could not be read" in r.getMessage() or "UNREACHABLE" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("error", _UNREADABLE, ids=lambda e: type(e).__name__)
+def test_an_unreadable_200_for_the_default_file_gives_nothing(monkeypatch, error):
+    asked = _store(monkeypatch, {OWN: 404, DEF: _Resp(b"", read_raises=error)})
+    assert _fetch() is None
+    assert asked == [OWN, DEF]
+
+
+@pytest.mark.parametrize("error", [IncompleteRead(b"", 10), BadStatusLine("x")], ids=lambda e: type(e).__name__)
+def test_an_answer_that_is_not_http_is_a_failed_fetch(monkeypatch, error):
+    asked = _store(monkeypatch, {OWN: error, DEF: b"default"})
+    assert _fetch() is None
+    assert asked == [OWN]
