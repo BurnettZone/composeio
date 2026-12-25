@@ -49,7 +49,7 @@ from .assets import AssetManager
 from .behaviors import BehaviorEngine
 from .states import StateEngine
 from .damage import DamageRegion
-from .bindings import (AttrBinding, apply_binding, apply_expr_binding,
+from .bindings import (AttrBinding, _NO_UNSET, apply_binding, apply_expr_binding,
                        match_when)
 from .dsl import DslEvalError, EvalContext
 from .focus import FocusManager
@@ -920,6 +920,8 @@ class RenderApp:
             return
         self.bus.ensure_namespace(b.namespace, engine_config="json")
         self.bus.subscribe(b.namespace, _bcb)
+        if b.widget is not None:
+            b.unset = getattr(b.widget, b.attr, None)    # what a bus null puts back
         # apply the namespace's current value at wire-time
         current = self.bus.get_state(b.namespace)
         if current is not None:
@@ -1119,6 +1121,12 @@ class RenderApp:
         if b.widget is None:
             return
         if is_unknown(raw) and not getattr(b.widget, "wants_unknown", False):
+            return
+        if raw is None and b.unset is not _NO_UNSET:
+            # a bus null reads exactly as an unset namespace: the attribute goes back to what it held
+            # before the namespace spoke (the declared default, or the widget's own)
+            setattr(b.widget, b.attr, b.unset)
+            self.behaviors.notify_base_change(b.widget, b.attr, b.unset)
             return
         if apply_binding(b.widget, b, raw):
             self.behaviors.notify_base_change(

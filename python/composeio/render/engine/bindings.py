@@ -420,6 +420,9 @@ COLOR_ATTRS = frozenset({"color", "fill_color", "stroke_color", "background",
                          "icon_tint"})
 
 
+_NO_UNSET = object()      # AttrBinding.unset before the wiring has noted the attribute
+
+
 @dataclass
 class AttrBinding:
     """One attribute bound to a namespace ([CXC-BIND-ATTR]) — or, since
@@ -443,6 +446,9 @@ class AttrBinding:
     default: Any = None         # value until the namespace speaks
     widget: Any = None          # attached after widget construction
     expr: Any = None            # compiled dsl.Expression (value-expr site)
+    # what the attribute held before the namespace spoke: a bus null puts it back (a null reads
+    # exactly as an unset namespace: the declared default, or the widget's own value)
+    unset: Any = field(default=_NO_UNSET, repr=False, compare=False)
 
 
 @dataclass

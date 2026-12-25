@@ -39,6 +39,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include "bus_wire_codes.h"
 
@@ -46,25 +47,76 @@
  * `val` (e.g. the dradis/contacts contact array) arrives as Kind::String
  * carrying the raw JSON text verbatim — the consuming widget parses it.
  *
- * str capacity is TIERED: the Qualia framebuffer tier renders the DRADIS
- * contacts layer and needs a contract-sized contact array (~16 contacts;
- * the 16-deep arrival queue then holds ~18 KB — fine beside 8 MB PSRAM +
- * S3 SRAM).  The PSRAM-less band tier keeps the original 96 (its widget
- * set consumes no structured states; oversized ones are warn-dropped). */
+ * str capacity is a BUILD-TIME SETTING PER TRANSPORT, default as before:
+ *   CXC_BUS_EVENT_STR_CAP_MQTT / _UART / _CAN   bytes of `str` the transport accepts and its mailbox stores
+ * Defaults: the Qualia framebuffer tier renders the DRADIS contacts layer and needs a contract-sized contact
+ * array (~16 contacts) -> 1024 on every transport; every other tier keeps the original 96 (its widget set
+ * consumes no structured states; oversized ones are warn-dropped).
+ * A build that consumes one structured state of a few hundred bytes over ONE transport (MQTT) raises that
+ * transport only: the other transports' mailboxes stay as small as before.
+ * What it costs: a mailbox holds `slots` events of sizeof(BusEventT<cap>) bytes, so raising the cap by N bytes costs
+ * slots x N bytes of static RAM in THAT transport (bus_mqtt.cpp and bus_uart.cpp: kMaxSubs + kMaxPersist + 4
+ * slots each) and nothing in the others.  BUS_EVENT_STR_CAP is the largest of the three: the size of the one
+ * BusEvent a consumer (the render loop) reads into.  That event lives on the consumer's stack (main.cpp's drain,
+ * qualia_main.cpp, gauge_main.cpp, can_bringup_main.cpp), so it grows with the largest setting: with no setting
+ * it is the size it was before.  bus_mailbox_selftest prints the figures of the build.
+ *
+ * A build with ONE large state does not have to make every slot large:
+ *   CXC_BUS_MAILBOX_BIG_SLOTS_MQTT / _UART   (default 0) this many BIG slots of the transport's cap, and every other
+ *                                            slot at the default text size.  Then the cost is
+ *                                            slots x sizeof(BusEventT<default>) + big x sizeof(BusEventT<cap>). */
 #ifdef QUALIA_DISPLAY
-#define BUS_EVENT_STR_CAP 1024
+#define CXC_BUS_STR_CAP_DEFAULT 1024
 #else
-#define BUS_EVENT_STR_CAP 96
+#define CXC_BUS_STR_CAP_DEFAULT 96
 #endif
+#ifndef CXC_BUS_EVENT_STR_CAP_MQTT
+#define CXC_BUS_EVENT_STR_CAP_MQTT CXC_BUS_STR_CAP_DEFAULT
+#endif
+#ifndef CXC_BUS_EVENT_STR_CAP_UART
+#define CXC_BUS_EVENT_STR_CAP_UART CXC_BUS_STR_CAP_DEFAULT
+#endif
+#ifndef CXC_BUS_EVENT_STR_CAP_CAN
+#define CXC_BUS_EVENT_STR_CAP_CAN CXC_BUS_STR_CAP_DEFAULT
+#endif
+static constexpr int BUS_EVENT_STR_CAP_MQTT = CXC_BUS_EVENT_STR_CAP_MQTT;
+static constexpr int BUS_EVENT_STR_CAP_UART = CXC_BUS_EVENT_STR_CAP_UART;
+static constexpr int BUS_EVENT_STR_CAP_CAN = CXC_BUS_EVENT_STR_CAP_CAN;
+#ifndef CXC_BUS_MAILBOX_BIG_SLOTS_MQTT
+#define CXC_BUS_MAILBOX_BIG_SLOTS_MQTT 0
+#endif
+#ifndef CXC_BUS_MAILBOX_BIG_SLOTS_UART
+#define CXC_BUS_MAILBOX_BIG_SLOTS_UART 0
+#endif
+static constexpr int BUS_MAILBOX_BIG_SLOTS_MQTT = CXC_BUS_MAILBOX_BIG_SLOTS_MQTT;
+static constexpr int BUS_MAILBOX_BIG_SLOTS_UART = CXC_BUS_MAILBOX_BIG_SLOTS_UART;
+/* A setting below its lower bound would cut or refuse text the firmware itself exchanges without a word, so the
+ * build stops instead.  MQTT and UART: not below the default; the consumers of the text were written for the default
+ * size, and a smaller one would make a UART string cut and an MQTT string refused where they are taken whole today.
+ * CAN: at least 8, because a frame carries up to 7 text bytes and the terminator (bus_can.cpp); it may be set below
+ * the default to save the RAM of its queue. */
+static_assert(BUS_EVENT_STR_CAP_MQTT >= CXC_BUS_STR_CAP_DEFAULT, "CXC_BUS_EVENT_STR_CAP_MQTT must not be smaller than the default size (96, qualia_display 1024)");
+static_assert(BUS_EVENT_STR_CAP_UART >= CXC_BUS_STR_CAP_DEFAULT, "CXC_BUS_EVENT_STR_CAP_UART must not be smaller than the default size (96, qualia_display 1024)");
+static_assert(BUS_EVENT_STR_CAP_CAN >= 8, "CXC_BUS_EVENT_STR_CAP_CAN must be at least 8: a CAN frame carries 7 text bytes and the terminator");
+/* the text size of a REGULAR slot of each mailbox: the transport's cap, or the default when big slots carry the larger values */
+static constexpr int BUS_MAILBOX_STR_MQTT = (BUS_MAILBOX_BIG_SLOTS_MQTT > 0 && BUS_EVENT_STR_CAP_MQTT > CXC_BUS_STR_CAP_DEFAULT) ? CXC_BUS_STR_CAP_DEFAULT : BUS_EVENT_STR_CAP_MQTT;
+static constexpr int BUS_MAILBOX_STR_UART = (BUS_MAILBOX_BIG_SLOTS_UART > 0 && BUS_EVENT_STR_CAP_UART > CXC_BUS_STR_CAP_DEFAULT) ? CXC_BUS_STR_CAP_DEFAULT : BUS_EVENT_STR_CAP_UART;
+static constexpr int BUS_EVENT_STR_CAP =
+    (BUS_EVENT_STR_CAP_MQTT > BUS_EVENT_STR_CAP_UART ? BUS_EVENT_STR_CAP_MQTT : BUS_EVENT_STR_CAP_UART) > BUS_EVENT_STR_CAP_CAN
+        ? (BUS_EVENT_STR_CAP_MQTT > BUS_EVENT_STR_CAP_UART ? BUS_EVENT_STR_CAP_MQTT : BUS_EVENT_STR_CAP_UART)
+        : BUS_EVENT_STR_CAP_CAN;
 
-struct BusEvent {
+struct BusEventBase {
     enum class Kind : uint8_t { Number, Bool, String };
+};
 
+template <int STR>
+struct BusEventT : BusEventBase {
     char ns[96];
     Kind kind;
     double num;
     bool b;
-    char str[BUS_EVENT_STR_CAP];
+    char str[STR];
 
     /* WHY type AND scope ARE HERE (2026-08-12).  This struct used to be
      * {ns, kind, value} only — which is MQTT-shaped, because the MQTT
@@ -106,6 +158,29 @@ struct BusEvent {
      * the sieve consumes the event before any such reader exists. */
     bool unknown;
 };
+
+/* The event a consumer reads into: the largest cap of the build.  A transport builds its arrival in
+ * BusEventT<its own cap> and its mailbox stores that; poll() copies it out into this.  With no setting all
+ * three caps are equal and this is the one struct there always was. */
+typedef BusEventT<BUS_EVENT_STR_CAP> BusEvent;
+
+/* One event into another of a different text cap: every field, and the text up to its terminator (cut at the
+ * receiver's cap when that is smaller; the consumer's is the largest of the build, so a transport's event always fits). */
+template <int OUT, int IN>
+inline void bus_event_copy(BusEventT<OUT>* out, const BusEventT<IN>& in) {
+    if constexpr (OUT == IN) { *out = in; return; }       /* the same type: the plain copy, as before */
+    memcpy(out->ns, in.ns, sizeof out->ns);
+    out->kind = in.kind;
+    out->num = in.num;
+    out->b = in.b;
+    size_t n = strnlen(in.str, (size_t)IN - 1);
+    if (n > (size_t)OUT - 1) n = (size_t)OUT - 1;
+    memcpy(out->str, in.str, n);
+    out->str[n] = '\0';
+    out->type = in.type;
+    memcpy(out->scope, in.scope, sizeof out->scope);
+    out->unknown = in.unknown;
+}
 
 /* The transport contract.  One implementation is SELECTED per boot. */
 class BusTransport {

@@ -26,11 +26,14 @@
 #ifdef MAILBOX_CORPUS_TEST
 
 #include "bus_mailbox.h"
+#include "bus_frame.h"
+#include "bus_value_span.h"
 
 #include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -186,12 +189,299 @@ static void test_concurrent() {
           m.pending());
 }
 
+/* ------------------------------------------------------------------ */
+/* (f) the two-tier mailbox: regular slots for small text, big slots for the one large state */
+/* ------------------------------------------------------------------ */
+typedef BusMailbox<4, 32, 2, 200> TwoTier;
+static BusEventT<200> tt_ev(const char* ns, size_t len, char fill = 'v') {
+    BusEventT<200> e = {};
+    snprintf(e.ns, sizeof e.ns, "%s", ns);
+    e.kind = BusEvent::Kind::String;
+    memset(e.str, fill, len);
+    e.str[len] = '\0';
+    e.type = BusMessageType::State;
+    return e;
+}
+static void test_two_tier() {
+    CHECK(TwoTier::capacity() == 4 && TwoTier::big_capacity() == 2, "capacities");
+    {   /* small goes regular, large goes big, both come back whole */
+        TwoTier m;
+        CHECK(m.post(tt_ev("a", 10)) && m.post(tt_ev("big", 150)) && m.pending() == 2, "stored");
+        BusEventT<200> o = {};
+        int small = 0, large = 0;
+        while (m.poll(&o)) { if (strlen(o.str) == 10) ++small; if (strlen(o.str) == 150) ++large; }
+        CHECK(small == 1 && large == 1 && m.pending() == 0 && m.dropped() == 0, "both back");
+    }
+    {   /* a large value takes a big slot only: with both taken the third is a counted drop, regular slots stay free */
+        TwoTier m;
+        CHECK(m.post(tt_ev("b1", 100)) && m.post(tt_ev("b2", 100)), "two big");
+        CHECK(!m.post(tt_ev("b3", 100)) && m.dropped() == 1, "third large: dropped, counted");
+        CHECK(m.post(tt_ev("s1", 5)) && m.post(tt_ev("s2", 5)) && m.post(tt_ev("s3", 5)) && m.post(tt_ev("s4", 5)), "regular still free");
+        CHECK(!m.post(tt_ev("s5", 5)) && m.dropped() == 2, "everything full");
+        BusEventT<200> o = {};
+        int n = 0;
+        while (m.poll(&o)) ++n;
+        CHECK(n == 6 && m.pending() == 0, "six drained: %d", n);
+    }
+    {   /* a small value uses a free big slot when the regular ones are taken */
+        TwoTier m;
+        for (int i = 0; i < 4; ++i) { char ns[8]; snprintf(ns, sizeof ns, "r%d", i); CHECK(m.post(tt_ev(ns, 3)), "fill regular"); }
+        CHECK(m.post(tt_ev("extra", 3)) && m.dropped() == 0 && m.pending() == 5, "into a big slot");
+    }
+    {   /* coalescing holds across both kinds: a name is in one slot; the newest value wins whatever its size */
+        TwoTier m;
+        CHECK(m.post(tt_ev("x", 5, '1')) && m.post(tt_ev("x", 150, '2')) && m.pending() == 1, "small then large: moved, one slot");
+        CHECK(m.post(tt_ev("x", 7, '3')) && m.pending() == 1, "large then small: still one");
+        BusEventT<200> o = {};
+        CHECK(m.poll(&o) && strlen(o.str) == 7 && o.str[0] == '3' && !m.poll(&o), "the newest");
+        /* the value grew while both big slots are held by others: the old value stays, the new one is a counted drop */
+        CHECK(m.post(tt_ev("y", 5, 'a')) && m.post(tt_ev("p", 100)) && m.post(tt_ev("q", 100)), "setup");
+        CHECK(!m.post(tt_ev("y", 100, 'b')) && m.dropped() == 1, "no big slot for the grown value");
+        int seen_y = 0;
+        while (m.poll(&o)) if (!strcmp(o.ns, "y")) { ++seen_y; CHECK(strlen(o.str) == 5 && o.str[0] == 'a', "old value kept"); }
+        CHECK(seen_y == 1, "y once");
+    }
+    {   /* the slots of one kind never hold the other's text over the cap */
+        TwoTier m;
+        m.post(tt_ev("k", 31));                              /* 31 < 32: regular */
+        m.post(tt_ev("l", 32));                              /* 32: needs a big slot */
+        BusEventT<200> o = {};
+        int l32 = 0, k31 = 0;
+        while (m.poll(&o)) { if (strlen(o.str) == 32) ++l32; if (strlen(o.str) == 31) ++k31; }
+        CHECK(l32 == 1 && k31 == 1, "edge of the regular size");
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* (g) the span of a structured value (what bus_mqtt.cpp delivers)      */
+/* ------------------------------------------------------------------ */
+static void test_span() {
+    size_t n = 0;
+    CHECK(bus_structured_span("{\"a\":1} rest", 100, &n) == BusSpan::Ok && n == 7, "balanced, stops at the end");
+    { const char* t = "[1,[2,3],{\"b\":[]}]"; CHECK(bus_structured_span(t, 100, &n) == BusSpan::Ok && n == strlen(t), "nested"); }
+    { const char* t = "{\"s\":\"}\"}"; CHECK(bus_structured_span(t, 100, &n) == BusSpan::Ok && n == strlen(t), "a bracket in a string does not count"); }
+    { const char* t = "{\"s\":\"\\\"}\"}"; CHECK(bus_structured_span(t, 100, &n) == BusSpan::Ok && n == strlen(t), "an escaped quote does not end the string"); }
+    CHECK(bus_structured_span("{\"a\":1}", 8, &n) == BusSpan::Ok && n == 7, "exactly cap-1 fits");
+    CHECK(bus_structured_span("{\"a\":1}", 7, &n) == BusSpan::Oversize && n == 7, "cap bytes do not fit with the terminator");
+    CHECK(bus_structured_span("{\"a\":[1,2", 100, &n) == BusSpan::Unbalanced, "never ends: not a state");
+    CHECK(bus_structured_span("{\"a\":\"x]}", 100, &n) == BusSpan::Unbalanced, "a bracket inside an open string never closes the value");
+    std::string big = "{\"k\":\"" + std::string(2000, 'z') + "\"}";
+    CHECK(bus_structured_span(big.c_str(), 1026, &n) == BusSpan::Oversize && n == big.size(), "large balanced");
+    /* the limit of a larger MQTT size (1026: up to 1025 bytes of value and the terminator), one under, at, one over */
+    for (size_t len : {(size_t)1024, (size_t)1025, (size_t)1026, (size_t)1027}) {
+        std::string v = "{\"k\":\"" + std::string(len - 8, 'z') + "\"}";
+        const BusSpan sp = bus_structured_span(v.c_str(), 1026, &n);
+        CHECK(v.size() == len && n == len && sp == (len <= 1025 ? BusSpan::Ok : BusSpan::Oversize), "span of %zu at cap 1026", len);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* (e) the text cap is a setting PER TRANSPORT */
+/* ------------------------------------------------------------------ */
+/* Built twice (platformio.ini): native_mailbox with no setting (every cap the default, as before) and
+ * native_mailbox_profile with MQTT set to 1026 bytes of text in two big slots (UART and CAN as before). */
+static void test_per_transport_caps() {
+    constexpr int kSlots = 32;                           /* kMaxSubs + kMaxPersist + 4 in bus_mqtt.cpp / bus_uart.cpp */
+    typedef BusMailbox<kSlots, BUS_MAILBOX_STR_MQTT, BUS_MAILBOX_BIG_SLOTS_MQTT, BUS_EVENT_STR_CAP_MQTT> MqttBox;
+    typedef BusMailbox<kSlots, BUS_MAILBOX_STR_UART, BUS_MAILBOX_BIG_SLOTS_UART, BUS_EVENT_STR_CAP_UART> UartBox;
+    const size_t mqtt_b = MqttBox::storage_bytes(), uart_b = UartBox::storage_bytes();
+    printf("  caps: mqtt %d (regular slots %d, big slots %d)  uart %d  can %d  consumer %d bytes of text; event %zu / %zu / %zu bytes\n",
+           BUS_EVENT_STR_CAP_MQTT, BUS_MAILBOX_STR_MQTT, BUS_MAILBOX_BIG_SLOTS_MQTT, BUS_EVENT_STR_CAP_UART, BUS_EVENT_STR_CAP_CAN, BUS_EVENT_STR_CAP,
+           sizeof(BusEventT<BUS_EVENT_STR_CAP_MQTT>), sizeof(BusEventT<BUS_EVENT_STR_CAP_UART>), sizeof(BusEventT<BUS_EVENT_STR_CAP_CAN>));
+    printf("  static RAM of the two mailboxes (%d slots each): mqtt %zu  uart %zu bytes\n", kSlots, mqtt_b, uart_b);
+#ifdef MAILBOX_PROFILE_TEST
+    /* the profile build: MQTT takes a 1024-byte state in two big slots, UART and CAN as before */
+    CHECK(BUS_EVENT_STR_CAP_MQTT == 1026 && BUS_MAILBOX_BIG_SLOTS_MQTT == 2 && BUS_MAILBOX_STR_MQTT == 96, "profile mqtt");
+    CHECK(BUS_EVENT_STR_CAP_UART == 96 && BUS_EVENT_STR_CAP_CAN == 96 && BUS_MAILBOX_BIG_SLOTS_UART == 0 && BUS_MAILBOX_STR_UART == 96, "profile uart, can");
+    CHECK(BUS_EVENT_STR_CAP == 1026, "the consumer's event holds the largest");
+    CHECK(uart_b < (size_t)kSlots * 250, "the uart mailbox did not grow: %zu", uart_b);
+    CHECK(mqtt_b - uart_b >= 2 * sizeof(BusEventT<1026>) && mqtt_b - uart_b <= 2 * sizeof(BusEventT<1026>) + 16, "mqtt costs two big slots: %zu", mqtt_b - uart_b);
+    CHECK(mqtt_b < (size_t)kSlots * sizeof(BusEventT<1026>) / 3, "far below every slot being big: %zu", mqtt_b);
+#else
+    /* no setting: every cap is what it was before (96 here, 1024 on the Qualia tier) and all are equal */
+#ifdef QUALIA_DISPLAY
+    CHECK(BUS_EVENT_STR_CAP == 1024, "qualia default");
+#else
+    CHECK(BUS_EVENT_STR_CAP == 96, "default as before");
+#endif
+    CHECK(BUS_EVENT_STR_CAP_MQTT == BUS_EVENT_STR_CAP && BUS_EVENT_STR_CAP_UART == BUS_EVENT_STR_CAP && BUS_EVENT_STR_CAP_CAN == BUS_EVENT_STR_CAP, "all equal");
+    CHECK(BUS_MAILBOX_BIG_SLOTS_MQTT == 0 && BUS_MAILBOX_BIG_SLOTS_UART == 0, "no big slots by default");
+    CHECK(mqtt_b == uart_b, "same size");
+    CHECK(sizeof(BusEvent) == sizeof(BusEventT<BUS_EVENT_STR_CAP_UART>), "BusEvent is what it was");
+#endif
+    /* a 1024-byte state passes the MQTT-sized box whole (when the cap allows it) and arrives in the consumer's event intact */
+    if (BUS_EVENT_STR_CAP_MQTT >= 1026) {
+        MqttBox box;
+        BusEventT<BUS_EVENT_STR_CAP_MQTT> ev = {};
+        snprintf(ev.ns, sizeof ev.ns, "example/structured/state");
+        ev.kind = BusEvent::Kind::String;
+        for (size_t len : {(size_t)391, (size_t)1024, (size_t)1025}) {
+            std::string text(len, 'x');
+            text[0] = '{'; text[len - 1] = '}';
+            memcpy(ev.str, text.data(), len);
+            ev.str[len] = '\0';
+            ev.type = BusMessageType::State;
+            CHECK(box.post(ev), "post %zu", len);
+            BusEvent out = {};
+            CHECK(box.poll(&out) && !strcmp(out.ns, ev.ns) && strlen(out.str) == len && !strcmp(out.str, text.c_str()) && out.kind == BusEvent::Kind::String, "intact %zu", len);
+        }
+    }
+    /* a copy into a smaller text cap cuts at the terminator, never past it */
+    {
+        BusEventT<400> big = {};
+        snprintf(big.ns, sizeof big.ns, "n");
+        memset(big.str, 'z', 399); big.str[399] = '\0';
+        BusEventT<16> small = {};
+        memset(small.str, 'Q', sizeof small.str);
+        bus_event_copy(&small, big);
+        CHECK(strlen(small.str) == 15 && small.str[15] == '\0', "cut to the receiver's cap, terminated");
+        BusEventT<16> tiny = {};
+        BusEventT<400> back = {};
+        snprintf(tiny.str, sizeof tiny.str, "hello");
+        bus_event_copy(&back, tiny);
+        CHECK(!strcmp(back.str, "hello"), "small into big");
+    }
+    /* the fields other than the text survive the copy */
+    {
+        BusEventT<400> a = {};
+        snprintf(a.ns, sizeof a.ns, "some/ns"); a.kind = BusEvent::Kind::Bool; a.b = true; a.num = 2.5;
+        a.type = BusMessageType::State; snprintf(a.scope, sizeof a.scope, "local"); a.unknown = true;
+        BusEventT<96> c = {};
+        bus_event_copy(&c, a);
+        CHECK(!strcmp(c.ns, "some/ns") && c.kind == BusEvent::Kind::Bool && c.b && c.num == 2.5 && !strcmp(c.scope, "local") && c.unknown && c.type == BusMessageType::State, "fields");
+    }
+}
+
+
+/* a mailbox with no large slots is the plain one: the same bytes as before the large slots existed */
+struct PlainLayout { BusEventT<96> slot[32]; bool pending[32]; int pending_count; uint32_t dropped; };
+static void test_plain_layout() {
+    CHECK(sizeof(BusMailbox<32, 96>) == sizeof(PlainLayout), "no large slots: no extra bytes (%zu vs %zu)", sizeof(BusMailbox<32, 96>), sizeof(PlainLayout));
+    CHECK(sizeof(BusEventT<96>) == sizeof(BusEvent) || BUS_EVENT_STR_CAP != 96, "a 96-byte event is the one it was");
+}
+
+/* ------------------------------------------------------------------ */
+/* (h) the limit of each transport: one byte under, at, over; a cut inside a UTF-8 character */
+/* ------------------------------------------------------------------ */
+/* The text a framed transport (UART, CAN) delivers comes from bus_value_decode(): it stores at most cap-1 bytes and a
+ * terminator.  A string longer than that is cut at cap-1 bytes, with no flag and no log line, and the cut can fall
+ * inside a multi-byte character.  That is what the code did before the cap became a setting; this test pins today's
+ * behaviour so that a change of cap moves the cut and nothing else.  It is not a rule this test endorses: an
+ * over-long string is better refused, which would change every UART board and is left for its own change.
+ * The length byte of the wire form is one byte: no string is longer than 255. */
+static size_t decode_text(size_t len, size_t cap, std::string* out, BusValueKind* kind, bool utf8_straddle = false) {
+    std::vector<uint8_t> v(len + 1, 'a');
+    v[0] = (uint8_t)len;
+    if (utf8_straddle && len >= 3) {            /* put a 3-byte character (U+20AC) so that it straddles byte cap-1 */
+        const size_t at = cap - 3;              /* text bytes cap-3, cap-2, cap-1: the cut after cap-1 bytes leaves two of the three */
+        v[1 + at] = 0xE2; v[2 + at] = 0x82; v[3 + at] = 0xAC;
+    }
+    std::vector<char> buf(cap + 8, 'Q');
+    double num = 0;
+    *kind = bus_value_decode(v.data(), v.size(), &num, buf.data(), cap);
+    *out = (*kind == BusValueKind::String) ? std::string(buf.data()) : std::string();
+    return (*kind == BusValueKind::String) ? strlen(buf.data()) : 0;
+}
+static void test_framed_limits() {
+    BusValueKind k;
+    std::string t;
+    for (size_t cap : {(size_t)BUS_EVENT_STR_CAP_UART, (size_t)BUS_EVENT_STR_CAP_CAN, (size_t)32}) {
+        /* one byte under, at, and over the room (cap-1 text bytes) */
+        CHECK(decode_text(cap - 2, cap, &t, &k) == cap - 2 && k == BusValueKind::String, "cap %zu: one under fits whole", cap);
+        CHECK(decode_text(cap - 1, cap, &t, &k) == cap - 1 && k == BusValueKind::String, "cap %zu: at the limit fits whole", cap);
+        if (cap + 1 <= 255) {
+            CHECK(decode_text(cap, cap, &t, &k) == cap - 1 && k == BusValueKind::String, "cap %zu: one over is cut to cap-1 (today's behaviour)", cap);
+            CHECK(t == std::string(cap - 1, 'a'), "cap %zu: the cut text is the head", cap);
+        }
+        /* a character that straddles the cut: the text ends inside it (today's behaviour), terminated, never longer than cap-1 */
+        if (cap >= 8 && cap + 1 <= 255) {
+            const size_t n = decode_text(cap + 1, cap, &t, &k, true);
+            CHECK(k == BusValueKind::String && n == cap - 1, "cap %zu: straddling char: cut at cap-1 (%zu)", cap, n);
+            CHECK((uint8_t)t[cap - 3] == 0xE2 && (uint8_t)t[cap - 2] == 0x82 && t.size() == cap - 1, "cap %zu: the cut is inside the character", cap);
+        }
+    }
+    /* the wire form cannot carry more than 255 text bytes, whatever the cap */
+    {
+        std::vector<uint8_t> v(257, 'a'); v[0] = 255;       /* length byte says 255, 256 bytes follow: not a string */
+        char buf[400]; double num;
+        CHECK(bus_value_decode(v.data(), v.size(), &num, buf, sizeof buf) != BusValueKind::String, "a length byte that does not match is not a string");
+        std::vector<uint8_t> w(256, 'a'); w[0] = 255;       /* 255 and 255 bytes follow: the largest string */
+        CHECK(bus_value_decode(w.data(), w.size(), &num, buf, sizeof buf) == BusValueKind::String && strlen(buf) == 255, "255 bytes with a cap of 400: whole");
+    }
+    /* a classic CAN frame holds 8 data bytes: 7 text bytes, far under any cap */
+    {
+        const uint8_t f[8] = {7, 'a','b','c','d','e','f','g'};
+        char buf[BUS_EVENT_STR_CAP_CAN]; double num;
+        CHECK(bus_value_decode(f, 8, &num, buf, sizeof buf) == BusValueKind::String && !strcmp(buf, "abcdefg"), "a full CAN frame");
+    }
+}
+
+/* many small events beside one large one, and the big slots all taken, in the type a profile build uses
+ * (32 regular slots of 96, two big slots of 1026), whatever this build's own setting is */
+typedef BusMailbox<32, 96, 2, 1026> ProfileBox;
+static BusEventT<1026> pf_ev(const char* ns, size_t len, char fill = 'v') {
+    BusEventT<1026> e = {};
+    snprintf(e.ns, sizeof e.ns, "%s", ns);
+    e.kind = BusEvent::Kind::String;
+    memset(e.str, fill, len);
+    e.str[len] = '\0';
+    e.type = BusMessageType::State;
+    return e;
+}
+static void test_profile_mix() {
+    CHECK(ProfileBox::capacity() == 32 && ProfileBox::big_capacity() == 2, "profile box capacities");
+    /* the edges of the regular slot: 95 bytes is regular, 96 needs a big slot, 1025 is the most a big slot holds */
+    {
+        ProfileBox m;
+        CHECK(m.post(pf_ev("e95", 95)) && m.post(pf_ev("e96", 96)) && m.post(pf_ev("e1025", 1025)) && m.pending() == 3, "edges stored");
+        BusEventT<1026> o = {};
+        size_t seen[3] = {0, 0, 0}; int n = 0;
+        while (m.poll(&o)) { seen[n < 3 ? n : 2] = strlen(o.str); ++n; }
+        CHECK(n == 3 && m.dropped() == 0, "three out");
+        size_t sum = seen[0] + seen[1] + seen[2];
+        CHECK(sum == 95 + 96 + 1025, "every length intact (%zu)", sum);
+    }
+    /* 32 small events beside one large one: all 33 arrive whole, none dropped */
+    {
+        ProfileBox m;
+        for (int i = 0; i < 32; ++i) { char ns[16]; snprintf(ns, sizeof ns, "s%02d", i); CHECK(m.post(pf_ev(ns, 20 + i, (char)('a' + i % 26))), "small %d", i); }
+        CHECK(m.post(pf_ev("large", 700, 'L')) && m.dropped() == 0 && m.pending() == 33, "33 stored");
+        BusEventT<1026> o = {};
+        int n = 0, large = 0, small_ok = 0;
+        while (m.poll(&o)) {
+            ++n;
+            if (!strcmp(o.ns, "large")) { large += (strlen(o.str) == 700 && o.str[0] == 'L' && o.str[699] == 'L'); }
+            else { int i = atoi(o.ns + 1); small_ok += (strlen(o.str) == (size_t)(20 + i) && o.str[0] == (char)('a' + i % 26)); }
+        }
+        CHECK(n == 33 && large == 1 && small_ok == 32, "all whole: %d %d %d", n, large, small_ok);
+    }
+    /* both big slots taken: a third large value is a counted drop, the regular slots still take small ones, and a
+     * drained big slot is free again */
+    {
+        ProfileBox m;
+        CHECK(m.post(pf_ev("L1", 500)) && m.post(pf_ev("L2", 500)), "two large");
+        CHECK(!m.post(pf_ev("L3", 500)) && m.dropped() == 1, "third large: counted drop");
+        for (int i = 0; i < 32; ++i) { char ns[16]; snprintf(ns, sizeof ns, "s%02d", i); CHECK(m.post(pf_ev(ns, 10)), "small beside full big slots %d", i); }
+        CHECK(m.pending() == 34, "34 pending: %d", m.pending());
+        BusEventT<1026> o = {};
+        bool freed = false;
+        while (m.poll(&o)) { if (!strcmp(o.ns, "L1") || !strcmp(o.ns, "L2")) { freed = true; break; } }
+        CHECK(freed && m.post(pf_ev("L3", 500)), "a drained big slot takes the next large value");
+    }
+}
+
 int main() {
     printf("bus_mailbox_selftest — coalescing inbound mailbox\n");
     test_coalesce();
     test_retained_flood();
     test_drop_boundary();
     test_concurrent();
+    test_span();
+    test_plain_layout();
+    test_per_transport_caps();
+    test_framed_limits();
+    test_profile_mix();
+    test_two_tier();
     printf("\n%d passed, %d failed\n", s_pass, s_fail);
     if (s_fail == 0) { printf("ALL PASS\n"); return 0; }
     return 1;
