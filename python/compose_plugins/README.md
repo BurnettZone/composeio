@@ -336,7 +336,7 @@ The codes, in a reason (`pm-reason-<code>`) or in a refusal (`<code>: <what is a
 | where | codes |
 |---|---|
 | `Reason` of an invalid entry | `missing-field`, `bad-field`, `unknown-field`, `duplicate` |
-| `Reason` of a blocked entry | `contract`, `python`, `platform`, `host`, `requirements` |
+| `Reason` of a blocked entry | `contract`, `python`, `platform`, `host`, `requirements`; `bad-field` for a hand-made `Entry` whose `hosts` or `platforms` is not a tuple or list |
 | `TransportError` | `unreachable`, `timeout`, `http-status`, `not-https`, `redirect-limit`, `too-large` |
 | `ListUnreadable` | a `TransportError` code, `not-json`, `bad-shape`, `list-version` |
 | `FetchRefused` | `not-runnable`, `artifact-host`, `sha-mismatch`, `manifest-mismatch`, `not-a-wheel`, or a `TransportError` code |

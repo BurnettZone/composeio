@@ -5,6 +5,7 @@ of a server's header or of a list is never shown. Every planted secret starts wi
 from __future__ import annotations
 
 import errno
+import hashlib
 import html
 import logging
 import os
@@ -439,3 +440,143 @@ def test_r3_the_page_line_never_splits_a_marker():
         assert line.count("<") == line.count(">"), (k, line)
         seen += "<user removed>" in line
     assert seen
+
+
+# --------------------------------------------------------------------------- #
+# A part is shown as the value that was checked, never through the caller's object
+# --------------------------------------------------------------------------- #
+class _Posing(str):
+    """A string whose own rendering is not its value."""
+
+    def __format__(self, spec):
+        return "QZXformat"
+
+    def __str__(self):
+        return "QZXstr"
+
+
+class _EqualsAll:
+    __hash__ = object.__hash__
+
+    def __eq__(self, other):
+        return True
+
+    def __str__(self):
+        return "QZXequals"
+
+
+def test_a_plain_code_of_a_custom_transport_is_kept(caplog):
+    got = _read(_raising(lambda: TransportError("timeout", "x")), "https://h.invalid/p")
+    assert got.code == "timeout" and str(got) == "timeout: https://h.invalid/p"
+
+
+@pytest.mark.parametrize("given, shown", [(_Posing("unreachable"), "unreachable"),
+                                          (_Posing("timeout"), "timeout"),
+                                          (_EqualsAll(), "unreachable")],
+                         ids=["posing", "posing-timeout", "equals-all"])
+def test_a_custom_transports_code_object_is_never_formatted(caplog, given, shown):
+    src = ListSource("maker", "https://h.invalid/p")
+    got = _read(_raising(lambda: TransportError(given, "x", cause="c")), src.address)
+    assert type(got.code) is str and got.code == shown
+    _clean(caplog, *_said(got), str(got.code), plugin_list.page_text(got, src))
+
+
+@pytest.mark.parametrize("changed", [{"hosts": (_Posing("otherhost"),)},
+                                     {"contract": _Posing("9.9")},
+                                     {"platforms": (_Posing("windows"),)},
+                                     {"platforms": (_Posing("plan9"),)}],
+                         ids=["host", "contract", "platform", "other-platform"])
+def test_an_entry_value_that_is_not_a_plain_string_is_not_shown(tmp_path, caplog, changed):
+    _, pm = make(tmp_path)
+    with pytest.raises(FetchRefused) as exc:
+        pm.fetch(_hand_made(**changed), transport=FakeNet())
+    assert "(not shown)" in str(exc.value)
+    _clean(caplog, *_said(exc.value))
+
+
+@pytest.mark.parametrize("name, value", [("hosts", "qzxsecret"), ("hosts", None),
+                                         ("platforms", "qzxsecret"), ("platforms", "amacosb")])
+def test_hosts_or_platforms_that_are_no_tuple_are_a_bad_field(tmp_path, name, value):
+    _, pm = make(tmp_path)
+    with pytest.raises(FetchRefused) as exc:
+        pm.fetch(_hand_made(**{name: value}), transport=FakeNet())
+    assert [r.code for r in exc.value.reasons] == ["bad-field"]
+    assert exc.value.reasons[0].text.startswith(f"{name}: expected ")
+    assert "q, z, x" not in str(exc.value) and "qzxsecret" not in str(exc.value)
+
+
+def test_hosts_and_platforms_given_as_lists_are_still_read(tmp_path):
+    _, pm = make(tmp_path)
+    with pytest.raises(FetchRefused) as exc:
+        pm.fetch(_hand_made(hosts=["gnomon"], platforms=["plan9"]), transport=FakeNet())
+    assert [r.code for r in exc.value.reasons] == ["platform", "host"]
+    assert "written for gnomon;" in str(exc.value)
+
+
+@pytest.mark.parametrize("changed, code", [
+    ({"repository": _Posing("other/repo")}, "artifact-host"),
+    ({"sha256": _Posing("0" * 64)}, "sha-mismatch"),
+    ({"sha256": _Posing(hashlib.sha256(b"x").hexdigest())}, "not-a-wheel")],
+    ids=["repository", "sha256", "staged-name"])
+def test_an_entry_string_is_shown_and_used_as_its_value(tmp_path, caplog, changed, code):
+    _, pm = make(tmp_path)
+    with pytest.raises(FetchRefused) as exc:
+        pm.fetch(_hand_made(**changed), transport=FakeNet({artifact(): b"x"}))
+    assert exc.value.code == code
+    _clean(caplog, *_said(exc.value))
+
+
+def test_a_source_name_and_address_are_shown_as_their_values(tmp_path, caplog):
+    _, pm = make(tmp_path, auth=lambda env: env.get("_ident"))
+    src = ListSource(_Posing("maker"), _Posing("https://h.invalid/p"))
+    net = FakeNet({"https://h.invalid/p": OSError()})
+    status, _, page = wsgi(make_app(pm, list_sources=(src,), list_transport=net), "", "/")
+    assert status.startswith("200") and 'The list &quot;maker&quot;' in page
+    _clean(caplog, page)
+
+
+class _Slices(str):
+    """An address whose slices and stripped form are not its value."""
+
+    def __getitem__(self, key):
+        return "QZXslice"
+
+    def lstrip(self, chars=None):
+        return "https://qzxstripped.invalid/p"
+
+
+def test_an_address_is_read_as_its_value_in_the_refusal_and_the_log(caplog):
+    with pytest.raises(ListUnreadable) as exc:
+        plugin_list.read_list(ListSource("maker", _Slices("https://h.invalid/p")),
+                              transport=_raising(OSError))
+    assert str(exc.value) == "unreachable: OSError (https://h.invalid/p)"
+    assert "from h.invalid: " in caplog.text and "qzx" not in caplog.text.lower()
+
+
+# --------------------------------------------------------------------------- #
+# Nothing stays chained, and the log's cause is cut like the refusal's
+# --------------------------------------------------------------------------- #
+def test_a_list_that_is_not_utf8_chains_nothing(caplog):
+    raw = b'{"plugins": [], "k": "QZXlist\xff"}'
+    got = _read(FakeNet({"https://h.invalid/p": raw}), "https://h.invalid/p")
+    assert got.code == "not-json"
+    _clean(caplog, *_said(got))
+
+
+def test_a_failing_list_sources_callable_chains_nothing(tmp_path, caplog):
+    _, pm = make(tmp_path, auth=lambda env: env.get("_ident"))
+
+    def sources():
+        raise RuntimeError("QZXcallable")
+    app = make_app(pm, list_sources=sources)
+    with pytest.raises(SourcesRefused) as exc:
+        app._list.current()
+    _clean(caplog, *_said(exc.value))
+
+
+def test_the_log_cuts_a_custom_transports_class_name_like_the_cause(caplog):
+    name = "A" * 300
+    got = _read(_raising(type(name, (Exception,), {})), "https://h.invalid/p")
+    assert got.cause == name[:200]
+    logged = [r.getMessage() for r in caplog.records if r.name == plugin_list.__name__]
+    assert logged == [f"plug-in list from h.invalid: unreachable: {name[:200]}"]

@@ -145,8 +145,10 @@ class _ListSection:
     def current(self) -> tuple:
         """This request's sources: () for none; SourcesRefused for an invalid set."""
         try:
-            got = self._sources() if callable(self._sources) else self._sources
+            got, failed = self._sources() if callable(self._sources) else self._sources, False
         except Exception:               # noqa: BLE001 - the host's own callable failed
+            failed = True
+        if failed:      # outside the handler: the callable's exception is not chained
             raise SourcesRefused("the host's list_sources failed") from None
         if isinstance(got, tuple) and not got:
             return ()
@@ -633,7 +635,7 @@ class PluginManagerApp:
     def _missing(name: str, why: str, fitted: bool = False) -> str:
         """The one line for a list that cannot be read, cut to 200 characters unless
         ``why`` is already ``fitted`` to it (:func:`plugin_list.page_text`)."""
-        text = f'The list "{name}" could not be read: {why}'
+        text = f'The list "{str.__str__(name)}" could not be read: {why}'
         line = plugin_list.one_line(text, len(text) if fitted else 200)
         return f'<p class="pm-list-missing">{e(line)}</p>'
 

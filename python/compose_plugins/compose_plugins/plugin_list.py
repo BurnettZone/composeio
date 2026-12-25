@@ -34,7 +34,7 @@ import tempfile
 import threading
 import time
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http.client import HTTPSConnection
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -176,6 +176,7 @@ def safe_url(url: object) -> str:
     (``https://name:password/...``); or its path holds a URL with a user part."""
     if not isinstance(url, str):
         return f"<{type(url).__name__}, not an address>"
+    url = str.__str__(url)          # the value itself, whatever a subclass would show
     if not _URI_RE.fullmatch(_MARKER_RE.sub("", url)):
         return _NO_ADDRESS
     scheme = _SCHEME_RE.match(url)
@@ -282,7 +283,8 @@ def _outcome(exc: Exception, url: str) -> "tuple[str, str, str]":
     if not isinstance(exc, TransportError):
         return "unreachable", safe_url(url), name
     code = getattr(exc, "code", None)
-    code = code if code in TRANSPORT_CODES else "unreachable"
+    # the library's own string, never the transport's object, which may only equal one
+    code = next((c for c in TRANSPORT_CODES if str.__eq__(c, code) is True), "unreachable")
     if getattr(exc, "_own", None) is _OWN:
         return code, exc.part, exc.cause
     named = getattr(exc, "cause", "") or type(exc) is not TransportError
@@ -638,8 +640,8 @@ def _transfer(transport: Callable, url: str, sink: Callable, kind: str) -> str:
     except Exception as exc:            # noqa: BLE001 - any failure of the transport
         failed, part, cause = _outcome(exc, url)
     if cause:       # the host's name only: a path or a query may hold a signature
-        host = _NO_ADDRESS if safe_url(url) == _NO_ADDRESS else urlsplit(url).hostname
-        logger.warning("plug-in %s from %s: %s: %s", kind, host, failed, cause)
+        host = _NO_ADDRESS if safe_url(url) == _NO_ADDRESS else urlsplit(str.__str__(url)).hostname
+        logger.warning("plug-in %s from %s: %s: %s", kind, host, failed, _clean(cause, 200))
     raise refusal(failed, part, cause=cause) from None     # outside the handler: nothing chained
 
 
@@ -660,6 +662,8 @@ def _strict_json(raw: bytes) -> Any:
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
+        text = None
+    if text is None:    # outside the handler: the error, which holds the list, is not chained
         raise ListUnreadable("not-json", "the list is not UTF-8") from None
     if _nesting_depth_exceeds(text, MAX_NESTING_DEPTH):
         raise ListUnreadable("not-json", f"the list nests deeper than {MAX_NESTING_DEPTH} levels")
@@ -735,7 +739,7 @@ def artifact_problem(url: object, repository: object) -> "str | None":
         return ("expected https://github.com/<repository>/releases/download/<tag>/<file>, "
                 "for example https://github.com/owner/name/releases/download/v1.0.0/x.whl")
     if m.group(1).lower() != repository.lower():
-        return f"the release is not of this entry's repository {repository}"
+        return f"the release is not of this entry's repository {str.__str__(repository)}"
     return None
 
 
@@ -810,9 +814,15 @@ def _python_fails(requires: object, env: HostEnvironment) -> bool:
 
 
 def _shown(value: object, known: object) -> str:
-    """``value`` when it has the form of its field, else a placeholder: a refusal quotes no
-    free text of an entry (a hand-made Entry is not checked)."""
-    return str(value) if known else "(not shown)"
+    """``value`` when it is a plain string of the form of its field, else a placeholder: a
+    refusal quotes no free text of an entry (a hand-made Entry is not checked)."""
+    return value if type(value) is str and known else "(not shown)"
+
+
+def _not_a_sequence(name: str) -> Reason:
+    """The fault of a hand-made Entry's ``hosts`` or ``platforms`` that is no tuple or list: a
+    string there would be read, and shown, one character at a time."""
+    return reason("bad-field", f"{name}: {_CHECKS[name](None, {})}")
 
 
 def runnable_reasons(entry: Entry, environment: "HostEnvironment | None",
@@ -832,11 +842,15 @@ def runnable_reasons(entry: Entry, environment: "HostEnvironment | None",
         said = _shown(wanted, isinstance(wanted, str) and _PYTHON_RE.fullmatch(wanted))
         out.append(reason("python", f"needs Python {said}, this host runs "
                                     f"{env.python[0]}.{env.python[1]}"))
-    if entry.platforms is not None and env.platform not in entry.platforms:
+    if entry.platforms is not None and not isinstance(entry.platforms, (tuple, list)):
+        out.append(_not_a_sequence("platforms"))
+    elif entry.platforms is not None and env.platform not in entry.platforms:
         said = ", ".join(_shown(p, p in PLATFORMS) for p in entry.platforms)
         out.append(reason("platform", f"runs on {said}; this host is {env.platform}"))
-    if host_name not in tuple(entry.hosts or ()):
-        said = ", ".join(_shown(h, matches("host_name", h)) for h in entry.hosts or ())
+    if not isinstance(entry.hosts, (tuple, list)):
+        out.append(_not_a_sequence("hosts"))
+    elif host_name not in entry.hosts:
+        said = ", ".join(_shown(h, matches("host_name", h)) for h in entry.hosts)
         out.append(reason("host", f"written for {said}; this host is {host_name}"))
     if entry.requirements:
         out.append(reason("requirements", f"needs {len(entry.requirements)} requirement(s); "
@@ -1024,6 +1038,8 @@ def fetch_entry(entry: "Entry | Availability", state_root, host_name: str,
         raise FetchRefused("artifact-host", f"{_address(safe_url(entry.artifact_url))}: {problem}") from None
     if not (isinstance(entry.sha256, str) and _SHA_RE.fullmatch(entry.sha256)):
         raise FetchRefused("sha-mismatch", "the entry's sha256 is not 64 lower-case hex characters") from None
+    # it names the staged file and is shown: the value itself
+    entry = replace(entry, sha256=str.__str__(entry.sha256))
     path = _download(entry, _staging(state_root), transport or https_transport())
     _check_wheel(entry, path)
     return path
