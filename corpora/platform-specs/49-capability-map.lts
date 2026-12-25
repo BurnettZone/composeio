@@ -1230,6 +1230,25 @@ Spec coverage: spec/10 (.smd only).
 
 Placement note: kind is service (a component) though it sits in the bridge family; its source file lies inside the directory claimed by BLOCK-UART-MQTT-BRIDGE (different strings, so an equal-path double-claim test passes).
 
+#### ComposeServer container files [BLOCK-COMPOSESERVER-CONTAINER]
+
+- kind: block
+- block-kind: service
+- purpose: Runs a ComposeServer tenant from a JSON manifest in a container, with its store on a folder of the computer: Dockerfile, compose file, example manifest and settings file, a health check, a log size limit, and a backup and restore-test script (composeserver_backup.py, Python standard library only).
+- publishes: NONE (the tenant's plug-ins publish; this block adds none)
+- subscribes: NONE
+- runs-in: Docker on the computer that holds the store; the broker may be on the same computer (host-gateway) or another
+- ships-in: not packaged
+- config: env BROKER_ADDRESS, BROKER_NAME, BIND_ADDRESS, STORE_DIR, CONTAINER_NAME, TENANT_FILE; manifest tenant.json; backup script flags --store, --dest, --broker-data, --db-only, --allow-root, --backup, --scratch
+- maturity: built-untested
+- evidence: tests/test_composeserver_backup.py 130 passed (backup and restore-test script only). The container image, its health check and its boot order are not covered by a test in this repository.
+- source: services/composeserver
+- spec: NONE
+- depends-on-blocks: BLOCK-COMPOSESERVER
+- bus-identity: n/a - packaging around the host; the tenant's bus id is set by its manifest
+- depends-on: [BLOCK-COMPOSESERVER]
+- part-of: [BLOCK-CATALOG]
+
 ### 3.6 Bridges
 
 Blocks that carry the bus across a medium or into another system.

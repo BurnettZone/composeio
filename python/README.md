@@ -123,6 +123,9 @@ manifest:
 
 For a `WebBusModule` it is `WebBusModule(host="0.0.0.0")`; its port is 8889 unless you set another.
 
+A ComposeServer in a container, with its broker, health check, log limit and backups, is described in
+`services/composeserver/README.md` in the source repository.
+
 Versions 0.1.0 to 0.1.3 listened on every address by default (`WebBusModule` and the HTTP faces of
 the two plug-ins). If you relied on that, set the host yourself when you upgrade (see the changelog).
 

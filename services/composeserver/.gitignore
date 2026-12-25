@@ -1,0 +1,10 @@
+# Your installation's own files: they hold settings, a broker password or your data, and are never committed.
+.env
+.env.*
+!.env.example
+tenant.json
+*tenant*.json
+!tenant.example.json
+store/
+backups/
+docker-compose.override.yml
