@@ -24,7 +24,8 @@
  * must NOT clear the mark when the bytes arrive; it asks config_stale_after_fetch() once it knows the two facts.
  *
  * What this file does not cover: the qualia tier (qualia_main.cpp) has no stale badge, so it keeps its own behaviour (no stored
- * scene at boot).  The cache file itself is rewritten by every fetch that worked, whether or not its bytes build (as before). */
+ * scene at boot).  The stored copy of the scene is written only after a scene was built from the
+ * bytes (the rule is in config_cache_rule.h); bytes that do not build never replace it. */
 #ifndef CONFIG_FALLBACK_H
 #define CONFIG_FALLBACK_H
 #include <stdint.h>
