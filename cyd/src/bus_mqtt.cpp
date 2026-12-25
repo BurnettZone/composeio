@@ -33,6 +33,7 @@
 #include "bus_mailbox.h"
 #include "bus_value_span.h"
 #include "bus_text_refusal.h"
+#include "bus_mqtt_json.h"
 
 static const char* TAG = "bus_mqtt";
 
@@ -45,6 +46,9 @@ static const char* TAG = "bus_mqtt";
 #endif
 
 static constexpr int kMaxSubs = 16;
+/* A name is kept in 96 bytes (95 and the terminator) and a subscription topic is `<prefix>/+/<name>` in 128: the longest
+ * name that is kept must fit, or a subscription would be to a cut name. */
+static constexpr size_t kMaxNsBytes = 96;
 
 static esp_mqtt_client_handle_t s_client = nullptr;
 /* esp_timer stamp of the arrival that made the mailbox non-empty (0 when
@@ -53,7 +57,7 @@ static esp_mqtt_client_handle_t s_client = nullptr;
 static volatile int64_t s_pending_since_us = 0;
 static volatile bool s_connected = false;
 static char s_client_id[32] = "cyd-display";
-static char s_subs[kMaxSubs][96];
+static char s_subs[kMaxSubs][kMaxNsBytes];
 static int s_sub_count = 0;
 /* Persistent control-plane subscriptions (the `_device/` restart
  * namespaces) — kept across scene swaps, re-subscribed on reconnect.
@@ -75,7 +79,7 @@ static int s_sub_count = 0;
  * asset-change event now actually land (this cap only binds when a real board
  * subscribes its real set — no host test can catch it). */
 static constexpr int kMaxPersist = 12;
-static char s_persist[kMaxPersist][96];
+static char s_persist[kMaxPersist][kMaxNsBytes];
 static int s_persist_count = 0;
 static uint32_t s_seq = 0;
 
@@ -135,6 +139,22 @@ static bool json_string(const char* p, char* buf, size_t cap, bool* too_long = n
 /* A text longer than the room of an event is dropped whole (the board keeps its last value).  It is counted and said:
  * the first time and then at most once every 10 seconds, with the total, so a sender cannot fill the log. */
 static BusTextRefusals s_refused;
+/* A message this board would send but cannot build whole (its value or its name does not fit the buffer) is not sent:
+ * counted, and said the first time and then at most once every 10 seconds, with the total, as a refusal on the way in. */
+static BusTextRefusals s_send_refused;
+/* Both parts of a publish fit, or the refusal is counted, said by the rule above, and false comes back. */
+static bool publish_fits(const char* ns, int n_payload, size_t payload_cap, int n_topic, size_t topic_cap) {
+    int needed = 0; size_t room = 0; bool say = false;
+    if (bus_mqtt_send_ok(s_send_refused, esp_timer_get_time(), n_payload, payload_cap, n_topic, topic_cap, &needed,
+                         &room, &say))
+        return true;
+    if (say)
+        ESP_LOGW(TAG, "%.60s: a part of the message to publish needs %d bytes and this board builds at most %u - not "
+                 "sent (%lu refused in total; one line every 10 s at most)",
+                 ns, needed, (unsigned)room, (unsigned long)s_send_refused.total);
+    return false;
+}
+
 static void note_text_refused(const char* ns, size_t room) {
     if (!s_refused.note(esp_timer_get_time())) return;
     ESP_LOGW(TAG, "%s: text longer than the %u bytes this board holds - dropped, the last value stays "
@@ -220,12 +240,11 @@ static void publish_drop_count(uint32_t total) {
     char ns[96];
     snprintf(ns, sizeof(ns), "_device/%s/bus_dropped", s_client_id);
     char payload[192];
-    snprintf(payload, sizeof(payload),
-             "{\"ns\":\"%s\",\"type\":\"state\",\"val\":%lu,"
-             "\"src\":\"%s\",\"scope\":\"global\",\"seq\":%lu}",
-             ns, (unsigned long)total, s_client_id, (unsigned long)++s_seq);
     char topic[128];
-    snprintf(topic, sizeof(topic), "%s/global/%s", CIO_TOPIC_PREFIX, ns);
+    const int np = bus_mqtt_state_number(payload, sizeof(payload), ns, (double)total, s_client_id, s_seq + 1);
+    const int nt = bus_mqtt_topic(topic, sizeof(topic), CIO_TOPIC_PREFIX, ns);
+    if (!publish_fits(ns, np, sizeof(payload), nt, sizeof(topic))) return;      /* cannot happen with a 31-byte client id */
+    s_seq++;
     esp_mqtt_client_publish(s_client, topic, payload, 0, 0, 0);
 }
 
@@ -455,8 +474,15 @@ static void subscribe_all(void) {
     }
 }
 
+static_assert(sizeof(CIO_TOPIC_PREFIX) + 3 + kMaxNsBytes <= 128, "a subscription topic for the longest kept name must fit its 128-byte buffer");
+
 static void mqtt_add_subscription(const char* ns) {
     if (!ns || !ns[0]) return;
+    if (!bus_fits((int)strlen(ns), kMaxNsBytes)) {
+        ESP_LOGW(TAG, "persistent subscription: a name of %u bytes does not fit the %u this board keeps - not subscribed",
+                 (unsigned)strlen(ns), (unsigned)(kMaxNsBytes - 1));
+        return;
+    }
     for (int i = 0; i < s_persist_count; i++)
         if (strcmp(s_persist[i], ns) == 0) return;   /* already present */
     if (s_persist_count >= kMaxPersist) {
@@ -487,6 +513,11 @@ static void mqtt_set_subscriptions(const char* const* namespaces,
     s_sub_count = 0;
     for (size_t i = 0; i < count && s_sub_count < kMaxSubs; i++) {
         if (!namespaces[i] || !namespaces[i][0]) continue;
+        if (!bus_fits((int)strlen(namespaces[i]), kMaxNsBytes)) {
+            ESP_LOGW(TAG, "subscription: a name of %u bytes does not fit the %u this board keeps - not subscribed",
+                     (unsigned)strlen(namespaces[i]), (unsigned)(kMaxNsBytes - 1));
+            continue;
+        }
         snprintf(s_subs[s_sub_count], sizeof(s_subs[0]), "%s",
                  namespaces[i]);
         s_sub_count++;
@@ -596,12 +627,13 @@ static int64_t mqtt_pending_since_us(void) { return s_pending_since_us; }
 static void mqtt_publish_state(const char* ns, const char* value) {
     if (!s_client || !s_connected || !ns || !value) return;
     char payload[256];
-    snprintf(payload, sizeof(payload),
-             "{\"ns\":\"%s\",\"type\":\"state\",\"val\":\"%s\","
-             "\"src\":\"%s\",\"scope\":\"global\",\"seq\":%lu}",
-             ns, value, s_client_id, (unsigned long)++s_seq);
     char topic[128];
-    snprintf(topic, sizeof(topic), "%s/global/%s", CIO_TOPIC_PREFIX, ns);
+    const int np = bus_mqtt_state_text(payload, sizeof(payload), ns, value, s_client_id, s_seq + 1);
+    const int nt = bus_mqtt_topic(topic, sizeof(topic), CIO_TOPIC_PREFIX, ns);
+    /* A value or a name that does not fit is refused, never cut: a cut message is JSON without its end, a cut topic is
+     * another name. */
+    if (!publish_fits(ns, np, sizeof(payload), nt, sizeof(topic))) return;
+    s_seq++;
     esp_mqtt_client_publish(s_client, topic, payload, 0, 1, 0);
     ESP_LOGI(TAG, "PUBLISH %s = %s", ns, value);
 }
@@ -609,6 +641,7 @@ static void mqtt_publish_state(const char* ns, const char* value) {
 static void mqtt_publish_number(const char* ns, double value) {
     if (!s_client || !s_connected || !ns) return;
     char payload[256];
+    char topic[128];
     /* %.10g -> compact ("87", "87.3"); UNQUOTED val so the receiver parses
      * it as BusEvent::Kind::Number.
      *
@@ -624,12 +657,10 @@ static void mqtt_publish_number(const char* ns, double value) {
      * "0.1" and of 87.3 still "87.3".  It is still not 32 significant BITS,
      * which is why the 32-bit words in the announcement ride as hex strings —
      * see the ⚠ block in announce_pack.h. */
-    snprintf(payload, sizeof(payload),
-             "{\"ns\":\"%s\",\"type\":\"state\",\"val\":%.10g,"
-             "\"src\":\"%s\",\"scope\":\"global\",\"seq\":%lu}",
-             ns, value, s_client_id, (unsigned long)++s_seq);
-    char topic[128];
-    snprintf(topic, sizeof(topic), "%s/global/%s", CIO_TOPIC_PREFIX, ns);
+    const int np = bus_mqtt_state_number(payload, sizeof(payload), ns, value, s_client_id, s_seq + 1);
+    const int nt = bus_mqtt_topic(topic, sizeof(topic), CIO_TOPIC_PREFIX, ns);
+    if (!publish_fits(ns, np, sizeof(payload), nt, sizeof(topic))) return;
+    s_seq++;
     esp_mqtt_client_publish(s_client, topic, payload, 0, 1, 0);
 }
 
