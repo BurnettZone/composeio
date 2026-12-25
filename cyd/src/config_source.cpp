@@ -17,6 +17,7 @@
 
 #include "config_source.h"
 #include "config_chunk.h"
+#include "config_cache_rule.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -228,6 +229,8 @@ bool config_source_on_bus_value(const char* ns, int kind, double num, bool b,
 /* The cache                                                           */
 /* ------------------------------------------------------------------ */
 
+static CacheTrust s_trust;   /* a write of the copy failed in this boot (config_cache_rule.h) */
+
 bool config_cache_store(const char* text, size_t len) {
     if (!text) return false;
     if (len == 0 || len > kConfigCacheMax) {
@@ -241,7 +244,10 @@ bool config_cache_store(const char* text, size_t len) {
     }
     ensure_nvs();
     nvs_handle_t h;
-    if (nvs_open(CXC_NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) return false;
+    if (nvs_open(CXC_NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) {
+        s_trust.stored(false);
+        return false;
+    }
     esp_err_t e = nvs_set_blob(h, CXC_NVS_KEY_CACHE, text, len);
     if (e == ESP_OK)
         e = nvs_set_u32(h, CXC_NVS_KEY_CACHE_HASH,
@@ -249,6 +255,7 @@ bool config_cache_store(const char* text, size_t len) {
     if (e == ESP_OK) e = nvs_set_u32(h, CXC_NVS_KEY_CACHE_BOOT, s_boots);
     if (e == ESP_OK) e = nvs_commit(h);
     nvs_close(h);
+    s_trust.stored(e == ESP_OK);
     if (e != ESP_OK) {
         ESP_LOGW(TAG, "config cache write failed (%s) — the board still runs, "
                  "but `config: cached` has nothing fresh to load",
@@ -260,6 +267,76 @@ bool config_cache_store(const char* text, size_t len) {
              config_content_hash((const uint8_t*)text, len),
              (unsigned long)s_boots);
     return true;
+}
+
+/* Do the bytes in the stored copy equal these?  One read of the blob into a buffer from the heap (up to kConfigCacheMax bytes,
+ * too much for a task's stack).  When the buffer cannot be had or the read fails the answer is no: the copy is then written
+ * again (NVS skips the write if the bytes were equal after all). */
+static bool cache_bytes_equal(nvs_handle_t h, const char* text, size_t len) {
+    char* have = (char*)malloc(len);
+    if (!have) {
+        ESP_LOGW(TAG, "config cache: no memory (%u bytes) to compare the stored copy; it is written again", (unsigned)len);
+        return false;
+    }
+    size_t got = len;
+    const bool same = nvs_get_blob(h, CXC_NVS_KEY_CACHE, have, &got) == ESP_OK && got == len && memcmp(have, text, len) == 0;
+    free(have);
+    return same;
+}
+
+/* Does the stored copy hold these bytes, and was it confirmed at this boot?  Length and hash decide first (three small reads).
+ * The bytes themselves are compared when the copy is about to be confirmed again (not yet confirmed this boot: once per boot)
+ * and while a write of the copy has failed in this boot and no write or compare has succeeded since (s_trust): a copy that a
+ * write or a compare confirmed this boot is the same bytes, and a claim that the copy is the same must not rest on a 16-bit hash
+ * alone. */
+static void cache_probe(const char* text, size_t len, bool* holds, bool* stamped) {
+    *holds = false;
+    *stamped = false;
+    nvs_handle_t h;
+    if (nvs_open(CXC_NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) return;
+    size_t have = 0;
+    uint32_t hash = 0, boot = 0;
+    if (nvs_get_blob(h, CXC_NVS_KEY_CACHE, nullptr, &have) == ESP_OK && have == len &&
+        nvs_get_u32(h, CXC_NVS_KEY_CACHE_HASH, &hash) == ESP_OK &&
+        hash == config_content_hash((const uint8_t*)text, len)) {
+        *stamped = nvs_get_u32(h, CXC_NVS_KEY_CACHE_BOOT, &boot) == ESP_OK && boot == s_boots;
+        *holds = !s_trust.compare_needed(*stamped);
+        if (!*holds) {
+            *holds = cache_bytes_equal(h, text, len);
+            s_trust.compared(*holds);
+        }
+    }
+    nvs_close(h);
+}
+
+/* The store confirmed the copy again: write the boot number only (a few bytes, not the scene). */
+static void cache_stamp_boot(void) {
+    nvs_handle_t h;
+    if (nvs_open(CXC_NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) return;
+    esp_err_t e = nvs_set_u32(h, CXC_NVS_KEY_CACHE_BOOT, s_boots);
+    if (e == ESP_OK) e = nvs_commit(h);
+    nvs_close(h);
+    if (e != ESP_OK)
+        ESP_LOGW(TAG, "config cache boot number not updated (%s)", esp_err_to_name(e));
+}
+
+void config_cache_keep(const char* text, size_t len, bool same_bytes, bool builds) {
+    if (!text) return;
+    const bool storable = len > 0 && len <= kConfigCacheMax;
+    if (!storable && builds && !same_bytes) {
+        if (len == 0)
+            ESP_LOGW(TAG, "scene is empty: the older stored scene stays");
+        else
+            ESP_LOGW(TAG, "scene is %u bytes, over the %u byte limit of the stored copy: the older stored scene stays",
+                     (unsigned)len, (unsigned)kConfigCacheMax);
+    }
+    bool holds = false, stamped = false;
+    if (same_bytes && storable) cache_probe(text, len, &holds, &stamped);
+    switch (config_cache_write_after_fetch(same_bytes, builds, storable, holds, stamped)) {
+        case CacheWrite::Store: config_cache_store(text, len); break;
+        case CacheWrite::StampBoot: cache_stamp_boot(); break;
+        case CacheWrite::None: break;
+    }
 }
 
 char* config_cache_load(size_t* out_len) {

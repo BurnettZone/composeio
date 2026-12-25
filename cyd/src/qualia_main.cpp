@@ -293,14 +293,16 @@ static void announce_on_glass(const char* line) {
  * main.cpp's config_obtain(); the two tiers must agree, because a strategy
  * that behaved differently on the framebuffer tier would be a per-board
  * config path, which is exactly what this seam removes. */
-static char* config_obtain(size_t* out_len) {
+static char* config_obtain(size_t* out_len, bool* live) {
     if (out_len) *out_len = 0;
+    if (live) *live = false;
     switch (config_source()) {
         case ConfigSource::Http: {
             size_t len = 0;
             char* text = config_fetch(&len);
             if (text) {
-                config_cache_store(text, len);
+                /* The stored copy is written in try_fetch_scene, once a scene was built from these bytes. */
+                if (live) *live = true;
                 config_set_stale(false);
                 bus_binding_note_store_ok();   /* [CXC-REPOINT-CONFIRM] store plane */
                 /* [CXC-DEVICE-BASELINE-CAP-ASSET-RELOAD] hold the server's
@@ -317,7 +319,7 @@ static char* config_obtain(size_t* out_len) {
             size_t len = 0;
             char* text = config_bus_take(&len);
             if (text) {
-                config_cache_store(text, len);
+                if (live) *live = true;
                 config_set_stale(false);
                 if (out_len) *out_len = len;
             }
@@ -350,18 +352,21 @@ static char* config_obtain(size_t* out_len) {
 static Scene* try_fetch_scene(QualiaCanvas& canvas, const PanelGeometry& geo,
                               bool force) {
     size_t len = 0;
-    char* text = config_obtain(&len);
+    bool live = false;     /* the bytes came from the store or the bus just now (not from the stored copy) */
+    char* text = config_obtain(&len, &live);
     if (!text) return nullptr;
     if (!force && s_config_text && len == s_config_len &&
         memcmp(text, s_config_text, len) == 0) {
+        if (live) config_cache_keep(text, len, true, false);   /* at most the boot number, once per boot */
         free(text);
         return nullptr;
     }
     Scene* scene = scene_build(text, len, canvas, geo);
     if (!scene) {
-        free(text);
+        free(text);     /* the stored copy is not replaced by bytes that do not build */
         return nullptr;
     }
+    if (live) config_cache_keep(text, len, false, true);
     free(s_config_text);
     s_config_text = text;
     s_config_len = len;

@@ -402,12 +402,8 @@ static char* config_obtain(size_t* out_len, bool* live) {
             }
             if (text) {
                 s_had_scene = true; s_fetch_fail_run = 0;
-                /* Every successful fetch refreshes the cache, whatever the
-                 * strategy, so `config: cached` is a fallback that EXISTS
-                 * rather than one somebody has to provision. */
-                config_cache_store(text, len);
-                /* The stale mark is NOT cleared here: only try_fetch_scene knows whether the board runs a scene built from
-                 * these bytes (config_stale_after_fetch). */
+                /* Neither the stored copy nor the stale mark is touched here: only try_fetch_scene knows whether a scene can be
+                 * built from these bytes (config_cache_keep, config_stale_after_fetch). */
                 if (live) *live = true;
                 /* [CXC-REPOINT-CONFIRM] a 200 + non-empty body from the ACTIVE
                  * tier's store is the STORE plane of a commit-confirmed trial. */
@@ -440,8 +436,9 @@ static char* config_obtain(size_t* out_len, bool* live) {
             size_t len = 0;
             char* text = config_bus_take(&len);
             if (text) {
-                config_cache_store(text, len);
-                config_set_stale(false);
+                /* The stale mark is only ever set by the Http fallback and the Cached source, and a board uses one source per
+                 * boot, so there is no mark to clear here.  The stored copy is written once a scene was built (try_fetch_scene). */
+                if (live) *live = true;
                 if (out_len) *out_len = len;
             }
             return text;
@@ -482,26 +479,32 @@ static char* config_obtain(size_t* out_len, bool* live) {
 static Scene* try_fetch_scene(ESP32Canvas& canvas, const PanelGeometry& geo,
                               bool force) {
     size_t len = 0;
-    bool live = false;     /* the bytes came from the store just now (not from the cache) */
+    bool live = false;     /* the bytes came from the store or the bus just now (not from the stored copy) */
     char* text = config_obtain(&len, &live);
     if (!text) return nullptr;
 
     if (!force && s_config_text && len == s_config_len &&
         memcmp(text, s_config_text, len) == 0) {
-        free(text);
         /* The store has the bytes the board runs: the mark goes (sync_stale_mark tells the announcer and the glass). */
-        if (live) config_set_stale(config_stale_after_fetch(config_is_stale(), true, false));
+        if (live) {
+            config_set_stale(config_stale_after_fetch(config_is_stale(), true, false));
+            config_cache_keep(text, len, true, false);   /* at most the boot number, once per boot */
+        }
+        free(text);
         return nullptr;    /* unchanged */
     }
 
     Scene* scene = scene_build(text, len, canvas, geo);
     if (!scene) {
         free(text);
-        /* New bytes that do not build: the scene that runs stays, and so does the mark. */
+        /* New bytes that do not build: the scene that runs stays, and so does the mark and the stored copy. */
         if (live) config_set_stale(config_stale_after_fetch(config_is_stale(), false, false));
         return nullptr;
     }
-    if (live) config_set_stale(config_stale_after_fetch(config_is_stale(), false, true));
+    if (live) {
+        config_set_stale(config_stale_after_fetch(config_is_stale(), false, true));
+        config_cache_keep(text, len, false, true);       /* the scene built: now the copy may be replaced */
+    }
     free(s_config_text);
     s_config_text = text;
     s_config_len = len;

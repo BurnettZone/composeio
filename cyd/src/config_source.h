@@ -95,14 +95,20 @@ bool config_source_on_bus_value(const char* ns, int kind, double num, bool b,
  * since it was written — the only monotonic clock a board with no NTP and no
  * radio actually has).
  *
- * WRITTEN BY EVERY SUCCESSFUL FETCH, whatever the strategy, so `cached` is a
- * fallback that exists rather than one that has to be provisioned by hand.
- * Refused above kConfigCacheMax rather than truncated: half a scene stored is
- * a scene that will one day be loaded.
+ * WRITTEN AFTER A SCENE WAS BUILT FROM THE BYTES, whatever the strategy that
+ * delivered them (http or bus), so `cached` is a fallback that exists rather
+ * than one that has to be provisioned by hand and never holds bytes that do not
+ * build.  The rules are in config_cache_rule.h.  Refused above kConfigCacheMax
+ * rather than truncated: half a scene stored is a scene that will one day be
+ * loaded.
  */
 static constexpr size_t kConfigCacheMax = 12 * 1024;
 
 bool config_cache_store(const char* text, size_t len);
+/* The one call after a fetch that worked (http or bus), made when the board knows the outcome: same_bytes = the bytes are those
+ * of the scene that runs; builds = scene_build made a scene from them.  Writes the copy, or only its boot number, or nothing, as
+ * config_cache_rule.h says.  Never call it for bytes that came out of the cache itself. */
+void config_cache_keep(const char* text, size_t len, bool same_bytes, bool builds);
 /* malloc'd, NUL-terminated, caller frees; nullptr when there is no cache. */
 char* config_cache_load(size_t* out_len);
 /* Boots elapsed since the cache was written — 0 means "written this boot".

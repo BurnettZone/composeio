@@ -273,8 +273,10 @@ quirks:
   - id: nvs-too-small-starves-everything
     resolved: true
     note: >
-      ⚠ THE LOUD ERROR NAMED THE WRONG THING.  config_cache_store() writes the WHOLE scene into NVS on
-      every successful fetch — boot AND every 60 s re-poll — and this board's scene is 8,139 B.  In the
+      ⚠ THE LOUD ERROR NAMED THE WRONG THING.  config_cache_store() stores the WHOLE scene in NVS when
+      a fetched scene builds and differs from the scene that runs, and at the first fetch of each boot (NVS itself
+      skips a write whose value equals the stored one; when this was found it was handed over at every successful
+      fetch, boot AND every 60 s re-poll), and this board's scene is 8,139 B.  In the
       shared partitions.csv `nvs` is 0x6000 = 24 KB (six pages) and also holds WiFi calibration, so the
       blob filled it and never recovered.  The message it produced was benign-sounding and accurate:
       "config cache write failed (ESP_ERR_NVS_NOT_ENOUGH_SPACE) — the board still runs, but `config:

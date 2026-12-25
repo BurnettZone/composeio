@@ -1,10 +1,11 @@
 # Partition table for [env:esp32_c3_st7796] — 4 MB flash.
 #
 # WHY THIS BOARD HAS ITS OWN TABLE INSTEAD OF partitions.csv: NVS goes
-# 0x6000 (24 KB) -> 0x10000 (64 KB).  `config_cache_store()` writes the WHOLE
-# scene into NVS on every successful fetch — boot AND every 60-second re-poll —
-# and this board's scene is 8,139 bytes.  An 8 KB blob in a 24 KB
-# log-structured store that ALSO holds WiFi calibration fills the partition and
+# 0x6000 (24 KB) -> 0x10000 (64 KB).  `config_cache_store()` stores the WHOLE
+# scene in NVS when a fetched scene builds and differs from the scene that runs,
+# and at the first fetch of each boot (NVS itself skips a write whose value equals
+# the stored one), and this board's scene is 8,139 bytes.  An 8 KB blob in a
+# 24 KB log-structured store that ALSO holds WiFi calibration fills the partition and
 # never recovers.
 #
 # THE DAMAGE IS NOT WHERE THE ERROR IS.  The cache write fails loudly and
