@@ -540,6 +540,7 @@ void ESP32Canvas::create_surface(int width, int height) {
     _state.font_commp = false;
     _state.opacity = 1.0f;
     _state_depth = 0;
+    _save_overflow = 0;
     _band_y = 0;
     _row_lo = 0;
     _row_hi = kBandHeight - 1;
@@ -780,6 +781,7 @@ void ESP32Canvas::reset_draw_state() {
     _state.font_commp = false;
     _state.opacity = 1.0f;
     _state_depth = 0;
+    _save_overflow = 0;
 }
 
 /* -------------------------------------------------------------------
@@ -1889,15 +1891,23 @@ void ESP32Canvas::set_opacity(float a) {
  * Save / Restore
  * ------------------------------------------------------------------- */
 
+/* Save and restore always pair.  The stack holds kMaxStateDepth states.  A save() past that cannot keep the
+ * state, so it is only counted (_save_overflow), and the restore() that matches it pops nothing: the caller's
+ * older levels are not touched, but what the caller changed between such a save() and its restore() stays
+ * changed.  A restore() with nothing to match does nothing.  Every pass starts with both counts at zero. */
 void ESP32Canvas::save() {
     if (_state_depth < kMaxStateDepth) {
         _state_stack[_state_depth] = _state;
         _state_depth++;
+    } else {
+        _save_overflow++;
     }
 }
 
 void ESP32Canvas::restore() {
-    if (_state_depth > 0) {
+    if (_save_overflow > 0) {
+        _save_overflow--;
+    } else if (_state_depth > 0) {
         _state_depth--;
         _state = _state_stack[_state_depth];
     }

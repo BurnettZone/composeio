@@ -358,6 +358,7 @@ private:
     GraphicsState _state = {};
     GraphicsState _state_stack[kMaxStateDepth] = {};
     int _state_depth = 0;
+    int _save_overflow = 0;     /* save() calls past kMaxStateDepth, not yet matched by a restore() */
 
     /* -- Internal helpers ------------------------------------------ */
 

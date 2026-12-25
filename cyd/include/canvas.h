@@ -175,6 +175,12 @@ public:
      * widgets degrade to their untransformed draw on this tier —
      * CYD is POC-priority per the roadmap). Angle in radians. */
 
+    /* save() keeps the style (colours, stroke, gradient, shadow, font, opacity), the clip and the transform
+     * on a stack; restore() puts back the last one kept.  The embedded canvases keep 8 levels (kMaxStateDepth).
+     * A save() with the stack full CANNOT keep anything: it is only counted, and the restore() that matches it
+     * pops nothing, so the levels below stay the caller's and the two always pair.  What the caller changes
+     * between such a save() and its restore() is NOT undone: it stays changed afterwards.  A restore() with no
+     * save() to match does nothing.  A new pass starts with an empty stack. */
     virtual void save() = 0;
     virtual void restore() = 0;
     virtual void translate(float dx, float dy) = 0;

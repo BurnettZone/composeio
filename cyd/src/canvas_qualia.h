@@ -232,6 +232,7 @@ private:
     QualiaState _state = {};
     QualiaState _state_stack[kMaxStateDepth] = {};
     int _state_depth = 0;
+    int _save_overflow = 0;     /* save() calls past kMaxStateDepth, not yet matched by a restore() */
 
     void reset_state();
 
