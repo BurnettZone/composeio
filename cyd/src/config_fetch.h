@@ -9,7 +9,8 @@
  *
  *     bus://assets/displays/<device_id>.compose.yaml
  *       -> GET {BUS_STORAGE_URL}/api/v1/assets/displays/<device_id>.compose.yaml
- *     fallback when 404:
+ *     fallback ONLY when that file answers 404 (any other failure is a failed
+ *     fetch and the default is not asked):
  *     bus://assets/displays/default.compose.yaml
  *
  * device_id = DISPLAY_DEVICE_ID from wifi_config.h if defined, else
@@ -31,7 +32,7 @@ const char* device_id(void);
 
 /**
  * Fetch this device's .compose.yaml.  Tries the per-device asset, then
- * the default.  Returns a malloc'd NUL-terminated buffer (caller frees)
+ * the default only if the per-device asset answered 404.  Returns a malloc'd NUL-terminated buffer (caller frees)
  * or nullptr.  out_len receives the payload length.
  */
 char* config_fetch(size_t* out_len);
@@ -39,7 +40,10 @@ char* config_fetch(size_t* out_len);
 /**
  * The HTTP status code of the most recent http_fetch/config_fetch: >0 is the
  * server's response code, 0 means the connection never reached one (open/DNS
- * failure).  Lets a failed trial store plane name `store-http-<code>` vs
+ * failure) or the request never started.  It is reset at the start of every
+ * http_fetch, so it is never a value left over from an earlier request; after
+ * config_fetch it is the status of the last file asked (the default file's if
+ * that was asked).  Lets a failed trial store plane name `store-http-<code>` vs
  * `store-unreachable` ([CXC-REPOINT-REVERT]).
  */
 int config_fetch_last_status(void);

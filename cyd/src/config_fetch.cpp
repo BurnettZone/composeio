@@ -22,7 +22,10 @@ static constexpr size_t kMaxConfigBytes = 32 * 1024;
 static constexpr size_t kMaxAssetBytes = 160 * 1024;
 
 /* The HTTP status of the LAST http_fetch: >0 is a real response code, 0 means
- * the connection never got that far (open/DNS failure).  Read by the caller to
+ * the connection never got that far (open/DNS failure) or the request never
+ * started.  http_fetch sets it to 0 before anything else, so it is never left
+ * over from an earlier request.  Read by the caller to tell a missing file (404:
+ * config_fetch then asks the default file) from any other failure, and to
  * distinguish `store-http-<code>` from `store-unreachable` on a failed trial
  * store plane ([CXC-REPOINT-REVERT], Note 1). */
 static int s_last_http_status = 0;
@@ -94,6 +97,8 @@ const char* device_id(void) {
 
 char* http_fetch(const char* uri, size_t* out_len, size_t max_len) {
     if (out_len) *out_len = 0;
+    s_last_http_status = 0;   /* first of all: every way out below leaves 0 or this request's own status */
+    s_last_content_hash[0] = '\0';   /* [CXC-DEVICE-BASELINE-CAP-HASH-ON-GET] */
 
     /* bus://assets/... -> bus_storage HTTP */
     static char url[300];
@@ -119,8 +124,6 @@ char* http_fetch(const char* uri, size_t* out_len, size_t max_len) {
     if (!client) return nullptr;
 
     char* buf = nullptr;
-    s_last_http_status = 0;   /* 0 until a response code is actually read */
-    s_last_content_hash[0] = '\0';   /* [CXC-DEVICE-BASELINE-CAP-HASH-ON-GET] */
     do {
         if (esp_http_client_open(client, 0) != ESP_OK) {
             ESP_LOGW(TAG, "GET %s: open failed", uri);
@@ -189,10 +192,12 @@ char* http_fetch(const char* uri, size_t* out_len, size_t max_len) {
 /* Config fetch (per-device, then default)                             */
 /* ------------------------------------------------------------------ */
 
-/* The two files of a board: its own, then the default (see config_fallback.h, section 3, for when the second is asked).  An answer
- * 200 with an empty body, or only white space, is a failed fetch and does NOT go on to the default file. */
-static char* get_config_file(const char* uri, size_t* out_len) {
+/* The two files of a board: its own, then the default (see config_fallback.h, section 3, for when the second is asked: only after
+ * the status 404 for the own file).  The status handed back is that of THIS request: http_fetch has just reset and set it.  An
+ * answer 200 with an empty body, or only white space, is a failed fetch and does NOT go on to the default file. */
+static char* get_config_file(const char* uri, size_t* out_len, int* status) {
     char* text = http_fetch(uri, out_len, kMaxConfigBytes);
+    *status = config_fetch_last_status();
     if (text && !config_body_usable(text, *out_len))
         ESP_LOGW(TAG, "GET %s: answered 200 with an empty body: no scene", uri);
     return text;
@@ -210,12 +215,12 @@ char* config_fetch(size_t* out_len) {
     static const char* const kDefaultName = "default";
 #endif
     return config_pick_scene(
-        [&](size_t* n) { return get_config_file(own_uri, n); },
-        [&](size_t* n) {
+        [&](size_t* n, int* st) { return get_config_file(own_uri, n, st); },
+        [&](size_t* n, int* st) {
             char uri[128];
-            ESP_LOGW(TAG, "Per-device config missing; trying displays/%s", kDefaultName);
+            ESP_LOGW(TAG, "Per-device config missing (404); trying displays/%s", kDefaultName);
             snprintf(uri, sizeof(uri), "bus://assets/displays/%s.compose.yaml", kDefaultName);
-            return get_config_file(uri, n);
+            return get_config_file(uri, n, st);
         },
         out_len);
 }

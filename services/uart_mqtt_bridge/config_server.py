@@ -92,9 +92,11 @@ class BusStorageScenes:
     """The default fetcher: bus_storage's assets namespace over HTTP.
 
     Mirrors the firmware's own HTTP path (cyd/src/config_fetch.cpp) exactly —
-    per-device asset first, then the tier default — so `config: bus` and
-    `config: http` deliver byte-identical scenes and a board cannot render
-    differently depending on how its config reached it.
+    per-device asset first, then the tier default, the default ONLY when the
+    per-device asset answers 404 — so `config: bus` and `config: http` deliver
+    byte-identical scenes and a board cannot render differently depending on
+    how its config reached it.  Any other failure of the per-device asset (another
+    status, no answer) gives nothing: the default file is not asked.
     """
 
     def __init__(self, base_url: str = "http://mqtt-broker.local:8420",
@@ -102,32 +104,33 @@ class BusStorageScenes:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
 
-    def _get(self, path: str) -> Optional[bytes]:
+    def _get(self, path: str) -> Tuple[Optional[bytes], bool]:
+        """Return (body, missing): missing is True only for a 404 answer."""
         url = f"{self.base_url}/api/v1/assets/{path}"
         try:
             with urlopen(url, timeout=self.timeout) as r:
                 if r.status != 200:
                     log.warning("GET %s -> HTTP %s", url, r.status)
-                    return None
-                return r.read()
+                    return None, False
+                return r.read(), False
         except HTTPError as e:
             if e.code != 404:
                 log.warning("GET %s -> HTTP %s", url, e.code)
-            return None
+            return None, e.code == 404
         except (URLError, OSError) as e:
             # A down store is an ENVIRONMENT condition, not a broken server:
             # say so and keep running (transport_registry.py's second rule).
             log.error("bus_storage UNREACHABLE at %s (%s) — this device's "
                       "config cannot be served until it is back", url, e)
-            return None
+            return None, False
 
     def __call__(self, device_id: str) -> Optional[bytes]:
-        body = self._get(f"displays/{device_id}.compose.yaml")
-        if body is not None:
+        body, missing = self._get(f"displays/{device_id}.compose.yaml")
+        if body is not None or not missing:
             return body
         log.warning("no per-device scene for %s; falling back to "
                     "displays/default.compose.yaml", device_id)
-        return self._get("displays/default.compose.yaml")
+        return self._get("displays/default.compose.yaml")[0]
 
 
 class BulkTransportRefused(RuntimeError):
