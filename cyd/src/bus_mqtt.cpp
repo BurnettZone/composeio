@@ -32,6 +32,7 @@
 
 #include "bus_mailbox.h"
 #include "bus_value_span.h"
+#include "bus_route.h"
 #include "bus_text_refusal.h"
 #include "bus_mqtt_json.h"
 
@@ -270,6 +271,46 @@ static void mailbox_post(const MqttEvent& ev) {
     }
 }
 
+/* The receive-time control-plane intercepts, in their order.  True: the event was a command and is consumed.  Asked
+ * only for an event that bus_route() sends to the Sieve: a null is never asked. */
+static bool rx_intercepted(const MqttEvent& ev) {
+    /* Control-plane intercept ([CXC-ER-RESTART-BUS]): a restart command
+     * is consumed HERE, at receive time — so the boot-loop guard sees the
+     * true arrival time (a command queued during boot and processed later
+     * would defeat the window) and a restart works even if the render
+     * loop is wedged.  now_ms = ms since boot (esp_timer). */
+    if (restart_on_bus_value(ev.ns, (int)ev.kind, ev.num, ev.b, ev.str,
+                             (uint32_t)(esp_timer_get_time() / 1000)))
+        return true;
+
+    /* [CXC-REPOINT] the bus BINDING is retained STATE the device reacts to —
+     * consumed HERE at receive time, beside restart, so a differing value on
+     * the active tier arms a trial (writes NVS, restarts) reliably and so a
+     * pre-scene arrival still lands.  An identical retained value is absorbed
+     * (value-compare, [CXC-REPOINT-RETAINED-STATE]); never routed to a scene. */
+    if (bus_binding_on_bus_value(ev.ns, (int)ev.kind, ev.num, ev.b, ev.str))
+        return true;
+
+    /* [CXC-REPOINT-CONFIRM] the broker round-trip echo: our own confirm
+     * publication comes straight back (MQTT 3.1.1 has no no-local), and its
+     * arrival — carrying our own seq — is one of the two planes a trial needs. */
+    if (ev.ns[0] && bus_binding_confirm_namespace()[0] &&
+        strcmp(ev.ns, bus_binding_confirm_namespace()) == 0) {
+        /* The confirm seq rides as a JSON STRING ("5"), because it is
+         * published through the string-only BusBindingPublishFn ->
+         * mqtt_publish_state, which quotes `val`.  Accept the actual kind:
+         * parse a String seq as well as a Number, or the echo plane never
+         * arms (the second half of the Finding-1 dead-code break). */
+        if (ev.kind == BusEvent::Kind::Number)
+            bus_binding_note_echo((uint32_t)ev.num);
+        else if (ev.kind == BusEvent::Kind::String)
+            bus_binding_note_echo((uint32_t)strtoul(ev.str, nullptr, 10));
+        return true;
+    }
+
+    return false;
+}
+
 static void handle_data(const char* topic, int topic_len,
                         const char* data, int data_len) {
     /* STATIC buffers: handle_data runs only on the esp-mqtt event task
@@ -385,11 +426,9 @@ static void handle_data(const char* topic, int topic_len,
     } else if (strncmp(val, "null", 4) == 0) {
         /* A null state: the publisher says "nothing set".  A null of any other message type means nothing.  It goes
          * straight to the mailbox as its own kind of event: the intercepts below (restart, binding, confirm echo)
-         * are commands that ask for a value and must never see one. */
-        if (mtype != BusMessageType::State) return;
+         * are commands that ask for a value and must never see one (bus_route.h). */
+        if (!bus_empty_is_null(mtype)) return;
         ev.kind = BusEvent::Kind::Null;
-        mailbox_post(ev);
-        return;
     } else if (*val == '[' || *val == '{') {
         /* Structured JSON value (e.g. the dradis/contacts array,
          * [contacts-contract]): capture the balanced bracket span
@@ -414,39 +453,7 @@ static void handle_data(const char* topic, int topic_len,
         ev.num = d;
     }
 
-    /* Control-plane intercept ([CXC-ER-RESTART-BUS]): a restart command
-     * is consumed HERE, at receive time — so the boot-loop guard sees the
-     * true arrival time (a command queued during boot and processed later
-     * would defeat the window) and a restart works even if the render
-     * loop is wedged.  now_ms = ms since boot (esp_timer). */
-    if (restart_on_bus_value(ev.ns, (int)ev.kind, ev.num, ev.b, ev.str,
-                             (uint32_t)(esp_timer_get_time() / 1000)))
-        return;
-
-    /* [CXC-REPOINT] the bus BINDING is retained STATE the device reacts to —
-     * consumed HERE at receive time, beside restart, so a differing value on
-     * the active tier arms a trial (writes NVS, restarts) reliably and so a
-     * pre-scene arrival still lands.  An identical retained value is absorbed
-     * (value-compare, [CXC-REPOINT-RETAINED-STATE]); never routed to a scene. */
-    if (bus_binding_on_bus_value(ev.ns, (int)ev.kind, ev.num, ev.b, ev.str))
-        return;
-
-    /* [CXC-REPOINT-CONFIRM] the broker round-trip echo: our own confirm
-     * publication comes straight back (MQTT 3.1.1 has no no-local), and its
-     * arrival — carrying our own seq — is one of the two planes a trial needs. */
-    if (ev.ns[0] && bus_binding_confirm_namespace()[0] &&
-        strcmp(ev.ns, bus_binding_confirm_namespace()) == 0) {
-        /* The confirm seq rides as a JSON STRING ("5"), because it is
-         * published through the string-only BusBindingPublishFn ->
-         * mqtt_publish_state, which quotes `val`.  Accept the actual kind:
-         * parse a String seq as well as a Number, or the echo plane never
-         * arms (the second half of the Finding-1 dead-code break). */
-        if (ev.kind == BusEvent::Kind::Number)
-            bus_binding_note_echo((uint32_t)ev.num);
-        else if (ev.kind == BusEvent::Kind::String)
-            bus_binding_note_echo((uint32_t)strtoul(ev.str, nullptr, 10));
-        return;
-    }
+    if (bus_route(BusStage::Receive, ev.unknown, ev.kind).dest == BusDest::Sieve && rx_intercepted(ev)) return;
 
     mailbox_post(ev);
 }

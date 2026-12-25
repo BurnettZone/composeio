@@ -26,6 +26,7 @@
 #include "nvs.h"
 
 #include "bus_mailbox.h"
+#include "bus_route.h"
 #include "bus_text_refusal.h"
 
 static const char* TAG = "bus_uart";
@@ -454,7 +455,7 @@ static void deliver(const BusFrame& f) {
             /* An empty value on a STATE is a null (Python: encode_value(None) is b"" and decode_value(b"") is
              * None): it is delivered as its own kind of event and skips the restart intercept below.  Any other
              * message type with an empty value has no state to deliver: */
-            if (f.type == BusMessageType::State) {
+            if (bus_empty_is_null(f.type)) {
                 ev.kind = BusEvent::Kind::Null;
                 break;
             }
@@ -495,7 +496,7 @@ static void deliver(const BusFrame& f) {
      * restart command is consumed at RECEIVE time so the boot-loop guard
      * sees the true arrival time and a restart works even if the render
      * loop is wedged. */
-    if (ev.kind != BusEvent::Kind::Null &&
+    if (bus_route(BusStage::Receive, ev.unknown, ev.kind).dest == BusDest::Sieve &&
         restart_on_bus_value(ev.ns, (int)ev.kind, ev.num, ev.b, ev.str,
                              (uint32_t)(esp_timer_get_time() / 1000)))
         return;
@@ -722,9 +723,10 @@ public:
     void publish_state(const char* ns, const char* value) override {
         if (!value) return;
         uint8_t v[1 + kBusFrameMaxString];
-        size_t n = bus_value_encode_str(value, v, sizeof(v));
-        if (!n) {
-            if (s_send_refused.note(esp_timer_get_time()))
+        size_t n = 0;
+        bool say = false;
+        if (!bus_send_text(s_send_refused, esp_timer_get_time(), value, v, sizeof(v), &n, &say)) {
+            if (say)
                 ESP_LOGW(TAG, "%s: text of %u bytes is longer than the %u a frame carries - not sent (%lu refused in "
                          "total; one line every 10 s at most)", ns, (unsigned)strlen(value),
                          (unsigned)bus_value_text_room(sizeof(v)), (unsigned long)s_send_refused.total);

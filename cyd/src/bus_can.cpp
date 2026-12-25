@@ -10,6 +10,7 @@
 
 #include "bus_can.h"
 #include "bus_frame.h"
+#include "bus_route.h"
 #include "bus_text_refusal.h"
 #include "announce_pack.h"
 #include "config_bus.h"
@@ -356,7 +357,7 @@ static void deliver(const twai_message_t& m) {
         case BusValueKind::None:
             /* DLC == 0 on a STATE is a null (the value codec's empty value; Python decodes it to None): its own
              * kind of event, which skips the restart intercept below.  Any other message type has no state: */
-            if (type == BusMessageType::State) {
+            if (bus_empty_is_null(type)) {
                 ev.kind = BusEvent::Kind::Null;
                 break;
             }
@@ -390,7 +391,7 @@ static void deliver(const twai_message_t& m) {
             return;
     }
 
-    if (ev.kind != BusEvent::Kind::Null &&
+    if (bus_route(BusStage::Receive, ev.unknown, ev.kind).dest == BusDest::Sieve &&
         restart_on_bus_value(ev.ns, (int)ev.kind, ev.num, ev.b, ev.str,
                              (uint32_t)(esp_timer_get_time() / 1000)))
         return;
@@ -726,11 +727,12 @@ public:
     void publish_state(const char* ns, const char* value) override {
         if (!value) return;
         uint8_t v[TWAI_FRAME_MAX_DLC];            /* the room of a text is bus_value_text_room(sizeof v): 7 */
-        size_t n = bus_value_encode_str(value, v, sizeof(v));
-        if (!n) {
+        size_t n = 0;
+        bool say = false;
+        if (!bus_send_text(s_send_refused, esp_timer_get_time(), value, v, sizeof(v), &n, &say)) {
             /* bus_value_encode_str refuses a text over the room of a frame (7 bytes): nothing is cut.  Said the first
-             * time and then at most once every 10 s with the total (bus_text_refusal.h). */
-            if (s_send_refused.note(esp_timer_get_time()))
+             * time and then at most once every 10 s with the total (bus_route.h, bus_text_refusal.h). */
+            if (say)
                 ESP_LOGE(TAG, "%s: a %u-byte string does not fit a classic-CAN frame (%u chars + length).  DROPPED "
                          "rather than truncated - a half string is a wrong value, not a late one (%lu refused in "
                          "total; one line every 10 s at most).", ns, (unsigned)strlen(value),

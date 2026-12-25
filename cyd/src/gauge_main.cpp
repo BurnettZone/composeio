@@ -28,6 +28,7 @@
 
 #include "announce.h"
 #include "bus_transport.h"
+#include "bus_route.h"
 #include "config_fetch.h"
 #include "config_source.h"
 #include "freshness.h"
@@ -120,14 +121,15 @@ static void drain_bus(RealizationBackend& be) {
          * EVIDENCE THAT THE PUBLISHER IS ALIVE, and stamping it after the gate
          * would mark a healthy publisher stale for the whole 5.4 s of homing
          * and then republish that verdict onto the needle it was protecting. */
-        if (ev.unknown) {
+        const BusRoute route = bus_route(BusStage::GaugeDrain, ev.unknown, ev.kind);      /* bus_route.h */
+        if (route.fresh == BusFresh::Unknown) {
             freshness_note_wire_unknown(ev.ns, t_ms);
             continue;
         }
-        freshness_note_arrival(ev.ns, t_ms);
+        if (route.fresh == BusFresh::Arrival) freshness_note_arrival(ev.ns, t_ms);
         /* A null moves no needle: a needle has no declared value to go back to, and 0 would be a real zero.  The
          * arrival above has already counted it as a word from its publisher. */
-        if (ev.kind == BusEvent::Kind::Null) continue;
+        if (route.dest == BusDest::Stop) continue;
         if (freshness_consume_heartbeat(ev.ns, (int)ev.kind, ev.num, ev.str,
                                         t_ms))
             continue;
