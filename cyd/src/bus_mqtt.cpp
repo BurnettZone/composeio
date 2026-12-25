@@ -31,6 +31,7 @@
 #include "freertos/semphr.h"
 
 #include "bus_mailbox.h"
+#include "bus_value_span.h"
 
 static const char* TAG = "bus_mqtt";
 
@@ -358,27 +359,11 @@ static void handle_data(const char* topic, int topic_len,
          * [contacts-contract]): capture the balanced bracket span
          * VERBATIM as a String event — the consuming widget parses it.
          * String-aware depth scan so brackets inside literals can't
-         * truncate the span. */
-        const char* p = val;
-        const char* end = nullptr;
-        int depth = 0;
-        bool in_str = false;
-        for (; *p; p++) {
-            char c = *p;
-            if (in_str) {
-                if (c == '\\' && p[1]) p++;
-                else if (c == '"') in_str = false;
-            } else if (c == '"') {
-                in_str = true;
-            } else if (c == '[' || c == '{') {
-                depth++;
-            } else if (c == ']' || c == '}') {
-                if (--depth == 0) { end = p + 1; break; }
-            }
-        }
-        if (!end) return;                       /* unbalanced — not a state */
-        size_t n = (size_t)(end - val);
-        if (n >= sizeof(ev.str)) {
+         * truncate the span (bus_value_span.h, host-tested). */
+        size_t n = 0;
+        const BusSpan sp = bus_structured_span(val, sizeof(ev.str), &n);
+        if (sp == BusSpan::Unbalanced) return;  /* unbalanced — not a state */
+        if (sp == BusSpan::Oversize) {
             ESP_LOGW(TAG, "structured val too large (%u > %u) — %s dropped",
                      (unsigned)n, (unsigned)sizeof(ev.str) - 1, ev.ns);
             return;

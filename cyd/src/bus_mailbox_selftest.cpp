@@ -27,6 +27,7 @@
 
 #include "bus_mailbox.h"
 #include "bus_frame.h"
+#include "bus_value_span.h"
 
 #include <atomic>
 #include <cstdio>
@@ -252,6 +253,29 @@ static void test_two_tier() {
 }
 
 /* ------------------------------------------------------------------ */
+/* (g) the span of a structured value (what bus_mqtt.cpp delivers)      */
+/* ------------------------------------------------------------------ */
+static void test_span() {
+    size_t n = 0;
+    CHECK(bus_structured_span("{\"a\":1} rest", 100, &n) == BusSpan::Ok && n == 7, "balanced, stops at the end");
+    { const char* t = "[1,[2,3],{\"b\":[]}]"; CHECK(bus_structured_span(t, 100, &n) == BusSpan::Ok && n == strlen(t), "nested"); }
+    { const char* t = "{\"s\":\"}\"}"; CHECK(bus_structured_span(t, 100, &n) == BusSpan::Ok && n == strlen(t), "a bracket in a string does not count"); }
+    { const char* t = "{\"s\":\"\\\"}\"}"; CHECK(bus_structured_span(t, 100, &n) == BusSpan::Ok && n == strlen(t), "an escaped quote does not end the string"); }
+    CHECK(bus_structured_span("{\"a\":1}", 8, &n) == BusSpan::Ok && n == 7, "exactly cap-1 fits");
+    CHECK(bus_structured_span("{\"a\":1}", 7, &n) == BusSpan::Oversize && n == 7, "cap bytes do not fit with the terminator");
+    CHECK(bus_structured_span("{\"a\":[1,2", 100, &n) == BusSpan::Unbalanced, "never ends: not a state");
+    CHECK(bus_structured_span("{\"a\":\"x]}", 100, &n) == BusSpan::Unbalanced, "a bracket inside an open string never closes the value");
+    std::string big = "{\"k\":\"" + std::string(2000, 'z') + "\"}";
+    CHECK(bus_structured_span(big.c_str(), 1026, &n) == BusSpan::Oversize && n == big.size(), "large balanced");
+    /* the limit of a larger MQTT size (1026: up to 1025 bytes of value and the terminator), one under, at, one over */
+    for (size_t len : {(size_t)1024, (size_t)1025, (size_t)1026, (size_t)1027}) {
+        std::string v = "{\"k\":\"" + std::string(len - 8, 'z') + "\"}";
+        const BusSpan sp = bus_structured_span(v.c_str(), 1026, &n);
+        CHECK(v.size() == len && n == len && sp == (len <= 1025 ? BusSpan::Ok : BusSpan::Oversize), "span of %zu at cap 1026", len);
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* (e) the text cap is a setting PER TRANSPORT */
 /* ------------------------------------------------------------------ */
 /* Built twice (platformio.ini): native_mailbox with no setting (every cap the default, as before) and
@@ -452,6 +476,7 @@ int main() {
     test_retained_flood();
     test_drop_boundary();
     test_concurrent();
+    test_span();
     test_plain_layout();
     test_per_transport_caps();
     test_framed_limits();
