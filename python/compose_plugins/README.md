@@ -344,8 +344,14 @@ The codes, in a reason (`pm-reason-<code>`) or in a refusal (`<code>: <what is a
 An `unreachable` that came from an exception says which one: `TransportError`, `ListUnreadable` and
 `FetchRefused` hold its class and message in `cause` (for example `SSLCertVerificationError: ...
 Hostname mismatch ...`), `str()` is then `<code>: <cause> (<what is at fault>)`, and the logger
-`compose_plugins.plugin_list` writes a warning with the host's name and the cause. A URL's user part
-and query are cut from the cause.
+`compose_plugins.plugin_list` writes a warning with the host's name and the cause. The page's line
+shows the code, the cause (cut to fit) and the host; the log keeps the whole cause.
+
+No credential or signed query is ever shown or logged. In a refusal's `str()`, `part` and `cause`, on
+the page and in the log, a URL keeps its scheme, host, port and path; its user part, query and
+fragment are each replaced by a marker (`<user removed>`, `?<query removed>`,
+`#<fragment removed>`). An address whose host and port cannot be told from a user part is replaced
+whole (`<address removed>`). `plugin_list.safe_url` does this for one address.
 
 ## The conformance script
 

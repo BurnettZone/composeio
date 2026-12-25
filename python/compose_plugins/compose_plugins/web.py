@@ -121,7 +121,7 @@ def check_style_url(url: object) -> "str | None":
           and not any(ch.isspace() or ch in "\"'<>\\" for ch in url))
     if not ok:
         raise PluginContractRefusal(
-            f"style_url REFUSED: {plugin_list.one_line(repr(url), 80)} is not a path starting "
+            f"style_url REFUSED: {plugin_list.one_line(repr(plugin_list.safe_url(url)), 80)} is not a path starting "
             "with / or an https:// address of at most 512 characters without a space, quote, "
             "angle bracket or backslash")
     return url
@@ -609,13 +609,13 @@ class PluginManagerApp:
             sources = self._list.current()
         except SourcesRefused as exc:
             self._list.forget()         # the previous set is not used
-            return self._missing("sources", exc)
+            return self._missing("sources", str(exc))
         if not sources:
             return ""
         parts = []
         for source, got in self._list.results(sources):
             if isinstance(got, ListUnreadable):
-                inner = self._missing(source.name, got)
+                inner = self._missing(source.name, plugin_list.page_text(got, source))
             else:
                 inner = "".join(self._article(prefix, csrf, av) for av in
                                 self.manager.mark(got, environment=self._list.environment))
@@ -624,8 +624,8 @@ class PluginManagerApp:
         return '<section class="pm-available"><h2>Plug-in lists</h2>' + "".join(parts) + "</section>"
 
     @staticmethod
-    def _missing(name: str, exc: Exception) -> str:
-        line = plugin_list.one_line(f'The list "{name}" could not be read: {exc}', 200)
+    def _missing(name: str, why: str) -> str:
+        line = plugin_list.one_line(f'The list "{name}" could not be read: {why}', 200)
         return f'<p class="pm-list-missing">{e(line)}</p>'
 
     def _article(self, prefix: str, csrf: str, av: Availability) -> str:

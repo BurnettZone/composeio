@@ -13,7 +13,7 @@
   Each request has one deadline for the whole call (connect, TLS, headers, body, redirects), so a
   slow server is cut off too; a name's addresses are tried in turn within it. Name resolution is
   outside that deadline: the system resolver bounds it, the library does not. A body that ends
-  before its `Content-Length` is `unreachable`. An `unreachable` from an exception names it (`cause`, on the page and in the log). Proxies are ignored; `SSL_CERT_FILE` and `SSL_CERT_DIR` are honoured.
+  before its `Content-Length` is `unreachable`. An `unreachable` from an exception names it (`cause`, on the page and in the log). No credential or signed query is ever shown or logged: a URL's user part, query and fragment are replaced by markers. Proxies are ignored; `SSL_CERT_FILE` and `SSL_CERT_DIR` are honoured.
   A disabled install is offered no upgrade from the list. An entry whose text cannot be written
   as UTF-8, or whose `contract` or `requires_python` has a number of more than 9 digits, is
   `invalid`; the other entries and the page are shown as usual. The version rule refuses a

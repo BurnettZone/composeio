@@ -114,18 +114,56 @@ def one_line(text: object, limit: int = 500) -> str:
 
 def _short(value: object) -> str:
     try:
-        return one_line(json.dumps(value), 60)
+        return _clean(json.dumps(value), 60)
     except (TypeError, ValueError):
-        return one_line(repr(value), 60)
+        return _clean(repr(value), 60)
 
 
 # --------------------------------------------------------------------------- #
-# Refusals
+# No credential or signed query in any text: a URL's user part, query or
+# fragment is never shown or logged
 # --------------------------------------------------------------------------- #
-def _safe_cause(text: object) -> str:
-    """``text`` on one line, without a URL's user part or query: either may be a credential."""
-    s = re.sub(r"[^\s/'\"(]*@", "", one_line(text))
-    return re.sub(r"\?[^\s'\")]+", "?...", s)[:200]
+_NO_USER, _NO_QUERY = "<user removed>", "?<query removed>"
+_NO_FRAGMENT, _NO_ADDRESS = "#<fragment removed>", "<address removed>"
+_HOST_PORT_RE = re.compile(r"(?:\[[^\]]*\]|[^:\[\]]*)(?::[0-9]{0,5})?")
+# A URL inside a message (the markers are part of it, so a second pass changes nothing),
+# else a user part or a query that stands without its scheme.
+_IN_TEXT_RE = re.compile(
+    r"([A-Za-z][A-Za-z0-9+.-]*://(?:<(?:user|query|fragment) removed>|\S)*)"
+    r"|([^\s/'\"(]*@)"
+    r"|\?(?!<query removed>)[^\s'\")<]+")
+
+
+def safe_url(url: object) -> str:
+    """``url`` with its scheme, host, port and path. A user part, a query and a fragment
+    are each replaced by a marker. The whole address is replaced when its host and port
+    cannot be told apart from a user part (``https://name:password/...``)."""
+    if not isinstance(url, str):
+        return f"<{type(url).__name__}, not an address>"
+    scheme = re.match(r"(?:[A-Za-z][A-Za-z0-9+.-]*:)?//", url)
+    start = scheme.end() if scheme else 0
+    authority = re.match(r"[^/?#]*", url[start:]).group()
+    rest = url[start + len(authority):]
+    _, at, host = authority.rpartition("@")
+    stray_at = "@" in url and not at and (not scheme or not authority)
+    if stray_at or not _HOST_PORT_RE.fullmatch(host.replace(_NO_USER, "")):
+        return _NO_ADDRESS
+    before_fragment, fragment, _ = rest.partition("#")
+    path, query, _ = before_fragment.partition("?")
+    return (url[:start] + (_NO_USER if at else "") + host + path + (_NO_QUERY if query else "")
+            + (_NO_FRAGMENT if fragment else ""))
+
+
+def _redacted(match: "re.Match") -> str:
+    if match.group(1):
+        return safe_url(match.group(1))
+    return _NO_USER if match.group(2) else _NO_QUERY
+
+
+def _clean(text: object, limit: int = 500) -> str:
+    """:func:`one_line` of ``text`` with every URL made safe. The cut comes last: cut
+    first, a password could lose the ``@`` that marks it."""
+    return _IN_TEXT_RE.sub(_redacted, one_line(text, sys.maxsize))[:limit]
 
 
 def _cause_of(exc: BaseException) -> str:
@@ -140,7 +178,7 @@ def _cause_of(exc: BaseException) -> str:
         message = str(exc)
     except Exception:                   # noqa: BLE001 - a transport's own exception class
         return name
-    return _safe_cause(f"{name}: {message}" if message else name)
+    return _clean(f"{name}: {message}" if message else name, 200)
 
 
 def _refusal_text(code: str, part: str, cause: str) -> str:
@@ -153,7 +191,7 @@ class TransportError(Exception):
     ``unreachable`` because of an exception, is that exception's class and message."""
 
     def __init__(self, code: str, part: object, cause: str = ""):
-        self.code, self.part, self.cause = code, one_line(part), _safe_cause(cause)
+        self.code, self.part, self.cause = code, _clean(part), _clean(cause, 200)
         super().__init__(_refusal_text(code, self.part, self.cause))
 
 
@@ -163,8 +201,21 @@ class ListUnreadable(PluginContractRefusal):
     ``<code>: <cause> (<part at fault>)`` when the TransportError had a cause."""
 
     def __init__(self, code: str, part: object, cause: str = ""):
-        self.code, self.part, self.cause = code, one_line(part), _safe_cause(cause)
+        self.code, self.part, self.cause = code, _clean(part), _clean(cause, 200)
         super().__init__(_refusal_text(code, self.part, self.cause))
+
+
+def page_text(exc: ListUnreadable, source: "ListSource") -> str:
+    """What the page's one line says of an unreadable list: ``str(exc)``, or, with a
+    cause, the code, the cause cut to fit the line, and the host (the log has it all)."""
+    if not exc.cause:
+        return str(exc)
+    url = exc.part if exc.part.startswith("https://") else safe_url(source.address)
+    found = re.match(r"https://(\[[^\]]*\]|[^/?#:]*)", url.replace(_NO_USER, ""))
+    head, tail = f"{exc.code}: ", f" ({found.group(1) if found else url})"
+    room = 200 - len(f'The list "{source.name}" could not be read: {head}{tail}')
+    cause = exc.cause if len(exc.cause) <= room else exc.cause[:max(room - 3, 0)] + "..."
+    return head + cause + tail
 
 
 class FetchRefused(PluginContractRefusal):
@@ -173,8 +224,8 @@ class FetchRefused(PluginContractRefusal):
 
     def __init__(self, code: str, part: object, reasons: "tuple[Reason, ...]" = (),
                  cause: str = ""):
-        self.code, self.part, self.reasons = code, one_line(part), tuple(reasons)
-        self.cause = _safe_cause(cause)
+        self.code, self.part, self.reasons = code, _clean(part), tuple(reasons)
+        self.cause = _clean(cause, 200)
         super().__init__(_refusal_text(code, self.part, self.cause))
 
 
@@ -184,7 +235,7 @@ class SourcesRefused(PluginContractRefusal):
     code = "bad-sources"
 
     def __init__(self, part: object):
-        self.part = one_line(part)
+        self.part = _clean(part)
         super().__init__(f"bad-sources: {self.part}")
 
 
@@ -291,7 +342,7 @@ def https_problem(url: object) -> bool:
 
 def _source_problem(source: object) -> "str | None":
     if not isinstance(source, ListSource):
-        return f"{_short(repr(source))} is not a ListSource"
+        return f"a {type(source).__name__} is not a ListSource"
     name = source.name
     if not isinstance(name, str) or not 1 <= len(name) <= 40 or not plain_line(name):
         return f"the name {_short(name)} is not 1 to 40 characters on one line"
@@ -336,7 +387,7 @@ class _Deadline:
     def left(self, url: str) -> float:
         left = self.end - time.monotonic()
         if self.fired or left <= 0:
-            raise TransportError("timeout", f"no answer in time from {url}")
+            raise TransportError("timeout", f"no answer in time from {safe_url(url)}")
         return left
 
     def connect(self, address, _timeout, source_address=None):
@@ -408,7 +459,7 @@ def https_transport(*, ssl_context=None) -> Callable:
                 url = nxt
         finally:
             deadline.close()
-        raise TransportError("redirect-limit", f"more than {max_redirects} redirects, the last to {url}")
+        raise TransportError("redirect-limit", f"more than {max_redirects} redirects, the last to {safe_url(url)}")
     return transport
 
 
@@ -416,7 +467,7 @@ def _one_request(ctx, url: str, sink: Callable, max_bytes: int, deadline: _Deadl
     """One GET. Returns the next address of a redirect, or None when the body
     reached the sink."""
     if https_problem(url):
-        raise TransportError("not-https", url)
+        raise TransportError("not-https", safe_url(url))
     u = urlsplit(url)
     conn = HTTPSConnection(u.hostname, u.port or 443, timeout=deadline.left(url), context=ctx)
     conn._create_connection = deadline.connect
@@ -427,19 +478,19 @@ def _one_request(ctx, url: str, sink: Callable, max_bytes: int, deadline: _Deadl
         while nxt is None and (chunk := resp.read(65536)):
             total += len(chunk)
             if total > max_bytes:
-                raise TransportError("too-large", f"more than {max_bytes} bytes from {url}")
+                raise TransportError("too-large", f"more than {max_bytes} bytes from {safe_url(url)}")
             sink(chunk)
         deadline.left(url)          # a body cut at the deadline is never taken as whole
         # bytes still owed: http.client's read() ends a body the server cut, without an error
         if nxt is None and resp.length:
-            raise TransportError("unreachable", f"{url} ended before its Content-Length")
+            raise TransportError("unreachable", f"{safe_url(url)} ended before its Content-Length")
         return nxt
     except TransportError:
         raise
     except (OSError, http.client.HTTPException, ValueError) as exc:
         if deadline.fired or isinstance(exc, TimeoutError):
-            raise TransportError("timeout", f"no answer in time from {url}") from None
-        raise TransportError("unreachable", url, cause=_cause_of(exc)) from None
+            raise TransportError("timeout", f"no answer in time from {safe_url(url)}") from None
+        raise TransportError("unreachable", safe_url(url), cause=_cause_of(exc)) from None
     finally:
         conn.close()
 
@@ -450,19 +501,19 @@ def _answer(resp, url: str, max_bytes: int) -> "str | None":
     if resp.status in _REDIRECTS:
         location = resp.getheader("Location")
         if not location:
-            raise TransportError("http-status", f"{resp.status} without a Location from {url}")
+            raise TransportError("http-status", f"{resp.status} without a Location from {safe_url(url)}")
         nxt = urljoin(url, location.strip())
         if https_problem(nxt):
-            raise TransportError("not-https", nxt)      # refused before any connection to it
+            raise TransportError("not-https", safe_url(nxt))    # refused before any connection to it
         return nxt
     if resp.status != 200:
-        raise TransportError("http-status", f"{resp.status} from {url}")
+        raise TransportError("http-status", f"{resp.status} from {safe_url(url)}")
     encoding = (resp.getheader("Content-Encoding") or "identity").strip().lower()
     if encoding != "identity":
-        raise TransportError("http-status", f"Content-Encoding {encoding} from {url}")
+        raise TransportError("http-status", f"Content-Encoding {encoding} from {safe_url(url)}")
     length = (resp.getheader("Content-Length") or "").strip()
     if length.isdigit() and int(length) > max_bytes:
-        raise TransportError("too-large", f"more than {max_bytes} bytes from {url}")
+        raise TransportError("too-large", f"more than {max_bytes} bytes from {safe_url(url)}")
     return None
 
 
@@ -492,7 +543,7 @@ def _transfer(transport: Callable, url: str, sink: Callable, kind: str) -> str:
         code = exc.code if exc.code in TRANSPORT_CODES else "unreachable"
         failed, part, cause = code, exc.part, exc.cause
     except Exception as exc:            # noqa: BLE001 - any other failure of the transport
-        failed, part, cause = "unreachable", url, _cause_of(exc)
+        failed, part, cause = "unreachable", safe_url(url), _cause_of(exc)
     if cause:       # the host's name only: a path or a query may hold a signature
         logger.warning("plug-in %s from %s: %s: %s", kind, urlsplit(url).hostname, failed, cause)
     raise refusal(failed, part, cause=cause)
@@ -505,7 +556,7 @@ def read_list(source: ListSource, *, transport: "Callable | None" = None) -> Par
     """Read and parse one source's file once. Raises :class:`ListUnreadable`."""
     address = getattr(source, "address", None)
     if https_problem(address):
-        raise ListUnreadable("not-https", _short(address))
+        raise ListUnreadable("not-https", _short(safe_url(address)))
     buf = bytearray()
     _transfer(transport or https_transport(), address, buf.extend, "list")
     return ParsedList(source, _parse_list(bytes(buf)))
@@ -522,7 +573,7 @@ def _strict_json(raw: bytes) -> Any:
         return json.loads(text, object_pairs_hook=_reject_duplicate_keys,
                           parse_constant=_reject_constant, parse_float=_finite_float)
     except (ValueError, RecursionError) as exc:
-        raise ListUnreadable("not-json", one_line(exc, 160)) from None
+        raise ListUnreadable("not-json", _clean(exc, 160)) from None
 
 
 def _parse_list(raw: bytes) -> tuple:
@@ -843,7 +894,7 @@ def fetch_entry(entry: "Entry | Availability", state_root, host_name: str,
                            tuple(blocked))
     problem = artifact_problem(entry.artifact_url, entry.repository)
     if problem is not None:
-        raise FetchRefused("artifact-host", f"{_short(entry.artifact_url)}: {problem}")
+        raise FetchRefused("artifact-host", f"{_short(safe_url(entry.artifact_url))}: {problem}")
     if not (isinstance(entry.sha256, str) and _SHA_RE.fullmatch(entry.sha256)):
         raise FetchRefused("sha-mismatch", "the entry's sha256 is not 64 lower-case hex characters")
     path = _download(entry, _staging(state_root), transport or https_transport())
