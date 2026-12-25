@@ -47,6 +47,8 @@ static const Ans SCENE_OWN{200, "type: app\nname: own\n", false, false, false}, 
 static const Ans EMPTY{200, "", false, false, false}, WHITE{200, " \n\t\r\n", false, false, false}, NF{404, "", false, false, false},
                  E500{500, "oops", false, false, false}, E403{403, "no", false, false, false}, E410{410, "gone", false, false, false},
                  E503{503, "", false, false, false}, NOANS{0, "", true, false, false},
+                 S201{201, "type: app\nname: made\n", false, false, false}, S204{204, "", false, false, false}, S204B{204, "type: app\nname: odd\n", false, false, false},
+                 S206{206, "type: app\nname: part\n", false, false, false},          /* a success that is not a 200: no scene */
                  BIG{200, std::string(40 * 1024, 'a'), false, false, false},          /* over the 32 KB limit */
                  BIGCH{200, std::string(40 * 1024, 'a'), false, true, false},         /* chunked, grows past the limit */
                  RDERR{200, "type: app\n", false, false, true};                       /* the body cannot be read */
@@ -84,6 +86,13 @@ int main() {
     r = run("own 503, default scene", E503, SCENE_DEF);            CHECK(r.text == "<null>" && r.default_gets == 0 && r.status == 503);
     r = run("own 403, default scene", E403, SCENE_DEF);            CHECK(r.text == "<null>" && r.default_gets == 0 && r.status == 403);
     r = run("own 410, default scene", E410, SCENE_DEF);            CHECK(r.text == "<null>" && r.default_gets == 0 && r.status == 410);
+    /* only a 200 with a body is a scene: another success status (even with a body) is a failed fetch, and not a missing file */
+    r = run("own 201, default scene", S201, SCENE_DEF);            CHECK(r.text == "<null>" && r.default_gets == 0 && r.own_gets == 1 && r.status == 201);
+    r = run("own 204, default scene", S204, SCENE_DEF);            CHECK(r.text == "<null>" && r.default_gets == 0 && r.status == 204);
+    r = run("own 204 with a body, default scene", S204B, SCENE_DEF); CHECK(r.text == "<null>" && r.default_gets == 0 && r.status == 204);
+    r = run("own 206, default scene", S206, SCENE_DEF);            CHECK(r.text == "<null>" && r.default_gets == 0 && r.status == 206);
+    r = run("own 404, default 204", NF, S204);                     CHECK(r.text == "<null>" && r.default_gets == 1 && r.status == 204);
+    r = run("own 404, default 206", NF, S206);                     CHECK(r.text == "<null>" && r.default_gets == 1 && r.status == 206);
     r = run("own no answer, default scene", NOANS, SCENE_DEF);     CHECK(r.text == "<null>" && r.default_gets == 0 && r.status == 0);
     r = run("own 200 over the limit, default scene", BIG, SCENE_DEF);       CHECK(r.text == "<null>" && r.default_gets == 0 && r.status == 200);
     r = run("own 200 chunked over the limit, default scene", BIGCH, SCENE_DEF); CHECK(r.text == "<null>" && r.default_gets == 0 && r.status == 200);

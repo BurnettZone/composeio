@@ -125,7 +125,7 @@ int main() {
     CHECK(!config_body_usable("\n", 1) && !config_body_usable(" \t\r\n\v\f ", 6));          /* only white space is empty */
     CHECK(config_body_usable("a", 1) && config_body_usable("\n a\n", 4) && config_body_usable("#", 1));
     CHECK(config_classify(nullptr, 0, 404) == ConfigAnswer::Missing);                    /* only a 404 is a missing file */
-    for (int st : {0, 200, 301, 403, 410, 500, 503}) CHECK(config_classify(nullptr, 0, st) == ConfigAnswer::Failed);
+    for (int st : {0, 200, 201, 204, 206, 301, 403, 410, 500, 503}) CHECK(config_classify(nullptr, 0, st) == ConfigAnswer::Failed);
     CHECK(config_classify("", 0, 200) == ConfigAnswer::Empty && config_classify(" \n", 2, 200) == ConfigAnswer::Empty);
     CHECK(config_classify("x", 1, 200) == ConfigAnswer::Scene);
     CHECK(!config_default_file_after(ConfigAnswer::Scene) && !config_default_file_after(ConfigAnswer::Empty));

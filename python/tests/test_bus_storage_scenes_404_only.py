@@ -119,3 +119,28 @@ def test_an_answer_that_is_not_http_is_a_failed_fetch(monkeypatch, error):
     asked = _store(monkeypatch, {OWN: error, DEF: b"default"})
     assert _fetch() is None
     assert asked == [OWN]
+
+
+# Only a 200 with a body is a scene.  Another success status (201, 202, 204, 206 ...) is a failed fetch: the board's
+# http_fetch refuses it the same way (any status but 200), so the default file is not asked.
+_OTHER_SUCCESS = [201, 202, 203, 204, 205, 206, 207]
+
+
+@pytest.mark.parametrize("status", _OTHER_SUCCESS)
+def test_a_success_status_other_than_200_is_not_a_scene_and_not_missing(monkeypatch, status):
+    asked = _store(monkeypatch, {OWN: _Resp(b"type: app\n", status=status), DEF: b"default"})
+    assert _fetch() is None
+    assert asked == [OWN]
+
+
+@pytest.mark.parametrize("status", _OTHER_SUCCESS)
+def test_a_success_status_other_than_200_for_the_default_gives_nothing(monkeypatch, status):
+    asked = _store(monkeypatch, {OWN: 404, DEF: _Resp(b"type: app\n", status=status)})
+    assert _fetch() is None
+    assert asked == [OWN, DEF]
+
+
+def test_a_200_with_a_body_is_a_scene(monkeypatch):
+    asked = _store(monkeypatch, {OWN: _Resp(b"type: app\n", status=200), DEF: b"default"})
+    assert _fetch() == b"type: app\n"
+    assert asked == [OWN]
