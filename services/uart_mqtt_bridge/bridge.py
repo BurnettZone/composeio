@@ -59,8 +59,8 @@ import time
 
 from composeio.config_chunk import UART_CONTENT_BYTES
 from composeio.transport import BusMessage, MessageType
-from composeio.transport_uart import (UARTTransport, UART_TEXT_LIMIT, register_namespace_hash, _reverse_hash,
-                                      text_over_limit)
+from composeio.transport_uart import (UARTTransport, UART_TEXT_LIMIT, WIRE_TEXT_ROOM, register_namespace_hash,
+                                      _reverse_hash, text_over_limit)
 from composeio.transport_mqtt import MQTTTransport
 
 from .config_server import BusStorageScenes, ConfigServer, config_namespace
@@ -72,8 +72,9 @@ UART_SOURCE = "uart"
 
 
 class UartMqttBridge:
-    #: Text bytes the slaved board takes (--text-limit). A longer text is still sent, and the board refuses it whole
-    #: and keeps its last value, so the bridge says so at the source.
+    #: Text bytes the slaved board takes (--text-limit). A longer text (up to WIRE_TEXT_ROOM) is still sent, and the
+    #: board refuses it whole and keeps its last value, so the bridge says so at the source. A text over
+    #: WIRE_TEXT_ROOM is not sent at all: the UART transport refuses it, counts it and says so, so the bridge does not.
     text_limit = UART_TEXT_LIMIT
 
     def __init__(self, port: str, baud: int, broker: str, mqtt_port: int,
@@ -171,8 +172,11 @@ class UartMqttBridge:
             log.exception("failed to relay downward: %s", msg.namespace)
 
     def _note_long_text(self, msg: BusMessage) -> None:
-        """Say, once per namespace, that a text is longer than the board takes: the board refuses it whole."""
-        if not text_over_limit(msg.value, self.text_limit):
+        """Say, once per namespace, that a text is longer than the board takes: the board refuses it whole.
+
+        A text over WIRE_TEXT_ROOM never reaches the board: the transport refuses it (and says so), so it is not said
+        twice here."""
+        if not text_over_limit(msg.value, self.text_limit) or text_over_limit(msg.value, WIRE_TEXT_ROOM):
             return
         self.too_long += 1
         if msg.namespace in self._warned_long:
@@ -222,8 +226,8 @@ class UartMqttBridge:
             self.uart.stop()
         finally:
             self.mqtt.stop()
-        log.info("bridge down. relayed up=%d down=%d unresolved=%d texts-too-long=%d",
-                 self.up, self.down, self.unresolved, self.too_long)
+        log.info("bridge down. relayed up=%d down=%d unresolved=%d texts-too-long=%d texts-not-sent=%d",
+                 self.up, self.down, self.unresolved, self.too_long, self.uart.refused_texts.total)
         if self.config is not None:
             # SILENCE IS IN THE SUMMARY. `ok`/`bad` between them can only
             # report a leaf that SPOKE; a transfer that went unanswered has to

@@ -246,6 +246,10 @@ static volatile uint32_t s_rx_empty_values = 0;
  * not folded into s_rx_frame_errors for the same reason as the empty value above. */
 static BusTextRefusals s_refused;
 
+/* The sending side of the same rule: a text longer than the room of a frame is not sent (bus_value_encode_str refuses
+ * it), counted here, and said the first time and then at most once every 10 s with the total. */
+static BusTextRefusals s_send_refused;
+
 static const char* ns_for_hash(uint16_t h) {
     for (int i = 0; i < s_sub_count; i++)
         if (s_subs[i].hash == h) return s_subs[i].ns;
@@ -435,8 +439,8 @@ static void deliver(const BusFrame& f) {
              * path.  That one-word ambiguity is exactly how this decodes
              * correctly on the tier that wrote it and vanishes on the next.
              *
-             * The `None` case returns early because an empty value means "no
-             * state".  Folding unknown into it would SILENTLY DISCARD the one
+             * The `None` case delivers an empty State as a null and drops every
+             * other empty message.  Folding unknown into it would SILENTLY DISCARD the one
              * message whose entire content is "do not believe me" — the
              * failure this whole change exists to prevent, reintroduced by an
              * early return.
@@ -719,6 +723,13 @@ public:
         if (!value) return;
         uint8_t v[1 + kBusFrameMaxString];
         size_t n = bus_value_encode_str(value, v, sizeof(v));
+        if (!n) {
+            if (s_send_refused.note(esp_timer_get_time()))
+                ESP_LOGW(TAG, "%s: text of %u bytes is longer than the %u a frame carries - not sent (%lu refused in "
+                         "total; one line every 10 s at most)", ns, (unsigned)strlen(value),
+                         (unsigned)bus_value_text_room(sizeof(v)), (unsigned long)s_send_refused.total);
+            return;
+        }
         send(ns, BusMessageType::State, v, n);
         ESP_LOGI(TAG, "PUBLISH %s = %s", ns, value);
     }

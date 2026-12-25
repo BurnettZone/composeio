@@ -123,7 +123,7 @@ def _crc8(data: bytes) -> int:
 # is 0..255) and strings are unchanged.
 #
 # THE TAG BYTES CANNOT COLLIDE WITH A STRING. A string encodes as [len][utf8] and
-# `encode_value` truncates at 200 bytes, so a leading byte of 0xFE or 0xFF can
+# `encode_value` refuses a text over 200 bytes (WIRE_TEXT_ROOM), so a leading byte of 0xFE or 0xFF can
 # never be a length this encoder emitted.
 VALUE_TAG_INT32 = 0xFE
 VALUE_TAG_FLOAT32 = 0xFF
@@ -154,9 +154,54 @@ VALUE_TAG_UNKNOWN = 0xFD
 # The longest text a UART board takes, in UTF-8 bytes, with the default build: its event holds 96 bytes with the
 # terminator (CXC_BUS_STR_CAP_DEFAULT in cyd/src/bus_transport.h; a board built for more says so with its own
 # CXC_BUS_EVENT_STR_CAP_UART). A longer text is not cut by the board: it is refused whole, counted, and the board keeps
-# the value it had. The wire form itself carries up to 200 bytes (encode_value), so a sender that wants to be heard by a
-# default board keeps to this.
+# the value it had. The wire form itself carries up to WIRE_TEXT_ROOM bytes (encode_value refuses a longer text), so a
+# sender that wants to be heard by a default board keeps to this.
 UART_TEXT_LIMIT = 95
+
+#: The most text bytes one framed value holds (the firmware's kBusFrameMaxString in cyd/src/bus_frame.h is the same
+#: number). A longer text is REFUSED by `encode_value`, never cut: a cut text is a different text, and the cut can fall
+#: inside a character. The room of a given transport can be smaller (a classic CAN frame holds 7 bytes of text).
+WIRE_TEXT_ROOM = 200
+
+
+class TextTooLong(ValueError):
+    """A text is longer than the room of a frame, so it has no wire form (nothing is cut to fit).
+
+    `size` is the text's length in UTF-8 bytes, `room` the most a frame holds. A transport's `send` catches this,
+    does not send, and counts the refusal (`TextRefusals`); a caller of `encode_value` that wants the old
+    "send something" must decide what to send itself.
+    """
+
+    def __init__(self, size: int, room: int = WIRE_TEXT_ROOM):
+        super().__init__(f"a text of {size} bytes is longer than the {room} a frame carries")
+        self.size = size
+        self.room = room
+
+
+class TextRefusals:
+    """The texts a sender refused: a count, and when to say so (the firmware's BusTextRefusals, same rule).
+
+    `note()` counts one refusal and says whether its log line is to be written now: the first one, then at most one
+    line every `LOG_INTERVAL_S` seconds, each carrying the running `total`. A state that is repeated or retained and
+    refused every time therefore costs one line in ten seconds, not one per send.
+    """
+
+    LOG_INTERVAL_S = 10.0
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic):
+        self.total = 0
+        self._clock = clock
+        self._last_log: float | None = None
+        self._lock = threading.Lock()
+
+    def note(self) -> bool:
+        with self._lock:
+            self.total += 1
+            now = self._clock()
+            if self._last_log is not None and now - self._last_log < self.LOG_INTERVAL_S:
+                return False
+            self._last_log = now
+            return True
 
 
 def text_over_limit(value: Any, limit: int = UART_TEXT_LIMIT) -> bool:
@@ -188,7 +233,11 @@ def fits_small_int(value: int) -> bool:
 
 
 def encode_value(value: Any) -> bytes:
-    """Encode a value to bytes for the wire."""
+    """Encode a value to bytes for the wire.
+
+    A text longer than WIRE_TEXT_ROOM bytes (UTF-8) raises `TextTooLong`: it is refused, never cut. The empty text is
+    the single byte 0 and reads back as the number 0 (a known limit of the wire form).
+    """
     if value is None:
         return b""
     # `unknown` FIRST — before the bool/int branches, because `_Unknown` is
@@ -219,8 +268,8 @@ def encode_value(value: Any) -> bytes:
         return bytes((VALUE_TAG_FLOAT32,)) + struct.pack("<f", value)
     # String values: length-prefixed UTF-8
     s = str(value).encode("utf-8")
-    if len(s) > 200:
-        s = s[:200]
+    if len(s) > WIRE_TEXT_ROOM:
+        raise TextTooLong(len(s))
     return struct.pack("B", len(s)) + s
 
 
@@ -386,6 +435,8 @@ class UARTTransport(ActuationAllowMixin, Transport):
         #: Always 0: a UART frame cannot carry a malformed gw, ttl_ms or
         #: present_at ([REQ-TRANSPORT-MALFORMED-ENVELOPE]).
         self.malformed = 0
+        #: Texts refused on the way out because they are longer than a frame holds (WIRE_TEXT_ROOM).
+        self.refused_texts = TextRefusals()
         #: Arrivals whose present_at was removed by the link's time relation
         #: (none can carry one today).
         self.present_at_degraded = 0
@@ -404,7 +455,16 @@ class UARTTransport(ActuationAllowMixin, Transport):
         """Send a bus message as a binary UART frame."""
         if not self._connected or not self._serial:
             return
-        frame = encode_message(message)
+        try:
+            frame = encode_message(message)
+        except TextTooLong as exc:
+            # Refused whole: nothing is sent, the caller's send returns as for any other message, and the refusal is
+            # counted and said (the first, then one line in 10 s) so a repeated state costs one line, not one per send.
+            if self.refused_texts.note():
+                logger.warning(
+                    "UART: %s: %s - not sent (%d refused in total; one line every %d s at most)",
+                    message.namespace, exc, self.refused_texts.total, int(TextRefusals.LOG_INTERVAL_S))
+            return
         try:
             self._serial.write(frame)
         except Exception as e:
