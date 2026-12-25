@@ -7,6 +7,7 @@
  */
 
 #include "capture_http.h"
+#include "capture_deadline.h"
 
 #include <cstdio>
 #include <cstring>
@@ -102,6 +103,7 @@ struct StreamCtx {
     void* user;
     httpd_req_t* req;
     bool error;
+    int64_t deadline_us = 0;   /* > 0: give up streaming after this time (a client slower than that is not worth the render lock) */
 };
 
 /* Stream rows [y0, y1] of the buffer (buffer row 0 == scene row
@@ -134,7 +136,8 @@ static void stream_rows(StreamCtx* ctx, ESP32Canvas* c, int buf_y0,
             *dst++ = (uint8_t)((r << 3) | (r >> 2));
         }
         if (httpd_resp_send_chunk(ctx->req, (const char*)row_buf,
-                                  w * 3) != ESP_OK) {
+                                  w * 3) != ESP_OK ||
+            capture_deadline_passed(ctx->deadline_us, esp_timer_get_time())) {
             ctx->error = true;
             return;
         }
@@ -143,10 +146,13 @@ static void stream_rows(StreamCtx* ctx, ESP32Canvas* c, int buf_y0,
 
 static void stream_band_cb(Canvas& canvas, void* vctx) {
     auto* ctx = (StreamCtx*)vctx;
-    if (ctx->error) return;
 
-    /* Populate the band buffer with the real scene. */
-    ctx->draw(canvas, ctx->user);
+    /* Populate the band buffer with the real scene.  ALWAYS, even once the stream is abandoned (client gone, or past its
+     * deadline): this callback is the panel's own repaint, and render_rows clears every band to black before calling it and
+     * sends the band to the panel after.  An early return here would leave every remaining band black on the glass. */
+    const CaptureBandPlan plan = capture_band_plan(ctx->error);
+    if (plan.draw) ctx->draw(canvas, ctx->user);
+    if (!plan.send) return;      /* abandoned: finish the picture on the panel, send no more rows */
 
     /* Convert this band's rows RGB565-BE -> BGR888 and stream them. */
     auto* c = (ESP32Canvas*)&canvas;
@@ -172,7 +178,7 @@ static esp_err_t capture_get(httpd_req_t* req) {
     uint8_t hdr[54];
     build_bmp_header(hdr, s_canvas->width(), s_canvas->height());
 
-    StreamCtx ctx{s_draw, s_draw_user, req, false};
+    StreamCtx ctx{s_draw, s_draw_user, req, false, capture_deadline_from(esp_timer_get_time())};
     if (httpd_resp_send_chunk(req, (const char*)hdr, sizeof(hdr)) != ESP_OK)
         ctx.error = true;
 
