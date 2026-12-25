@@ -30,6 +30,7 @@ import numpy as np
 import skia
 
 from .canvas import (
+    _blit_position,
     pattern_matrix,
     pattern_size_ok,
     ArcTo,
@@ -40,6 +41,7 @@ from .canvas import (
     LineTo,
     MoveTo,
     PathCommand,
+    PixelRows,
     QuadTo,
     Size,
     TextMetrics,
@@ -558,6 +560,26 @@ class SkiaCanvas(Canvas):
     def clear_shadow(self) -> None:
         """Remove any active drop shadow."""
         self._shadow = None
+
+    def blit_rows(self, x: int, y: int, rows: PixelRows) -> bool:
+        """The generic default, and the caller's paint put back after it.
+
+        This canvas's save()/restore() cover the transform and clip but not
+        the fill colour, the shadow or the gradient, and the default sets
+        its own colour and clears the shadow.  So the three are kept here and
+        put back afterwards, also when a draw call fails half way.  What
+        save()/restore() cover for widgets is not changed.
+
+        The position is checked first: a wrong-typed x or y raises TypeError
+        before the paint is read or anything is touched."""
+        _blit_position(x, y)
+        colour = self._fill_paint.getColor()
+        gradient, pattern, shadow = self._gradient_paint, self._pattern_paint, self._shadow
+        try:
+            return self.blit_rows_default(x, y, rows)
+        finally:
+            self._fill_paint.setColor(colour)
+            self._gradient_paint, self._pattern_paint, self._shadow = gradient, pattern, shadow
 
     def set_opacity(self, a: float) -> None:
         self._opacity = max(0.0, min(1.0, a))

@@ -133,6 +133,8 @@ public:
 
     void save() override;
     void restore() override;
+    /* Draws a picture through the generic default and puts the whole state back after it, at any save depth. */
+    bool blit_rows(int x, int y, const PixelRows& rows) override;
     /* REAL on this tier ([CXC-ER-C6]). */
     void translate(float dx, float dy) override;
     void rotate(float angle) override;

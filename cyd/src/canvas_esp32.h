@@ -205,6 +205,12 @@ public:
                     float w, float h) override;
     void free_image(ImageHandle handle) override;
 
+    /* Row window and row blit: the band canvas answers its own band, and copies an rgb565be picture a row at
+     * a time into the band buffer, which is already in the panel's byte order.  A case the copy cannot
+     * express (global opacity below 1, a rounded clip) goes to the generic default. */
+    bool get_row_window(int& lo, int& hi) override;
+    bool blit_rows(int x, int y, const PixelRows& rows) override;
+
     /* -- Band rendering API --------------------------------------- */
 
     /**

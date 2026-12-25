@@ -1196,6 +1196,15 @@ void QualiaCanvas::restore() {
     }
 }
 
+/* The generic default draws between save() and restore(), which keep nothing once the stack is full: keep the
+ * state here, in a local copy for the time of the call (a plain copy: numbers and flags, no pointer). */
+bool QualiaCanvas::blit_rows(int x, int y, const PixelRows& rows) {
+    const QualiaState kept = _state;
+    const bool ok = blit_rows_default(x, y, rows);
+    _state = kept;
+    return ok;
+}
+
 /* Transform ops — REAL on this tier ([CXC-ER-C6]). */
 
 void QualiaCanvas::translate(float dx, float dy) { _state.m.translate(dx, dy); }
