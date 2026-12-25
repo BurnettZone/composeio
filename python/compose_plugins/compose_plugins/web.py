@@ -37,6 +37,15 @@ WSGI app ([CXC-PC-WEB-UI], [CXC-PC-UI-URL-PREFIX], [CXC-PC-UI-HOST-HOOKS]).
   uninstalls) changes nothing and renders the confirm screen; a POST to
   ``.../uninstall/decide`` with ``decision=confirm`` uninstalls the install
   that was shown, and any other decision changes nothing.
+* (spec 102, [SPEC:CXC-PLIST]) The plug-in list is a section of the index, present
+  only when the host passes ``list_sources``: one part per source, each entry in
+  file order with its state in words and, when it cannot run here, its reasons.
+  ``POST <prefix>/list/fetch`` (fields ``source`` and ``domain`` only) downloads the
+  listed artifact and answers with the existing consent screen; ``POST
+  <prefix>/list/reload`` forgets the cached lists. With ``list_sources`` or
+  ``style_url`` the pages carry a small style of ``--pm-*`` properties and the
+  ``pm-*`` class names of the README, and link the host's ``style_url`` after it;
+  without either, every page is byte for byte what it was.
 """
 from __future__ import annotations
 
@@ -45,14 +54,17 @@ import hmac
 import html
 import os
 import secrets
-from typing import Any, Callable
+import threading
+from typing import Any, Callable, NamedTuple
 from urllib.parse import parse_qs, quote
 
+from . import plugin_list
 from .consent import EULA_CHANGED, EULA_HEADING, ConsentContent
 from .errors import OperatorDeclined, PluginContractRefusal, WarningAckRefused
 from .host import Host
 from .lifecycle import ConsentDenied, ConsentPrompt, PluginManager
 from .manifest import Manifest
+from .plugin_list import Availability, Entry, ListUnreadable, SourcesRefused
 from .version import HOST_CONTRACT
 
 #: THE auto-upgrade switch ([CXC-PC-LIFECYCLE-UPGRADE]; the decision on
@@ -70,8 +82,123 @@ class _Response(Exception):
         self.status, self.body, self.headers = status, body, headers or []
 
 
+class _Request(NamedTuple):
+    """What a POST handler needs of its request."""
+    prefix: str
+    identity: str
+    lists: "dict[str, list[str]]"
+    form: "dict[str, str]"
+    csrf: str
+
+
+#: (spec 102) the library's own style: the ``--pm-*`` properties with light and dark
+#: defaults, and the ``pm-*`` classes styled with them only. Emitted only on an opt-in.
+PM_STYLE = (
+    ":root{color-scheme:light dark;--pm-bg:#ffffff;--pm-fg:#1f2328;--pm-muted:#59636e;"
+    "--pm-border:#d1d9e0;--pm-accent:#0969da;--pm-warn:#9a6700;--pm-font:system-ui,sans-serif}"
+    "@media (prefers-color-scheme: dark){:root{--pm-bg:#0d1117;--pm-fg:#f0f6fc;"
+    "--pm-muted:#9198a1;--pm-border:#3d444d;--pm-accent:#4493f8;--pm-warn:#d29922}}"
+    ".pm{background:var(--pm-bg);color:var(--pm-fg);font-family:var(--pm-font)}"
+    ".pm a{color:var(--pm-accent)}"
+    ".pm-source,.pm-entry{border:1px solid var(--pm-border);margin:0.5em 0;padding:0.5em}"
+    ".pm-source-label,.pm-state,.pm-fields{color:var(--pm-muted)}"
+    ".pm-entry-blocked .pm-state,.pm-entry-invalid .pm-state,.pm-reason,.pm-list-missing"
+    "{color:var(--pm-warn)}"
+    ".pm-fetch button{color:var(--pm-accent);border:1px solid var(--pm-accent);"
+    "background:var(--pm-bg)}")
+_STATE_WORDS = {"runnable": "can run here", "blocked": "cannot run here",
+                "invalid": "entry not valid"}
+
+
+def check_style_url(url: object) -> "str | None":
+    """(spec 102) ``style_url``: None, a path starting with ``/`` (not ``//``) or an
+    ``https://`` address, at most 512 characters, with no space, quote, angle bracket,
+    backslash or control character. Anything else is refused naming it."""
+    if url is None:
+        return None
+    ok = (isinstance(url, str) and 0 < len(url) <= 512 and plugin_list.plain_line(url)
+          and (url.startswith("https://") or (url[:1] == "/" and url[:2] != "//"))
+          and not any(ch.isspace() or ch in "\"'<>\\" for ch in url))
+    if not ok:
+        raise PluginContractRefusal(
+            f"style_url REFUSED: {plugin_list.one_line(repr(url), 80)} is not a path starting "
+            "with / or an https:// address of at most 512 characters without a space, quote, "
+            "angle bracket or backslash")
+    return url
+
+
+class _ListSection:
+    """(spec 102) The sources of the list section, and the last read of each, kept by
+    (name, address) for LIST_TTL_S (a failure for LIST_FAILURE_TTL_S) under one lock."""
+
+    def __init__(self, sources, transport, environment):
+        self._sources = sources
+        self.transport, self.environment = transport, environment
+        self._cache: "dict[tuple[str, str], tuple[float, object]]" = {}
+        self._guard = threading.Lock()
+
+    def current(self) -> tuple:
+        """This request's sources: () for none; SourcesRefused for an invalid set."""
+        try:
+            got = self._sources() if callable(self._sources) else self._sources
+        except Exception:               # noqa: BLE001 - the host's own callable failed
+            raise SourcesRefused("the host's list_sources failed") from None
+        if isinstance(got, tuple) and not got:
+            return ()
+        return plugin_list.check_sources(got)
+
+    def results(self, sources: tuple) -> list:
+        """(source, ParsedList or ListUnreadable) per source; a source no longer in the
+        set loses its cache at once."""
+        keep = {(s.name, s.address) for s in sources}
+        with self._guard:
+            for key in [k for k in self._cache if k not in keep]:
+                del self._cache[key]
+            return [(s, self._read(s)) for s in sources]
+
+    def _read(self, source) -> object:
+        key, t = (source.name, source.address), plugin_list.now()
+        hit = self._cache.get(key)
+        if hit is not None and t < hit[0]:
+            return hit[1]
+        try:
+            got: object = plugin_list.read_list(source, transport=self.transport)
+            ttl = plugin_list.LIST_TTL_S
+        except ListUnreadable as exc:
+            got, ttl = exc, plugin_list.LIST_FAILURE_TTL_S
+        self._cache[key] = (t + ttl, got)
+        return got
+
+    def cached(self, source) -> "plugin_list.ParsedList | None":
+        with self._guard:
+            hit = self._cache.get((source.name, source.address))
+        return hit[1] if hit is not None and isinstance(hit[1], plugin_list.ParsedList) else None
+
+    def forget(self) -> None:
+        with self._guard:
+            self._cache.clear()
+
+
+def _list_section(list_sources, transport, environment) -> "_ListSection | None":
+    """None when the host passes no source; a refusal naming ``list_sources`` when it
+    is neither a tuple of ListSource nor a callable."""
+    if callable(list_sources):
+        return _ListSection(list_sources, transport, environment)
+    if not isinstance(list_sources, tuple):
+        raise PluginContractRefusal("list_sources REFUSED: expected a tuple of ListSource, or "
+                                    "a callable of no arguments that returns one")
+    if not list_sources:
+        return None
+    try:
+        plugin_list.check_sources(list_sources)
+    except SourcesRefused as exc:
+        raise PluginContractRefusal(f"list_sources REFUSED: {exc}") from None
+    return _ListSection(list_sources, transport, environment)
+
+
 class PluginManagerApp:
-    def __init__(self, manager: PluginManager):
+    def __init__(self, manager: PluginManager, *, list_sources=(), style_url: "str | None" = None,
+                 list_transport=None, list_environment=None):
         host = manager.host
         if not isinstance(host, Host) or not callable(getattr(host, "auth_hook", None)):
             raise PluginContractRefusal("Plugin Manager REFUSES TO START: the Host supplies "
@@ -79,6 +206,10 @@ class PluginManagerApp:
         self.manager, self.host = manager, host
         #: per-app secret; a session's CSRF token is HMAC(key, identity)
         self._csrf_key = secrets.token_bytes(32)
+        #: (spec 102) the list section (None: no list), the host's style sheet, and the opt-in
+        self._list = _list_section(list_sources, list_transport, list_environment)
+        self._style_url = check_style_url(style_url)
+        self._opted = self._list is not None or self._style_url is not None
 
     # ---- CSRF ([CXC-PC-UI-HOST-HOOKS] csrf-defence, r18) ------------------- #
     def csrf_token(self, identity: str) -> str:
@@ -148,43 +279,114 @@ class PluginManagerApp:
         method, parts, lists, form = self._request_fields(environ)
         self._admit(environ, prefix, method, form, identity)   # nothing below runs if refused
         csrf = self.csrf_token(identity)
-        if not parts and method == "GET":
-            return self._index(prefix, csrf)
-        if parts == ["consent"] and method == "GET":
-            return self._consent_records(prefix)
-        if len(parts) == 2 and parts[0] == "panel" and method == "GET":
-            return self._panel(environ, prefix, identity, parts[1])
-        if parts == ["install", "prepare"] and method == "POST":
+        req = _Request(prefix, identity, lists, form, csrf)
+        if method == "GET":
+            return self._get(environ, req, parts)
+        # a POST: _admit refused every other method
+        if parts == ["install", "prepare"]:
             return self._consent_screen(prefix, self.manager.prepare_install(form["source"]),
                                         "install/decide", csrf)
-        if parts == ["install", "decide"] and method == "POST":
+        if parts == ["install", "decide"]:
             self._install_decide(prefix, identity, lists, form, csrf)
             self._redirect(prefix, "/")
-        if len(parts) >= 3 and parts[0] == "plugin" and method == "POST":
-            domain, op = parts[1], "/".join(parts[2:])
-            m = self.manager
-            if op == "enable":
-                m.enable(domain, operator=identity)
-            elif op == "disable":
-                m.disable(domain, operator=identity)
-            elif op in ("uninstall", "uninstall/prepare"):
-                # 0.2: one click changes nothing; the 0.1 route renders the screen
-                return self._uninstall_confirm_screen(prefix, domain, csrf)
-            elif op == "uninstall/decide":
-                self._uninstall_decide(prefix, domain, identity, lists, form)
-            elif op == "configure":
-                self._configure(m, domain, identity, form)
-            elif op == "upgrade/prepare":
-                return self._consent_screen(prefix, m.prepare_upgrade(form["source"]),
-                                            f"plugin/{quote(domain)}/upgrade/decide", csrf)
-            elif op == "upgrade/decide":
-                self._upgrade_decide(m, prefix, domain, identity, lists, form, csrf)
-            else:
-                raise _Response("404 Not Found", self._page(prefix, "Not found", ""))
-            self._redirect(prefix, f"/plugin/{quote(domain)}")
-        if len(parts) == 2 and parts[0] == "plugin" and method == "GET":
-            return self._detail(prefix, parts[1], csrf)
+        if len(parts) >= 3 and parts[0] == "plugin":
+            return self._plugin_post(req, parts[1], "/".join(parts[2:]))
+        if len(parts) == 2 and parts[0] == "list" and self._list is not None:
+            return self._list_post(req, parts[1])
         raise _Response("404 Not Found", self._page(prefix, "Not found", ""))
+
+    def _get(self, environ: dict, req: _Request, parts: "list[str]") -> str:
+        """The GET routes of ``_route``."""
+        if not parts:
+            return self._index(req.prefix, req.csrf)
+        if parts == ["consent"]:
+            return self._consent_records(req.prefix)
+        if len(parts) == 2 and parts[0] == "panel":
+            return self._panel(environ, req.prefix, req.identity, parts[1])
+        if len(parts) == 2 and parts[0] == "plugin":
+            return self._detail(req.prefix, parts[1], req.csrf)
+        raise _Response("404 Not Found", self._page(req.prefix, "Not found", ""))
+
+    def _plugin_post(self, req: _Request, domain: str, op: str) -> str:
+        """The POST routes ``plugin/<domain>/<op>`` of ``_route``."""
+        m, prefix, identity = self.manager, req.prefix, req.identity
+        if op == "enable":
+            m.enable(domain, operator=identity)
+        elif op == "disable":
+            m.disable(domain, operator=identity)
+        elif op in ("uninstall", "uninstall/prepare"):
+            # 0.2: one click changes nothing; the 0.1 route renders the screen
+            return self._uninstall_confirm_screen(prefix, domain, req.csrf)
+        elif op == "uninstall/decide":
+            self._uninstall_decide(prefix, domain, identity, req.lists, req.form)
+        elif op == "configure":
+            self._configure(m, domain, identity, req.form)
+        elif op == "upgrade/prepare":
+            return self._consent_screen(prefix, m.prepare_upgrade(req.form["source"]),
+                                        f"plugin/{quote(domain)}/upgrade/decide", req.csrf)
+        elif op == "upgrade/decide":
+            self._upgrade_decide(m, prefix, domain, identity, req.lists, req.form, req.csrf)
+        else:
+            raise _Response("404 Not Found", self._page(prefix, "Not found", ""))
+        self._redirect(prefix, f"/plugin/{quote(domain)}")
+        return ""                       # unreachable: _redirect raises
+
+    # ---- (spec 102) the list routes ---------------------------------------- #
+    def _list_post(self, req: _Request, op: str) -> str:
+        """``list/reload`` calls the host's ``list_sources`` and forgets the cached lists;
+        ``list/fetch`` downloads the listed artifact of (source, domain) and answers with
+        the consent screen."""
+        if op == "reload":
+            try:
+                self._list.current()    # the callable is called on this route too
+            except SourcesRefused:
+                pass                    # reload forgets everything whatever the set
+            self._list.forget()
+            self._redirect(req.prefix, "/")
+        if op != "fetch":
+            raise _Response("404 Not Found", self._page(req.prefix, "Not found", ""))
+        av = self._listed(req)
+        upgrade = av.installed_version is not None
+        path = self.manager.fetch(av.entry, environment=self._list.environment,
+                                  transport=self._list.transport)
+        try:
+            prompt = (self.manager.prepare_upgrade if upgrade else self.manager.prepare_install)(
+                str(path))
+        except PluginContractRefusal:
+            plugin_list.discard_staged(self.host.state_root, path)
+            raise
+        action = f"plugin/{quote(av.entry.domain)}/upgrade/decide" if upgrade else "install/decide"
+        return self._consent_screen(req.prefix, prompt, action, req.csrf)
+
+    def _listed(self, req: _Request) -> Availability:
+        """The marked entry the form names by (source, domain), from that source's cached
+        list: 404 when there is none, 409 when it cannot be fetched."""
+        name, domain = req.form.get("source", ""), req.form.get("domain", "")
+        try:
+            sources = self._list.current()
+        except SourcesRefused:
+            sources = ()
+        source = next((s for s in sources if s.name == name), None)
+        parsed = self._list.cached(source) if source is not None else None
+        found = [av for av in (self.manager.mark(parsed, environment=self._list.environment)
+                               if parsed is not None else ()) if av.label == domain]
+        if not found:
+            raise _Response("404 Not Found", self._page(req.prefix, "Not found", ""))
+        av = found[0]
+        if av.entry is None:
+            raise PluginContractRefusal(f"list/fetch REFUSED: the entry {domain} of the list "
+                                        f"{name} is not valid")
+        if self._held(av):
+            raise PluginContractRefusal(f"list/fetch REFUSED: {domain} {av.entry.version} is "
+                                        "already installed, or its install is disabled")
+        return av
+
+    def _held(self, av: Availability) -> bool:
+        """(REQ-PLIST-UPGRADE) True when a valid entry is installed at its own version, or
+        its install is disabled (today's upgrade refuses a disabled install): no button."""
+        installed = av.installed_version
+        return installed is not None and (installed == av.entry.version
+                                          or self.manager.state(av.entry.domain) == "disabled")
 
     # ---- the steps of _route ---------------------------------------------- #
     def _request_fields(self, environ: dict) -> tuple:
@@ -300,6 +502,8 @@ class PluginManagerApp:
     def _refuse_gated(self, prompt: ConsentPrompt, shown_sha256: str, identity: str) -> None:
         """The refuse of a screen that needed the gate: ``record_decline`` for the
         prompt just prepared, after checking it is the package that was shown."""
+        # (spec 102) a staged wheel of the list goes with the refuse, whatever its outcome
+        plugin_list.discard_staged(self.host.state_root, getattr(prompt, "source", None))
         if prompt.manifest_sha256 != shown_sha256:
             raise PluginContractRefusal(
                 f"refuse REFUSED: the package changed since the screen was shown "
@@ -352,8 +556,13 @@ class PluginManagerApp:
         for panel in self.host.extra_panels():
             nav += f" | <a href='{e(prefix)}/panel/{e(quote(panel.slug))}'>{e(panel.title)}</a>"
         nav += "</nav>"
+        head, body_tag = "", "<body>"
+        if self._opted:                 # (spec 102) only on the host's opt-in
+            head = f"<style>{PM_STYLE}</style>" + (
+                f'<link rel="stylesheet" href="{e(self._style_url)}">' if self._style_url else "")
+            body_tag = '<body class="pm">'
         return (f"<!doctype html><html><head><meta charset='utf-8'><title>{e(title)}</title>"
-                f"</head><body><h1 style='white-space:pre-wrap'>{e(title)}</h1>{nav}{body}"
+                f"{head}</head>{body_tag}<h1 style='white-space:pre-wrap'>{e(title)}</h1>{nav}{body}"
                 f"<footer>host {e(self.host.name)}, contract {e(HOST_CONTRACT)}</footer>"
                 f"</body></html>")
 
@@ -381,12 +590,82 @@ class PluginManagerApp:
         ux = self.manager.ui_exposure_findings()
         found += ("<h2>UI exposure findings</h2><ul class='ui-exposure-findings'>"
                   + "".join(f"<li>{e(f.message)}</li>" for f in ux) + "</ul>" if ux else "")
-        body = (f"{found}<table><tr><th>plug-in</th><th>version</th><th>state</th><th>status</th>"
-                f"<th>upgrades</th></tr>{rows}</table>"
-                f"<form method='post' action='{e(prefix)}/install/prepare'>"
-                f"{self._csrf_input(csrf)}<label>package (directory or wheel) <input name='source'></label> "
-                f"<button>review install</button></form>")
-        return self._page(prefix, "Plugin Manager", body)
+        installed = (f"<table><tr><th>plug-in</th><th>version</th><th>state</th><th>status</th>"
+                     f"<th>upgrades</th></tr>{rows}</table>"
+                     f"<form method='post' action='{e(prefix)}/install/prepare'>"
+                     f"{self._csrf_input(csrf)}<label>package (directory or wheel) <input name='source'></label> "
+                     f"<button>review install</button></form>")
+        if self._opted:
+            installed = f'<section class="pm-installed">{installed}</section>'
+        return self._page(prefix, "Plugin Manager", found + installed + self._list_html(prefix, csrf))
+
+    # ---- (spec 102) the list section --------------------------------------- #
+    def _list_html(self, prefix: str, csrf: str) -> str:
+        """After the installed plug-ins: one part per source in the order given, or one
+        line for a set of sources that is invalid; nothing when there is no source."""
+        if self._list is None:
+            return ""
+        try:
+            sources = self._list.current()
+        except SourcesRefused as exc:
+            self._list.forget()         # the previous set is not used
+            return self._missing("sources", exc)
+        if not sources:
+            return ""
+        parts = []
+        for source, got in self._list.results(sources):
+            if isinstance(got, ListUnreadable):
+                inner = self._missing(source.name, got)
+            else:
+                inner = "".join(self._article(prefix, csrf, av) for av in
+                                self.manager.mark(got, environment=self._list.environment))
+            parts.append(f'<section class="pm-source"><h3 class="pm-source-name">'
+                         f'{e(source.name)}</h3>{inner}</section>')
+        return '<section class="pm-available"><h2>Plug-in lists</h2>' + "".join(parts) + "</section>"
+
+    @staticmethod
+    def _missing(name: str, exc: Exception) -> str:
+        line = plugin_list.one_line(f'The list "{name}" could not be read: {exc}', 200)
+        return f'<p class="pm-list-missing">{e(line)}</p>'
+
+    def _article(self, prefix: str, csrf: str, av: Availability) -> str:
+        """One entry: name, source, state in words, then its description and fields,
+        its reasons, and the button that leads to the consent screen."""
+        installed = av.installed_version
+        classes = f"pm-entry pm-entry-{av.status}" + (" pm-entry-installed" if installed else "")
+        state = _STATE_WORDS[av.status] + (f"; installed {installed}" if installed else "")
+        out = (f'<article class="{classes}"><h3 class="pm-name">'
+               f'{e(av.entry.name if av.entry is not None else av.label)}</h3>'
+               f'<p class="pm-source-label">{e(av.source)}</p><p class="pm-state">{e(state)}</p>')
+        if av.entry is not None:
+            out += self._fields(av.entry)
+        if av.reasons:
+            out += '<ul class="pm-reasons">' + "".join(
+                f'<li class="pm-reason pm-reason-{e(r.code)}">{e(r.code)}: {e(r.text)}</li>'
+                for r in av.reasons) + "</ul>"
+        if av.status == "runnable" and not self._held(av):
+            out += (f'<form class="pm-fetch" method="post" action="{e(prefix)}/list/fetch">'
+                    f'{self._csrf_input(csrf)}<input type="hidden" name="source" value="{e(av.source)}">'
+                    f'<input type="hidden" name="domain" value="{e(av.entry.domain)}">'
+                    f'<button>review {"upgrade" if installed else "install"}</button></form>')
+        return out + "</article>"
+
+    @staticmethod
+    def _fields(entry: Entry) -> str:
+        rows = [("domain", entry.domain), ("version", entry.version),
+                ("repository", entry.repository), ("contract", entry.contract),
+                ("hosts", ", ".join(entry.hosts))]
+        if entry.requires_python is not None:
+            rows.append(("requires_python", entry.requires_python))
+        if entry.platforms is not None:
+            rows.append(("platforms", ", ".join(entry.platforms)))
+        if entry.requirements:
+            rows.append(("requirements", ", ".join(entry.requirements)))
+        rows.append(("sha256", entry.sha256[:12]))
+        fields = "".join(f'<dt>{k}</dt><dd class="pm-field-{k.replace("_", "-")}">{e(v)}</dd>'
+                         for k, v in rows)
+        return (f'<p class="pm-description">{e(entry.description)}</p>'
+                f'<dl class="pm-fields">{fields}</dl>')
 
     def _detail(self, prefix: str, domain: str, csrf: str) -> str:
         m = self.manager
@@ -571,5 +850,11 @@ class PluginManagerApp:
                           f"<th>granted</th><th>EULA sha256</th></tr>{rows}</table>")
 
 
-def make_app(manager: PluginManager) -> PluginManagerApp:
-    return PluginManagerApp(manager)
+def make_app(manager: PluginManager, *, list_sources=(), style_url: "str | None" = None,
+             list_transport=None, list_environment=None) -> PluginManagerApp:
+    """The Plugin Manager. (spec 102) ``list_sources``: a tuple of ``ListSource``, or a
+    callable of no arguments that returns one and that the app calls on every request;
+    ``style_url``: the host's style sheet, linked after the library's own;
+    ``list_transport`` and ``list_environment``: what reading, marking and fetch use."""
+    return PluginManagerApp(manager, list_sources=list_sources, style_url=style_url,
+                            list_transport=list_transport, list_environment=list_environment)

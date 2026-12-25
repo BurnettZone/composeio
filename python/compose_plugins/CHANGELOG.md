@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- **The plug-in list** (spec 102). `compose_plugins.plugin_list` reads the lists of the sources a host
+  names (`ListSource`), marks each entry `runnable`, `blocked` or `invalid` with its reasons, and
+  `PluginManager.fetch` downloads one artifact, a GitHub release asset of the entry's own repository,
+  pinned by its sha256, into `<state_root>/downloads/`; the install then goes through the consent
+  screen as by hand. `make_app` takes `list_sources` (a tuple, or a callable read on every request),
+  `style_url`, `list_transport` and `list_environment`; the index gets a list section and two
+  routes, `list/fetch` and `list/reload`. No source is built in, and with neither `list_sources` nor
+  `style_url` passed every page is what it was. The class names and codes are in the README. The contract stays 0.6.
+  Each request has one deadline for the whole call (connect, TLS, headers, body, redirects), so a
+  slow server is cut off too; a name's addresses are tried in turn within it. Name resolution is
+  outside that deadline: the system resolver bounds it, the library does not. A body that ends
+  before its `Content-Length` is `unreachable`. Proxies are ignored; `SSL_CERT_FILE` and `SSL_CERT_DIR` are honoured.
+  A disabled install is offered no upgrade from the list. An entry whose text cannot be written
+  as UTF-8, or whose `contract` or `requires_python` has a number of more than 9 digits, is
+  `invalid`; the other entries and the page are shown as usual. The version rule refuses a
+  contract number of more than 9 digits as malformed.
+
 ## 0.6.1 (2026-12-24)
 
 Contract 0.6, as in 0.6.0: a plug-in and a manifest written for 0.6.0 work as they are. This release moves the composebus

@@ -6,6 +6,7 @@
  "python/compose_plugins/compose_plugins/_child.py": {"listens": false, "what": "the loop of a plug-in's own process; it talks through a pipe", "hits": {"_serve": 1}},
  "python/compose_plugins/compose_plugins/host.py": {"listens": false, "what": "binds 127.0.0.1 to find a free port and closes it; nothing is served on it", "hits": {"bind": 1}},
  "python/compose_plugins/compose_plugins/lifecycle.py": {"listens": false, "what": "a message that refuses this address as a link", "hits": {"0.0.0.0": 1}},
+ "python/compose_plugins/compose_plugins/plugin_list.py": {"listens": false, "what": "an outgoing https connection; bind only sets its source address, and nothing listens", "hits": {"bind": 1}},
  "python/composebus/composebus/peer/hub.py": {"listens": true, "what": "PeerHub, the port that other buses connect to", "hits": {"bind": 1, "listen": 1}},
  "python/composebus/composebus/peer/listen_policy.py": {"listens": false, "what": "a copy of the shared decision, word for word; the word stands in its messages", "hits": {"listen": 2}},
  "python/composeio/cli.py": {"listens": false, "what": "help texts of a command that reads the bus as a client", "hits": {"listen": 2}},
