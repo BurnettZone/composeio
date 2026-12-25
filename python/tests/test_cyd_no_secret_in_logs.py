@@ -26,7 +26,8 @@ def run_check(root: Path) -> subprocess.CompletedProcess:
 # fixture, text the failure line must carry.  The first eight are the leaks a review planted against the first version of the check
 # (all of which it passed); the rest are the other shapes the check promises to catch.  leak9 and leak10 are the two ways the
 # second version was got around (a tag made with #define, a quieting call in #if 0); leak11 to leak15 are the later forms: any
-# object's .ssid and ->ssid, the Arduino log_i, USBSerial, and a .ino file.
+# object's .ssid and ->ssid, the Arduino log_i, USBSerial, and a .ino file.  leak16 to leak18 are the three forms the third version
+# did not name: TAG[] = "wifi", esp_log_level_set("*", ...) and a print call on an object that has no "Serial" in its name.
 LEAKS = [
     ("leak1_semicolon_in_format", "ESP_LOGI() prints WIFI_SSID"),
     ("leak2_variable", "prints name (copied from a secret)"),
@@ -48,14 +49,17 @@ LEAKS = [
     ("leak13_arduino_log_i", "log_i() prints WIFI_SSID"),
     ("leak14_usbserial", "println() prints WIFI_SSID"),
     ("leak15_ino_file", "firmware/demo/src/demo.ino"),
+    ("leak16_tag_array", 'logs under the driver\'s tag "wifi"'),
+    ("leak17_level_star_info", 'every tag, "wifi" with them, is raised to ESP_LOG_INFO'),
+    ("leak18_print_through_pointer", "println() prints WIFI_SSID"),
 ]
 
 # fixtures that must come out clean although they look like leaks
-PASSES = ["clean", "dead_if0"]
+PASSES = ["clean", "dead_if0", "clean_lookalikes"]
 
 
 def test_the_planted_leaks_are_all_listed():
-    assert len([n for n, _ in LEAKS if n.startswith("leak")]) == 15
+    assert len([n for n, _ in LEAKS if n.startswith("leak")]) == 18
     assert {p.name for p in FIXTURES.iterdir()} == set(PASSES) | {n for n, _ in LEAKS}
 
 

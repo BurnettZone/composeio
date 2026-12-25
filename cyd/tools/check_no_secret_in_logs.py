@@ -11,8 +11,8 @@ It reads every .c, .cpp, .h, .hpp and .ino file under <root>/cyd/src and <root>/
 condition is evaluated), and reads the code as tokens, not as text:
 
   * a call to a log or print function (ESP_LOGx, ESP_EARLY_LOGx, ESP_DRAM_LOGx, esp_log_write, the Arduino log_e/log_w/log_i/
-    log_d/log_v/log_n/log_printf, the printf family, puts, fputs, and print/println/printf/write on any object whose name
-    contains "Serial", such as Serial, Serial1 or USBSerial) is found as a name followed by "(", and its argument list is cut at
+    log_d/log_v/log_n/log_printf, the printf family, puts, fputs, print/println/printf on any object (Serial, USBSerial, or a
+    Print* parameter called out), and write on an object whose name contains "Serial") is found as a name followed by "(", and its argument list is cut at
     the matching ")", so a ";" or a ")" inside a string or a nested call cannot end it early;
   * an argument is a leak if it names WIFI_SSID, WIFI_PASS*, any member called ssid or password (x.ssid, p->ssid, cfg.sta.password:
     on any object, so the event structures of the driver count), WiFi.SSID() or WiFi.psk(), or a variable that was assigned or
@@ -20,7 +20,8 @@ condition is evaluated), and reads the code as tokens, not as text:
   * the driver's own log tag "wifi" prints the network name at INFO.  The check parses every esp_log_level_set("tag", LEVEL)
     call: cyd/src/wifi.cpp must set "wifi" to ERROR, WARN or NONE, nothing under cyd/src may set it to INFO, DEBUG or VERBOSE,
     and nothing under cyd/src may use "wifi" as a log tag of its own (it would be quieted with the driver's lines): TAG = "wifi",
-    ESP_LOGx("wifi", ...) and #define <name> "wifi" are all caught.
+    ESP_LOGx("wifi", ...), TAG[] = "wifi" and #define <name> "wifi" are all caught.  A call esp_log_level_set("*", INFO/DEBUG/
+    VERBOSE) anywhere under cyd/src is also a failure: IDF resets every tag with it, the "wifi" tag too, whatever the order.
 
 What it does NOT catch:
   * a wrapper: a function of our own that takes the name and prints it (say(WIFI_SSID)); only the calls listed above are read;
@@ -28,7 +29,13 @@ What it does NOT catch:
   * the name arriving under another macro, such as CONFIG_EXAMPLE_WIFI_SSID from an sdkconfig, or any name that is not one of
     those above;
   * conditions other than a literal "#if 0": "#ifdef", "#if defined(X)" and "#if 1 ... #else" are all read as live;
-  * a log call built by a macro of our own, or a format string that is itself the secret.
+  * a log call built by a macro of our own, or a format string that is itself the secret;
+  * write() on an object whose name has no "Serial" in it (a file, a socket and a log sink look alike);
+  * "wifi" as a log tag held in a variable whose name has no TAG in it (static const char* LOGNAME = "wifi";): the own-tag rule
+    looks for TAG in the name, so such a tag is quieted with the driver's lines and not reported;
+  * a stream: std::cout << WIFI_SSID (and any other << or >> output) is not one of the calls listed above;
+  * a log level for all tags set to ERROR, WARN or NONE (harmless, and not read), or the level set through a variable or macro
+    instead of the names ESP_LOG_*.
 
 It does not read wifi_config.h or any other file for the real login.
 """
@@ -42,7 +49,7 @@ LOG_CALL = re.compile(
     r"^(ESP_(EARLY_|DRAM_)?LOG[A-Z_]*|esp_log_write|esp_rom_printf|ets_printf|"
     r"printf|vprintf|fprintf|vfprintf|dprintf|puts|fputs|putchar|perror|syslog|log_[ewidvn]|log_printf)$")
 SERIAL_OBJECT = re.compile(r"^\w*Serial\w*$")
-SERIAL_METHOD = re.compile(r"^(print|println|printf|write)$")
+PRINT_METHOD = re.compile(r"^(print|println|printf)$")
 COPY_CALL = {"strcpy", "strncpy", "strlcpy", "strcat", "strncat", "memcpy", "memmove", "snprintf", "sprintf"}
 TYPE_WORDS = {"const", "char", "unsigned", "signed", "uint8_t", "int8_t", "void", "static", "volatile", "struct", "size_t", "auto"}
 QUIET = {"ESP_LOG_NONE", "ESP_LOG_ERROR", "ESP_LOG_WARN"}
@@ -246,16 +253,20 @@ def find_tainted(toks):
     return tainted
 
 
+def _is_print_method(toks, i):
+    """toks[i] is a name followed by "(": is it obj.print(, obj->println( or obj.printf(, or obj.write( on a *Serial* object?"""
+    if i < 2 or toks[i - 1][1] not in (".", "->"):
+        return False
+    s = toks[i][1]
+    return bool(PRINT_METHOD.match(s)) or (s == "write" and bool(SERIAL_OBJECT.match(toks[i - 2][1])))
+
+
 def check_leaks(path, toks, report):
     tainted = find_tainted(toks)
     for i, (kind, s, line) in enumerate(toks):
         if kind != "id" or i + 1 >= len(toks) or toks[i + 1][1] != "(":
             continue
-        is_log = bool(LOG_CALL.match(s))
-        if not is_log and SERIAL_METHOD.match(s) and i >= 2 and toks[i - 1][1] == "." \
-                and SERIAL_OBJECT.match(toks[i - 2][1]):
-            is_log = True
-        if not is_log:
+        if not (LOG_CALL.match(s) or _is_print_method(toks, i)):
             continue
         end = match_paren(toks, i + 1)
         for arg in split_args(toks, i + 2, end):
@@ -268,17 +279,28 @@ def check_leaks(path, toks, report):
 def _level_set_quiets(path, toks, i, wifi_cpp, report):
     """toks[i] is an esp_log_level_set call.  Report a raise of the "wifi" tag; True when it quiets the tag in wifi.cpp."""
     args = split_args(toks, i + 2, match_paren(toks, i + 1))
-    if not (len(args) >= 2 and len(args[0]) == 1 and args[0][0][1] == '"wifi"'):
+    tag = args[0][0][1] if len(args) >= 2 and len(args[0]) == 1 else ""
+    if tag not in ('"wifi"', '"*"'):
         return False
     lvl = args[1][0][1] if args[1] else ""
     if lvl in LOUD:
-        report(path, toks[i][2], 'the driver tag "wifi" is raised to ' + lvl + " (it prints the network name)")
+        what = 'the driver tag "wifi" is raised to ' if tag == '"wifi"' else 'every tag, "wifi" with them, is raised to '
+        report(path, toks[i][2], what + lvl + " (it prints the network name)")
         return False
-    return lvl in QUIET and path == wifi_cpp
+    return tag == '"wifi"' and lvl in QUIET and path == wifi_cpp
 
 
 def _is_call(toks, i, name):
     return toks[i][0] == "id" and toks[i][1] == name and i + 1 < len(toks) and toks[i + 1][1] == "("
+
+
+def _after_brackets(toks, j):
+    """The index after any "[ ... ]" that starts at toks[j] (TAG[] = ...)."""
+    while j < len(toks) and toks[j][1] == "[":
+        while j < len(toks) and toks[j][1] != "]":
+            j += 1
+        j += 1
+    return j
 
 
 def _own_tag_reason(toks, i):
@@ -286,7 +308,8 @@ def _own_tag_reason(toks, i):
     kind, s, _ = toks[i]
     if kind != "id":
         return None
-    if "TAG" in s.upper() and i + 2 < len(toks) and toks[i + 1][1] == "=" and toks[i + 2][1] == '"wifi"':
+    j = _after_brackets(toks, i + 1)
+    if "TAG" in s.upper() and j + 1 < len(toks) and toks[j][1] == "=" and toks[j + 1][1] == '"wifi"':
         return 'this file logs under the driver\'s tag "wifi", which is quieted: its lines would not print'
     if s == "define" and i >= 1 and toks[i - 1][1] == "#" and i + 2 < len(toks) \
             and toks[i + 1][0] == "id" and toks[i + 2][1] == '"wifi"':
