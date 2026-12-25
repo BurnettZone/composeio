@@ -125,6 +125,9 @@ static void drain_bus(RealizationBackend& be) {
             continue;
         }
         freshness_note_arrival(ev.ns, t_ms);
+        /* A null moves no needle: a needle has no declared value to go back to, and 0 would be a real zero.  The
+         * arrival above has already counted it as a word from its publisher. */
+        if (ev.kind == BusEvent::Kind::Null) continue;
         if (freshness_consume_heartbeat(ev.ns, (int)ev.kind, ev.num, ev.str,
                                         t_ms))
             continue;
@@ -165,6 +168,7 @@ static void drain_bus(RealizationBackend& be) {
         case BusEvent::Kind::Number: v = ev.num; break;
         case BusEvent::Kind::Bool:   v = ev.b ? 1.0 : 0.0; break;
         case BusEvent::Kind::String: v = atof(ev.str); break;
+        case BusEvent::Kind::Null:   continue;      /* sieved above; never a number */
         }
         s_bind.dispatch(be, ev.ns, v);
     }

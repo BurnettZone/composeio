@@ -352,6 +352,12 @@ static void handle_data(const char* topic, int topic_len,
         ev.kind = BusEvent::Kind::Bool;
         ev.b = false;
     } else if (strncmp(val, "null", 4) == 0) {
+        /* A null state: the publisher says "nothing set".  A null of any other message type means nothing.  It goes
+         * straight to the mailbox as its own kind of event: the intercepts below (restart, binding, confirm echo)
+         * are commands that ask for a value and must never see one. */
+        if (mtype != BusMessageType::State) return;
+        ev.kind = BusEvent::Kind::Null;
+        mailbox_post(ev);
         return;
     } else if (*val == '[' || *val == '{') {
         /* Structured JSON value (e.g. the dradis/contacts array,

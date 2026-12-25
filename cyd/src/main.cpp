@@ -632,6 +632,8 @@ static void wire_scene(Scene* scene) {
              scene_binding_count(scene), (unsigned)n);
 }
 
+static_assert((int)BusEvent::Kind::Null == kSceneKindNull, "the scene's null kind is the event's null kind");
+
 /* CONTROL-PLANE-ONLY DRAIN — for the pre-scene boot retry loop.
  *
  * ⚠ IT FIXES A LATENT DEFECT, NOT ONLY THE POLL.  The retry loop below spins
@@ -649,6 +651,10 @@ static void wire_scene(Scene* scene) {
 static void drain_control_plane(void) {
     BusEvent ev;
     while (bus_transport().poll(&ev)) {
+        if (ev.kind == BusEvent::Kind::Null) {      /* nothing here asks about a null, and there is no scene */
+            ESP_LOGD(TAG, "pre-scene null on %s ignored — no scene yet", ev.ns);
+            continue;
+        }
         if (bus_transport_on_bus_value(ev.ns, (int)ev.kind, ev.num, ev.b,
                                        ev.str))
             continue;
@@ -737,9 +743,20 @@ static uint32_t drain_bus(Scene* scene, int* arrivals) {
             case BusEvent::Kind::Bool:
                 ESP_LOGI(TAG, "BUS %s = %s", ev.ns, ev.b ? "true" : "false");
                 break;
+            case BusEvent::Kind::Null:
+                ESP_LOGI(TAG, "BUS %s = null", ev.ns);
+                break;
             default:
                 ESP_LOGI(TAG, "BUS %s = '%s'", ev.ns, ev.str);
                 break;
+        }
+        /* A null is the scene's alone: it reads as an unset name.  It is handed over BEFORE the control-plane sieve,
+         * so no command (restart, transport, config source, binding, announce) is ever asked about one, and the
+         * freshness receiver above has already counted it as a word from its publisher. */
+        if (ev.kind == BusEvent::Kind::Null) {
+            dirty |= scene_on_bus_null(scene, ev.ns, t);
+            (*arrivals)++;
+            continue;
         }
         /* Transport control plane, consumed HERE and never routed to the
          * scene ([CXC-BOARD-HW-UART-SLAVE]). */

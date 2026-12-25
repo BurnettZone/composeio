@@ -410,9 +410,18 @@ static uint32_t drain_bus(Scene* scene, int* arrivals) {
             case BusEvent::Kind::Bool:
                 ESP_LOGI(TAG, "BUS %s = %s", ev.ns, ev.b ? "true" : "false");
                 break;
+            case BusEvent::Kind::Null:
+                ESP_LOGI(TAG, "BUS %s = null", ev.ns);
+                break;
             default:
                 ESP_LOGI(TAG, "BUS %s = '%s'", ev.ns, ev.str);
                 break;
+        }
+        /* A null is the scene's alone and is handed over before the control-plane sieve (see main.cpp). */
+        if (ev.kind == BusEvent::Kind::Null) {
+            if (scene) dirty |= scene_on_bus_null(scene, ev.ns, t);
+            (*arrivals)++;
+            continue;
         }
         /* Transport control plane, consumed HERE and never routed to the
          * scene ([CXC-BOARD-HW-UART-SLAVE]). */
