@@ -200,7 +200,7 @@ def test_drift_check_runs_on_every_enable(tmp_path, level):
 def test_invalid_config_parks_and_constructs_nothing(tmp_path, level):
     host, pm = make(tmp_path, level)
     install(pm, fixture_copy(tmp_path, "v1"))
-    pm.configure(D, {"greeting": 42})
+    pm.configs.put(D, {"greeting": 42})      # configure refuses it; the start check stays
     assert pm.enable(D).startswith("parked(config:greeting:")
     assert pm.instantiations == 0 and pm.running(D) is None
 

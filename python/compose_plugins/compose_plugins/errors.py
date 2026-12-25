@@ -119,6 +119,18 @@ class EulaShaMismatch(PluginContractRefusal):
         super().__init__(message)
 
 
+class ConfigRefused(PluginContractRefusal, ValueError):
+    """``configure`` was given a config that the plug-in's schema refuses
+    ([CXC-PC-LIFECYCLE-CONFIG] configure-rule). Raised before any write: nothing
+    is logged or stored. ``reasons`` are the ``config:<field>: <message>`` texts
+    that a start would park with."""
+
+    def __init__(self, domain: str, reasons: "list[str]"):
+        self.domain = domain
+        self.reasons = list(reasons)
+        super().__init__(f"configure REFUSED for {domain!r}: {'; '.join(self.reasons)}")
+
+
 class PromptNotPrepared(PluginContractRefusal):
     """``record_decline`` was given a prompt this manager did not prepare
     ([CXC-PC-V02-RECORD-DECLINE-PROMPT-VALIDITY] prepared)."""

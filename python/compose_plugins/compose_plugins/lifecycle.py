@@ -67,7 +67,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-from .config import config_errors
+from .config import config_errors, not_json_reason
 from .consent import (
     ConsentContent, ConsentEula, ConsentRecord, ConsentStore, consent_id,
     declarations_change, granted_set, make_record, render_consent, ui_changes, upgrade_widens,
@@ -75,7 +75,7 @@ from .consent import (
 )
 from .derive import DriftRefused, check_drift, drift_from, resolve_entry
 from .errors import (
-    ConsentDenied, EulaShaMismatch, InstallLogRefused, ManifestRefused, OperatorDeclined,
+    ConfigRefused, ConsentDenied, EulaShaMismatch, InstallLogRefused, ManifestRefused, OperatorDeclined,
     PluginContractRefusal,
     PolicyRefused, PromptNotPrepared, PromptStale, Refusal, WarningAckRefused,
     safe_class_name,
@@ -898,19 +898,45 @@ class PluginManager:
 
     # ---- config ----------------------------------------------------------- #
     def configure(self, domain: str, config: Any, *, operator: "str | None" = None) -> None:
-        """Store ``config``. (0.3) Like every state-changing operation it appends
-        one ``configure`` entry BEFORE the store write, and takes no consent gate
+        """Validate ``config`` and store it. A config that the plug-in's schema
+        refuses raises :class:`ConfigRefused` before anything is written, and the
+        running plug-in is not touched; a drifted plug-in is refused with
+        :class:`DriftRefused` in any state. (0.3) Like every state-changing operation it
+        appends one ``configure`` entry BEFORE the store write, and takes no consent gate
         ([CXC-PC-V03-LIFECYCLE-RECORD-WRITE] (1); [CXC-PC-V03-CONSENT-TRIGGERS] (2));
         the entry records THAT the config changed, never what it became."""
         self._check_operator(operator)
         with self._lock(domain):
             was = self._check("configure", domain)
             rec = self.installs.get(domain)
+            self._refuse_invalid_config(domain, rec, config)
             seq = self._event("configure", domain, was, was, rec["version"],
                               rec["manifest_sha256"], operator=operator)
             with self._write_ahead(seq, domain, was, was, rec["version"],
                                    rec["manifest_sha256"], operator):
                 self.configs.put(domain, config)
+
+    def _refuse_invalid_config(self, domain: str, rec: dict, config: Any) -> None:
+        """Refuse a drifted plug-in, then ask the validator a start asks
+        (``config_errors`` on the plug-in's own ``Config``) about the value as it
+        would be read back from the store. Nothing is imported into the host: a run
+        in the host's process answers with the class it loaded, and any other
+        plug-in is asked in the probe child."""
+        try:
+            config = json.loads(json.dumps(config))
+        except (TypeError, ValueError) as exc:
+            raise ConfigRefused(domain, [not_json_reason(config)
+                                         or f"config:<root>: not JSON ({type(exc).__name__})"])
+        run = self._running.get(domain)
+        if isinstance(run, InprocessPlugin) and not self.status(domain).startswith(
+                ("failed", "stopped")):
+            check_drift(rec["manifest"], run.cls, "configure")
+            errs = config_errors(run.cls.Config, config)
+        else:
+            code_root = str(self._code_root(rec))
+            errs = self._checked_probe(rec, code_root, config, "configure")["config_errors"]
+        if errs:
+            raise ConfigRefused(domain, errs)
 
     # ---- enable / disable ------------------------------------------------- #
     def enable(self, domain: str, *, operator: "str | None" = None) -> str:
@@ -1009,15 +1035,7 @@ class PluginManager:
                 undo()
                 raise
         else:
-            probe = self._probe(rec, code_root, config)
-            if probe["resolve_error"]:
-                diffs = [("run.entry", rec["manifest"]["run"]["entry"],
-                          f"<resolve: {probe['resolve_error']}>")]
-                raise DriftRefused(domain, diffs)
-            diffs = _probe_drift(rec["manifest"], probe)
-            if diffs:
-                raise DriftRefused(domain, diffs)
-            errs = probe["config_errors"]
+            errs = self._checked_probe(rec, code_root, config, "enable")["config_errors"]
             if rec["manifest"].get("ui") and not errs:
                 # [CXC-PC-V05-UI-PROCESS] rule (2): the HOST assigns the port; a bad one
                 # is refused HERE, before anything is written
@@ -1149,13 +1167,23 @@ class PluginManager:
         except PluginContractRefusal:
             raise
         except Exception as exc:
-            raise DriftRefused(rec["domain"], [("run.entry", rec["manifest"]["run"]["entry"],
-                                                f"<resolve: {type(exc).__name__}: {exc}>")])
+            raise _unresolved(rec, f"{type(exc).__name__}: {exc}", "enable")
 
-    def _probe(self, rec: dict, code_root: str, config: Any) -> dict:
+    def _checked_probe(self, rec: dict, code_root: str, config: Any, op: str) -> dict:
+        """The probe's verdict on an installed plug-in, refused if its entry does
+        not resolve or has drifted from the consented manifest."""
+        probe = self._probe(rec, code_root, config, op)
+        if probe["resolve_error"]:
+            raise _unresolved(rec, probe["resolve_error"], op)
+        diffs = _probe_drift(rec["manifest"], probe)
+        if diffs:
+            raise DriftRefused(rec["domain"], diffs, op=op)
+        return probe
+
+    def _probe(self, rec: dict, code_root: str, config: Any, op: str) -> dict:
         """The verdict comes back on a dedicated fd with a nonce, never stdout."""
         return run_probe(rec["manifest"]["run"]["entry"], [code_root], config,
-                         what=f"enable of {rec['domain']!r}")
+                         what=f"{op} of {rec['domain']!r}")
 
     def tick(self) -> None:
         """A status tick: in-process plug-ins are asked ``health_reason()``."""
@@ -1489,6 +1517,12 @@ def _ui_home_problem(home: Any) -> "str | None":
 def _wheel_pkg(whl: Path) -> str:
     from .package import open_package
     return open_package(whl).import_package
+
+
+def _unresolved(rec: dict, error: str, op: str) -> DriftRefused:
+    """The refusal of ``op`` when the installed plug-in's entry does not import."""
+    return DriftRefused(rec["domain"], [("run.entry", rec["manifest"]["run"]["entry"],
+                                         f"<resolve: {error}>")], op=op, unresolved=error)
 
 
 def _probe_drift(manifest: dict, probe: dict) -> "list[tuple[str, Any, Any]]":
