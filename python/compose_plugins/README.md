@@ -314,7 +314,8 @@ app = make_app(manager, list_sources=sources, style_url="/static/plugin-manager.
 The structure is plain and stays the same within a contract; the colours are the host's.
 The library's own style sets `--pm-bg`, `--pm-fg`, `--pm-muted`, `--pm-border`,
 `--pm-accent`, `--pm-warn` and `--pm-font` (light, and dark under `prefers-color-scheme`),
-and the sheet at `style_url` (a path starting with `/`, or an `https://` address) is linked
+and the sheet at `style_url` (a path starting with `/`, or an `https://` address without a user
+part) is linked
 after it and may set any of them on `:root` or `.pm`. The class names:
 
 | class | what |
@@ -345,13 +346,17 @@ An `unreachable` that came from an exception says which one: `TransportError`, `
 `FetchRefused` hold its class and message in `cause` (for example `SSLCertVerificationError: ...
 Hostname mismatch ...`), `str()` is then `<code>: <cause> (<what is at fault>)`, and the logger
 `compose_plugins.plugin_list` writes a warning with the host's name and the cause. The page's line
-shows the code, the cause (cut to fit) and the host; the log keeps the whole cause.
+shows the code, the cause (cut to fit) and the host, which is never cut; the log keeps the cause,
+cut at 200 characters.
 
-No credential or signed query is ever shown or logged. In a refusal's `str()`, `part` and `cause`, on
+No credential or signed query is ever shown or logged, with one exception: the host's `style_url` is
+linked as given, query included, because it is the operator's own stylesheet link and the page must
+use it (one with a user part is refused). In a refusal's `str()`, `part` and `cause`, on
 the page and in the log, a URL keeps its scheme, host, port and path; its user part, query and
 fragment are each replaced by a marker (`<user removed>`, `?<query removed>`,
 `#<fragment removed>`). An address whose host and port cannot be told from a user part is replaced
-whole (`<address removed>`). `plugin_list.safe_url` does this for one address.
+whole (`<address removed>`). `plugin_list.safe_url` does this for one address. One limit: in free
+text written by a host's own transport, a password with spaces keeps its middle words.
 
 ## The conformance script
 

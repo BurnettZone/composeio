@@ -53,6 +53,7 @@ import hashlib
 import hmac
 import html
 import os
+import re
 import secrets
 import threading
 from typing import Any, Callable, NamedTuple
@@ -112,18 +113,22 @@ _STATE_WORDS = {"runnable": "can run here", "blocked": "cannot run here",
 
 def check_style_url(url: object) -> "str | None":
     """(spec 102) ``style_url``: None, a path starting with ``/`` (not ``//``) or an
-    ``https://`` address, at most 512 characters, with no space, quote, angle bracket,
-    backslash or control character. Anything else is refused naming it."""
+    ``https://`` address without a user part, at most 512 characters, with no space,
+    quote, angle bracket, backslash or control character. Anything else is refused
+    naming it. A query is kept: this is the operator's own link, and the page uses it."""
     if url is None:
         return None
     ok = (isinstance(url, str) and 0 < len(url) <= 512 and plugin_list.plain_line(url)
           and (url.startswith("https://") or (url[:1] == "/" and url[:2] != "//"))
           and not any(ch.isspace() or ch in "\"'<>\\" for ch in url))
+    if ok and url.startswith("https://"):
+        # a browser skips further slashes here, so the user part is looked for after them
+        ok = "@" not in re.match(r"[^/?#]*", url[8:].lstrip("/")).group()
     if not ok:
         raise PluginContractRefusal(
             f"style_url REFUSED: {plugin_list.one_line(repr(plugin_list.safe_url(url)), 80)} is not a path starting "
-            "with / or an https:// address of at most 512 characters without a space, quote, "
-            "angle bracket or backslash")
+            "with / or an https:// address of at most 512 characters without a user part, space, "
+            "quote, angle bracket or backslash")
     return url
 
 
@@ -615,7 +620,8 @@ class PluginManagerApp:
         parts = []
         for source, got in self._list.results(sources):
             if isinstance(got, ListUnreadable):
-                inner = self._missing(source.name, plugin_list.page_text(got, source))
+                inner = self._missing(source.name, plugin_list.page_text(got, source),
+                                      fitted=bool(got.cause))
             else:
                 inner = "".join(self._article(prefix, csrf, av) for av in
                                 self.manager.mark(got, environment=self._list.environment))
@@ -624,8 +630,11 @@ class PluginManagerApp:
         return '<section class="pm-available"><h2>Plug-in lists</h2>' + "".join(parts) + "</section>"
 
     @staticmethod
-    def _missing(name: str, why: str) -> str:
-        line = plugin_list.one_line(f'The list "{name}" could not be read: {why}', 200)
+    def _missing(name: str, why: str, fitted: bool = False) -> str:
+        """The one line for a list that cannot be read, cut to 200 characters unless
+        ``why`` is already ``fitted`` to it (:func:`plugin_list.page_text`)."""
+        text = f'The list "{name}" could not be read: {why}'
+        line = plugin_list.one_line(text, len(text) if fitted else 200)
         return f'<p class="pm-list-missing">{e(line)}</p>'
 
     def _article(self, prefix: str, csrf: str, av: Availability) -> str:

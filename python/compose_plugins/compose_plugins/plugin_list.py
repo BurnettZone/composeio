@@ -107,9 +107,20 @@ def plain_line(text: str) -> bool:
 
 def one_line(text: object, limit: int = 500) -> str:
     """``text`` as one line: runs of white space become one space, control and
-    bidirectional control characters go, and it is cut to ``limit``."""
+    bidirectional control characters go, and it is cut to ``limit`` (:func:`_cut`)."""
     s = " ".join(str(text).split())
-    return "".join(ch for ch in s if not _bad_char(ch))[:limit]
+    return _cut("".join(ch for ch in s if not _bad_char(ch)), limit)
+
+
+def _cut(text: str, limit: int) -> str:
+    """The first ``limit`` characters of ``text``, or fewer: a redaction marker that the
+    cut would split is left out whole."""
+    if len(text) <= limit:
+        return text
+    for found in _MARKER_RE.finditer(text):
+        if found.start() < limit < found.end():
+            return text[:found.start()]
+    return text[:limit]
 
 
 def _short(value: object) -> str:
@@ -119,19 +130,30 @@ def _short(value: object) -> str:
         return _clean(repr(value), 60)
 
 
+def _address(safe: str) -> str:
+    """An address already made safe, quoted for a refusal. The address is cut and quoted
+    after, so the quote closes; the limit leaves a usual address and its markers whole."""
+    return json.dumps(_clean(safe, 200))
+
+
 # --------------------------------------------------------------------------- #
 # No credential or signed query in any text: a URL's user part, query or
 # fragment is never shown or logged
 # --------------------------------------------------------------------------- #
 _NO_USER, _NO_QUERY = "<user removed>", "?<query removed>"
 _NO_FRAGMENT, _NO_ADDRESS = "#<fragment removed>", "<address removed>"
+_MARKER_RE = re.compile("|".join(map(re.escape, (_NO_USER, _NO_QUERY, _NO_FRAGMENT, _NO_ADDRESS))))
 _HOST_PORT_RE = re.compile(r"(?:\[[^\]]*\]|[^:\[\]]*)(?::[0-9]{0,5})?")
 # A URL inside a message (the markers are part of it, so a second pass changes nothing),
-# else a user part or a query that stands without its scheme.
+# else a user part or a query that stands without its scheme. The user part is the whole
+# word up to its last "@", whatever a password holds; only a word in which "scheme://"
+# comes before any other ":" or "@" is left to the URL rule.
 _IN_TEXT_RE = re.compile(
     r"([A-Za-z][A-Za-z0-9+.-]*://(?:<(?:user|query|fragment) removed>|\S)*)"
-    r"|([^\s/'\"(]*@)"
-    r"|\?(?!<query removed>)[^\s'\")<]+")
+    r"|((?<!\S)(?![^\s@:]*(?<=[A-Za-z]):\/\/)\S*@)"
+    r"|\?(?!<query removed>)[^\s'\")<]*[^\s'\")<>\]},.:;]")
+# Punctuation that closes what a URL stands in (a marker's own ">" is not one).
+_CLOSERS = "\"')]}>,.:;"
 
 
 def safe_url(url: object) -> str:
@@ -154,16 +176,27 @@ def safe_url(url: object) -> str:
             + (_NO_FRAGMENT if fragment else ""))
 
 
+def _url_in_text(url: str) -> str:
+    """:func:`safe_url` of a URL found inside a message. When it has a query or a
+    fragment, the punctuation after it is kept rather than removed with them."""
+    end = len(url)
+    while end and url[end - 1] in _CLOSERS and not url.startswith("removed>", end - 8):
+        end -= 1
+    if "?" not in url[:end] and "#" not in url[:end]:
+        return safe_url(url)
+    return safe_url(url[:end]) + url[end:]
+
+
 def _redacted(match: "re.Match") -> str:
     if match.group(1):
-        return safe_url(match.group(1))
+        return _url_in_text(match.group(1))
     return _NO_USER if match.group(2) else _NO_QUERY
 
 
 def _clean(text: object, limit: int = 500) -> str:
     """:func:`one_line` of ``text`` with every URL made safe. The cut comes last: cut
     first, a password could lose the ``@`` that marks it."""
-    return _IN_TEXT_RE.sub(_redacted, one_line(text, sys.maxsize))[:limit]
+    return one_line(_IN_TEXT_RE.sub(_redacted, one_line(text, sys.maxsize)), limit)
 
 
 def _cause_of(exc: BaseException) -> str:
@@ -207,14 +240,15 @@ class ListUnreadable(PluginContractRefusal):
 
 def page_text(exc: ListUnreadable, source: "ListSource") -> str:
     """What the page's one line says of an unreadable list: ``str(exc)``, or, with a
-    cause, the code, the cause cut to fit the line, and the host (the log has it all)."""
+    cause, the code, the cause and the host. The cause is cut to make room in a line of
+    200 characters; the host is never cut, so a very long one makes the line longer."""
     if not exc.cause:
         return str(exc)
     url = exc.part if exc.part.startswith("https://") else safe_url(source.address)
-    found = re.match(r"https://(\[[^\]]*\]|[^/?#:]*)", url.replace(_NO_USER, ""))
+    found = re.match(r"https://(\[[^\]]*\]|[^/?#:\s]*)", url.replace(_NO_USER, ""))
     head, tail = f"{exc.code}: ", f" ({found.group(1) if found else url})"
     room = 200 - len(f'The list "{source.name}" could not be read: {head}{tail}')
-    cause = exc.cause if len(exc.cause) <= room else exc.cause[:max(room - 3, 0)] + "..."
+    cause = exc.cause if len(exc.cause) <= room else _cut(exc.cause, max(room - 3, 0)) + "..."
     return head + cause + tail
 
 
@@ -556,7 +590,7 @@ def read_list(source: ListSource, *, transport: "Callable | None" = None) -> Par
     """Read and parse one source's file once. Raises :class:`ListUnreadable`."""
     address = getattr(source, "address", None)
     if https_problem(address):
-        raise ListUnreadable("not-https", _short(safe_url(address)))
+        raise ListUnreadable("not-https", _address(safe_url(address)))
     buf = bytearray()
     _transfer(transport or https_transport(), address, buf.extend, "list")
     return ParsedList(source, _parse_list(bytes(buf)))
@@ -894,7 +928,7 @@ def fetch_entry(entry: "Entry | Availability", state_root, host_name: str,
                            tuple(blocked))
     problem = artifact_problem(entry.artifact_url, entry.repository)
     if problem is not None:
-        raise FetchRefused("artifact-host", f"{_short(safe_url(entry.artifact_url))}: {problem}")
+        raise FetchRefused("artifact-host", f"{_address(safe_url(entry.artifact_url))}: {problem}")
     if not (isinstance(entry.sha256, str) and _SHA_RE.fullmatch(entry.sha256)):
         raise FetchRefused("sha-mismatch", "the entry's sha256 is not 64 lower-case hex characters")
     path = _download(entry, _staging(state_root), transport or https_transport())

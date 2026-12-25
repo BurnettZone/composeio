@@ -226,3 +226,159 @@ def test_redacting_twice_changes_nothing():
     again = ListUnreadable(once.code, once.part, cause=once.cause)
     assert (again.part, again.cause) == (once.part, once.cause)
     assert once.part == "https://<user removed>h.invalid/a/pkg@1.0?<query removed>#<fragment removed>"
+
+
+# --------------------------------------------------------------------------- #
+# The order of cleaning and cutting, the rule for a user part without a scheme,
+# and the two refusals that name an address no request was made to
+# --------------------------------------------------------------------------- #
+def test_a_user_part_that_straddles_the_cut_is_removed(caplog):
+    cause = "a" * 172 + f" u:{SECRET}" + "b" * 30 + "@h.invalid"      # the '@' is past character 200
+    got = _refusal(source().address, FakeNet({source().address: OSError(cause)}))
+    assert len(got.cause) <= 200
+    _clean(caplog, *_said(got))
+
+
+@pytest.mark.parametrize("password", [
+    SECRET, f"{SECRET}(tail", f"{SECRET}/tail", f"{SECRET}'tail", f'{SECRET}"tail', f"{SECRET}://tail",
+], ids=["plain", "paren", "slash", "single-quote", "double-quote", "scheme-like"])
+@pytest.mark.parametrize("around", ["auth u:{}@h.invalid failed", "connect to 'u:{}@h.invalid:443' failed"],
+                         ids=["bare", "quoted"])
+def test_a_user_part_without_a_scheme_is_removed_whole(password, around, caplog):
+    got = _refusal(source().address,
+                   FakeNet({source().address: OSError(around.format(password))}))
+    assert "<user removed>h.invalid" in got.cause and "u:" not in got.cause, got.cause
+    _clean(caplog, *_said(got))
+
+
+@pytest.mark.parametrize("text", [
+    "(https://h.invalid/a/pkg@1.0) failed", "'https://h.invalid/@scope/list' failed",
+    "<https://h.invalid/a/pkg@1.0>", "url=https://h.invalid/a/pkg@1.0",
+])
+def test_an_at_sign_in_the_path_of_a_url_is_kept(text):
+    assert TransportError("unreachable", text).part == text
+
+
+@pytest.mark.parametrize("location", [f"javascript:alert('{SECRET}')", f"data:text/plain,{SECRET}"],
+                         ids=["javascript", "data"])
+def test_a_redirect_to_another_scheme_is_named_only_as_removed(ca, location, caplog):
+    srv = RawTLS(ca[1], ca[2], lambda s_, s, p: answer(
+        s, 302, [("Location", location), ("Content-Length", "0")]))
+    try:
+        got = _refusal(srv.url("/p.json"), transport_for(ca[0]))
+    finally:
+        srv.close()
+    assert got.code == "not-https" and got.part == "<address removed>", got.part
+    _clean(caplog, *_said(got))
+
+
+def test_a_direct_read_hides_every_word_of_a_password_with_spaces(caplog):
+    got = _refusal(f"https://u:one {SECRET} three@h.invalid/x")
+    assert got.part == '"https://<user removed>h.invalid/x"'
+    _clean(caplog, *_said(got))
+
+
+# --------------------------------------------------------------------------- #
+# The style sheet's address is the operator's own link: no user part, a query as given
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("url", [
+    f"https://user:{SECRET}@styles.invalid/a.css", f"https://{SECRET}@styles.invalid/a.css?v=1",
+    f"https:////user:{SECRET}@styles.invalid/a.css",
+], ids=["user-and-password", "user-only", "extra-slashes"])
+def test_a_style_url_with_a_user_part_is_refused(tmp_path, url, caplog):
+    _, pm = make(tmp_path, auth=lambda env: env.get("_ident"))
+    with pytest.raises(PluginContractRefusal) as exc:
+        make_app(pm, style_url=url)
+    assert "style_url REFUSED" in str(exc.value)
+    _clean(caplog, str(exc.value))
+
+
+@pytest.mark.parametrize("url", [
+    "https://styles.invalid/a.css?v=2&sig=abc", "/static/a.css?v=2", "https://styles.invalid/@scope/a.css",
+], ids=["query", "relative-query", "at-in-path"])
+def test_a_style_url_is_linked_as_given(tmp_path, url):
+    _, pm = make(tmp_path, auth=lambda env: env.get("_ident"))
+    page = wsgi(make_app(pm, style_url=url), "", "/")[2]
+    assert f'<link rel="stylesheet" href="{html.escape(url)}">' in page
+
+
+# --------------------------------------------------------------------------- #
+# The page line keeps the host whole
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("labels", [0, 2], ids=["short-host", "143-characters"])
+def test_the_page_line_never_cuts_the_host(tmp_path, labels, caplog):
+    _, pm = make(tmp_path, auth=lambda env: env.get("_ident"))
+    host = ("h" * 60 + ".") * labels + "lists.example.invalid"
+    address = f"https://{host}/p.json"
+    app = make_app(pm, list_sources=(ListSource("m" * 40, address),),
+                   list_transport=FakeNet({address: OSError("x" * 300)}))
+    line = _missing_line(wsgi(app, "", "/")[2])
+    assert line.endswith(f"... ({host})"), line
+    assert labels or len(line) == 200, line
+
+
+# --------------------------------------------------------------------------- #
+# The punctuation after a URL stays, and a cut never splits a marker
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(("text", "safe"), [
+    (f"get 'https://h.invalid/x?s={SECRET}': refused", "get 'https://h.invalid/x?<query removed>': refused"),
+    (f'"https://h.invalid/x#{SECRET}", then', '"https://h.invalid/x#<fragment removed>", then'),
+    (f"<https://h.invalid/x?s={SECRET}>", "<https://h.invalid/x?<query removed>>"),
+    (f"(https://h.invalid:8443?s={SECRET}).", "(https://h.invalid:8443?<query removed>)."),
+    (f"get /p.json?s={SECRET}: refused", "get /p.json?<query removed>: refused"),
+    ('"https://h.invalid/x": refused', '"https://h.invalid/x": refused'),
+    ("https://[::1]", "https://[::1]"),
+], ids=["quote-colon", "quote-comma", "angle", "paren-stop", "bare-query", "no-query", "ipv6"])
+def test_the_punctuation_after_a_redacted_url_stays(text, safe):
+    once = TransportError("unreachable", text)
+    assert once.part == safe
+    assert TransportError("unreachable", once.part).part == safe
+
+
+def test_a_refused_http_address_keeps_its_closing_quote():
+    got = _refusal(f"http://lists.invalid/p.json?{SIGNED}")
+    assert got.part == '"http://lists.invalid/p.json?<query removed>"'
+
+
+def test_a_refused_artifact_address_keeps_its_closing_quote_and_colon(tmp_path):
+    _, pm = make(tmp_path)
+    hand_made = Entry("hello_world", "H", "d", "example-owner/example-plugins", "1.0.0",
+                      f"https://[2001:db8::9]/x.whl?{SIGNED}", "0" * 64, "0.1", ("testhost",), ())
+    with pytest.raises(FetchRefused) as exc:
+        pm.fetch(hand_made, transport=FakeNet())
+    assert exc.value.part.startswith('"https://[2001:db8::9]/x.whl?<query removed>": '), exc.value.part
+
+
+def test_a_cut_never_splits_a_marker():
+    text = f"at https://u:{SECRET}@h.invalid/a?s=1#f and {SECRET}@h.invalid then /p?s=1 end"
+    whole = plugin_list._clean(text)
+    markers = ("<user removed>", "?<query removed>", "#<fragment removed>")
+    assert all(marker in whole for marker in markers)
+    for limit in range(1, len(whole) + 1):
+        cut = plugin_list._clean(text, limit)
+        rest = cut
+        for marker in markers:
+            rest = rest.replace(marker, "")
+        assert whole.startswith(cut) and len(cut) <= limit, (limit, cut)
+        assert "removed" not in rest and not rest.endswith(("<", "?<", "#<")), (limit, cut)
+        assert "<user" not in rest and "<query" not in rest and "<frag" not in rest, (limit, cut)
+
+
+def test_a_long_refused_address_has_no_part_of_a_marker(caplog):
+    got = _refusal(f"https://user:{SECRET}@[2001:db8::1]:8443/p.json?sig={SECRET}")
+    assert not re.search(r"remo(?!ved>)|<query(?! removed>)", got.part), got.part
+    _clean(caplog, *_said(got))
+
+
+@pytest.mark.parametrize("path", ["/o/n/releases/download/v1/x.whl", "/o/" + "n" * 300],
+                         ids=["past-60-characters", "past-the-limit"])
+def test_a_long_artifact_address_is_quoted_and_closed(tmp_path, path, caplog):
+    _, pm = make(tmp_path)
+    hand_made = Entry("hello_world", "H", "d", "example-owner/example-plugins", "1.0.0",
+                      f"https://[2001:db8::9]{path}?{SIGNED}", "0" * 64, "0.1", ("testhost",), ())
+    with pytest.raises(FetchRefused) as exc:
+        pm.fetch(hand_made, transport=FakeNet())
+    shown = f"https://[2001:db8::9]{path}?<query removed>" if len(path) < 100 else None
+    head = f'"{shown}": expected ' if shown else '"https://[2001:db8::9]/o/nnn'
+    assert exc.value.part.startswith(head) and '": expected ' in exc.value.part, exc.value.part
+    _clean(caplog, *_said(exc.value))
