@@ -7,6 +7,10 @@
  * refusal, then at most one line every 10 seconds, each line carrying the running total.  A sender that repeats a long
  * text at a steady rate therefore cannot fill the log (the log write is the slow part of an rx task).
  *
+ * A message too large for the MQTT receive buffer is dropped before its name can be read.  It goes through the same
+ * counter (bus_mqtt_drop_oversize below); its log line can say only what is known at that point: the topic it came
+ * on and its size.  A message that arrives in parts is counted once, at its first part.
+ *
  * bus_json_string is the MQTT string reader, here (and not in bus_mqtt.cpp) so that its edge is tested on the host:
  * `cap` bytes with the terminator hold `cap - 1` text bytes; one more is refused, never cut.
  * Pure C++ (no ESP-IDF).
@@ -32,6 +36,51 @@ struct BusTextRefusals {
         return true;
     }
 };
+
+/* What an MQTT data event is, by its sizes alone: `offset` is where its bytes start in the message, `data_len` how
+ * many it carries, `total_len` the whole message, `payload_cap` the size of the buffer the message is read into (a
+ * message of payload_cap bytes or more does not fit with its terminator). */
+enum class BusMqttSize : uint8_t {
+    Read,           /* the whole message, and it fits: read it */
+    TooLarge,       /* the whole message, and it does not fit the payload buffer */
+    FragmentFirst,  /* the first part of a message that arrives in parts: the only part that names its topic */
+    FragmentRest,   /* a later part: the message was counted at its first part */
+};
+
+inline BusMqttSize bus_mqtt_size_route(int offset, int data_len, int total_len, int payload_cap) {
+    if (offset != 0) return BusMqttSize::FragmentRest;
+    if (data_len != total_len) return BusMqttSize::FragmentFirst;
+    if (data_len >= payload_cap) return BusMqttSize::TooLarge;
+    return BusMqttSize::Read;
+}
+
+/* True when the event is to be dropped (everything but Read).  A message is counted once: a too-large one when it
+ * arrives, a fragmented one at its first part, never at a later part.  *say is set when a log line is to be written
+ * now (the same rule as every other refusal: the first, then one in 10 s). */
+inline bool bus_mqtt_drop_oversize(BusMqttSize r, BusTextRefusals& refused, int64_t now_us, bool* say) {
+    if (say) *say = false;
+    if (r == BusMqttSize::Read) return false;
+    if (r == BusMqttSize::FragmentRest) return true;
+    const bool s = refused.note(now_us);
+    if (say) *say = s;
+    return true;
+}
+
+/* A topic as a log line can carry it: printable bytes only (a topic is whatever a publisher sent), at most cap - 1
+ * characters, ending in "..." when it was longer.  cap must be at least 5. */
+inline void bus_topic_for_log(const char* topic, int topic_len, char* out, size_t cap) {
+    if (!out || cap < 5) return;
+    size_t len = (topic && topic_len > 0) ? (size_t)topic_len : 0;
+    const bool cut = len > cap - 1;
+    const size_t shown = cut ? cap - 4 : len;
+    for (size_t i = 0; i < shown; i++) {
+        const unsigned char c = (unsigned char)topic[i];
+        out[i] = (c >= 0x20 && c < 0x7f) ? (char)c : '?';
+    }
+    size_t n = shown;
+    if (cut) { out[n++] = '.'; out[n++] = '.'; out[n++] = '.'; }
+    out[n] = '\0';
+}
 
 /* Copy the JSON string literal at *p* into buf (unescaping \" \\ \/; other escapes copied through).  Returns false if
  * it is not a string, does not end, or does not fit `cap - 1` bytes; *too_long (when given) says it was the last: the

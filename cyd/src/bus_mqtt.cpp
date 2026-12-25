@@ -185,6 +185,21 @@ static bool extract_ns(const char* payload, const char* topic, int topic_len,
  * BUS_EVENT_STR_CAP_MQTT bytes: a build that raises one without the other would drop its large values unseen. */
 static_assert(BUS_PAYLOAD_CAP >= BUS_EVENT_STR_CAP_MQTT + 256, "BUS_PAYLOAD_CAP must leave room for the JSON envelope around the largest value");
 
+/* The line for a message refused before its name could be read (too large, or in parts): what is known is the topic
+ * it came on and its size, and the room of the buffer when it was read whole.  The total is the one of every refusal. */
+static void note_message_refused(BusMqttSize why, const char* topic, int topic_len, int size) {
+    char t[64];
+    bus_topic_for_log(topic, topic_len, t, sizeof(t));
+    if (why == BusMqttSize::TooLarge)
+        ESP_LOGW(TAG, "message of %d bytes on topic %s is longer than the %d this board reads - dropped, the last value "
+                 "stays (%lu refused in total; one line every 10 s at most)",
+                 size, t, BUS_PAYLOAD_CAP - 1, (unsigned long)s_refused.total);
+    else
+        ESP_LOGW(TAG, "message of %d bytes on topic %s arrives in parts, more than this board's receive buffer holds - "
+                 "dropped, the last value stays (%lu refused in total; one line every 10 s at most)",
+                 size, t, (unsigned long)s_refused.total);
+}
+
 /* Publish the cumulative genuine-overflow drop count on
  * `_device/<id>/bus_dropped`.  A drop that only reaches ESP_LOGW is invisible
  * in the field; a drop that publishes ONCE PER DROP adds bus load to a bus
@@ -242,10 +257,7 @@ static void handle_data(const char* topic, int topic_len,
      * (single-threaded), and its stack (5 KB) cannot carry the enlarged
      * structured-state buffers. */
     static char payload[BUS_PAYLOAD_CAP];
-    if (data_len >= (int)sizeof(payload)) {
-        ESP_LOGW(TAG, "payload too large (%d) — dropped", data_len);
-        return;
-    }
+    if (data_len < 0 || data_len >= (int)sizeof(payload)) return;   /* mqtt_event has refused and counted it already */
     memcpy(payload, data, data_len);
     payload[data_len] = '\0';
 
@@ -504,13 +516,17 @@ static void mqtt_event(void*, esp_event_base_t, int32_t event_id,
             ESP_LOGW(TAG, "disconnected (auto-reconnect)");
             break;
         case MQTT_EVENT_DATA:
-            /* States are small; a fragmented payload (> internal buffer)
-             * is not a state — skip fragments honestly. */
-            if (ev->current_data_offset != 0 ||
-                ev->data_len != ev->total_data_len) {
-                ESP_LOGW(TAG, "fragmented payload skipped (%d/%d)",
-                         ev->data_len, ev->total_data_len);
-                break;
+            /* States are small.  A message too large for the payload buffer, or one that arrives in parts (larger than
+             * the client buffer), is dropped whole, counted once and said, like a text too long for its event: its
+             * name cannot be read, so the line gives its topic and size (bus_text_refusal.h). */
+            {
+                const BusMqttSize sz = bus_mqtt_size_route(ev->current_data_offset, ev->data_len, ev->total_data_len,
+                                                           BUS_PAYLOAD_CAP);
+                bool say = false;
+                if (bus_mqtt_drop_oversize(sz, s_refused, esp_timer_get_time(), &say)) {
+                    if (say) note_message_refused(sz, ev->topic, ev->topic_len, ev->total_data_len);
+                    break;
+                }
             }
             handle_data(ev->topic, ev->topic_len, ev->data, ev->data_len);
             break;

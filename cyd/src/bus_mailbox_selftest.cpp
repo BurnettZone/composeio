@@ -487,6 +487,59 @@ static void test_text_refusal() {
     }
 }
 
+/* (j) a message too large to read, or one that arrives in parts: dropped, counted once, said by the same rule */
+static void test_message_refusal() {
+    const int cap = 512;           /* the payload buffer of a default build: 512 or more does not fit with its terminator */
+    CHECK(bus_mqtt_size_route(0, 100, 100, cap) == BusMqttSize::Read, "a small message is read");
+    CHECK(bus_mqtt_size_route(0, cap - 1, cap - 1, cap) == BusMqttSize::Read, "one byte under the buffer is read");
+    CHECK(bus_mqtt_size_route(0, cap, cap, cap) == BusMqttSize::TooLarge, "a whole message of the buffer's size does not fit");
+    CHECK(bus_mqtt_size_route(0, 549, 549, cap) == BusMqttSize::TooLarge, "a 549-byte message is too large");
+    CHECK(bus_mqtt_size_route(0, 1024, 1128, cap) == BusMqttSize::FragmentFirst, "the first part of a message in parts");
+    CHECK(bus_mqtt_size_route(1024, 104, 1128, cap) == BusMqttSize::FragmentRest, "a later part");
+    {   /* a message in three parts is one refusal, and its line is the first one */
+        BusTextRefusals r; bool say = false;
+        CHECK(bus_mqtt_drop_oversize(BusMqttSize::FragmentFirst, r, 1000, &say) && say && r.total == 1, "first part: dropped, counted, said");
+        CHECK(bus_mqtt_drop_oversize(BusMqttSize::FragmentRest, r, 1001, &say) && !say && r.total == 1, "second part: dropped, not counted again");
+        CHECK(bus_mqtt_drop_oversize(BusMqttSize::FragmentRest, r, 1002, &say) && !say && r.total == 1, "third part: the same");
+    }
+    {   /* the same counter as a text that does not fit its event: one total, one line in 10 s */
+        BusTextRefusals r; bool say = false;
+        CHECK(r.note(1000) && r.total == 1, "a text too long for its event");
+        CHECK(bus_mqtt_drop_oversize(BusMqttSize::TooLarge, r, 2000, &say) && !say && r.total == 2, "then a too-large message: counted, not said (inside 10 s)");
+        CHECK(bus_mqtt_drop_oversize(BusMqttSize::TooLarge, r, 1000 + kBusRefusalLogIntervalUs, &say) && say && r.total == 3, "10 s after the line: said, with the total");
+        CHECK(!bus_mqtt_drop_oversize(BusMqttSize::Read, r, 5, &say) && !say && r.total == 3, "a message that is read is no refusal and no count");
+    }
+    {   /* a sender that repeats a large message cannot fill the log */
+        BusTextRefusals r; int lines = 0;
+        for (int i = 0; i < 100; i++) { bool say = false; bus_mqtt_drop_oversize(BusMqttSize::TooLarge, r, 1000 + i * 100000LL, &say); lines += say; }
+        CHECK(r.total == 100 && lines == 1, "100 large messages in 10 s: all counted, one line (%d)", lines);
+    }
+    {   /* the topic in the line: printable, bounded */
+        char t[16];
+        bus_topic_for_log("composeio/global/a", 18, t, sizeof t);
+        CHECK(!strcmp(t, "composeio/gl...") && strlen(t) == 15, "a long topic is cut and says so (%s)", t);
+        bus_topic_for_log("composeio/g", 11, t, sizeof t);
+        CHECK(!strcmp(t, "composeio/g"), "a short topic whole");
+        bus_topic_for_log("exactly15chars!", 15, t, sizeof t);
+        CHECK(!strcmp(t, "exactly15chars!"), "a topic that exactly fits is not marked");
+        bus_topic_for_log("a\x01\n\xff" "b", 5, t, sizeof t);
+        CHECK(!strcmp(t, "a???b"), "control and high bytes are shown as ?");
+        {   /* a topic of exactly the buffer's size is cut too, and nothing is written past the buffer */
+            char g[20]; memset(g, 'Q', sizeof g);
+            bus_topic_for_log("ghklmnopqrstuvwx", 16, g, 16);
+            CHECK(!strcmp(g, "ghklmnopqrst...") && g[16] == 'Q' && g[19] == 'Q', "a topic of the buffer's size: cut, the guard bytes untouched (%s)", g);
+            memset(g, 'Q', sizeof g);
+            bus_topic_for_log("ghklmnopqrstuvw", 15, g, 16);
+            CHECK(!strcmp(g, "ghklmnopqrstuvw") && g[16] == 'Q', "a topic one under the buffer's size is whole");
+        }
+        bus_topic_for_log(nullptr, 7, t, sizeof t);
+        CHECK(t[0] == '\0', "no topic: nothing");
+        memset(t, 'Q', sizeof t);
+        bus_topic_for_log("abc", 3, t, 4);
+        CHECK(t[0] == 'Q', "a buffer under 5 bytes is left alone");
+    }
+}
+
 /* many small events beside one large one, and the big slots all taken, in the type a profile build uses
  * (32 regular slots of 96, two big slots of 1026), whatever this build's own setting is */
 typedef BusMailbox<32, 96, 2, 1026> ProfileBox;
@@ -552,6 +605,7 @@ int main() {
     test_per_transport_caps();
     test_framed_limits();
     test_text_refusal();
+    test_message_refusal();
     test_profile_mix();
     test_two_tier();
     printf("\n%d passed, %d failed\n", s_pass, s_fail);
