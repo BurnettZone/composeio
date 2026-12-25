@@ -167,6 +167,15 @@ LEGITIMATE: dict[str, str] = {
         "IS the MQTT Transport — the concrete implementation behind the `Transport` "
         "ABC that `transport_registry.build({'type': 'mqtt'})` returns. If this file "
         "did not import paho there would be no MQTT substrate at all.",
+    "python/composeio/media_lane_mqtt.py":
+        "IS the MQTT media lane, spec 108 CMP-MEDIA-LANE-MQTT: the concrete "
+        "implementation behind composebus's `MediaLaneTransport`, as `transport_mqtt.py` is "
+        "behind `Transport`. It must hold a SECOND MQTT connection of its own by design "
+        "(DEC-MEDIA-SEPARATE-CONNECTION: frames on the control socket would delay control "
+        "traffic), so it cannot reach the broker through the control transport. It builds its "
+        "clients with `new_paho_client` and runs them under `connect_with_backoff` and the "
+        "supervised network loop, and publishes only on `_media/<lane>/<variant>`. Callers "
+        "never see paho: they call `publish_media` / `subscribe_media`.",
     "python/composeio/bus_client.py":
         "RESIDUAL, and the rationale here is CORRECTED (2026-08-13). The previous "
         "wording claimed it 'sits AT the waist (callers hand it namespaces, never "

@@ -1509,6 +1509,28 @@ Libraries and hosts that other blocks plug into.
 - see-also: [SPEC:CXC-PLUGIN-CONTRACT], [SPEC:CXC-PLUGIN-AUTHORING], [BLOCKFIND-SPEC-VS-CODE-VERSIONS-PORTS]
 - part-of: [BLOCK-CATALOG]
 
+#### ComposeBus media lane [BLOCK-MEDIA-LANE]
+
+- kind: block
+- block-kind: kernel-module
+- purpose: Media frames on a lane of their own: the 28-byte frame header, the lane interface with newest-wins delivery, demand-gated sending, the media route gate, the stream description and the choice of variant (spec 108).
+- publishes: frames on _media/<lane>/<variant> over the lane's own connection (QoS 0, never retained); the stream description at <stream namespace> and demand records at <stream namespace>/demand/<subscriber id> as retained state
+- subscribes: _media/<lane>/<variant> on the lane's own connection; <stream namespace>/demand/* (a producer)
+- runs-in: in-process library inside any ComposeIO process that opens a lane; a bus that never opens one never imports it
+- ships-in: composebus 0.1.7 and the composeio release after 0.1.5 (unreleased)
+- config: media_bytes_per_s of the lane, required with no default; the MQTT lane takes broker, port and login from the control transport (MQTTMediaLane.for_transport) or a description's broker; beyond_home refuses the lane
+- maturity: built-tested
+- evidence: python/composebus/tests/test_media_lane.py, test_media_lane_budget_and_shedding.py and test_media_lane_stop_races.py 37 passed; python/tests/media/ 126 passed and 3 skipped (the control-latency run, the slow-uplink latency run and the 600-cut link stress loop run only with COMPOSEIO_MEDIA_SLOW=1, and the control-latency run is VOID on a loopback broker; the tests that read the spec's text run, the spec file being in the tree), 2026-12-25T21:28Z, the tree of this commit
+- source: python/composebus/composebus/media.py
+- source: python/composeio/media.py
+- source: python/composeio/media_lane_mqtt.py
+- spec: BUS-MEDIA-LANE
+- depends-on-blocks: BLOCK-BUS-KERNEL, BLOCK-TRANSPORT-MQTT
+- bus-identity: each lane connection's MQTT client id is `<control id>-media-<lane>-<pub|sub>-<6 hex>`: the control connection's id, then -media-, the lane name, the role (pub or sub) and six random hex digits, one connection per lane and role, unique per process
+- depends-on: [BLOCK-BUS-KERNEL], [BLOCK-TRANSPORT-MQTT]
+- see-also: [SPEC:BUS-MEDIA-LANE]
+- part-of: [BLOCK-CATALOG]
+
 ## 4. Overlaps and disagreements
 
 Findings only. Nothing in this section is decided; each node records what the code does, what a spec says, and where the two part.

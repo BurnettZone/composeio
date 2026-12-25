@@ -7,6 +7,77 @@
   invalid field, not with a `resolve:` reason. This needs a compose-plugins whose `configure` raises `ConfigRefused`,
   so composeio's next release pins a compose-plugins later than 0.6.1.
 
+Needs the composebus of its tree (the release after 0.1.6, `media_bytes_per_s` and `composebus.media`) (spec 108: the ComposeBus media lane).
+
+- `composeio.media` (new): `MediaDescriptor` and `MediaDescriptorError` (the stream description,
+  schema `composeio.media/1`, parsed strictly: unknown keys, logins and secrets, bad types, ranges and
+  patterns, more than 4096 bytes are refused naming the key), `DescriptionPublisher` and
+  `publish_description` (retained STATE at start, every 5 s and at once on a change), `Envelope`,
+  `VariantChoice` and `choose_variant` (the subscriber's choice of variant), `DemandPublisher`,
+  `DemandTracker` and `parse_demand` (demand records refreshed every 5 s, live for 15 s from arrival;
+  `DemandTracker.counters()` gives `skipped_no_demand` and `ignored_demand`), `DescriptionReader` (a
+  subscriber's side: a refused description is logged, naming the key and the rule, once for each
+  distinct field and rule since the last accepted description, so a fault whose value changes on each
+  republish is one line; a line is at most 500 characters), and `MediaHealth` (every counter of the
+  app's lanes, subscriptions, demand trackers, description readers and relays, and refused routes, on
+  `<app>/health/media`, or `<app>/health/media/<name>` for one of several owners in an app).
+  `DescriptionPublisher(bus, namespace, descriptor, *, options=None)` and `DemandPublisher(bus,
+  stream_namespace, subscriber_id, variant, *, options=None)` take their optional settings (`interval_s`,
+  `wall`, `monotonic`, `source`) as the frozen dataclasses `DescriptionPublisherOptions` and
+  `DemandPublisherOptions`. A fitting
+  variant that is not chosen is listed as `outranked`. Malformed network input raises only
+  `MediaDescriptorError` (`parse_demand` answers None), which carries `field` and `rule`; a value it
+  quotes is cut to 80 characters.
+- A `MediaDescriptor` object is validated like JSON by `parse`, `publish_description` and
+  `DescriptionPublisher`; a clock that gives a bad `updated_at` publishes nothing. The MQTT lane lets no
+  reconnect in between its broker-limit check and the send. A `DemandPublisher` whose clock gives a
+  negative or non-finite time raises ValueError and publishes nothing. The relay says `live` true only for
+  a frame sent since its current source started; it withdraws the frame the lane holds for it when the
+  source stops and at `MediaRelay.stop()`, which leaves the lane it was given running.
+- `composeio.media_lane_mqtt.MQTTMediaLane` (new): a media lane over MQTT, one MQTT 5 connection of its
+  own per lane name and role (client id `<control id>-media-<lane>-<pub|sub>-<six hex digits>`, unique per
+  process, so two apps or two relays never evict each other), frames on `_media/<lane>/<variant>` at QoS 0,
+  never retained, no replay after a reconnect; at most one frame per variant is in paho and not yet on
+  the socket (a newer one waits in the lane and replaces the waiting one). A link drop forgets the
+  frame waiting on the socket, and a disconnect between paho's `publish()` and the lane's record of it
+  leaves no record (a connection generation), so no variant is left waiting after a reconnect.
+  `stop()` closes the lane to new work first (a publish, subscribe or `open()` after that raises
+  RuntimeError and opens no connection) and closes its connections together within about 1.5 s, also
+  on a stalled link. A frame is refused at publish with ValueError, so it is never sent and never
+  drops the connection, when it is over the lane's cap (`max_payload_bytes`, the frame header plus the
+  codec bytes: 1,048,576 unless options set another) or makes a PUBLISH larger than the Maximum Packet
+  Size the broker announced in its last CONNACK; the smaller limit wins (a held frame over a new
+  connection's limit is not sent either, counted `send_failed` and `over_broker_limit`, and the lane's
+  counters show `max_packet_size`). It is built as `MQTTMediaLane(broker, port, *, media_bytes_per_s,
+  options=None)`:
+  `media_bytes_per_s` is required with no default (leaving it out raises ValueError naming it), and every
+  other setting is a field of the frozen dataclass `MQTTMediaLaneOptions` (`client_id`, `username`,
+  `password`, which its repr leaves out, `max_payload_bytes`, `lane_brokers`, `reconnect_min_delay_s`,
+  `reconnect_max_delay_s`, `clock`, which judges late and age, `monotonic`, and `beyond_home`, which
+  refuses the lane at start). `MQTTMediaLane.for_transport(t, *, media_bytes_per_s, options=None)` takes a
+  control transport's broker, port, login and client id (options that set the login or the client id
+  at all, even to the default value, are a TypeError: those three fields default to None, meaning not
+  given, and the lane resolves its default client id, `composeio`, itself). `MQTTTransport` is not changed.
+- A demand record's name is declared with refresh interval 5 s and the interval is handed to the
+  bus's transports when it is declared, so MQTT's message expiry (15 s) drops a record nobody refreshes
+  at the broker; a clean stop only stops refreshing.
+- `compose_projects/media_relay/relay.py` (new): an MJPEG-over-HTTP feed republished, byte for byte, as a
+  bus-lane variant, only while a subscriber demands it; its description says `live` false until one of
+  its frames has been handed to the network (a failed or held send does not count; its counters give
+  `frames` offered and `published` sent) and false again when the source stops; it tries its source whenever a live
+  demand exists (demand does not wait for `live`) and says `live` true again after the next frame sent; a
+  frame the lane refuses for its size (`MediaFrameTooLarge`) is skipped and counted `over_lane_cap`,
+  and the source and `live` are kept; it
+  publishes its media health from `start()` to `stop()` under
+  a name of its own, `<app>/health/media/<lane>/<variant>`, so two relays in one app, or two CLI relays,
+  never replace each other's record; a relay refused at start writes its refusal to that name plus
+  `/refused`, which no running relay writes. It is built as `MediaRelay(bus, lane_transport, target,
+  source, *, options=None)`: `target` is a frozen `MediaRelayTarget(stream_namespace, lane, variant_id)`,
+  `source` the http-mjpeg `MediaVariant` it reads (its URL, width, height, max_fps and max_frame_bytes),
+  both required, and `options` a frozen `MediaRelayOptions` (`app_name`, `source_timeout_s`, `retry_s`,
+  `poll_s`); `MediaRelay.from_description(bus, lane_transport, description, target, *, options=None)`
+  takes the description's first http-mjpeg variant as the source.
+
 ## 0.1.5 (2026-12-24): composebus 0.1.6, gateway identity
 
 composeio 0.1.5 needs `composebus==0.1.6` (0.1.4 needs 0.1.5), and its `plugins` extra (also in `all`) needs
