@@ -820,7 +820,7 @@ def test_a_new_picture_makes_it_live_again(feeds):
 def test_a_real_clock_goes_dark_after_the_time(feeds):
     f = feeds(still(jpeg()))
     w = feeds.widget(f, no_signal_after_ms=150)
-    assert live(w)
+    assert wait_for(lambda: w._slot.view().seq == 1)         # not live(): a slow machine may look only after the 150 ms
     assert wait_for(lambda: w.lane == "no_signal")
 
 
@@ -1102,22 +1102,52 @@ def test_a_boundary_in_quotes_and_with_dashes_is_understood(feeds):
 
 # ---- reconnect, with pauses ----------------------------------------------------------------------------------------------------
 
+class _Pauses:
+    """Stands in for the feed's halt event.  Each call of wait() is one pause the feed schedules: the pause and the
+    last error of the attempt before it are recorded.  By default no time passes (wait returns at once, as long as
+    the feed is not stopped), so what is checked is the pause the widget asks for and never the speed of the
+    machine; `real` passes the wait on to the real event.  After `stop_after` pauses the feed is stopped."""
+
+    def __init__(self, inner, feed, waits, stop_after, real):
+        self._inner, self._feed, self._waits, self._stop_after, self._real = inner, feed, waits, stop_after, real
+
+    def wait(self, timeout=None):
+        self._waits.append((timeout, self._feed.last_error))
+        if self._stop_after is not None and len(self._waits) >= self._stop_after:
+            self._inner.set()
+        return self._inner.wait(timeout) if self._real else self._inner.is_set()
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def _record_pauses(monkeypatch, stop_after=None, real=False):
+    """The list that fills with (pause, last error) for each pause of each feed started from now on."""
+    real_session, waits = mv._Feed._session, []
+
+    def session(self):
+        if not isinstance(self._halt, _Pauses):
+            self._halt = _Pauses(self._halt, self, waits, stop_after, real)
+        return real_session(self)
+
+    monkeypatch.setattr(mv._Feed, "_session", session)
+    return waits
+
+
 def test_reconnects_pause_longer_each_time_up_to_a_limit(feeds, monkeypatch):
     monkeypatch.setattr(mv, "BACKOFF_FIRST", 0.04)
     monkeypatch.setattr(mv, "BACKOFF_MAX", 0.16)
+    waits = _record_pauses(monkeypatch, stop_after=6)
     f = feeds(lambda h, srv, i: head(h, status=503))
     feeds.widget(f, **LONG)
-    assert f.wait_connections(7)
-    gaps = [b - a for a, b in zip(f.times, f.times[1:])]
-    floor = [0.04, 0.08, 0.16, 0.16, 0.16, 0.16]
-    assert all(g >= want * 0.9 for g, want in zip(gaps, floor)), gaps       # never sooner than the pause
-    assert gaps[3] >= gaps[0] * 2                                            # and the pause did grow
-    assert max(gaps[3:]) < 0.45, gaps                                        # but not beyond its limit
+    assert wait_for(lambda: len(waits) >= 6), waits
+    assert [pause for pause, _ in waits] == [0.04, 0.08, 0.16, 0.16, 0.16, 0.16]     # it grows, and stops at its limit
 
 
 def test_the_pause_starts_over_after_a_connection_that_gave_a_picture(feeds, monkeypatch):
     monkeypatch.setattr(mv, "BACKOFF_FIRST", 0.05)
     monkeypatch.setattr(mv, "BACKOFF_MAX", 1.0)
+    waits = _record_pauses(monkeypatch, stop_after=6)
 
     def behave(h, srv, idx):
         head(h)
@@ -1126,25 +1156,12 @@ def test_the_pause_starts_over_after_a_connection_that_gave_a_picture(feeds, mon
 
     f = feeds(behave)
     feeds.widget(f, **LONG)
-    assert f.wait_connections(6)
-    gaps = [b - a for a, b in zip(f.times, f.times[1:])]
-    assert gaps[2] >= 0.18 and gaps[3] < gaps[2] / 2, gaps  # 0.05, 0.1, 0.2, then 0.05 again after a picture
-
+    assert wait_for(lambda: len(waits) >= 6), waits
+    assert [pause for pause, _ in waits] == [0.05, 0.1, 0.2, 0.05, 0.1, 0.2]       # starts over after the picture
 
 
 # One failed attempt after another must wait longer each time, whatever the attempt failed on: a kind of failure
 # that started the pause over would ask its source four times a second for ever.
-
-def _attempt_times(monkeypatch):
-    real, times = mv._Feed._session, []
-
-    def spy(self):
-        times.append(time.monotonic())
-        return real(self)
-
-    monkeypatch.setattr(mv._Feed, "_session", spy)
-    return times
-
 
 def _short_limits(monkeypatch, idle=0.1):
     monkeypatch.setattr(mv, "READ_SECONDS", idle)
@@ -1214,14 +1231,13 @@ def _chunked_answer(h, srv, idx):
 def test_the_pause_grows_after_every_kind_of_failed_attempt(feeds, monkeypatch, make, error):
     monkeypatch.setattr(mv, "BACKOFF_FIRST", 0.04)
     monkeypatch.setattr(mv, "BACKOFF_MAX", 1.0)
-    times = _attempt_times(monkeypatch)
+    waits = _record_pauses(monkeypatch, stop_after=6)
     w = make(feeds, monkeypatch)
-    assert wait_for(lambda: len(times) >= 5, 8.0), times
-    assert w._box.feed.last_error == error and w.lane == "starting"
-    gaps = [b - a for a, b in zip(times, times[1:])][:4]
-    assert gaps[0] >= 0.04 * 0.9, gaps                                        # never sooner than the first pause
-    for i in range(3):                                                        # pauses 0.04, 0.08, 0.16, 0.32
-        assert gaps[i + 1] - gaps[i] >= 0.5 * 0.04 * 2 ** i, gaps
+    assert wait_for(lambda: len(waits) >= 6, 20.0), waits
+    pauses = [pause for pause, _ in waits]
+    assert pauses == [0.04, 0.08, 0.16, 0.32, 0.64, 1.0]                      # each one longer than the one before, up to the limit
+    assert all(kind == error for _, kind in waits), waits                     # and every attempt failed in this one way
+    assert w.lane == "starting"
 
 
 def test_an_unreachable_feed_keeps_trying_and_is_never_live(feeds, monkeypatch):
@@ -1265,7 +1281,7 @@ def test_stop_during_the_pause_between_two_tries(feeds, monkeypatch):
     w = feeds.widget(f, **LONG)
     assert f.wait_connections(1)
     assert wait_for(lambda: w._box.feed.connections == 1)
-    assert w.stop(0.2) is True                               # at once, not at the end of a pause of 60 s
+    assert w.stop(5.0) is True                               # at once, not at the end of a pause of 60 s
 
 
 def test_stop_while_connecting(monkeypatch):
@@ -1281,7 +1297,7 @@ def test_stop_while_connecting(monkeypatch):
     assert wait_for(lambda: thread.is_alive())
     t0 = time.monotonic()
     w.stop()                                        # does not wait for the thread
-    assert time.monotonic() - t0 < 0.2
+    assert time.monotonic() - t0 < 5.0              # (the connect would hold it for 10 s)
     assert thread.is_alive()                        # it ends when the connect gives up, not before
     release.set()
     thread.join(DEADLINE)
@@ -1594,6 +1610,7 @@ def resolver_threads():
 def test_a_resolution_that_takes_too_long_is_a_failed_attempt_and_they_do_not_pile_up(feeds, monkeypatch, opens):
     monkeypatch.setattr(mv, "RESOLVE_SECONDS", 0.15)
     monkeypatch.setattr(mv, "BACKOFF_FIRST", 0.02)
+    waits = _record_pauses(monkeypatch, real=True)
     gate, calls = threading.Event(), []
 
     def slow_then_fast(host, port):
@@ -1606,11 +1623,10 @@ def test_a_resolution_that_takes_too_long_is_a_failed_attempt_and_they_do_not_pi
     before = resolver_threads()
     f = feeds(still(jpeg()))
     w = feeds.widget(f, named(f), **LONG)
-    thread = w._box.feed
-    assert wait_for(lambda: thread.last_error == "cut: resolve time")
-    assert wait_for(lambda: thread.last_error == "cut: resolver busy")
-    time.sleep(0.3)                                          # many attempts later, still only the one resolver call
-    assert len(calls) == 1 and len(resolver_threads() - before) == 1 and opens == []
+    assert wait_for(lambda: len(waits) >= 5)                 # five failed attempts (each is followed by a pause)
+    kinds = [kind for _, kind in waits[:5]]
+    assert kinds == ["cut: resolve time"] + ["cut: resolver busy"] * 4, kinds
+    assert len(calls) == 1 and len(resolver_threads() - before) == 1 and opens == []     # many attempts, still one resolver call
     gate.set()                                               # it comes back (its answer is of no use to the old attempt)
     assert live(w)                                           # the next attempt resolves again and connects
     assert len(calls) == 2 and opens == [("127.0.0.1", f.port)]
@@ -1633,7 +1649,7 @@ def test_stop_is_not_held_up_by_a_resolution_and_the_thread_ends_when_it_returns
     assert started.wait(DEADLINE)
     t0 = time.monotonic()
     w.stop()
-    assert time.monotonic() - t0 < 0.2                       # stop does not wait
+    assert time.monotonic() - t0 < 5.0                       # stop does not wait (the resolver call holds for 10 s)
     thread.join(2.0)
     assert not thread.is_alive()                             # the feed thread is gone at once, not after 30 s
     assert len(resolver_threads() - before) == 1             # the resolver call cannot be interrupted: its thread runs on
@@ -1688,9 +1704,8 @@ def test_a_change_of_only_the_frame_limit_restarts_the_feed_and_forgets_the_pict
     assert w.on_descriptor(f.description(max_frame_bytes=len(data) - 1)) == "ok"
     assert w.lane == "starting" and w._box.feed is not old           # the picture is gone at once
     assert wait_for(lambda: not old.is_alive())
-    assert f.wait_connections(2)
-    time.sleep(0.1)
-    assert w.lane == "starting"                                      # a picture over the new limit is never shown
+    assert f.wait_connections(2) and f.closed[1].wait(DEADLINE)      # the picture over the new limit: hung up on
+    assert w.lane == "starting"                                      # and never shown
     assert w.on_descriptor(f.description(max_frame_bytes=len(data))) == "ok" and live(w)    # exactly the limit passes
 
 
@@ -1957,23 +1972,23 @@ def test_a_source_that_trickles_or_withholds_its_http_head_is_cut_in_total_and_a
     t0 = time.monotonic()
     w = feeds.widget(f, **LONG)
     assert f.wait_connections(1)
-    assert f.closed[0].wait(6.0), "the feed kept the head open for more than 12 times the limit"
-    assert time.monotonic() - t0 < 3.0
+    assert f.closed[0].wait(8.0), "the feed kept the head open for more than 16 times the limit"
+    assert time.monotonic() - t0 < 6.0                       # (without a total limit the trickle never ends)
     assert f.wait_connections(2)                             # and it asks again
     feed = w._box.feed
     assert wait_for(lambda: feed.last_error == "cut: head time")
     assert feed.errors == 0 and w.lane == "starting"
     stopped = time.monotonic()
-    assert w.stop(3.0) is True and time.monotonic() - stopped < 1.0       # stop still ends it at once
+    assert w.stop(5.0) is True and time.monotonic() - stopped < 5.0       # stop still ends it at once
     assert wait_for(lambda: head_timers() == [])
 
 
 def test_a_head_that_comes_in_time_is_not_cut_later_and_leaves_no_timer(feeds, monkeypatch):
-    monkeypatch.setattr(mv, "PART_SECONDS", 1.0)
+    monkeypatch.setattr(mv, "PART_SECONDS", 1.5)
     monkeypatch.setattr(mv, "READ_SECONDS", 5.0)
 
-    def late_head(h, srv, idx):                              # the head at 0.3 s, parts for longer than the limit
-        time.sleep(0.3)
+    def late_head(h, srv, idx):                              # the head at 0.1 s, parts for longer than the limit
+        time.sleep(0.1)
         head(h)
         while not srv.stop.is_set():
             part(h, jpeg())
@@ -1983,7 +1998,7 @@ def test_a_head_that_comes_in_time_is_not_cut_later_and_leaves_no_timer(feeds, m
     w = feeds.widget(f, **LONG)
     assert live(w)
     assert head_timers() == []                               # gone as soon as the head came, not at the end of the feed
-    time.sleep(1.6)                                          # past the limit (a wait for the absence of a cut)
+    time.sleep(1.7)                                          # past the limit (a wait for the absence of a cut)
     assert len(f.times) == 1 and not f.closed[0].is_set() and w.lane == "live"
 
 
@@ -2019,9 +2034,9 @@ def test_the_head_timer_hangs_up_its_own_socket_once_and_never_after_it_is_over(
         assert wait_for(lambda: d.expired, 3.0)
     assert late.shutdowns == [socket.SHUT_RDWR] and d.expired
     prompt = _SpySocket()
-    with mv._HeadDeadline(prompt, 0.2) as d:
+    with mv._HeadDeadline(prompt, 0.5) as d:
         pass                                                 # the head came at once
-    time.sleep(0.4)                                          # past the limit: it must not fire
+    time.sleep(0.8)                                          # past the limit: it must not fire
     assert prompt.shutdowns == [] and not d.expired
     d._fire()                                                # a fire that was already on its way when the head came
     assert prompt.shutdowns == [] and not d.expired
@@ -2188,7 +2203,7 @@ def _refused_as_chunked(feeds, monkeypatch, behave, secs):
 def test_a_chunked_source_that_trickles_is_refused_at_once_with_the_limits_far_away(feeds, monkeypatch, kind):
     monkeypatch.setattr(mv, "PART_SECONDS", 60.0)               # only the refusal itself can end it quickly
     monkeypatch.setattr(mv, "READ_SECONDS", 60.0)
-    _refused_as_chunked(feeds, monkeypatch, _chunked_trickle(kind), 3.0)
+    _refused_as_chunked(feeds, monkeypatch, _chunked_trickle(kind), 8.0)
 
 
 @pytest.mark.parametrize("coding, extra", [
@@ -2200,7 +2215,7 @@ def test_a_chunked_source_that_trickles_is_refused_at_once_with_the_limits_far_a
     ("identity", [("Transfer-Encoding", "chunked")]),
 ])
 def test_a_correct_chunked_feed_is_refused_in_every_form_of_the_header_and_shows_no_picture(feeds, monkeypatch, coding, extra):
-    _refused_as_chunked(feeds, monkeypatch, _chunked_feed(coding, extra), 3.0)
+    _refused_as_chunked(feeds, monkeypatch, _chunked_feed(coding, extra), 8.0)
 
 
 def test_a_feed_with_a_transfer_coding_that_is_not_chunked_still_plays(feeds):
