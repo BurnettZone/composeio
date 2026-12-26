@@ -6,6 +6,64 @@
   config that an installed plug-in's schema refuses, the loader parks that plug-in with one `config:<field>` reason per
   invalid field, not with a `resolve:` reason. This needs a compose-plugins whose `configure` raises `ConfigRefused`,
   so composeio's next release pins a compose-plugins later than 0.6.1.
+- `composeio` exports `ArgSpec` and `DictionaryError` (from `composeio.app_dictionary`) and `park` (from
+  `composeio.source_bus`), each the same object as in its home module.
+- The render engine declares a carousel widget's `goto_ns` a command and hands the widget every receipt of it
+  (`ComposeIOBus.subscribe_receipts`, new in composebus 0.1.7, not yet released): the same index sent twice snaps twice, and
+  a retained goto never moves a strip that starts late (it rests on `initial_index`).
+- `app_launcher`: an `_app/<target>/open` payload may carry `{element: "<id>"}` (`[a-z][a-z0-9_]{0,31}`, else
+  ignored); a `Target(..., flags=StartFlags(takes_element=True))` row is started with `--element <id>`. No row sets
+  the flag yet. `Target`'s `transports=` argument moved into the same `StartFlags` (`flags=StartFlags(transports=True)`),
+  so the constructor keeps its seven arguments; every row starts as before.
+- A carousel's `goto_ns` must be an exact name: a glob (`carousel/*`, `a/+/b`, `x/#`) now stops the scene with
+  `ValueError` (a goto is an instruction to one name; a glob there never matched anything).
+- `composeio.kernel_calls`: the composebus calls composeio makes that an older composebus lacks, with the release that
+  has each. A carousel on a composebus without `subscribe_receipts` (PyPI's 0.1.6) raises `KernelTooOld` naming
+  composebus 0.1.7, not a bare `AttributeError`.
+- composebus 0.1.7: `ComposeIOBus.unsubscribe_receipts`; a plug-in's `subscribe_receipts` is removed at its
+  `stop`, as its other subscriptions are.
+- MQTT transport: every broker filter is subscribed with its own MQTT 5 subscription identifier, and an arrived copy
+  goes to the subscribers of exactly the filters it names, once. Where a bus's filters overlap (an exact name beside
+  a pattern over it, or `*`) the broker sends one copy per matching filter, and each subscriber now gets a publish
+  once; a retained value sent for a new subscription (a later pattern subscriber, or every filter after a reconnect)
+  reaches that subscription's subscribers and nobody else's; equal bytes never suppress a publish. The bus's
+  consumers of no one subscription (freshness, events, `on_message`) take the copy of the oldest live filter. A
+  filter is subscribed once per connection. A broker whose CONNACK offers no identifiers gets subscriptions without
+  them, one WARNING at connect, and every copy as it comes. No filter is ever unsubscribed, as before: when the last
+  subscriber of a pattern leaves, the bus stops calling it, and the filter stays, so a pattern subscribed again is
+  sent no retained copy and `_bus/*` never takes away the transport's own `_bus/#`. `copies_for_no_subscriber`
+  counts copies for a filter that serves no subscription and is not the bus's own (`_bus/#` where `*` owns the
+  topic). A pattern subscriber is called once per publish over overlapping filters (main called it twice, once per
+  filter), with the value it last saw as `old`, the `old` of the first of main's two calls, so a change still reads
+  as new != old.
+- composebus 0.1.7: `BusMessage.delivered_for` and `BusMessage.for_bus`, set on an arrived copy by a transport
+  that receives one copy per subscription (the bus hands the copy to those subscriptions' subscribers; unset, it goes
+  to everyone, as before). They stay on the bus that received the copy: `send_message`, `forward` and
+  `with_gateway` reset both on what they send, so a message relayed or forwarded to another bus reaches every
+  subscriber there. A pattern subscriber's `old` is the value its subscription last saw for the name, also where
+  another subscription's copy of the publish set the name first.
+- A later consumer of a name or pattern the MQTT transport already subscribed (a second widget on one name, a
+  plug-in reloaded, a receipts consumer after ComposeApp's late transport) gets what it gets on main: nothing at the
+  join, then every delivery from its subscription on. The filter is not subscribed again for it, so the broker sends
+  it no retained copy, and the bus hands it nothing (composebus 0.1.7's `subscribe`, `subscribe_receipts` and
+  `subscribe_pattern` return False). A consumer that wants the current value reads `get_state`, as the render engine
+  does for a hot-added widget. A callback given straight to `MQTTTransport.subscribe` for a name the transport
+  already subscribes gets nothing at the join either (main sent a SUBSCRIBE for each call, so it got the retained
+  value); it gets the next publish. No caller in this tree passes a real callback there.
+- A connector attached to a bus after a pattern subscription is told that subscription (composebus 0.1.7): the MQTT
+  transport routes every copy to the subscriptions it was sent for, so a pattern it was never asked for would hear
+  nothing over it.
+- `test_composebus_pin_has_kernel_calls` checks, with no variable set, the composebus this environment imports (a
+  `python -I` child) against the version composeio pins, so a default run beside PyPI's 0.1.6 wheel fails. It also
+  checks that composebus honours the delivery marks the MQTT transport sets (`composeio.kernel_calls.KERNEL_MARKS`):
+  on 0.1.6 one publish over two overlapping patterns calls each pattern subscriber twice.
+  `COMPOSEIO_PINNED_COMPOSEBUS` stays, as an override only.
+- compose_plugins: a plug-in that calls `subscribe_receipts` on a composebus without it (PyPI's 0.1.6) gets
+  `KernelTooOld` naming composebus 0.1.7 (`compose_plugins.kernel_calls`), not a bare `AttributeError`.
+- composeio and compose-plugins pin `composebus==0.1.7` (was 0.1.6): both call `subscribe_receipts`, which the
+  published 0.1.6 lacks, and composeio's MQTT transport needs its delivery marks. composebus 0.1.7 is not released
+  yet (it is the in-tree kernel), so this tree installs only beside the in-tree composebus until it is. composeio's own
+  version is unchanged: the released 0.1.5 needs `composebus==0.1.6`.
 - `ComposeApp` may declare an OPT-IN command dictionary: `command(name, args, kind, human=, agent=,
   agent_callable=True, namespace=, verb=)` with typed `ArgSpec` arguments (int, float, str, bool, enum; range,
   `max_len`, values, default), declared in `setup()` (a declaration or `remove_command` after `start()` raises

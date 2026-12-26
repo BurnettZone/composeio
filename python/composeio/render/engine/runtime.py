@@ -40,6 +40,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from composeio.bus import ComposeIOBus
 from composeio.command_shape import is_command_shape
+from composeio.kernel_calls import kernel_call
 from composeio.namespace import Scope
 
 from ..canvas import Canvas
@@ -860,6 +861,15 @@ class RenderApp:
                 lambda n=ns, v=new_val, w=_w: _deliver_bus_state(w, n, v),
                 target=_w)
 
+        if ns_name in getattr(widget, "command_namespaces", tuple)():
+            # An INSTRUCTION ([REQ-CAROUSEL-WIDGET-GOTO-RECEIPT]): declared a command
+            # BEFORE subscribing (a retained copy is dropped), delivered on every
+            # receipt, and never replayed to a hot-added widget. A composebus without the
+            # call is named (KernelTooOld), never a bare AttributeError.
+            self.bus.declare_command(ns_name)
+            kernel_call(self.bus, "subscribe_receipts")(
+                ns_name, lambda m: _cb(m.namespace, m.value, None))
+            return
         if is_pattern(ns_name):
             # [CXC-FL-PATTERN]: a widget listening to a FAMILY — on_bus_state
             # receives the actual member namespace, and members appearing

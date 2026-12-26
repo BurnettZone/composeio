@@ -11,10 +11,11 @@ import time
 
 import pytest
 
+import composebus
 from composebus.transport import BusMessage, MessageType
 from peer_support import RawEdge, RawHub, Tape, send_frame, wait_until
 
-OUR = "0.1.6"
+OUR = composebus.__version__
 
 
 # --------------------------------------------------------------------------- #

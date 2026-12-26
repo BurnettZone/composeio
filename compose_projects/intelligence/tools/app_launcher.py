@@ -21,7 +21,7 @@ Three spawn KINDS keep the register-guard honest ([CXC-LB-INTENT-TABLE] /
 no tile publishes into the void:
 
   * ``scene``     — spawn `runtime <repo-scoped scene>` (the decisions-launcher
-                    shape); ``Target.transports=True`` adds ``--transports`` so a
+                    shape); ``flags=StartFlags(transports=True)`` adds ``--transports`` so a
                     scene that publishes an intent an out-of-process launcher
                     consumes (the storage viewers -> ``_app/doc/open``) reaches
                     the global bus.  LIVE scene targets: ``graph`` (the corpus-
@@ -48,10 +48,11 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "python"))
@@ -95,7 +96,7 @@ DEFAULT_ORIGIN = (60, 60)
 GRAPH_SCENE = "python/composeio/render/examples/graph_viewer.compose.yaml"
 # The two storage-viewer navigation shells ([CXC-DOCNAV-APP]/[CXC-BUSNAV-APP]).
 # Both publish `_app/doc/open` (consumed by the out-of-process doc_viewer_launcher
-# over the GLOBAL bus), so they spawn with --transports (Target.transports=True).
+# over the GLOBAL bus), so they spawn with --transports (StartFlags(transports=True)).
 DOCSTORE_SCENE = "apps/compose_platform_launch_bar/docstore_viewer.compose.yaml"
 BUSSTORE_SCENE = "apps/compose_platform_launch_bar/busstore_viewer.compose.yaml"
 COMPOSER_MODULE = "composeio.composer"            # python -m -> the UX Composer
@@ -103,6 +104,8 @@ MONITOR_MODULE = "composeio.composer.monitor"     # python -m -> the Headless Mo
 HARNESS_SCRIPT = "compose_projects/intelligence/launcher/launcher.py"  # the PTY /compact proxy
 
 _FALSY = {"", "off", "none", "false", "0", "close"}
+# [REQ-LAUNCH-INTENT-ELEMENT] the id an intent may name with `{element: "<id>"}`.
+_ELEMENT = re.compile(r"[a-z][a-z0-9_]{0,31}")
 
 # Spawn KINDS.
 SCENE = "scene"          # `runtime <scene>` — a windowed render app
@@ -112,27 +115,37 @@ HOST = "host"            # the hosting console surface — re-focus, never spawn
 NOT_BUILT = "not_built"  # a roster target whose app is not built yet — logged
 
 
+class StartFlags(NamedTuple):
+    """What a started app is given beyond its kind's argv. One object, so a new flag is one more
+    field here and never one more argument of ``Target`` (docs/function-limits.md)."""
+
+    # a SCENE that must reach the GLOBAL bus (e.g. it publishes an `_app/doc/open` intent an
+    # out-of-process launcher consumes) is spawned with `runtime --transports`. Default off (a
+    # pure static scene like the Decisions viewer needs no bus leg).
+    transports: bool = False
+    # [REQ-LAUNCH-INTENT-ELEMENT] an app that shows elements: an intent's `element` is handed to
+    # it as `--element <id>` when it is started.
+    takes_element: bool = False
+
+
 class Target:
     """One row of the launch table: a target key -> its spawn kind + payload
     (a repo-relative ``scene``/``command`` path, or a ``module`` for -m)."""
 
     __slots__ = ("key", "kind", "scene", "module", "command", "note",
-                 "transports")
+                 "transports", "takes_element")
 
     def __init__(self, key: str, kind: str, *, scene: Optional[str] = None,
                  module: Optional[str] = None, command: Optional[str] = None,
-                 note: str = "", transports: bool = False) -> None:
+                 note: str = "", flags: StartFlags = StartFlags()) -> None:
         self.key = key
         self.kind = kind
         self.scene = scene
         self.module = module
         self.command = command
         self.note = note
-        # a SCENE that must reach the GLOBAL bus (e.g. it publishes an
-        # `_app/doc/open` intent an out-of-process launcher consumes) is spawned
-        # with `runtime --transports`.  Default off (a pure static scene like the
-        # Decisions viewer needs no bus leg).
-        self.transports = transports
+        self.transports = flags.transports
+        self.takes_element = flags.takes_element
 
 
 # The DATA TABLE ([DD-LB-LAUNCH-MECHANISM]) — the ordered roster of every launch
@@ -161,9 +174,11 @@ TARGET_TABLE: Dict[str, Target] = {
     "graph":    Target("graph", SCENE, scene=GRAPH_SCENE,
                        note="the standalone Graph Viewer — corpus-agnostic "
                             "FactLattice explorer ([SPEC:CXC-GRAPH-VIEWER])"),
-    "docstore": Target("docstore", SCENE, scene=DOCSTORE_SCENE, transports=True,
+    "docstore": Target("docstore", SCENE, scene=DOCSTORE_SCENE,
+                       flags=StartFlags(transports=True),
                        note="the Document Storage viewer ([CXC-DOCNAV-APP])"),
-    "busstore": Target("busstore", SCENE, scene=BUSSTORE_SCENE, transports=True,
+    "busstore": Target("busstore", SCENE, scene=BUSSTORE_SCENE,
+                       flags=StartFlags(transports=True),
                        note="the Bus Storage viewer ([CXC-BUSNAV-APP])"),
     "bus":      Target("bus", MODULE, module=MONITOR_MODULE,
                        note="the ComposeBus/Headless Monitor "
@@ -213,6 +228,17 @@ def parse_intent(payload: Any) -> bool:
     if d is None:
         return False
     return bool(d)
+
+
+def parse_element(payload: Any) -> Optional[str]:
+    """The `element` an open intent names ([REQ-LAUNCH-INTENT-ELEMENT]), inside or
+    outside the bus envelope; None when absent or not a string matching
+    ``[a-z][a-z0-9_]{0,31}`` (the target then opens without it)."""
+    d = payload
+    if isinstance(d, dict) and "val" in d:
+        d = d["val"]
+    e = d.get("element") if isinstance(d, dict) else None
+    return e if isinstance(e, str) and _ELEMENT.fullmatch(e) else None
 
 
 def parse_bbox(payload: Any) -> Optional[Dict[str, int]]:
@@ -304,9 +330,10 @@ class AppLauncher:
             return f"terminal:{abspath}", argv, os.path.relpath(abspath, REPO_ROOT)
         return None, None, f"unspawnable kind: {row.kind}"
 
-    def open(self, target: str) -> str:
+    def open(self, target: str, element: Optional[str] = None) -> str:
         """Route one open intent for *target*.  Returns a human status string;
-        never raises into the message loop."""
+        never raises into the message loop.  A row that takes elements is started
+        with ``--element <element>`` ([REQ-LAUNCH-INTENT-ELEMENT])."""
         row = TARGET_TABLE.get(target)
         if row is None:
             # an UNREGISTERED target — outside the roster (a test/typo).  Logged,
@@ -319,6 +346,8 @@ class AppLauncher:
         key, argv, label = self._plan(row)
         if key is None or argv is None:
             return f"{target}: {label}"
+        if row.takes_element and element:
+            argv = argv + ["--element", element]
         proc, action = self._windows.register(key, lambda: self._spawn(argv))
         if action == "skipped":
             return f"already open (skip): {target} -> {label}"
@@ -405,7 +434,7 @@ def run(mqtt_url: str, geometry_store: Optional[str] = None,
         target = target_from_topic(ns)
         if target is None or not parse_intent(value):
             return
-        sys.stderr.write(f"[app_launcher] {launcher.open(target)}\n")
+        sys.stderr.write(f"[app_launcher] {launcher.open(target, parse_element(value))}\n")
 
     b.subscribe_pattern(INTENT_PATTERN, _on_app)
     sys.stderr.write(f"[app_launcher] listening {INTENT_PATTERN} + {BBOX_NS}"

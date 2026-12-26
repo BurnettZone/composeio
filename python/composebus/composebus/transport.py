@@ -527,6 +527,20 @@ class BusMessage:
     #: genuinely unknown and must say so — reporting 0.0 would present an
     #: undatable value as fresh, which is the precise lie retain must not tell.
     age_s: float | None = 0.0
+    #: The subscriptions of the receiving bus this copy is FOR: a frozenset of
+    #: exact names and patterns, or None for all of them (every transport that
+    #: hands over one copy per message). A transport that receives one copy per
+    #: matching subscription (MQTT 5, routed by subscription identifier) names
+    #: the subscriptions of the filters the copy was sent for, so the bus hands
+    #: it to exactly their subscribers: a retained value sent for a NEW
+    #: subscription reaches only that subscription's subscribers.
+    delivered_for: frozenset | None = field(default=None, compare=False,
+                                            repr=False)
+    #: False on a copy that serves only `delivered_for`. The bus's consumers
+    #: that belong to no one subscription (the freshness receiver, events,
+    #: on_message monitors) take the ONE copy of a publish its transport marks
+    #: True, so overlapping subscriptions do not hand them a publish twice.
+    for_bus: bool = field(default=True, compare=False, repr=False)
 
     # --- SEND-SIDE DELIVERY HINT. Not serialised; see `to_json`. ------------
     #: False = DO NOT HOLD: a transport that would otherwise hold this message
@@ -681,7 +695,21 @@ def with_gateway(msg: BusMessage, gw: str) -> BusMessage:
     out = _copy.copy(msg)
     out.gw = gw
     out.data = dict(msg.data) if msg.data else {}
+    reset_delivery_marks(out)
     return out
+
+
+def reset_delivery_marks(msg: BusMessage) -> BusMessage:
+    """Clear `delivered_for` and `for_bus` on `msg` (a copy about to be sent on) and return it.
+
+    The two marks say which subscriptions of the RECEIVING bus a copy is for, so they mean
+    something only on the bus whose transport set them. A copy that one bus sends, relays or
+    forwards is a new delivery for every subscriber of the next bus: it leaves with
+    `delivered_for` None (for all) and `for_bus` True. Every re-send path calls this
+    (`ComposeIOBus._send_message`, `ComposeIOBus.forward`, `with_gateway`)."""
+    msg.delivered_for = None
+    msg.for_bus = True
+    return msg
 
 
 def is_relayed(msg) -> bool:
