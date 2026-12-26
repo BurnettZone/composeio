@@ -349,7 +349,7 @@ The platform backend implements these drawing functions. All coordinates are in 
 - x-limit-transform: The position bound (32767, see [REQ-R-DRAW-BLIT-ROWS-BAD-INPUT]) holds for the positions as given, before any transform. In C++ a very large scale can overflow afterwards, as a plain `fill_rect` can (comment on `kMaxPixelRowsPos`, cyd/include/canvas.h:81-84). For the Python tier nothing is claimed here: Python ints do not overflow, and what a backend does with a very large scale after the bound is not checked by any test named in this node.
 - x-test-gap: No test is named for the transform limit above.
 - rationale: EMPTY
-- x-source: as built, PR #108; python/composeio/render/canvas.py:274-345 (`PixelRows`, `_blit_position`, `check_pixel_rows`) and :857-931 (`get_row_window`, `blit_rows`, `blit_rows_default`); python/composeio/render/skia_backend.py:564 (`SkiaCanvas.blit_rows`); cyd/include/canvas.h:47-98, :232-239, :354-442; cyd/src/canvas_esp32.cpp:1894-1912 and :2356-2398; cyd/src/canvas_qualia.cpp:1178-1206
+- x-source: as built, PR #108; python/composeio/render/canvas.py:274-362 (`PixelRows`, `_blit_position`, `check_pixel_rows`) and :857-931 (`get_row_window`, `blit_rows`, `blit_rows_default`); python/composeio/render/skia_backend.py:564 (`SkiaCanvas.blit_rows`); cyd/include/canvas.h:47-99, :232-239, :355-443; cyd/src/canvas_esp32.cpp:1894-1914 and :2356-2398; cyd/src/canvas_qualia.cpp:1178-1206
 - part-of: [CXC-R-DRAW-CONTRACT]
 - see-also: [REQ-R-DRAW-BLIT-ROWS-POSITION-TYPE], [REQ-R-DRAW-BLIT-ROWS-BAD-INPUT], [REQ-R-DRAW-BLIT-ROWS-ORDER], [REQ-R-DRAW-BLIT-ROWS-PIXELS], [REQ-R-DRAW-BLIT-ROWS-SAVE-RULE], [REQ-R-DRAW-SAVE-DEPTH-CPP], [REQ-R-DRAW-ROW-WINDOW], [REQ-R-DRAW-BLIT-ROWS-CPP-TIERS], [CXC-R-DRAW-BLIT-ROWS-EVIDENCE], [CXC-R-DRAW-PATTERN-SHADER], [CXC-R-DRAW-SAVE-LAYER]
 
@@ -378,7 +378,7 @@ The platform backend implements these drawing functions. All coordinates are in 
 ### [REQ-R-DRAW-BLIT-ROWS-BAD-INPUT] Bad picture data and a far position
 
 - definition: Bad picture data (not a `PixelRows`, an unknown format, a size that is not an int or is outside 0 to 32767 including a negative one, a buffer shorter than w * h * bytes of the format) and a position out of range (|n| > 32767; 32767 and -32767 are in range) never raise and answer False, with nothing drawn. A position out of range is bad input also for an empty picture. A buffer longer than needed is allowed and the rest is not read. An empty picture at valid positions draws nothing and answers True. C++ has the same rule in `check_pixel_rows` and `check_blit_rows`.
-- x-source: python/composeio/render/canvas.py:282-345; cyd/include/canvas.h:65-98
+- x-source: python/composeio/render/canvas.py:282-362; cyd/include/canvas.h:65-99
 - x-status: as built
 - part-of: [CXC-R-DRAW-BLIT-ROWS]
 - see-also: [SCEN-R-DRAW-BLIT-ROWS-BAD-PICTURE], [SCEN-R-DRAW-BLIT-ROWS-POSITION-OUT-OF-RANGE]
@@ -415,8 +415,8 @@ The platform backend implements these drawing functions. All coordinates are in 
 
 ### [REQ-R-DRAW-BLIT-ROWS-PIXELS] The pixels a picture gives
 
-- definition: Each pixel of format `rgb565be` is drawn as a one-unit `fill_rect` in the colour with each channel spread to 8 bits (r = r5 << 3 | r5 >> 2, likewise g, b), the high byte first in memory whatever the host's byte order, opaque, under the current clip, transform and opacity. The Python default and the C++ canvases (the band canvas, the full-frame canvas and the generic default) give the same pixels for the golden picture of 40 x 30 pixels: the FNV-1a 64 hash over its r, g, b is 0x876db95b6b0ef456 in both tests.
-- x-source: python/composeio/render/canvas.py:292-318 and :906-931; cyd/include/canvas.h:416-442; python/tests/render/test_canvas_blit_rows.py:42 (GOLDEN_HASH); cyd/src/canvas_rows_selftest.cpp:231 (kGoldenHash)
+- definition: Each pixel of format `rgb565be` covers one unit square, filled as `fill_rect` fills it (the default draws each run of equal pixels in a row as one `fill_rect`, see [CXC-R-DRAW-BLIT-ROWS]), in the colour with each channel spread to 8 bits (r = r5 << 3 | r5 >> 2, likewise g, b), the high byte first in memory whatever the host's byte order, opaque, under the current clip, transform and opacity. The Python default and the C++ canvases (the band canvas, the full-frame canvas and the generic default) give the same pixels for the golden picture of 40 x 30 pixels: the FNV-1a 64 hash over its r, g, b is 0x876db95b6b0ef456 in both tests.
+- x-source: python/composeio/render/canvas.py:365-377 (`_rgb565be_runs`) and :906-931; cyd/include/canvas.h:416-443; python/tests/render/test_canvas_blit_rows.py:42 (GOLDEN_HASH); cyd/src/canvas_rows_selftest.cpp:231 (kGoldenHash)
 - x-status: as built
 - part-of: [CXC-R-DRAW-BLIT-ROWS]
 - see-also: [SCEN-R-DRAW-BLIT-ROWS-GOLDEN-PICTURE]
@@ -425,13 +425,13 @@ The platform backend implements these drawing functions. All coordinates are in 
 
 - when: the golden picture (a formula both test files hold) is drawn at (0, 0) on a 40 x 30 canvas, in Python on Skia and in C++ on the host canvases
 - then: the hash over the r, g, b of every pixel, row by row, is 0x876db95b6b0ef456 in both; the byte order and the spread channels are as above
-- x-test: python/tests/render/test_canvas_blit_rows.py::test_the_golden_picture_has_the_pixels_the_cpp_canvases_produce; python/tests/render/test_canvas_blit_rows.py::test_byte_order_is_high_byte_first_and_channels_spread; python/tests/render/test_canvas_blit_rows.py::test_default_reproduces_the_pixels; cyd/src/canvas_rows_selftest.cpp, run on the host by the envs native_canvas_rows and native_canvas_rows_frame (cyd/platformio.ini:1190-1209)
+- x-test: python/tests/render/test_canvas_blit_rows.py::test_the_golden_picture_has_the_pixels_the_cpp_canvases_produce; python/tests/render/test_canvas_blit_rows.py::test_byte_order_is_high_byte_first_and_channels_spread; python/tests/render/test_canvas_blit_rows.py::test_default_reproduces_the_pixels; cyd/src/canvas_rows_selftest.cpp, run on the host by the envs native_canvas_rows and native_canvas_rows_frame (cyd/platformio.ini:1190-1204)
 - part-of: [REQ-R-DRAW-BLIT-ROWS-PIXELS]
 
 ### [REQ-R-DRAW-BLIT-ROWS-SAVE-RULE] The caller's paint and save stack after a call
 
 - definition: A call that raises TypeError does so before anything is drawn or saved, so the canvas is as it was: no `save()` call, no read or write of the fill paint, no `fill_rect`, and the gradient, pattern paint, shadow, save depth and pixels unchanged. Otherwise the save stack is as the caller left it. The caller's fill colour, shadow and gradient are as the caller left them too, also when a refused call or a failing draw call ends it, with this limit: the generic default does that through `save()` / `restore()`, so it holds on a backend whose `save()` / `restore()` cover the paint state, and on the Skia canvas because its `blit_rows` keeps and puts back the paint itself. A canvas that inherits the default and whose `save()` does not cover the paint does not keep the fill colour, shadow and gradient; for that canvas the requirement is not met. The C++ canvases are in [REQ-R-DRAW-SAVE-DEPTH-CPP].
-- x-source: python/composeio/render/canvas.py:883-891 and :906-931; python/composeio/render/skia_backend.py:564-583
+- x-source: python/composeio/render/canvas.py:883-891 and :906-931; python/composeio/render/skia_backend.py:564-582
 - x-status: as built
 - part-of: [CXC-R-DRAW-BLIT-ROWS]
 - see-also: [SCEN-R-DRAW-BLIT-ROWS-PAINT-KEPT-ON-A-SAVING-CANVAS], [SCEN-R-DRAW-BLIT-ROWS-SKIA-PAINT-KEPT]
@@ -440,7 +440,8 @@ The platform backend implements these drawing functions. All coordinates are in 
 
 - when: blit_rows is called on a canvas whose save() and restore() cover the fill colour and the shadow, after the caller set a shadow and a fill colour, and then the caller draws
 - then: the caller's shadow is still set and the caller's fill colour is back; the picture shows no shadow of its own
-- x-test: python/tests/render/test_canvas_blit_rows.py::test_a_backend_that_saves_paint_gets_the_callers_shadow_and_colour_back; python/tests/render/test_canvas_blit_rows.py::test_a_shadow_the_caller_set_does_not_show
+- x-test: python/tests/render/test_canvas_blit_rows.py::test_a_shadow_the_caller_set_does_not_show
+- x-test-gap: no test runs the default `blit_rows` on a canvas whose `save()` covers the paint and asserts the fill colour after. The test named above shows that the picture carries no shadow of its own, on the Skia canvas and on a subclass of it, and both go through `SkiaCanvas.blit_rows`, which keeps the paint itself, not through the default. test_a_backend_that_saves_paint_gets_the_callers_shadow_and_colour_back runs a subclass of the Skia canvas and never asserts the fill colour after the call, so it cannot fail for this scenario and is not named. Run by hand on such a canvas, the default keeps the shadow and the fill colour, and on a plain Skia canvas it loses both; no test records either.
 - part-of: [REQ-R-DRAW-BLIT-ROWS-SAVE-RULE]
 
 #### [SCEN-R-DRAW-BLIT-ROWS-SKIA-PAINT-KEPT] The paint on the Skia canvas
@@ -454,7 +455,7 @@ The platform backend implements these drawing functions. All coordinates are in 
 ### [REQ-R-DRAW-SAVE-DEPTH-CPP] Save depth on the C++ canvases
 
 - definition: The embedded canvases (ESP32Canvas, QualiaCanvas) keep 8 saved levels (`kMaxStateDepth`, cyd/src/canvas_esp32.h:21, cyd/src/canvas_qualia.h:45). A `save()` with the stack full keeps nothing: it is only counted, and the `restore()` that matches it pops nothing, so the levels below stay the caller's and the two always pair. What the caller changes between such a `save()` and its `restore()` is NOT undone: it stays changed. A `restore()` with no `save()` to match does nothing. A new pass starts with an empty stack (both counts at zero). `blit_rows` on ESP32Canvas and QualiaCanvas leaves the caller's state (fill colour, shadow, gradient, clip, transform, opacity) and the save stack as they were, at every save depth, because each keeps its state in a local copy around the call. A canvas that inherits the default keeps that promise only up to `kMaxStateDepth` (8) saved levels. `blit_rows_default` called directly on a full stack keeps both counts but cannot keep the fill colour, shadow and gradient, which is why it is protected.
-- x-source: cyd/include/canvas.h:232-239, :377-380, :398-405; cyd/src/canvas_esp32.cpp:1894-1912 and :2362-2373; cyd/src/canvas_qualia.cpp:1178-1206
+- x-source: cyd/include/canvas.h:232-239, :377-380, :398-405; cyd/src/canvas_esp32.cpp:1894-1914 and :2362-2373; cyd/src/canvas_qualia.cpp:1178-1206
 - x-status: as built
 - part-of: [CXC-R-DRAW-BLIT-ROWS]
 - see-also: [SCEN-R-DRAW-SAVE-DEPTH-CPP-OVERFLOW]
@@ -463,14 +464,14 @@ The platform backend implements these drawing functions. All coordinates are in 
 
 - when: on ESP32Canvas (band and full-frame) and QualiaCanvas, the caller saves 0 to 12 levels, changing the fill colour at each, restores them, calls restore() with nothing to match, starts a new pass; and calls blit_rows (and, by name, blit_rows_default) at each depth
 - then: within 8 levels each restore gives back the colour of its save; past 8 the extra save and its restore pair, pop nothing, and leave the colour as the caller changed it; an unmatched restore does nothing; a new pass starts empty; blit_rows leaves the whole state and both counts as they were at every depth 0 to 12 and draws the same pixels at every depth; the default called by name does the same up to depth 7 and past it keeps the counts but not the fill colour
-- x-test: cyd/src/canvas_state_selftest.cpp, run on the host by the envs native_canvas_state, native_canvas_state_qualia and native_canvas_state_frame (cyd/platformio.ini:1156-1189)
+- x-test: cyd/src/canvas_state_selftest.cpp, run on the host by the envs native_canvas_state, native_canvas_state_qualia and native_canvas_state_frame (cyd/platformio.ini:1156-1183)
 - x-test-gap: a canvas that inherits the default past 8 levels is the case the C++ test records as the stated limit; no chip run is recorded (see [CXC-R-DRAW-BLIT-ROWS-EVIDENCE])
 - part-of: [REQ-R-DRAW-SAVE-DEPTH-CPP]
 
 ### [REQ-R-DRAW-ROW-WINDOW] Row window: get_row_window
 
 - definition: `get_row_window` says which rows the current pass keeps: a hint, so a caller knows which rows it need not produce; `blit_rows` needs no window from the caller and does not look at it. Python: `Canvas.get_row_window()` answers `(lo, hi)`, the inclusive scene rows, by default `(0, height - 1)` of the surface, and None when the surface has no rows (height below 1) or the backend cannot say. C++: `Canvas::get_row_window(int& lo, int& hi)` answers true with the inclusive rows, by default 0 to height-1, and false when the surface has no rows; the band canvas (ESP32Canvas) answers its band (`_row_lo`, `_row_hi`). A backend whose window is narrower than the surface drops the rows outside it in its own `fill_rect`, which the default draws through.
-- x-source: python/composeio/render/canvas.py:857-860 and :897-901; cyd/include/canvas.h:361-365 and :387-393; cyd/src/canvas_esp32.cpp:2356-2360
+- x-source: python/composeio/render/canvas.py:857-861 and :897-901; cyd/include/canvas.h:361-365 and :387-393; cyd/src/canvas_esp32.cpp:2356-2360
 - x-status: as built
 - part-of: [CXC-R-DRAW-BLIT-ROWS]
 - see-also: [SCEN-R-DRAW-ROW-WINDOW-DEFAULT]
@@ -479,23 +480,23 @@ The platform backend implements these drawing functions. All coordinates are in 
 
 - when: get_row_window is asked on a 64 x 48 surface (Python) and a 40 x 30 surface (C++), on a surface with no rows, on a banded subclass (Python) that draws a picture whose rows lie partly outside its window, and on the band canvas (C++) during a pass over rows 5 to 9
 - then: the whole surface answers (0, 47) in Python and 0 to 29 for a 40 x 30 surface in C++; a surface with no rows answers None in Python and false in C++; the rows outside a banded canvas's window are not drawn and the rows inside are; the band canvas answers 5 to 9 during that pass (cyd/src/canvas_rows_selftest.cpp:458-465)
-- x-test: python/tests/render/test_canvas_blit_rows.py::test_default_window_is_the_whole_surface; python/tests/render/test_canvas_blit_rows.py::test_a_surface_with_no_rows_cannot_tell; python/tests/render/test_canvas_blit_rows.py::test_a_banded_canvas_drops_the_rows_outside_its_window; cyd/src/canvas_rows_selftest.cpp, run on the host by the envs native_canvas_rows and native_canvas_rows_frame (cyd/platformio.ini:1190-1209)
+- x-test: python/tests/render/test_canvas_blit_rows.py::test_default_window_is_the_whole_surface; python/tests/render/test_canvas_blit_rows.py::test_a_surface_with_no_rows_cannot_tell; python/tests/render/test_canvas_blit_rows.py::test_a_banded_canvas_drops_the_rows_outside_its_window; cyd/src/canvas_rows_selftest.cpp, run on the host by the envs native_canvas_rows and native_canvas_rows_frame (cyd/platformio.ini:1190-1204)
 - x-test-gap: Python has no test of a canvas that answers None for a reason other than a surface with no rows
 - part-of: [REQ-R-DRAW-ROW-WINDOW]
 
 ### [REQ-R-DRAW-BLIT-ROWS-CPP-TIERS] The C++ PixelRows and the canvases' own row copy
 
-- definition: The C++ `PixelRows` has five const fields: w, h, format, data and `size` (the bytes behind `data`, since a pointer does not know its length); the Python one has four (cyd/include/canvas.h:55-72). The check is the same for every canvas: an unknown format, a w or h below 0 or above 32767, null data or `size` below w * h * bytes of the format is Bad; a w or h of 0 is Empty (canvas.h:85-98). `blit_rows_default` is protected in C++: an override calls it, a caller outside a canvas cannot (canvas.h:398-405). `ESP32Canvas::blit_rows` serves the band tier and the full-frame tier (a band as tall as the panel): after the check it answers true and draws nothing when it has no band buffer; for a global opacity below 0.999, a rounded clip, or a format other than `rgb565be` it keeps its state in a local copy and hands over to `blit_rows_default`; otherwise it copies the rows into the band buffer, cut to the picture, the surface, the active rows and the clip (the clip's edges cut to whole pixels, as `put_pixel` reads them). `QualiaCanvas::blit_rows` always takes the default, keeping its state in a local copy.
-- x-source: cyd/include/canvas.h:55-98 and :398-405; cyd/src/canvas_esp32.cpp:2362-2398 (the full-frame tier is `_full_frame`, set at :551); cyd/src/canvas_qualia.cpp:1201-1206
+- definition: The C++ `PixelRows` has five const fields: w, h, format, data and `size` (the bytes behind `data`, since a pointer does not know its length); the Python one has four (cyd/include/canvas.h:55-72). The check is the same for every canvas: an unknown format, a w or h below 0 or above 32767, null data or `size` below w * h * bytes of the format is Bad; a w or h of 0 is Empty (canvas.h:85-92). `blit_rows_default` is protected in C++: an override calls it, a caller outside a canvas cannot (canvas.h:398-405). `ESP32Canvas::blit_rows` serves the band tier and the full-frame tier (a band as tall as the panel): after the check it answers true and draws nothing when it has no band buffer; for a global opacity below 0.999, a rounded clip, or a format other than `rgb565be` it keeps its state in a local copy and hands over to `blit_rows_default`; otherwise it copies the rows into the band buffer, cut to the picture, the surface, the active rows and the clip (the clip's edges cut to whole pixels, as `put_pixel` reads them). `QualiaCanvas::blit_rows` always takes the default, keeping its state in a local copy.
+- x-source: cyd/include/canvas.h:55-92 and :398-405; cyd/src/canvas_esp32.cpp:2362-2398 (the full-frame tier is `_full_frame`, set at :551); cyd/src/canvas_qualia.cpp:1201-1206
 - x-status: as built
 - part-of: [CXC-R-DRAW-BLIT-ROWS]
 - see-also: [SCEN-R-DRAW-BLIT-ROWS-CPP-ROW-COPY]
 
 #### [SCEN-R-DRAW-BLIT-ROWS-CPP-ROW-COPY] The band canvas's row copy against the default
 
-- when: the band canvas (16 rows a band) and the full-frame canvas draw random pictures at random positions, with clips (also fractional and off the panel), rounded clips, a global opacity, dirty spans and band offsets, once by blit_rows and once by blit_rows_default called by name, beside a canvas that knows only fill_rect
-- then: the three give the same pixels, and the band canvas's fast path and the default agree pixel for pixel
-- x-test: cyd/src/canvas_rows_selftest.cpp, run on the host by the envs native_canvas_rows and native_canvas_rows_frame (cyd/platformio.ini:1190-1209)
+- when: the band canvas (16 rows a band, env native_canvas_rows) and the full-frame canvas (the band is the whole panel, env native_canvas_rows_frame) each draw 400 random pictures at random positions, with clips (also fractional and off the panel), rounded clips, a global opacity, dirty spans and band offsets, once by blit_rows and once by blit_rows_default called by name (cyd/src/canvas_rows_selftest.cpp:388-410); a canvas that knows only fill_rect draws the golden picture, with no clip and an opacity of 1 (:364-371)
+- then: on each of the two canvases the fast copy and the default give the same panel, word for word, in every case (:408-409); the canvas that knows only fill_rect is compared with them on the golden picture alone (the same hash, :364-386), not on the random cases, the rounded clips or the opacity, and its `set_opacity` does nothing (:137)
+- x-test: cyd/src/canvas_rows_selftest.cpp, run on the host by the envs native_canvas_rows and native_canvas_rows_frame (cyd/platformio.ini:1190-1204)
 - x-test-gap: the generic default through QualiaCanvas is covered for state by the state test only; no pixel comparison of QualiaCanvas::blit_rows is named here
 - part-of: [REQ-R-DRAW-BLIT-ROWS-CPP-TIERS]
 
@@ -505,7 +506,7 @@ The platform backend implements these drawing functions. All coordinates are in 
 - tests-python-macos: ran on macOS with SDL_VIDEODRIVER=dummy at main ce313e61a5ed: python/tests/render/test_canvas_blit_rows.py 239 passed and python/tests/render/test_media_view.py 270 passed (509 passed in one run, exit 0). The tests cover the pixels against the C++ canvases' golden picture, the byte order, the clip, transform and opacity, the paint put back on the Skia canvas, bad input, the position bound and its edges, and the wrong-typed position.
 - tests-python-ci-linux-aarch64: CI's `render` job (Linux aarch64, skia-python 144.0.post2; part of the gate that guards the merge) runs python/tests/render whole. In the merge-queue run 51882690077 of PR #110 it passed: 4745 passed, 30 skipped, 6 xfailed, 1 xpassed. The five files this node rests on did not change between PR #110's merge (f1bd13c) and main (ce313e6). No per-test result was read: neither test file has a skip marker, and which 30 tests were skipped is not recorded here.
 - golden-skia-blit-rows-other-platform: the x86_64 advisory CI job of the same run failed 14 tests, all in the pattern, missing-golden, conformance and SVG-animation goldens (test_canvas_pattern_shader.py, test_conformance_missing_golden.py, test_conformance_pattern_exact.py, test_engine_m0_m1.py, test_svg_animation.py); none of them is in test_canvas_blit_rows.py or test_media_view.py. A blit_rows golden result on x86_64 was therefore not shown to fail; it was not read out of that run either.
-- tests-cpp-host: the C++ canvases run on the host with the real canvas_esp32.cpp and canvas_qualia.cpp (the ESP-IDF headers they need stood in by cyd/test/host_stubs): envs native_canvas_state, native_canvas_state_qualia, native_canvas_state_frame (cyd/src/canvas_state_selftest.cpp) and native_canvas_rows, native_canvas_rows_frame (cyd/src/canvas_rows_selftest.cpp), defined at cyd/platformio.ini:1156-1209, on main since PR #108. Counts as recorded in the notes of the C++ change, not re-run for this node: 668 passed, 0 failed for each of the three state envs; 769 passed, 0 failed for each of the two rows envs; run again on the merge of PR #109 with the same counts (668, 668, 668, 769, 769). The same runs also passed at -O0 and -O2 under ASan and UBSan, as recorded there. The golden picture has the same hash, 0x876db95b6b0ef456, in the C++ test and in the Python test.
+- tests-cpp-host: the C++ canvases run on the host with the real canvas_esp32.cpp and canvas_qualia.cpp (the ESP-IDF headers they need stood in by cyd/test/host_stubs): envs native_canvas_state, native_canvas_state_qualia, native_canvas_state_frame (cyd/src/canvas_state_selftest.cpp) and native_canvas_rows, native_canvas_rows_frame (cyd/src/canvas_rows_selftest.cpp), defined at cyd/platformio.ini:1156-1204, on main since PR #108. Counts as the description of PR #109 gives them, not re-run for this node: its five Canvas environments gave the same output as on main, `canvas_state` 668 checks and `canvas_rows` 769. The description of PR #108 records that the bad positions (`INT_MIN`, `INT_MAX`, their neighbours, 32768 and the edges 32767) ran on every C++ canvas at -O0 and with the address and undefined-behaviour sanitizers; it gives no sanitizer run for the other checks. The golden picture has the same hash, 0x876db95b6b0ef456, in the C++ test and in the Python test.
 - tier-embedded-chip: EMPTY: no run of these canvases on a chip (ESP32 band canvas or the frame-buffer canvas) is recorded.
 - glass-gate: EMPTY: no look at a picture on a real panel is recorded.
 - tier-embedded-wrong-type-rule: not applicable to C++: positions are `int` there (see [CXC-R-DRAW-BLIT-ROWS] scope).
