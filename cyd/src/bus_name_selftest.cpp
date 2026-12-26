@@ -35,10 +35,18 @@ int main() {
     /* the name of the topic is not tried instead of a payload name that is too long: it is another name */
     CHECK(resolve(lit(n200), pre + "short", out) == BusNsFrom::TooLong && out[0] == 0);
     CHECK(resolve(lit(n96), "", out) == BusNsFrom::TooLong);
-    /* an empty payload name, one that is not a string, or one that never ends: the topic is the name */
+    /* an empty payload name, or one that is not a string literal at all: the topic is the name */
     CHECK(resolve(lit(""), pre + "from/topic", out) == BusNsFrom::Topic && !strcmp(out, "from/topic"));
     CHECK(resolve("12, \"x\":1", pre + "from/topic", out) == BusNsFrom::Topic && !strcmp(out, "from/topic"));
-    CHECK(resolve("\"never ends", pre + "from/topic", out) == BusNsFrom::Topic && !strcmp(out, "from/topic"));
+    CHECK(resolve("null", pre + "from/topic", out) == BusNsFrom::Topic && !strcmp(out, "from/topic"));
+    CHECK(resolve("[1]", pre + "from/topic", out) == BusNsFrom::Topic && !strcmp(out, "from/topic"));
+    /* a string literal with no closing quote is refused like any other refused name (it used to fall back to the
+     * topic): the topic is not tried, whatever came before the end of the text */
+    CHECK(resolve("\"never ends", pre + "from/topic", out) == BusNsFrom::Unreadable && out[0] == 0);
+    CHECK(resolve("\"", pre + "from/topic", out) == BusNsFrom::Unreadable && out[0] == 0);
+    CHECK(resolve("\"ends with a backslash\\", pre + "from/topic", out) == BusNsFrom::Unreadable && out[0] == 0);
+    CHECK(resolve("\"never ends", "", out) == BusNsFrom::Unreadable);
+    CHECK(resolve("\"" + n200, pre + "short", out) == BusNsFrom::TooLong);     /* too long wins over "does not end": it is read first */
     CHECK(resolve("", pre + "t", out, kBusNameBytes, false) == BusNsFrom::Topic && !strcmp(out, "t"));
     /* a payload name with an escape: read as JSON */
     CHECK(resolve(lit("a\\u0062c"), pre + "t", out) == BusNsFrom::Payload && !strcmp(out, "abc"));

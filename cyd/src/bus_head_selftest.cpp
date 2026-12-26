@@ -6,6 +6,9 @@
  * message is dropped whole and counted; the head of the refused text is never read as if it were the whole.  A field
  * that is missing, or is not a string, keeps the default.  The reader itself leaves its buffer empty after a refusal.
  *
+ * The step handle_data calls (bus_head_decide) is run here whole, against a real BusTextRefusals: the order of its
+ * decisions, that a refused message is counted exactly once and any other not at all, and when its log line is due.
+ *
  *   pio run -e native_bus_head && .pio/build/native_bus_head/program      Exit 0 = every check passed.
  */
 #include "bus_head.h"
@@ -160,12 +163,254 @@ static void own_id_fits() {
     CHECK(a.say == BusHeadSay::Use && !strcmp(b.b, id));
 }
 
+/* ---- the step handle_data calls: bus_head_decide ---- */
+struct Rig {
+    BusTextRefusals refused;
+    int64_t now = 1000000;
+    const char* own = "cyd-01";
+    const char* confirm = "";
+    BusHeadResult r;
+    long counted = 0;         /* the change of refused.total by the last message */
+    void send(const std::string& topic, const std::string& payload, bool quiet_gap = false) {
+        if (!quiet_gap) now += 20 * 1000000LL;          /* past the 10 s rule: every refusal is also due a line */
+        const uint32_t before = refused.total;
+        BusHeadIn in = { payload.c_str(), topic.c_str(), (int)topic.size(), own, confirm };
+        bus_head_decide(in, refused, now, r);
+        counted = (long)(refused.total - before);
+    }
+    bool on() const { return r.go == BusHeadGo::GoOn; }
+};
+static const std::string kTopic = "composeio/global/x/y";        /* a topic with a scope */
+static const std::string kNoScope = "x/y";                       /* a topic with none: the payload's scope is read */
+static std::string msg(const std::string& src, const std::string& type, const std::string& scope = "") {
+    std::string m = "{\"ns\":\"x/y\",";
+    if (!src.empty()) m += "\"src\":" + src + ",";
+    if (!type.empty()) m += "\"type\":" + type + ",";
+    if (!scope.empty()) m += "\"scope\":" + scope + ",";
+    return m + "\"val\":7}";
+}
+/* the message is dropped, counted once, and names the field and the reason */
+static void dropped_counted(Rig& g, const std::string& topic, const std::string& payload, BusHeadField f, BusJsonRead why) {
+    g.send(topic, payload);
+    const bool ok = !g.on() && g.r.refused && g.counted == 1 && g.r.log_due && g.r.field == f && g.r.why == why;
+    if (!ok) printf("  message: %s  got field %d why %d, wanted field %d why %d\n", payload.c_str(), (int)g.r.field, (int)g.r.why, (int)f, (int)why);
+    CHECK(ok);
+}
+static void dropped_quietly(Rig& g, const std::string& topic, const std::string& payload) {
+    g.send(topic, payload);
+    CHECK(!g.on() && !g.r.refused && g.counted == 0 && !g.r.log_due);
+}
+static void goes_on(Rig& g, const std::string& topic, const std::string& payload) {
+    g.send(topic, payload);
+    CHECK(g.on() && !g.r.refused && g.counted == 0 && !g.r.log_due);
+}
+
+static void step_defaults_and_plain_messages() {
+    Rig g;
+    goes_on(g, kTopic, msg("\"other\"", "\"state\""));
+    CHECK(g.r.type == BusMessageType::State && !strcmp(g.r.scope, "global"));
+    goes_on(g, kTopic, msg("\"other\"", "\"heartbeat\""));
+    CHECK(g.r.type == BusMessageType::Heartbeat);
+    goes_on(g, kTopic, msg("", ""));                              /* missing src and type: the defaults */
+    CHECK(g.r.type == BusMessageType::State);
+    goes_on(g, kTopic, msg("12", "\"state\""));                   /* src not a string */
+    goes_on(g, kTopic, msg("\"other\"", "null"));                 /* type not a string: state */
+    CHECK(g.r.type == BusMessageType::State);
+    goes_on(g, kNoScope, msg("\"other\"", "\"state\"", "\"local\""));
+    CHECK(!strcmp(g.r.scope, "local"));
+    goes_on(g, kNoScope, msg("\"other\"", "\"state\""));          /* no scope anywhere: empty */
+    CHECK(g.r.scope[0] == '\0');
+    goes_on(g, kNoScope, msg("\"other\"", "\"state\"", "7"));     /* scope not a string: empty */
+    CHECK(g.r.scope[0] == '\0');
+    /* a message that is not a state or a heartbeat: dropped, not counted */
+    dropped_quietly(g, kTopic, msg("\"other\"", "\"event\""));
+    dropped_quietly(g, kTopic, msg("\"other\"", "\"bogus\""));    /* a well-formed type nobody knows */
+}
+
+static void step_counts_every_refusal_once() {
+    const std::vector<Refusal> bad = refusals(24);
+    for (const Refusal& b : bad) {
+        if (b.why == BusJsonRead::TooLong) continue;              /* a src that is only too long goes on: tested below */
+        if (b.why == BusJsonRead::Unterminated) continue;         /* only at the end of the payload: tested below */
+        Rig g;
+        dropped_counted(g, kTopic, msg("\"other\"", b.lit), BusHeadField::Type, b.why);
+        dropped_counted(g, kNoScope, msg("\"other\"", "\"state\"", b.lit), BusHeadField::Scope, b.why);
+        if (b.lit.size() < 40) dropped_counted(g, kTopic, msg(b.lit, "\"state\""), BusHeadField::Src, b.why);
+    }
+    Rig g;
+    dropped_counted(g, kTopic, msg("\"other\"", q(std::string(24, 't'))), BusHeadField::Type, BusJsonRead::TooLong);
+    dropped_counted(g, kNoScope, msg("\"other\"", "\"state\"", q(std::string(12, 's'))), BusHeadField::Scope, BusJsonRead::TooLong);
+    goes_on(g, kNoScope, msg("\"other\"", "\"state\"", q(std::string(11, 's'))));       /* 11 bytes fit */
+    CHECK(strlen(g.r.scope) == 11);
+    dropped_quietly(g, kTopic, msg("\"other\"", q(std::string(23, 't'))));           /* 23 bytes fit: well-formed, nobody knows it */
+    /* the total is the number of refused messages, whatever else came between */
+    Rig h;
+    h.send(kTopic, msg("\"other\"", "\"st\\q\"")); h.send(kTopic, msg("\"other\"", "\"state\""));
+    h.send(kTopic, msg("\"a\\q\"", "\"state\"")); h.send(kTopic, msg("\"cyd-01\"", "\"state\""));
+    h.send(kTopic, msg("\"other\"", "\"bogus\""));
+    CHECK(h.refused.total == 2);
+    /* two refused texts in one message: counted once, and the first in the order of the step is the one named */
+    Rig k;
+    dropped_counted(k, kNoScope, msg("\"a\\q\"", "\"b\\q\"", "\"c\\q\""), BusHeadField::Src, BusJsonRead::BadEscape);
+    dropped_counted(k, kNoScope, msg("\"other\"", "\"b\\q\"", "\"c\\u00\""), BusHeadField::Type, BusJsonRead::BadEscape);
+    CHECK(k.refused.total == 2);
+    /* a refused scope beside a scope in the topic is not read */
+    goes_on(k, kTopic, msg("\"other\"", "\"state\"", "\"a\\q\""));
+    /* a type that is no state or heartbeat is dropped before the scope is read: not counted though the scope is bad */
+    dropped_quietly(k, kNoScope, msg("\"other\"", "\"event\"", "\"a\\q\""));
+    /* the own echo is dropped before the type is read: not counted though the type is bad */
+    dropped_quietly(k, kTopic, msg("\"cyd-01\"", "\"b\\q\""));
+    /* but a refused src is counted before the echo test: a src with the own id and a fault is not the own echo */
+    dropped_counted(k, kTopic, msg("\"cyd-01\\q\"", "\"state\""), BusHeadField::Src, BusJsonRead::BadEscape);
+    dropped_counted(k, kTopic, msg("\"cyd-01\\u0000x\"", "\"state\""), BusHeadField::Src, BusJsonRead::BadEscape);
+    dropped_counted(k, kTopic, "{\"type\":\"state\",\"src\":\"cyd-01", BusHeadField::Src, BusJsonRead::Unterminated);
+    /* a text that does not end by the end of the payload (a quote in the next field would close it) */
+    dropped_counted(k, kTopic, "{\"type\":\"state\",\"src\":\"other", BusHeadField::Src, BusJsonRead::Unterminated);
+    dropped_counted(k, kTopic, "{\"src\":\"other\",\"type\":\"state", BusHeadField::Type, BusJsonRead::Unterminated);
+    dropped_counted(k, kNoScope, "{\"src\":\"other\",\"type\":\"state\",\"scope\":\"glo", BusHeadField::Scope, BusJsonRead::Unterminated);
+    dropped_counted(k, kNoScope, "{\"src\":\"other\",\"type\":\"state\",\"scope\":\"glo\\", BusHeadField::Scope, BusJsonRead::Unterminated);
+}
+
+static void step_says_when_a_line_is_due() {
+    Rig g;
+    g.now = 5000000;
+    g.send(kTopic, msg("\"other\"", "\"st\\q\""), true);          /* the first: due */
+    CHECK(g.r.refused && g.r.log_due && g.refused.total == 1);
+    g.now += 1000000;
+    g.send(kTopic, msg("\"other\"", "\"st\\q\""), true);          /* 1 s later: counted, no line */
+    CHECK(g.r.refused && !g.r.log_due && g.counted == 1 && g.refused.total == 2);
+    g.now += kBusRefusalLogIntervalUs - 1000001;                  /* one microsecond short of 10 s since the line */
+    g.send(kTopic, msg("\"a\\q\"", "\"state\""), true);
+    CHECK(g.r.refused && !g.r.log_due && g.refused.total == 3);
+    g.now += 1;                                                    /* exactly 10 s: due again */
+    g.send(kTopic, msg("\"other\"", "\"state\"", ""), true);       /* a good message: no count, no line */
+    CHECK(g.on() && !g.r.log_due && g.refused.total == 3);
+    g.send(kTopic, msg("\"a\\q\"", "\"state\""), true);
+    CHECK(g.r.refused && g.r.log_due && g.refused.total == 4);
+    /* a message that is dropped and not counted never makes a line, and does not use up the line that is due */
+    Rig h;
+    h.send(kTopic, msg("\"cyd-01\"", "\"state\"")); h.send(kTopic, msg("\"other\"", "\"bogus\""));
+    CHECK(!h.r.log_due && h.refused.total == 0 && !h.refused.logged);
+}
+
+static void step_own_echo_and_confirm() {
+    Rig g;
+    dropped_quietly(g, kTopic, msg("\"cyd-01\"", "\"state\""));
+    goes_on(g, kTopic, msg("\"cyd-02\"", "\"state\""));
+    goes_on(g, kTopic, msg("\"cyd-0\"", "\"state\""));
+    goes_on(g, kTopic, msg("\"cyd-011\"", "\"state\""));
+    goes_on(g, kTopic, msg("", "\"state\""));                     /* a missing src is nobody's echo */
+    /* an own id of 31 bytes, the longest the board can have, is still known */
+    char id[32]; memset(id, 'i', 31); id[31] = 0;
+    g.own = id;
+    dropped_quietly(g, kTopic, msg(q(id), "\"state\""));
+    goes_on(g, kTopic, msg(q(std::string(30, 'i')), "\"state\""));
+    goes_on(g, kTopic, msg(q(std::string(47, 'o')), "\"state\""));
+    g.own = "";                                                    /* an empty own id: no src is its echo but an empty one */
+    goes_on(g, kTopic, msg("\"other\"", "\"state\""));
+    g.own = nullptr;
+    goes_on(g, kTopic, msg("\"cyd-01\"", "\"state\""));
+    /* the confirm exception: only on the confirm name, from the payload or else from the topic */
+    Rig c;
+    c.confirm = "_device/cyd-01/bus_confirm";
+    goes_on(c, kTopic, "{\"ns\":\"_device/cyd-01/bus_confirm\",\"src\":\"cyd-01\",\"type\":\"state\",\"val\":\"5\"}");
+    goes_on(c, "composeio/global/_device/cyd-01/bus_confirm", "{\"src\":\"cyd-01\",\"type\":\"state\",\"val\":\"5\"}");
+    dropped_quietly(c, kTopic, "{\"ns\":\"x/y\",\"src\":\"cyd-01\",\"type\":\"state\",\"val\":\"5\"}");
+    dropped_quietly(c, "composeio/global/_device/cyd-01/bus_confirm2", "{\"src\":\"cyd-01\",\"type\":\"state\",\"val\":1}");
+    /* the payload's name wins over the topic's, as everywhere */
+    dropped_quietly(c, "composeio/global/_device/cyd-01/bus_confirm", "{\"ns\":\"x/y\",\"src\":\"cyd-01\",\"type\":\"state\"}");
+    /* a name that is refused (it does not end, bad escape, too long) is not the confirm name: the echo is dropped */
+    dropped_quietly(c, "composeio/global/_device/cyd-01/bus_confirm", "{\"src\":\"cyd-01\",\"type\":\"state\",\"ns\":\"_device/cyd-01/bus_confirm");
+    dropped_quietly(c, "composeio/global/_device/cyd-01/bus_confirm", "{\"ns\":\"_device/cyd-01/bus_confirm\\q\",\"src\":\"cyd-01\",\"type\":\"state\"}");
+    /* another sender on the confirm name is not an echo, whatever the exception */
+    goes_on(c, kTopic, "{\"ns\":\"_device/cyd-01/bus_confirm\",\"src\":\"other\",\"type\":\"state\"}");
+    /* no confirm name: every echo is dropped */
+    Rig d;
+    d.confirm = nullptr;
+    dropped_quietly(d, kTopic, "{\"ns\":\"_device/cyd-01/bus_confirm\",\"src\":\"cyd-01\",\"type\":\"state\"}");
+    d.confirm = "";
+    dropped_quietly(d, kTopic, "{\"ns\":\"\",\"src\":\"cyd-01\",\"type\":\"state\"}");
+    CHECK(c.refused.total == 0 && d.refused.total == 0 && g.refused.total == 0);
+}
+
+/* A src over the room goes on as another sender's, whether the rest of the text is broken or not: the reader stops at
+ * the room and never sees what follows.  One pin, so that a change of that rule is a decision. */
+static void step_src_over_the_room() {
+    Rig g;
+    goes_on(g, kTopic, msg(q(std::string(47, 's')), "\"state\""));      /* 47 fit */
+    goes_on(g, kTopic, msg(q(std::string(48, 's')), "\"state\""));      /* only too long */
+    goes_on(g, kTopic, msg(q("cyd-01" + std::string(60, 'z')), "\"state\""));     /* the own id and more: another sender */
+    goes_on(g, kTopic, msg("\"" + std::string(60, 's') + "\\q\"", "\"state\""));  /* too long and broken after the room */
+    goes_on(g, kTopic, msg("\"" + std::string(60, 's'), "\"state\""));            /* too long and never ends: next field is cut in the text */
+    goes_on(g, kTopic, msg("\"" + std::string(50, 's') + "\\u0000\"", "\"state\""));
+    goes_on(g, kTopic, msg("\"s\xff" + std::string(60, 's') + "\"", "\"state\""));     /* not UTF-8 inside the room, but too long first */
+    CHECK(g.refused.total == 0);
+    /* a bad escape inside the room is met before the room ends: refused, however long the rest */
+    dropped_counted(g, kTopic, msg("\"s\\q" + std::string(60, 's') + "\"", "\"state\""), BusHeadField::Src, BusJsonRead::BadEscape);
+    dropped_counted(g, kTopic, msg("\"s\xff\"", "\"state\""), BusHeadField::Src, BusJsonRead::BadText);   /* short and not UTF-8 */
+}
+
+static void step_the_topic_scope() {
+    char out[kBusHeadScopeCap];
+    CHECK(bus_head_topic_scope("composeio/global/x", 18, out, sizeof out) && !strcmp(out, "global"));
+    CHECK(bus_head_topic_scope("a/b/", 4, out, sizeof out) && !strcmp(out, "b"));
+    CHECK(!bus_head_topic_scope("a//b", 4, out, sizeof out));                       /* an empty scope is none */
+    CHECK(!bus_head_topic_scope("a/b", 3, out, sizeof out) && !bus_head_topic_scope("ab", 2, out, sizeof out));
+    CHECK(!bus_head_topic_scope("", 0, out, sizeof out) && !bus_head_topic_scope(nullptr, 5, out, sizeof out));
+    CHECK(!bus_head_topic_scope("a/b/c", -1, out, sizeof out));
+    CHECK(bus_head_topic_scope("a/b/c", 4, out, sizeof out) && !strcmp(out, "b"));    /* only 4 bytes are the topic: "a/b/" */
+    CHECK(!bus_head_topic_scope("a/b/c", 3, out, sizeof out));                         /* "a/b": no second slash */
+    CHECK(bus_head_topic_scope("p/12345678901234567890/n", 24, out, sizeof out) && !strcmp(out, "12345678901"));  /* cut to the room */
+    std::string far(130, 'p'); far += "/s/n";                                       /* the slashes are beyond the first 127 bytes */
+    CHECK(!bus_head_topic_scope(far.c_str(), (int)far.size(), out, sizeof out));
+    CHECK(!bus_head_topic_scope("a\0/b/c", 6, out, sizeof out));                    /* a NUL ends what is looked at */
+}
+
+static void step_a_val_text_that_does_not_end_is_counted() {
+    CHECK(bus_val_counts(BusJsonRead::Unterminated));
+    CHECK(bus_val_counts(BusJsonRead::TooLong) && bus_val_counts(BusJsonRead::BadEscape) && bus_val_counts(BusJsonRead::BadText));
+    CHECK(!bus_val_counts(BusJsonRead::Ok) && !bus_val_counts(BusJsonRead::NotString));
+}
+
+static void step_finds_a_field_and_skips_string_literals() {
+    const char* m = "{\"a\":\"{\\\"src\\\":1}\",\"src\":\"x\", \"type\" :\t\"state\"}";
+    const char* p = bus_json_value(m, "src");
+    CHECK(p && !strncmp(p, "\"x\"", 3));
+    p = bus_json_value(m, "type");
+    CHECK(p && !strncmp(p, "\"state\"", 7));
+    CHECK(!bus_json_value(m, "scope") && !bus_json_value("", "src"));
+}
+
+/* A KNOWN LIMIT, pinned as it is today, not a wish: the scanner does not track braces, so the first match wins at any
+ * depth and a key inside a nested object is found.  A message that has its own src and type before val is read right. */
+static void step_first_match_wins_at_any_depth() {
+    const char* nested = "{\"ns\":\"x/y\",\"val\":{\"type\":\"event\",\"src\":\"cyd-01\"}}";
+    const char* p = bus_json_value(nested, "src");
+    CHECK(p && !strncmp(p, "\"cyd-01\"", 8));
+    p = bus_json_value(nested, "type");
+    CHECK(p && !strncmp(p, "\"event\"", 7));
+    const char* own = "{\"src\":\"a\",\"type\":\"state\",\"val\":{\"type\":\"event\",\"src\":\"b\"}}";
+    p = bus_json_value(own, "src");
+    CHECK(p && !strncmp(p, "\"a\"", 3));
+    p = bus_json_value(own, "type");
+    CHECK(p && !strncmp(p, "\"state\"", 7));
+}
+
 int main() {
     reader_buffer();
     type_field();
     src_field();
     scope_field();
     own_id_fits();
+    step_defaults_and_plain_messages();
+    step_counts_every_refusal_once();
+    step_says_when_a_line_is_due();
+    step_own_echo_and_confirm();
+    step_src_over_the_room();
+    step_the_topic_scope();
+    step_a_val_text_that_does_not_end_is_counted();
+    step_finds_a_field_and_skips_string_literals();
+    step_first_match_wins_at_any_depth();
     printf("native_bus_head: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

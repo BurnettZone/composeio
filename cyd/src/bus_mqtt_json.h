@@ -20,6 +20,36 @@
 #include "bus_json_text.h"
 #include "bus_text_refusal.h"
 
+/* Find `"key"` followed by a colon and return a pointer to its value (first non-space char after the colon), or
+ * nullptr.  Flat scan: the first match in the text wins, at any depth.  It does not track braces, so a key inside a
+ * nested object is found as well: for {"ns":"x/y","val":{"type":"event","src":"cyd-01"}} it finds the nested type and
+ * src.  String literals are skipped escape-aware, so a key written inside a string is not found.  A message that
+ * carries its own src and type before its val is therefore read right. */
+inline const char* bus_json_value(const char* s, const char* key) {
+    size_t klen = strlen(key);
+    const char* p = s;
+    while ((p = strchr(p, '"')) != nullptr) {
+        const char* k = p + 1;
+        if (strncmp(k, key, klen) == 0 && k[klen] == '"') {
+            const char* q = k + klen + 1;
+            while (*q == ' ' || *q == '\t') q++;
+            if (*q == ':') {
+                q++;
+                while (*q == ' ' || *q == '\t') q++;
+                return q;
+            }
+        }
+        /* skip this string literal (escape-aware) */
+        p++;
+        while (*p && *p != '"') {
+            if (*p == '\\' && p[1]) p++;
+            p++;
+        }
+        if (*p) p++;
+    }
+    return nullptr;
+}
+
 /* true when snprintf's result n is a whole string in a buffer of cap bytes (terminator included) */
 inline bool bus_fits(int n, size_t cap) { return n >= 0 && (size_t)n < cap; }
 

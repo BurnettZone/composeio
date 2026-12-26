@@ -1,9 +1,11 @@
 """A text the MQTT reader refuses is not used by anyone (cyd/src/bus_head.h).
 
-bus_head.h decides what a message does with its "src", "type" and "scope" texts, and the host test native_bus_head runs
-it.  bus_mqtt.cpp is compiled for the chip only, so THESE TESTS READ IT AS TEXT (they do not run it): they check the
-shape the host test cannot reach, that handle_data takes every decision about those three fields from the header, keeps
-the order own-echo check, type, scope, name, counts a refusal once, and has no read whose answer is thrown away.
+bus_head.h decides and counts what an incoming message does with its "src", "type" and "scope" texts, in one step
+(bus_head_decide), and the host test native_bus_head runs that step against a real BusTextRefusals: the order, the count
+(once per refused message, never otherwise), the log rule, the room of every text.  bus_mqtt.cpp is compiled for the
+chip only, so THESE TESTS READ IT AS TEXT (they do not run it).  They hold only what no host test can: that the chip
+code gives the step the board's own state, that nothing beside the step counts a head refusal, and that no reader's
+answer is thrown away.  A reshaping of the code that keeps those does not turn them red.
 """
 from __future__ import annotations
 
@@ -24,49 +26,31 @@ def _function(text: str, signature: str) -> str:
 HANDLE = _function(MQTT, "static void handle_data(")
 
 
-def test_the_host_test_of_the_header_has_an_environment():
+def test_the_host_test_of_the_step_has_an_environment():
     assert "[env:native_bus_head]" in INI and "+<bus_head_selftest.cpp>" in INI
 
 
-def test_handle_data_asks_the_header_for_src_type_and_scope():
-    for call in ('bus_head_src(json_value(payload, "src")', 'bus_head_type(json_value(payload, "type")',
-                 'bus_head_scope(json_value(payload, "scope")'):
-        assert HANDLE.count(call) == 1, call
-    assert '#include "bus_head.h"' in MQTT
+def test_handle_data_gives_the_step_the_boards_own_id_name_counter_and_clock():
+    # these four live only in the chip code: the host test passes its own
+    assert HANDLE.count("bus_head_decide(") == 1
+    call = HANDLE[HANDLE.index("const BusHeadIn in"):HANDLE.index("bus_head_decide(")]
+    assert "s_client_id" in call and "bus_binding_confirm_namespace()" in call
+    assert re.search(r"bus_head_decide\(in, s_refused, esp_timer_get_time\(\), \w+\);", HANDLE)
+    assert "static_assert(sizeof(s_client_id) <= kBusHeadSrcCap" in HANDLE
+    assert "static_assert(sizeof(MqttEvent::scope) == kBusHeadScopeCap" in HANDLE
 
 
-def test_handle_data_keeps_no_copy_of_the_rule_and_ignores_no_answer():
-    # no read of a field in handle_data except the value, whose answer is looked at
-    assert "json_string(" not in HANDLE.replace("bus_json_string(", "")
-    assert "bus_json_string(" not in HANDLE
-    assert HANDLE.count("bus_json_read(") == 1 and "const BusJsonRead got = bus_json_read(val" in HANDLE
-    assert "bus_message_type_from_name(" not in HANDLE
-    # no call anywhere in the file whose answer is thrown away
+def test_nothing_beside_the_step_counts_a_head_refusal():
+    # the line is written only when the step says so, and writing it counts nothing
+    body = _function(MQTT, "static void say_head_refused(")
+    assert "s_refused.note(" not in body and "s_refused.total" in body
+    guarded = [ln for ln in HANDLE.splitlines() if "say_head_refused(" in ln]
+    assert len(guarded) == 1 and "log_due" in guarded[0], "the line is written only when the step says it is due"
+    assert "s_refused" not in HANDLE.replace("bus_head_decide(in, s_refused, esp_timer_get_time()", "")
+
+
+def test_no_answer_of_the_reader_is_thrown_away():
+    assert "json_string(" not in HANDLE.replace("bus_json_string(", "") and "bus_json_string(" not in HANDLE
     for line in MQTT.splitlines():
         assert not re.match(r"\s*(bus_)?json_(string|read)\(", line), line
-    assert "static bool json_string(" not in MQTT
-
-
-def test_the_order_is_own_echo_then_type_then_scope_then_name():
-    order = [HANDLE.index(x) for x in ("bus_head_src(", "strcmp(src, s_client_id)", "bus_head_type(", "bus_head_scope(",
-                                      "bus_ns_resolve(")]
-    assert order == sorted(order)
-
-
-def test_a_refusal_is_counted_once_and_a_type_nobody_knows_is_not_counted():
-    assert HANDLE.count("note_head_refused(") == 3
-    for field in ("src", "type", "scope"):
-        assert re.search(rf"bus_head_{field}\(.*\n(.*\n)?\s*if \(head\.say == BusHeadSay::Refused\) "
-                         r"\{ note_head_refused\(topic, topic_len, head\); return; \}", HANDLE), field
-    assert re.search(r"BusHeadSay::Unknown\) return;", HANDLE)
-    body = _function(MQTT, "static void note_head_refused(")
-    assert body.count("s_refused.note(") == 1 and "s_refused.total" in body and "bus_topic_for_log(" in body
-    assert "s_refused" not in HANDLE, "a refusal is counted in note_head_refused only, once"
-    assert '"src"' in body and '"type"' in body and '"scope"' in body
-
-
-def test_a_refused_src_is_dropped_but_a_src_too_long_to_be_this_board_is_not():
-    assert "static_assert(sizeof(s_client_id) <= kBusHeadSrcCap" in HANDLE
-    header = (SRC / "bus_head.h").read_text()
-    body = _function(header, "inline BusHeadAnswer bus_head_src(")
-    assert "BusJsonRead::TooLong)" in body.split("return bus_head_answer(BusHeadSay::Use")[0]
+    assert "const BusJsonRead got = bus_json_read(val" in HANDLE

@@ -22,16 +22,17 @@ def _function(text: str, signature: str) -> str:
 
 
 def test_mqtt_resolves_a_name_in_one_place_and_never_cuts_it():
-    assert MQTT.count("bus_ns_resolve(") == 2          # the self-echo guard and the delivery path
+    assert MQTT.count("bus_ns_resolve(") == 1          # the delivery path; the confirm exception is in bus_head.h
+    assert (SRC / "bus_head.h").read_text().count("bus_ns_resolve(") == 1
     assert not re.search(r'snprintf\(\s*ev\.ns\b', MQTT), "a name copied with snprintf is kept cut"
-    assert "char tbuf[128]" not in _function(MQTT, "static bool extract_ns(")
+    assert "extract_ns(" not in MQTT, "one place resolves a name"
 
 
 def test_a_message_with_a_name_that_cannot_be_kept_is_dropped_and_counted_before_it_is_read():
     body = _function(MQTT, "static void handle_data(")
     resolve = body.index("bus_ns_resolve(")
-    assert body.index("note_name_refused(", resolve) < body.index('json_value(payload, "val")')
-    refusal = body[resolve:body.index('json_value(payload, "val")')]
+    assert body.index("note_name_refused(", resolve) < body.index('bus_json_value(payload, "val")')
+    refusal = body[resolve:body.index('bus_json_value(payload, "val")')]
     assert "BusNsFrom::TooLong" in refusal and "BusNsFrom::Unreadable" in refusal and "return;" in refusal
     assert "note_name_refused(topic, topic_len, from)" in refusal
 

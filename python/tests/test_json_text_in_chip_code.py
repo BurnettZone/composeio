@@ -19,11 +19,10 @@ def test_no_json_is_built_by_hand_in_the_mqtt_transport():
 
 
 def test_a_received_value_is_read_with_the_full_json_reader():
-    start = MQTT.index("const char* val = json_value(payload, \"val\");")
+    start = MQTT.index("const char* val = bus_json_value(payload, \"val\");")
     body = MQTT[start:start + 900]
     assert "bus_json_read(val, ev.str, sizeof(ev.str))" in body
-    assert "BusJsonRead::TooLong" in body and "BusJsonRead::BadEscape" in body and "BusJsonRead::BadText" in body
-    assert "note_text_unreadable(" in body
+    assert "BusJsonRead::TooLong" in body and "bus_val_counts(got)" in body and "note_text_unreadable(" in body
 
 
 def test_the_sender_says_why_a_message_was_not_sent():

@@ -8,7 +8,7 @@
  * then one line in 10 s): on MQTT when a message arrives with one, on UART and CAN when a subscription asks for one
  * (the wire of those two carries a hash, never a name, so a name is only ever received when it is subscribed).
  *
- * A name read from a message has to be well-formed UTF-8 and have every JSON escape it holds understood
+ * A name read from a message has to be well-formed UTF-8, have every JSON escape it holds understood, and end
  * (bus_json_text.h), or it is refused too.
  *
  * Pure C++ (no ESP-IDF), run by native_bus_name.
@@ -33,17 +33,18 @@ enum class BusNsFrom : uint8_t {
     Topic,       /* no usable "ns" field: what follows <prefix>/<scope>/ in the topic */
     None,        /* the message names nothing */
     TooLong,     /* the name has more than kBusNameBytes - 1 bytes: refused, whichever of the two held it */
-    Unreadable,  /* the name has an escape that is not JSON, one that cannot be held, or bytes that are not UTF-8 */
+    Unreadable,  /* the name has an escape that is not JSON, one that cannot be held, bytes that are not UTF-8, or no closing quote */
 };
 
 /*
- * The namespace of an MQTT message into `out` (cap bytes): the payload's "ns" field wins; when it is absent, empty or
- * not a string, the topic is used, whose first two segments (<prefix>/<scope>/) are not part of the name (a name may
- * hold '/' itself).  `payload_ns` is the pointer at the field's value (null when there is none); the topic is
+ * The namespace of an MQTT message into `out` (cap bytes): the payload's "ns" field wins; when it is missing, empty or
+ * not a string literal at all, the topic is used, whose first two segments (<prefix>/<scope>/) are not part of the name
+ * (a name may hold '/' itself).  `payload_ns` is the pointer at the field's value (null when there is none); the topic is
  * `topic_len` bytes and is not terminated.
  *
- * A "ns" field that is a well-formed string but too long is TooLong, and the topic is NOT tried instead: it would be
- * the name of some other message.  `out` holds the name only for Payload and Topic.
+ * A "ns" field that is a string literal and is refused is refused as a name, and the topic is NOT tried instead: it
+ * would be the name of some other message.  Too long is TooLong; a bad escape, bytes that are not UTF-8, or a literal
+ * with no closing quote is Unreadable.  `out` holds the name only for Payload and Topic.
  */
 inline BusNsFrom bus_ns_resolve(const char* payload_ns, const char* topic, int topic_len, char* out, size_t cap) {
     if (!out || cap == 0) return BusNsFrom::None;
@@ -52,8 +53,11 @@ inline BusNsFrom bus_ns_resolve(const char* payload_ns, const char* topic, int t
         const BusJsonRead r = bus_json_read(payload_ns, out, cap);
         if (r == BusJsonRead::Ok && out[0]) return BusNsFrom::Payload;
         if (r == BusJsonRead::TooLong) { out[0] = '\0'; return BusNsFrom::TooLong; }
-        if (r == BusJsonRead::BadEscape || r == BusJsonRead::BadText) { out[0] = '\0'; return BusNsFrom::Unreadable; }
-        out[0] = '\0';       /* empty, not a string, or never ends: the topic is the name */
+        if (r == BusJsonRead::BadEscape || r == BusJsonRead::BadText || r == BusJsonRead::Unterminated) {
+            out[0] = '\0';
+            return BusNsFrom::Unreadable;
+        }
+        out[0] = '\0';       /* empty, or not a string (a number, null, a bracket): the topic is the name */
     }
     if (!topic || topic_len <= 0) return BusNsFrom::None;
     int slashes = 0, start = -1;
