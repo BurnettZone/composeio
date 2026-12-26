@@ -3,8 +3,10 @@
 usage: python _media_peer.py <port> <lane> <variant>
 
 Subscribes the variant on its own MQTT lane, prints READY once connected, records each frame's
-sequence and whether its bytes equal `frame_bytes(sequence)`, and when stdin closes prints one
-JSON line: {"sequences": [...], "mismatched": n, "counters": {...}, "waiting": 0|1}.
+sequence and whether its bytes equal `frame_bytes(sequence)`. The parent then writes one line, the
+number of frames its lane handed to the network; this process waits (up to 20 s) until it has
+received that many, so a slow machine is waited for rather than counted short, and then prints
+one JSON line: {"sequences": [...], "mismatched": n, "counters": {...}, "waiting": 0|1}.
 """
 from __future__ import annotations
 
@@ -37,7 +39,11 @@ def main() -> int:
         time.sleep(0.02)
     time.sleep(0.5)                                # the SUBSCRIBE reaches the broker
     print("READY", flush=True)
-    sys.stdin.read()                               # the parent closes stdin when it is done
+    line = sys.stdin.readline()                    # the parent's published count, then EOF
+    expected = int(line) if line.strip() else 0
+    end = time.monotonic() + 20
+    while sub.counters()["received"] < expected and time.monotonic() < end:
+        time.sleep(0.02)
     sub.wait_idle(5)
     out = {"sequences": seqs, "mismatched": bad[0], "counters": sub.counters(),
            "waiting": sub.waiting()}

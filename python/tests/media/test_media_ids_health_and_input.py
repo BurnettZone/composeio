@@ -24,8 +24,8 @@ from pathlib import Path
 
 import pytest
 
-from .conftest import (GOLDEN, MEDIA_RATE, App, RELAY_PATH, load_relay, pin_send_buffer,
-                       wait_until)
+from .conftest import (GOLDEN, MEDIA_RATE, App, HeldWhileWritten, RELAY_PATH, load_relay,
+                       pin_send_buffer, wait_until)
 from .blackbox.mjpeg import Src
 
 REPO = Path(__file__).resolve().parents[3]
@@ -47,10 +47,27 @@ def _child_env() -> dict:
 
 class Throttle:
     """A TCP proxy to the broker that limits the client-to-broker direction of each
-    connection to ``rate`` bytes a second (a slow uplink). The other direction is unlimited."""
+    connection to ``rate`` bytes a second (a slow uplink). The other direction is unlimited.
+
+    It keeps to its schedule: a wake that comes late is made up by sending the next chunk at
+    once, so the rate is the one asked for and not the machine's sleep latency. The make-up is
+    bounded to ``BURST_S`` of the rate, so a long stall does not become a large burst. (Losing
+    each late wake, as revision 3.7 did, carried 183 kB/s on an idle Mac and 24 kB/s on a
+    loaded one, measured here; on CI's macOS runner, run 51892217126, 14 frames of 32 KB
+    arrived in the run, about 42 kB/s by division.) ``carried()`` gives the rate
+    the limited direction really moved, for a test to check before it judges what rode on it."""
+
+    #: how far behind its schedule the limited direction may fall and still make it up
+    BURST_S = 0.25
+    #: bytes read per step; at 250 kB/s one step is 65 ms of the link
+    CHUNK = 16384
 
     def __init__(self, to_port: int, rate: float):
         self.to_port, self.rate = to_port, rate
+        self._moved_lock = threading.Lock()
+        self.moved = 0                                  # bytes sent on the limited direction
+        self.last_at = None                             # monotonic time of its last send
+        self._mark = (0, time.monotonic())
         self.srv = socket.socket()
         # On the LISTENING socket, so each accepted one inherits it. Set after accept, macOS lets
         # a loopback buffer grow on (588,160 bytes read back after 0.9 MB); set here it holds at
@@ -71,20 +88,47 @@ class Throttle:
             threading.Thread(target=self._pipe, args=(c, u, self.rate), daemon=True).start()
             threading.Thread(target=self._pipe, args=(u, c, None), daemon=True).start()
 
-    @staticmethod
-    def _pipe(a, b, rate):
-        nxt = time.monotonic()
+    def _pipe(self, a, b, rate):
+        nxt = None                                      # when the next byte may go
         try:
             while True:
-                d = a.recv(4096)
+                d = a.recv(self.CHUNK)
                 if not d:
                     break
                 if rate:
-                    nxt = max(nxt, time.monotonic()) + len(d) / rate
+                    now = time.monotonic()
+                    nxt = now if nxt is None else max(nxt, now - self.BURST_S)
+                    nxt += len(d) / rate                # a late wake is made up, not lost
                     time.sleep(max(0.0, nxt - time.monotonic()))
                 b.sendall(d)
+                if rate:
+                    self._count(len(d))
         except OSError:
             pass
+
+    def _count(self, n: int) -> None:
+        with self._moved_lock:
+            self.moved += n
+            self.last_at = time.monotonic()
+
+    def mark(self) -> None:
+        """Start the count that ``carried`` reads from now."""
+        with self._moved_lock:
+            self._mark = (self.moved, time.monotonic())
+
+    def moved_since_mark(self) -> int:
+        """Bytes the limited direction moved since ``mark()``, by the Throttle's own count."""
+        with self._moved_lock:
+            return self.moved - self._mark[0]
+
+    def carried(self) -> float:
+        """Bytes a second the limited direction moved from ``mark()`` to its last send: the
+        link's real rate, while the sender keeps it full."""
+        with self._moved_lock:
+            moved_at, t_mark = self._mark
+            if self.last_at is None or self.last_at <= t_mark:
+                return 0.0
+            return (self.moved - moved_at) / (self.last_at - t_mark)
 
     def close(self):
         self.srv.close()
@@ -292,6 +336,28 @@ def test_composeio_public_names_and_errors():
 
 # ---------------------------------------------------------------- slow link ------------ #
 
+#: the frame the age test sends: 32,768 codec bytes on _media/camera/v640
+_AGE_TOPIC, _AGE_DATA = "_media/camera/v640", 32768
+
+
+def _check_the_link_was_the_one_asked(px, subscription, rate, carried):
+    """The age test's link, judged once the lane is known to have kept it fed (it held a frame
+    back only while paho had one unwritten). First the Throttle's own count against what
+    arrived through it, so a proxy that miscounts cannot pass for a link of the asked rate;
+    then its rate, which is then the machine's alone."""
+    from composebus.media import HEADER_LENGTH
+    from composeio.media_lane_mqtt import publish_packet_size
+    packet = publish_packet_size(_AGE_TOPIC, HEADER_LENGTH + _AGE_DATA)
+    moved = px.moved_since_mark()
+    arrived = subscription.counters()["received"] * packet
+    # what is still on its way (the broker, the subscriber's socket) is a frame or two
+    assert abs(moved - arrived) <= 3 * packet, (
+        f"the Throttle counted {moved} bytes moved, and {arrived} arrived through it "
+        f"({arrived // packet} frames of {packet}): its count, and so its rate, is wrong")
+    assert 0.85 * rate <= carried <= 1.15 * rate, (
+        f"the Throttle carried {carried:.0f} B/s, not {rate}, while the lane kept it fed: the "
+        f"machine moved the link slower than asked, so the age would be the machine's")
+
 def test_on_a_link_slower_than_the_budget_frame_age_stays_bounded(media_broker):
     """Uplink throttled to 250 kB/s, budget 2 MB/s, 30 fps of 32 KB for 10 s. With every frame
     handed to paho the received age rises without limit (to 8 s, 216 packets queued in paho,
@@ -302,19 +368,26 @@ def test_on_a_link_slower_than_the_budget_frame_age_stays_bounded(media_broker):
     (Linux 128 KB; macOS holds about 343 KB on loopback), so the age levels off at about 1 to
     3 s on either system. Left to the OS, the send buffer autotunes, to about 0.5 MB on macOS
     and toward 4 MB on Linux, where the plateau lies past this run's 10 s and the age was still
-    rising at 8 s (CI run 51873651820)."""
+    rising at 8 s (CI run 51873651820). The age is judged only on the link the test asked for,
+    and only once the lane is known not to be the slow part: the lane held a frame back only
+    while paho had one unwritten (so it kept the link fed); the Throttle's own byte count
+    matches the frames that arrived through it (so its rate can be believed); and that rate is
+    within 15 per cent of 250 kB/s, else the age would be the machine's. (On CI's macOS runner,
+    run 51892217126, 14 frames arrived through the old Throttle: about 42 kB/s by division.)"""
     from composeio.media_lane_mqtt import MQTTMediaLane, MQTTMediaLaneOptions
     broker = media_broker()
-    px = Throttle(broker.port, 250_000)
+    rate = 250_000
+    px = Throttle(broker.port, rate)
     pub = MQTTMediaLane("127.0.0.1", px.port, media_bytes_per_s=2e6,
                         options=MQTTMediaLaneOptions(client_id="mltest-slow-p")).start()
     sub = MQTTMediaLane("127.0.0.1", broker.port, media_bytes_per_s=2e6,
                         options=MQTTMediaLaneOptions(client_id="mltest-slow-s")).start()
     ages = []                                            # (seconds into the run, age_ms)
     t0 = [time.monotonic()]
-    sub.subscribe_media("camera", "v640",
-                        lambda f: ages.append((time.monotonic() - t0[0], f.age_ms)),
-                        max_frame_bytes=40000)
+    subscription = sub.subscribe_media(
+        "camera", "v640", lambda f: ages.append((time.monotonic() - t0[0], f.age_ms)),
+        max_frame_bytes=40000)
+    held = HeldWhileWritten(pub)
     try:
         pub.open("camera")
         assert wait_until(lambda: pub.is_connected("camera") and sub.is_connected("camera"), 10)
@@ -326,28 +399,34 @@ def test_on_a_link_slower_than_the_budget_frame_age_stays_bounded(media_broker):
         pin_send_buffer(publishing)
         connects = publishing.snapshot()["connects"]
         t0[0] = time.monotonic()
+        px.mark()
         for i in range(300):
-            pub.publish_media("camera", "v640", b"\xff\xd8" + bytes(32766),
+            pub.publish_media("camera", "v640", b"\xff\xd8" + bytes(_AGE_DATA - 2),
                               capture_ms=int(time.time() * 1000))
             queued.append(len(paho._out_packet))
             if i in (149, 299):
                 shed_at[i] = pub.counters()["shed"]
             time.sleep(max(0.0, t0[0] + (i + 1) / 30 - time.monotonic()))
         time.sleep(1.0)
+        carried = px.carried()
         late = [a for t, a in ages if t >= 6.0]
         early = [a for t, a in ages if 2.0 <= t < 5.0]
         print("MEDIA-5 received", len(ages), "early max", max(early, default=None),
               "late max", max(late, default=None), "late median",
               statistics.median(late) if late else None, "max queued", max(queued),
-              "shed", shed_at, pub.counters())
+              "shed", shed_at, "carried", round(carried), pub.counters())
         snap = publishing.snapshot()
         assert snap["connects"] == connects and snap["connected"], \
             f"the publishing connection was replaced, so its send buffer is no longer pinned: {snap}"
+        # the lane's own claims first: they hold at any link rate
+        assert max(queued) <= 1, f"paho held {max(queued)} frames not yet sent"
+        assert 0 < shed_at[149] < shed_at[299], shed_at
+        held.check()                       # the lane kept the link fed: it is not the slow part
+        # then the link: the age below is the path's buffer over THIS rate
+        _check_the_link_was_the_one_asked(px, subscription, rate, carried)
         assert len(late) >= 10, "too few frames arrived to judge the age"
         assert statistics.median(late) <= statistics.median(early) + 1000, "the age grows"
         assert max(late) <= 6000, f"frame age is not bounded: {max(late)} ms"
-        assert max(queued) <= 1, f"paho held {max(queued)} frames not yet sent"
-        assert 0 < shed_at[149] < shed_at[299], shed_at
     finally:
         pub.stop()
         sub.stop()

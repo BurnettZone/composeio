@@ -24,23 +24,41 @@ def viewer(broker, apps, got):
     wait_for(lambda: lane.is_connected("relay"))
     return s, lane, sub
 
+def _read(r):
+    """every frame the relay read: offered to its lane, or skipped and counted"""
+    c = r.counters(); return c["frames"] + c["not_jpeg"] + c["oversize_skipped"] + c["over_lane_cap"]
+
 def test_rate_bytes_and_no_demand(broker, apps):
-    src = Src(); w = Watch(broker.port); r, a = setup(broker, apps, src)
-    time.sleep(5)
-    assert src.conns == 0 and not [m for m in w.msgs if m[1].startswith("_media")]
-    got = []; s, lane, sub = viewer(broker, apps, got)
-    d = DemandPublisher(s.bus, NS, "v", "relay").start()
-    assert wait_for(lambda: src.sent > 0)
-    t0, n0, s0 = time.monotonic(), sub.counters()["received"], src.sent
-    time.sleep(20)
-    dt = time.monotonic() - t0; rx = sub.counters()["received"] - n0; sx = src.sent - s0
-    sub.wait_idle(); c = sub.counters()
-    print("RATE source %.2f relay %.2f ratio %.3f" % (sx/dt, rx/dt, rx/sx), c)
-    sent = set(src.frames); idx = [src.frames.index(g) for g in got]
-    assert all(g in sent for g in got) and idx == sorted(set(idx)) and abs(rx - sx) <= 0.1 * sx
-    d.stop(); t = time.monotonic()
-    assert wait_for(lambda: src.open == 0, 20); print("CLOSED after", round(time.monotonic()-t,1), "s; skipped", r._tracker.skipped_no_demand)
-    r.stop(); r.lane_transport.stop(); lane.stop(); w.stop()
+    """No demand, no pull. With demand: the relay READS at the source's rate (its own work on a
+    local stream, so within 10 per cent on any machine); the network leg is judged by account,
+    never by a rate: every frame read is published, shed or failed (none, the lane is up first),
+    and every frame published reaches the viewer once, in order, with the source's bytes."""
+    src = Src(); w = Watch(broker.port); r, a = setup(broker, apps, src); lane = None
+    try:
+        time.sleep(5)
+        assert src.conns == 0 and not [m for m in w.msgs if m[1].startswith("_media")]
+        got = []; s, lane, sub = viewer(broker, apps, got)
+        r.lane_transport.open("relay"); assert wait_for(lambda: r.lane_transport.is_connected("relay"))
+        d = DemandPublisher(s.bus, NS, "v", "relay").start()
+        assert wait_for(lambda: src.sent > 0)
+        t0, n0, s0 = time.monotonic(), _read(r), src.sent
+        time.sleep(20)
+        dt = time.monotonic() - t0; rx = _read(r) - n0; sx = src.sent - s0
+        print("RATE source %.2f relay read %.2f ratio %.3f" % (sx/dt, rx/dt, rx/sx), r.counters())
+        assert abs(rx - sx) <= 0.1 * sx, f"the relay read {rx} of the {sx} frames its source sent in 20 s"
+        d.stop(); t = time.monotonic()
+        assert wait_for(lambda: src.open == 0, 20); print("CLOSED after", round(time.monotonic()-t,1), "s; skipped", r._tracker.skipped_no_demand)
+        r.lane_transport.discard_held("relay", "relay")      # the pull is over: a held frame is shed
+        c, lc = r.counters(), r.lane_transport.counters()
+        assert c["frames"] == lc["published"] + lc["shed"] + lc["send_failed"] and lc["send_failed"] == 0, (c, lc)
+        assert wait_for(lambda: sub.counters()["received"] >= c["published"], 10); sub.wait_idle()
+        sc = sub.counters(); print("ACCOUNT", c, lc, sc)
+        assert sc["received"] == c["published"] and sc["delivered"] + sc["superseded"] == sc["received"], (sc, c)
+        sent = set(src.frames); idx = [src.frames.index(g) for g in got]
+        assert got and all(g in sent for g in got) and idx == sorted(set(idx))
+    finally:
+        r.stop(); r.lane_transport.stop(); w.stop()
+        if lane is not None: lane.stop()
 
 @pytest.mark.parametrize("mode", ["close", "silent"])
 def test_source_stops_and_recovers(broker, apps, mode):

@@ -25,10 +25,11 @@ import time
 
 import pytest
 
+from composebus.media import HEADER_LENGTH
 from composeio.media_lane_mqtt import publish_packet_size
 
-from .conftest import (GOLDEN, MEDIA_RATE, App, RawWatcher, load_relay, pin_send_buffer,
-                       wait_until)
+from .conftest import (GOLDEN, MEDIA_RATE, App, HeldWhileWritten, RawWatcher, load_relay,
+                       pin_send_buffer, wait_until)
 from .blackbox.mjpeg import Src
 
 SLOW = os.environ.get("COMPOSEIO_MEDIA_SLOW") == "1"
@@ -120,14 +121,37 @@ def _reconnected(lc, before: int, timeout: float = 10.0) -> bool:
                       timeout, 0.005)
 
 
-def _flows(pub, got, n=60) -> int:
-    """Offer ``n`` small frames 50 ms apart; how many arrived."""
-    start = len(got)
-    for _ in range(n):
-        pub.publish_media("camera", "v", b"c" * 100, capture_ms=1)
-        time.sleep(0.05)
-    time.sleep(0.5)
-    return len(got) - start
+def _flows(pub, watcher, n=60, payload=b"c" * 100) -> int:
+    """Offer ``n`` small frames, each once the lane says the one before it is written (waited
+    for up to 10 s: a variant held 'not ready' for ever fails here) and at least 50 ms after
+    it; each must be sent at once, and the lane may hold none back on any ground but an
+    unwritten frame (``HeldWhileWritten``). Then wait for every one to arrive at ``watcher``, a
+    raw MQTT client outside the library (a lane subscriber's newest-wins slot may supersede a
+    frame, as specified, so it is not the count of what the network carried), so a slow
+    network is waited for, not counted short. How many of ``payload`` arrived.
+
+    What is judged is what the lane controls: whether the variant becomes ready again and
+    sends. A count of arrivals in a fixed time judged the machine (39 of 60 arrived on a
+    machine whose network loop writes 50 ms late, with 3 shed)."""
+    start = len(watcher.snapshot())
+    held = HeldWhileWritten(pub)
+    try:
+        for i in range(n):
+            assert wait_until(lambda: pub._ready("camera", "v") or held.wrong, 10, 0.002), \
+                f"the variant is stuck: frame {i} of {n} never became ready, {pub.counters()}"
+            held.check_holds()
+            assert pub.publish_media("camera", "v", payload, capture_ms=1) is True, \
+                f"frame {i} of {n} was not sent although the variant was ready, {pub.counters()}"
+            time.sleep(0.05)
+        held.check()                                    # and it saw paho write the frames
+    finally:
+        held.close()
+
+    def arrived():
+        return sum(m[1][HEADER_LENGTH:] == payload for m in watcher.snapshot()[start:])
+    wait_until(lambda: arrived() >= n, 10)
+    print("MEDIA-1 flows: sent", n, "arrived", arrived(), pub.counters())
+    return arrived()
 
 
 # ------------------------------------------------- a link drop and a waiting variant -- #
@@ -145,18 +169,13 @@ def test_a_disconnect_between_hand_off_and_record_leaves_no_variant_waiting(
     broker = media_broker()
     px = Proxy(broker.port)
     pub = _lane(px.port, "mltest-f21p").start()
-    sub = _lane(broker.port, "mltest-f21s").start()
-    got = []
-    sub.subscribe_media("camera", "v", got.append, max_frame_bytes=10 ** 7)
+    w = RawWatcher(broker.port, "_media/camera/#", client_id="mltest-f21w")
     try:
         pub.open("camera")
-        assert wait_until(lambda: pub.is_connected("camera") and sub.is_connected("camera"))
+        assert wait_until(lambda: pub.is_connected("camera"))
         time.sleep(0.5)
         lc = _pub_client(pub)
-        for _ in range(5):
-            pub.publish_media("camera", "v", b"a" * 100, capture_ms=1)
-            time.sleep(0.05)
-        assert wait_until(lambda: len(got) >= 4), (len(got), pub.counters())
+        assert _flows(pub, w, 5, b"a" * 100) == 5, pub.counters()   # the link carries frames
         pin_send_buffer(lc)
         px.stalled.set()                                # the uplink stops taking bytes
         pub.publish_media("camera", "v", b"z" * BIG, capture_ms=1)
@@ -190,15 +209,15 @@ def test_a_disconnect_between_hand_off_and_record_leaves_no_variant_waiting(
         assert hooked, "the hook never ran: the frame did not reach send()"
         assert wait_until(lambda: pub.is_connected("camera"), 10)
         time.sleep(1.0)
-        delivered = _flows(pub, got)
+        delivered = _flows(pub, w)
         c = pub.counters()
         print("MEDIA-1", "cut" if cut else "control", "delivered", delivered, "of 60",
               {k: c[k] for k in ("published", "shed", "send_failed")},
               "ready", pub._ready("camera", "v"))
-        assert delivered >= 50, f"the variant is stuck after the link drop: {delivered} of 60, {c}"
+        assert delivered == 60, f"{delivered} of 60 sent frames arrived after the link drop, {c}"
     finally:
         pub.stop()
-        sub.stop()
+        w.close()
         px.close()
 
 
@@ -209,12 +228,10 @@ def test_a_link_drop_forgets_the_frame_waiting_on_the_socket(media_broker):
     broker = media_broker()
     px = Proxy(broker.port)
     pub = _lane(px.port, "mltest-f21k-p").start()
-    sub = _lane(broker.port, "mltest-f21k-s").start()
-    got = []
-    sub.subscribe_media("camera", "v", got.append, max_frame_bytes=10 ** 7)
+    w = RawWatcher(broker.port, "_media/camera/#", client_id="mltest-f21k-w")
     try:
         pub.open("camera")
-        assert wait_until(lambda: pub.is_connected("camera") and sub.is_connected("camera"))
+        assert wait_until(lambda: pub.is_connected("camera"))
         time.sleep(0.3)
         lc = _pub_client(pub)
         pin_send_buffer(lc)
@@ -227,13 +244,12 @@ def test_a_link_drop_forgets_the_frame_waiting_on_the_socket(media_broker):
         px.stalled.clear()
         assert _reconnected(lc, before)
         time.sleep(0.3)
-        delivered = _flows(pub, got, 40)
+        delivered = _flows(pub, w, 40)
         print("MEDIA-1k delivered", delivered, "of 40", pub.counters())
-        assert pub._ready("camera", "v") is True
-        assert delivered >= 30, f"the variant is stuck after the link drop: {delivered} of 40"
+        assert delivered == 40, f"{delivered} of 40 sent frames arrived after the link drop"
     finally:
         pub.stop()
-        sub.stop()
+        w.close()
         px.close()
 
 

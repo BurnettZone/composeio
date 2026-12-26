@@ -4,10 +4,12 @@ from __future__ import annotations
 import json
 import threading
 import time
+import types
 
 import pytest
 
-from .conftest import MEDIA_RATE, GOLDEN, App, RawWatcher, wait_until
+from .conftest import (MEDIA_RATE, GOLDEN, App, HeldWhileWritten, RawWatcher,
+                       assert_rising_and_distinct, wait_until)
 
 NS = "mltest/camera/feed/porch/stream"
 
@@ -143,24 +145,78 @@ def test_demand_record_rules():
     bus.stop()
 
 
-def _gated_source(stop, tracker, lane, sent, offered):
-    """30 frames a second per variant, each offered to ``tracker.gate`` and sent if it passes."""
+def _gated_source(stop, tracker, lane, src):
+    """30 frames a second per variant, each offered to ``tracker.gate`` and sent if it passes.
+    ``src`` records it: ``offered`` (a count), ``sent`` (per variant) and ``trace``, a
+    (variant, passed) pair for every offer, in order. Each frame's bytes are its own (they
+    carry the offer's number), so a frame that arrives twice can be told. ``wanted`` records,
+    per offer, whether the tracker held a live demand for it just before the gate was asked."""
     start, i = time.monotonic(), 0
     while not stop.is_set():
         for v in ("v640", "v360"):
-            offered[0] += 1
-            if tracker.gate(v):
-                lane.publish_media("test", v, b"\xff\xd8" + bytes(500) + b"\xff\xd9",
+            src.offered += 1
+            wanted = tracker.wanted(v)
+            passed = tracker.gate(v)
+            src.trace.append((v, passed))
+            src.wanted.append(wanted and not passed)
+            if passed:
+                body = src.offered.to_bytes(4, "little") + bytes(496)
+                lane.publish_media("test", v, b"\xff\xd8" + body + b"\xff\xd9",
                                    capture_ms=int(time.time() * 1000))
-                sent[v] += 1
+                src.sent[v] += 1
         i += 1
         delay = start + i / 30 - time.monotonic()
         if delay > 0:
             stop.wait(delay)
 
 
+def _check_frames_under_demand(lane, watcher, src, t_demand):
+    """The with-demand half of SCEN-MEDIA-DEMAND-NO-DEMAND-NO-FRAMES, once the source has
+    stopped: what the gate and the lane control, never a count a machine must reach."""
+    from composebus.media import unpack_frame
+    lane.discard_held("test", "v640")              # a frame still held is counted shed
+    c = lane.counters()
+    published = lane.published_count("test", "v640")
+    assert wait_until(lambda: len(watcher.snapshot()) >= published, 10)
+    got = watcher.snapshot()
+    topics = {m[0] for m in got}
+    assert topics == {"_media/test/v640"}, topics   # v640 only, never v360
+    assert src.sent["v360"] == 0
+    # the gate: once it passed a v640 frame it passed every later one (the refresh holds)
+    v640 = [ok for v, ok in src.trace[src.before:] if v == "v640"]
+    assert True in v640, "no v640 frame passed the gate with demand present"
+    first = v640.index(True)
+    assert all(v640[first:]), f"the gate closed under demand: {v640[first:].count(False)}"
+    refused = sum(src.wanted[src.before:])
+    assert refused == 0, f"the gate refused {refused} offers the tracker held a live demand for"
+    # the lane: every frame the gate passed was published or shed, and none failed
+    assert c["send_failed"] == 0, c
+    assert published + c["shed"] == src.sent["v640"], (published, c, src.sent)
+    # every frame the lane published reached the watcher, once, in order
+    assert len(got) == published, (len(got), published)
+    frames = [unpack_frame(m[1]) for m in got]
+    assert_rising_and_distinct([(f.sequence, f.data) for f in frames])
+    # the first one soon after the demand. Whether frames then kept coming is the lane's hold
+    # rule (HeldWhileWritten, in the test), not a count of frames in each second, which is the
+    # machine's: one such second went empty with 296 published and 0 shed on a loaded machine
+    t_first = got[0][4]
+    assert t_first - t_demand < 5.0, f"the first frame came {t_first - t_demand:.1f} s late"
+
+
 def test_scen_media_demand_no_demand_no_frames(media_broker):
-    """SCEN-MEDIA-DEMAND-NO-DEMAND-NO-FRAMES, on a real broker (20 seconds)."""
+    """SCEN-MEDIA-DEMAND-NO-DEMAND-NO-FRAMES, on a real broker (20 seconds).
+
+    With demand, what is checked is what the gate and the lane control, not how many frames a
+    machine moves in 10 s: from the first frame the gate passes, it passes every v640 offer;
+    the gate refuses no offer while the tracker holds a live demand for it; every frame it
+    passed is published or shed by the lane (newest wins down to the network) and none fails;
+    the lane holds a frame back only while paho has not written the one before it (the floor
+    of liveness, with no rate in it); the watcher holds exactly the frames the lane published,
+    all v640, with strictly rising sequences and no frame's bytes twice; and the first arrives
+    within 5 s of the demand. The old count of ``>= 240`` judged the machine: on CI's macOS runner
+    it failed with 219 (run 51892217126). That log has no shed or published count; on a
+    machine slowed on purpose (not the runner) the gate passed every v640 offer and the lane
+    shed and counted what it did not publish."""
     from composeio.media import DemandPublisher, DemandTracker, DemandPublisherOptions
     from composeio.media_lane_mqtt import MQTTMediaLane
     broker = media_broker()
@@ -171,10 +227,11 @@ def test_scen_media_demand_no_demand_no_frames(media_broker):
     watcher = RawWatcher(broker.port, "_media/test/#")
     tracker = DemandTracker(producer.bus, NS, _two_bus_description())
     stop = threading.Event()
-    sent = {"v640": 0, "v360": 0}
-    offered = [0]
-    th = threading.Thread(target=_gated_source, args=(stop, tracker, lane, sent, offered),
+    src = types.SimpleNamespace(sent={"v640": 0, "v360": 0}, offered=0, trace=[], wanted=[],
+                                before=0)
+    th = threading.Thread(target=_gated_source, args=(stop, tracker, lane, src),
                           daemon=True)                 # 30 frames a second per variant
+    held = HeldWhileWritten(lane)
     try:
         lane.open("test")
         assert wait_until(lambda: lane.is_connected("test"), 10)
@@ -183,18 +240,19 @@ def test_scen_media_demand_no_demand_no_frames(media_broker):
         assert watcher.snapshot() == [], \
             "a frame reached the broker with no demand"
         # every frame the source offered was skipped and counted (both variants, 10 s at 30/s)
-        skipped, n_offered = tracker.skipped_no_demand, offered[0]
+        skipped, n_offered = tracker.skipped_no_demand, src.offered
         assert n_offered - 1 <= skipped <= n_offered      # the source runs on: one in flight
-        assert sent == {"v640": 0, "v360": 0}
+        assert src.sent == {"v640": 0, "v360": 0}
         assert tracker.skipped_no_demand >= 2 * 30 * 9
+        src.before = len(src.trace)
         pub = DemandPublisher(subscriber.bus, NS, "sub1", "v640")
         pub.start()                                # refreshed every 5 seconds by its thread
+        t_demand = time.monotonic()
         time.sleep(10.0)
-        got = watcher.snapshot()
-        topics = {m[0] for m in got}
-        assert topics == {"_media/test/v640"}, topics   # v640 only, never v360
-        assert len(got) >= 30 * 8                  # about 10 s of frames at 30 a second
-        assert sent["v360"] == 0
+        stop.set()                                 # the source stops: nothing more is offered
+        th.join(5)
+        _check_frames_under_demand(lane, watcher, src, t_demand)
+        held.check()
         pub.stop()
     finally:
         stop.set()

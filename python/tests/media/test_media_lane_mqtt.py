@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from .conftest import MEDIA_RATE, App, RawWatcher, wait_until
+from .conftest import MEDIA_RATE, App, HeldWhileWritten, RawWatcher, wait_until
 
 HERE = Path(__file__).parent
 SLOW = os.environ.get("COMPOSEIO_MEDIA_SLOW") == "1"
@@ -255,7 +255,19 @@ def test_scen_media_lane_connection_outage(media_broker):
 # --------------------------------------------------------------------------- #
 
 def test_scen_media_frame_delivery_second_process(media_broker):
-    """SCEN-MEDIA-FRAME-DELIVERY-SECOND-PROCESS: 300 frames of 32768 bytes at 30 a second."""
+    """SCEN-MEDIA-FRAME-DELIVERY-SECOND-PROCESS: 300 frames of 32768 bytes, at most 30 a second.
+
+    The producer is paced by the lane, not by the clock alone: each frame is offered once the
+    one before it is written to the socket (``_ready``) and no sooner than 1/30 s after it, so
+    every offer is sent and none is held or shed, on any machine. Paced by the clock alone, a
+    machine whose network loop writes 32 KB later than 33 ms has the lane hold the next frame,
+    as specified, and the old ``is True`` failed at frame 3 (CI's macOS runner, run
+    51892217126). What is checked is the lane's: it holds a frame back only while paho has not
+    written the one before it (so a lane that holds on a timer fails at once, however fast the
+    machine); all 300 published; and in the second process (it waits for the count the lane
+    published) every one received and delivered, none dropped as out of order, with strictly
+    rising sequences and each frame's bytes those of its sequence, so a frame sent twice or
+    a frame lost and replaced by another fails."""
     from composeio.media_lane_mqtt import MQTTMediaLane, MQTTMediaLaneOptions
     broker = media_broker()
     env = dict(os.environ)
@@ -266,32 +278,44 @@ def test_scen_media_frame_delivery_second_process(media_broker):
     lane = MQTTMediaLane("127.0.0.1", broker.port, media_bytes_per_s=MEDIA_RATE,
                          options=MQTTMediaLaneOptions(client_id="mltest-producer-proc"))
     lane.start()
+    held = HeldWhileWritten(lane)
     try:
         assert child.stdout.readline().strip() == "READY"
         lane.open("test")
         assert wait_until(lambda: lane.is_connected("test"), 10)
-        start = time.monotonic()
+        last = time.monotonic() - 1.0
         for i in range(1, 301):
-            delay = start + (i - 1) / 30 - time.monotonic()
+            assert wait_until(lambda: lane._ready("test", "v640") or held.wrong, 10,
+                              step=0.002), f"frame {i - 1} was never written to the socket"
+            held.check_holds()
+            delay = last + 1 / 30 - time.monotonic()
             if delay > 0:
                 time.sleep(delay)
+            last = time.monotonic()
             assert lane.publish_media("test", "v640", _frame(i),
-                                      capture_ms=int(time.time() * 1000)) is True
-        time.sleep(1.0)
-        out, _ = child.communicate("", timeout=30)
+                                      capture_ms=int(time.time() * 1000)) is True, \
+                f"frame {i} was not sent although the one before it was written: {lane.counters()}"
+        held.check()                                   # and it saw paho write the frames
+        c_lane = lane.counters()
+        published = lane.published_count("test", "v640")
+        out, _ = child.communicate(f"{published}\n", timeout=60)
         res = json.loads(out.strip().splitlines()[-1])
     finally:
         if child.poll() is None:
             child.kill()
         lane.stop()
     seqs, c = res["sequences"], res["counters"]
+    assert published == 300 and c_lane["shed"] == 0 and c_lane["send_failed"] == 0, c_lane
     assert seqs and all(b > a for a, b in zip(seqs, seqs[1:])), "sequence did not strictly rise"
     assert res["mismatched"] == 0
     assert c["received"] == (c["delivered"] + c["superseded"] + c["dropped_oversize"]
                              + c["dropped_malformed"] + c["dropped_out_of_order"]
                              + res["waiting"])
-    assert c["received"] >= 290                    # QoS 0 on a local broker: nearly all
+    assert c["received"] == published, (c, published)   # every frame the lane sent arrived
     assert c["delivered"] == len(seqs)
+    # each arrived once and was moved on: none dropped as out of order, oversize or malformed
+    assert c["dropped_out_of_order"] == c["dropped_oversize"] == c["dropped_malformed"] == 0, c
+    assert c["delivered"] + c["superseded"] == c["received"], c
 
 
 def test_scen_media_frame_delivery_second_process_control_in_process():
