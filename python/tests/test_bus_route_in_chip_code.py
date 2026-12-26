@@ -121,10 +121,10 @@ def test_every_publish_checks_that_message_and_topic_fit_before_it_sends(fn):
 
 def test_the_publish_check_is_the_one_that_counts():
     body = _function("bus_mqtt.cpp", "static bool publish_fits(")
-    assert "bus_mqtt_send_ok(s_send_refused" in body and "if (say)" in body
+    assert "bus_mqtt_send_ok(s_send_refused" in body and "if (!say) return false;" in body
 
 
 def test_a_name_that_does_not_fit_is_not_subscribed_cut():
     text = (SRC / "bus_mqtt.cpp").read_text()
-    assert len(re.findall(r"bus_fits\(\(int\)strlen\(", text)) == 2
+    assert len(re.findall(r"bus_name_whole\(", text)) == 2
     assert "kMaxNsBytes" in text and "static_assert(sizeof(CIO_TOPIC_PREFIX)" in text

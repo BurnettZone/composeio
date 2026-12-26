@@ -1,0 +1,64 @@
+"""A name is kept whole or refused, on every transport (cyd/src/bus_name.h).
+
+bus_name.h is run by the host test native_bus_name.  The three transports are compiled for the chip only, so these tests
+read them as text for the shape the host test cannot reach: MQTT resolves a message's name with bus_ns_resolve and
+drops the message when the name is too long or unreadable (before anything else is done with it), and every
+subscription on every transport checks the name before it is stored.
+"""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+SRC = Path(__file__).resolve().parents[2] / "cyd" / "src"
+MQTT = (SRC / "bus_mqtt.cpp").read_text()
+UART = (SRC / "bus_uart.cpp").read_text()
+CAN = (SRC / "bus_can.cpp").read_text()
+
+
+def _function(text: str, signature: str) -> str:
+    start = text.index(signature)
+    return text[start:text.index("\n}\n", start)]
+
+
+def test_mqtt_resolves_a_name_in_one_place_and_never_cuts_it():
+    assert MQTT.count("bus_ns_resolve(") == 2          # the self-echo guard and the delivery path
+    assert not re.search(r'snprintf\(\s*ev\.ns\b', MQTT), "a name copied with snprintf is kept cut"
+    assert "char tbuf[128]" not in _function(MQTT, "static bool extract_ns(")
+
+
+def test_a_message_with_a_name_that_cannot_be_kept_is_dropped_and_counted_before_it_is_read():
+    body = _function(MQTT, "static void handle_data(")
+    resolve = body.index("bus_ns_resolve(")
+    assert body.index("note_name_refused(", resolve) < body.index('json_value(payload, "val")')
+    refusal = body[resolve:body.index('json_value(payload, "val")')]
+    assert "BusNsFrom::TooLong" in refusal and "BusNsFrom::Unreadable" in refusal and "return;" in refusal
+    assert "note_name_refused(topic, topic_len, from)" in refusal
+
+
+def test_the_refusal_of_a_name_is_counted_with_the_other_refusals():
+    for fn in ("note_name_refused", "note_subscription_refused"):
+        body = _function(MQTT, f"static void {fn}(")
+        assert "s_refused.note(" in body and "s_refused.total" in body, fn
+
+
+def test_mqtt_subscriptions_check_the_name_before_they_store_it():
+    for fn in ("static void mqtt_add_subscription(", "static void mqtt_set_subscriptions("):
+        body = _function(MQTT, fn)
+        assert body.index("bus_name_whole(") < body.index("snprintf(s_"), fn
+        assert "note_subscription_refused(" in body, fn
+
+
+def test_uart_and_can_check_the_name_before_a_subscription_is_stored():
+    for text, counter in ((UART, "s_refused"), (CAN, "s_name_refused")):
+        assert f"if (%s.note(esp_timer_get_time()))" % counter in text
+        sub = text[text.index("void subscribe(const char* ns) override {"):]
+        assert sub.index("name_fits(ns)") < sub.index("register_ns("), "persistent"
+        sets = text[text.index("void set_subscriptions("):]
+        assert sets.index("name_fits(ns[i])") < sets.index("register_ns("), "set"
+        assert "char ns[kBusNameBytes];" in text
+
+
+def test_the_event_holds_a_name_in_the_room_the_rule_gives_it():
+    assert "static_assert(sizeof(ev.ns) == kBusNameBytes" in MQTT
+    assert "static constexpr size_t kMaxNsBytes = kBusNameBytes;" in MQTT

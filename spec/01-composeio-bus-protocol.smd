@@ -121,7 +121,7 @@ Used by: MQTT, HTTP, in-process (Python), WebSocket.
 }
 ```
 
-Field names use short keys to stay within the 256-byte limit. All JSON messages MUST be valid UTF-8. Whitespace is optional (compact serialization preferred for MQTT). A text in a message (a value, a namespace, a source name) is escaped as JSON requires: the quote, the backslash and every control character under U+0020, as `\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t` or `\u00xx`; a receiver takes every JSON escape, including `\uXXXX` and surrogate pairs. A text that is not well-formed UTF-8, and a number that is not finite, cannot be made valid JSON: a sender does not send it and reports the refusal, and a receiver drops a text it cannot read, whole, and counts it.
+Field names use short keys to stay within the 256-byte limit. All JSON messages MUST be valid UTF-8. Whitespace is optional (compact serialization preferred for MQTT). A text in a message (a value, a namespace, a source name) is escaped as JSON requires: the quote, the backslash and every control character under U+0020, as `\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t` or `\u00xx`; a receiver takes every JSON escape, including `\uXXXX` and surrogate pairs. A text that is not well-formed UTF-8, and a number that is not finite, cannot be made valid JSON: a sender does not send it and reports the refusal, and a receiver drops a text it cannot read, whole, and counts it. A board keeps a namespace of at most 95 bytes whole; a longer one, in a message or in a subscription, is refused and counted, never cut, because a cut name is the name of something else.
 
 Type enum string values — the authoritative allocation is [BP-TYPE-CODES]:
 

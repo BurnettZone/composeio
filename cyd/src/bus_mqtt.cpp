@@ -33,6 +33,7 @@
 #include "bus_mailbox.h"
 #include "bus_value_span.h"
 #include "bus_route.h"
+#include "bus_name.h"
 #include "bus_text_refusal.h"
 #include "bus_mqtt_json.h"
 
@@ -49,7 +50,7 @@ static const char* TAG = "bus_mqtt";
 static constexpr int kMaxSubs = 16;
 /* A name is kept in 96 bytes (95 and the terminator) and a subscription topic is `<prefix>/+/<name>` in 128: the longest
  * name that is kept must fit, or a subscription would be to a cut name. */
-static constexpr size_t kMaxNsBytes = 96;
+static constexpr size_t kMaxNsBytes = kBusNameBytes;
 
 static esp_mqtt_client_handle_t s_client = nullptr;
 /* esp_timer stamp of the arrival that made the mailbox non-empty (0 when
@@ -175,6 +176,27 @@ static void note_text_unreadable(const char* ns, BusJsonRead why) {
              (unsigned long)s_refused.total);
 }
 
+/* A message whose name is over the room, or cannot be read, is dropped whole and counted with the other refusals, said by
+ * the same rule.  Its name is not known, so the line gives the topic it came on. */
+static void note_name_refused(const char* topic, int topic_len, BusNsFrom why) {
+    if (!s_refused.note(esp_timer_get_time())) return;
+    char shown[64];
+    bus_topic_for_log(topic, topic_len, shown, sizeof(shown));
+    ESP_LOGW(TAG, "message on topic %s: its name %s - dropped (%lu refused in total; one line every 10 s at most)", shown,
+             why == BusNsFrom::TooLong ? "has more than the 95 bytes this board keeps"
+                                       : "has an escape or bytes this board cannot read",
+             (unsigned long)s_refused.total);
+}
+
+/* A subscription for a name over the room is not made: counted and said by the same rule (it is asked for when a scene
+ * is set up, not on traffic, so the rule is a formality here). */
+static void note_subscription_refused(size_t name_len) {
+    if (!s_refused.note(esp_timer_get_time())) return;
+    ESP_LOGW(TAG, "subscription: a name of %u bytes does not fit the %u this board keeps - not subscribed (%lu refused in "
+             "total; one line every 10 s at most)", (unsigned)name_len, (unsigned)(kBusNameBytes - 1),
+             (unsigned long)s_refused.total);
+}
+
 static void note_text_refused(const char* ns, size_t room) {
     if (!s_refused.note(esp_timer_get_time())) return;
     ESP_LOGW(TAG, "%s: text longer than the %u bytes this board holds - dropped, the last value stays "
@@ -189,16 +211,8 @@ static void note_text_refused(const char* ns, size_t room) {
  * and the main ns-resolution below so they agree byte-for-byte. */
 static bool extract_ns(const char* payload, const char* topic, int topic_len,
                        char* out, size_t cap) {
-    if (json_string(json_value(payload, "ns"), out, cap) && out[0]) return true;
-    char tbuf[128];
-    int n = topic_len < (int)sizeof(tbuf) - 1 ? topic_len : (int)sizeof(tbuf) - 1;
-    memcpy(tbuf, topic, n);
-    tbuf[n] = '\0';
-    const char* p = strchr(tbuf, '/');
-    p = p ? strchr(p + 1, '/') : nullptr;
-    if (!p) { out[0] = '\0'; return false; }
-    snprintf(out, cap, "%s", p + 1);
-    return out[0] != '\0';
+    const BusNsFrom from = bus_ns_resolve(json_value(payload, "ns"), topic, topic_len, out, cap);
+    return from == BusNsFrom::Payload || from == BusNsFrom::Topic;
 }
 
 /* ------------------------------------------------------------------ */
@@ -387,6 +401,7 @@ static void handle_data(const char* topic, int topic_len,
         mtype != BusMessageType::Heartbeat) return;
 
     static MqttEvent ev;              /* mqtt-task-only, like payload */
+    static_assert(sizeof(ev.ns) == kBusNameBytes, "the event holds a name in the room bus_name.h gives it");
     memset(&ev, 0, sizeof(ev));
     ev.type = mtype;
     /* The topic is `{prefix}/{scope}/{ns}` — segment 2 IS the scope on
@@ -414,17 +429,13 @@ static void handle_data(const char* topic, int topic_len,
     }
     /* namespace: payload ns wins; else strip {prefix}/{scope}/ off the
      * topic (namespaces may contain '/', so only two segments strip). */
-    if (!json_string(json_value(payload, "ns"), ev.ns, sizeof(ev.ns)) ||
-        !ev.ns[0]) {
-        char tbuf[128];
-        int n = topic_len < (int)sizeof(tbuf) - 1 ? topic_len
-                                                  : (int)sizeof(tbuf) - 1;
-        memcpy(tbuf, topic, n);
-        tbuf[n] = '\0';
-        const char* p = strchr(tbuf, '/');
-        p = p ? strchr(p + 1, '/') : nullptr;
-        if (!p) return;
-        snprintf(ev.ns, sizeof(ev.ns), "%s", p + 1);
+    {
+        const BusNsFrom from = bus_ns_resolve(json_value(payload, "ns"), topic, topic_len, ev.ns, sizeof(ev.ns));
+        if (from == BusNsFrom::TooLong || from == BusNsFrom::Unreadable) {
+            note_name_refused(topic, topic_len, from);       /* never kept cut: a cut name is another name */
+            return;
+        }
+        if (from == BusNsFrom::None) return;
     }
 
     const char* val = json_value(payload, "val");
@@ -505,9 +516,8 @@ static_assert(sizeof(CIO_TOPIC_PREFIX) + 3 + kMaxNsBytes <= 128, "a subscription
 
 static void mqtt_add_subscription(const char* ns) {
     if (!ns || !ns[0]) return;
-    if (!bus_fits((int)strlen(ns), kMaxNsBytes)) {
-        ESP_LOGW(TAG, "persistent subscription: a name of %u bytes does not fit the %u this board keeps - not subscribed",
-                 (unsigned)strlen(ns), (unsigned)(kMaxNsBytes - 1));
+    if (!bus_name_whole(ns)) {
+        note_subscription_refused(strlen(ns));
         return;
     }
     for (int i = 0; i < s_persist_count; i++)
@@ -540,9 +550,8 @@ static void mqtt_set_subscriptions(const char* const* namespaces,
     s_sub_count = 0;
     for (size_t i = 0; i < count && s_sub_count < kMaxSubs; i++) {
         if (!namespaces[i] || !namespaces[i][0]) continue;
-        if (!bus_fits((int)strlen(namespaces[i]), kMaxNsBytes)) {
-            ESP_LOGW(TAG, "subscription: a name of %u bytes does not fit the %u this board keeps - not subscribed",
-                     (unsigned)strlen(namespaces[i]), (unsigned)(kMaxNsBytes - 1));
+        if (!bus_name_whole(namespaces[i])) {
+            note_subscription_refused(strlen(namespaces[i]));
             continue;
         }
         snprintf(s_subs[s_sub_count], sizeof(s_subs[0]), "%s",

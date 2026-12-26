@@ -27,6 +27,7 @@
 
 #include "bus_mailbox.h"
 #include "bus_route.h"
+#include "bus_name.h"
 #include "bus_text_refusal.h"
 
 static const char* TAG = "bus_uart";
@@ -191,7 +192,7 @@ static constexpr int kRxTaskStack = 4096;
  * and logged: inventing a namespace string would put a value into the
  * reactive core under a name nothing bound. */
 struct NsEntry {
-    char ns[96];
+    char ns[kBusNameBytes];
     uint16_t hash;
 };
 static NsEntry s_subs[kMaxSubs];
@@ -644,6 +645,18 @@ static bool uart_start(const char* client_id) {
     return true;
 }
 
+/* A subscription for a name over the room (bus_name.h) is not made: the entry would hold a cut name, which is the name
+ * of something else.  Counted with the refused texts and said by the same rule; it is asked for when a scene is set up,
+ * not on traffic. */
+static bool name_fits(const char* ns) {
+    if (bus_name_whole(ns)) return true;
+    if (s_refused.note(esp_timer_get_time()))
+        ESP_LOGW(TAG, "subscription: a name of %u bytes does not fit the %u this board keeps - not subscribed (%lu "
+                 "refused in total; one line every 10 s at most)", (unsigned)strlen(ns), (unsigned)(kBusNameBytes - 1),
+                 (unsigned long)s_refused.total);
+    return false;
+}
+
 static void register_ns(NsEntry* slot, const char* ns) {
     snprintf(slot->ns, sizeof(slot->ns), "%s", ns);
     slot->hash = bus_ns_hash(ns);
@@ -680,6 +693,7 @@ public:
 
     void subscribe(const char* ns) override {
         if (!ns || !ns[0]) return;
+        if (!name_fits(ns)) return;
         uint16_t h = bus_ns_hash(ns);
         for (int i = 0; i < s_persist_count; i++)
             if (s_persist[i].hash == h) return;
@@ -695,6 +709,7 @@ public:
         s_sub_count = 0;
         for (size_t i = 0; i < count && s_sub_count < kMaxSubs; i++) {
             if (!ns[i] || !ns[i][0]) continue;
+            if (!name_fits(ns[i])) continue;
             register_ns(&s_subs[s_sub_count], ns[i]);
             ESP_LOGI(TAG, "subscribed %s (hash 0x%04X)", s_subs[s_sub_count].ns,
                      s_subs[s_sub_count].hash);
