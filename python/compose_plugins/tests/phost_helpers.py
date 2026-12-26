@@ -30,7 +30,7 @@ from compose_plugins import runner as R
 from compose_plugins.host import ConsentDecision
 from compose_plugins.lifecycle import PluginManager
 
-from wave2_helpers import TestHost, wait_for
+from wave2_helpers import WRITE_RAW_SRC, TestHost, wait_for
 
 #: a limit where the spec sets none: generous, because the machine may be busy
 LONG = 60.0
@@ -58,21 +58,7 @@ def short(value):
     if isinstance(value, dict) and "blob" in value:
         return {"blob": len(value["blob"])}
     return value
-
-
-def write_raw(data):
-    """As a hostile child does: past the filter of the child, right onto the link."""
-    for fd in range(3, 1024):
-        try:
-            link = socket.socket(fileno=fd)
-        except OSError:
-            continue
-        try:
-            if link.family == socket.AF_UNIX:
-                link.sendall(data)
-                return
-        finally:
-            link.detach()
+''' + WRITE_RAW_SRC + '''# write_raw (above): as a hostile child does, past the child's filter, onto the link
 
 
 class P(ComposePlugin):
