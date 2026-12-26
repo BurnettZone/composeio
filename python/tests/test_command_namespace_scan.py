@@ -92,6 +92,11 @@ SUBSCRIPTIONS: dict[tuple[str, str], tuple] = {
     (f"{_PC}/render/widgets/terminal.py", "intelligence/*/out"): (
         "state", "renders the Intelligence's replies in a terminal pane; it acts on nothing it reads"),
     (f"{_PC}/composer/discovery.py", "*"): ("state", "the composer's own local design bus: it lists what it hears"),
+    (f"{_PC}/agent_door/attachment.py", "*"): (
+        "state", "the agent's door ([SPEC:CXC-AGENT-DOOR]) records every message of an attached bus for "
+                 "`observe`, and reads the dictionaries `_dict/<app_id>`, its own `agent/<id>/rules` and "
+                 "`alive`, and `<root>/health` and `<root>/cmd/_refused` as state or events; it executes no "
+                 "command it hears, and declares each announced tell a command on its own bus"),
     (f"{_PC}/composer/monitor.py", "_bus/headless/*"): ("state", "reads headless-bus traces for display"),
     (f"{_PC}/composer/ui.py", "composer/selection/widget_id"): ("state", "composer UI selection (local, in-process bus)"),
     (f"{_PC}/composer/ui.py", "composer/wc/active_tab"): ("state", "composer UI tab (local, in-process bus)"),

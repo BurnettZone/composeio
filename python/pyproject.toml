@@ -94,6 +94,8 @@ Changelog = "https://github.com/740Dave/composeio/blob/main/python/CHANGELOG.md"
 
 [project.scripts]
 composeio = "composeio.cli:main"
+# The agent's door ([SPEC:CXC-AGENT-DOOR]): one MCP server per agent, over stdio. Needs the `mcp` extra.
+composeio-agent-door = "composeio.agent_door.server:main"
 
 # Explicit packages: python/ holds TWO top-level trees (composeio, and the
 # composebus distribution directory), so flat-layout auto-discovery refuses

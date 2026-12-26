@@ -6,6 +6,28 @@
   config that an installed plug-in's schema refuses, the loader parks that plug-in with one `config:<field>` reason per
   invalid field, not with a `resolve:` reason. This needs a compose-plugins whose `configure` raises `ConfigRefused`,
   so composeio's next release pins a compose-plugins later than 0.6.1.
+- `ComposeApp` may declare an OPT-IN command dictionary: `command(name, args, kind, human=, agent=,
+  agent_callable=True, namespace=, verb=)` with typed `ArgSpec` arguments (int, float, str, bool, enum; range,
+  `max_len`, values, default), declared in `setup()` (a declaration or `remove_command` after `start()` raises
+  `after-start`; the dictionary is fixed from start to stop), `remove_command`, the handlers `on_command` (a tell)
+  and `answer` (an ask), `health()` and `publish_health()` (`<root>/health`, published at every `start()`), and
+  `dictionary()`. One declaration derives the agent line, `<name>(<args>) — <phrase>` of at most 160 characters, and
+  the retained entry `_dict/<app_id>` (revision, digest, a `gone` entry at stop). A tell is checked against its
+  declaration before the handler runs, and a refusal is the event `<root>/cmd/_refused`; a retained copy is never
+  acted on. A declared command with no handler refuses `start()`. An app that declares no command is unchanged, byte
+  for byte. `.compose.yaml` carries the same declaration under `app.commands`, and `from_config` reads it. An ask is
+  announced and reported `ask-without-host` until layer 1 is built (build step 2).
+- `python -m composeio.app_conformance <module>:<AppClass>`: the dictionary's conformance check.
+- `composeio.agent_door` and the script `composeio-agent-door --config door.yaml` (the `mcp` extra): one MCP server
+  per agent over stdio with six tools, `list_buses`, `emit` (stamped `agent-<id>` by the door), `observe` (names,
+  state, log, recent, inbox; bounded pages, where one message over the byte bound comes back alone, whole, with
+  `page_bound_exceeded: true`), `subscribe` (a default-deny filter whose rules are the state `agent/<id>/rules`;
+  `notice` rules publish `notice/agent-<id>/<kind>`), `list_apps` and `describe`. A second door with the same agent id
+  is refused `contested`. The door's bus is a client: it beats but publishes no `_bus/time`. It writes into no
+  session.
+- Fixed, older than the door: a `ComposeApp` stopped and started again received none of its imports, state or
+  events (the record of subscribed import names outlived `stop()`, so the next transport was never subscribed;
+  since c916409). `stop()` clears it.
 
 ## 0.1.5 (2026-12-24): composebus 0.1.6, gateway identity
 
