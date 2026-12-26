@@ -44,7 +44,8 @@ static constexpr uint8_t kBusFrameSync = 0xC1;
 /* Longest value the frame can carry: `len` is one byte and covers
  * ns_hash(2) + type_scope(1) + value. */
 static constexpr size_t kBusFrameMaxValue = 255 - 3;
-/* Python truncates strings at 200 bytes (transport_uart.encode_value). */
+/* The most text bytes one framed value holds: transport_uart.WIRE_TEXT_ROOM is the same number.  A longer text is
+ * refused by both encoders, never cut.  bus_value_text_room() below gives the room of a given output buffer. */
 static constexpr size_t kBusFrameMaxString = 200;
 static constexpr size_t kBusFrameMaxLen = 2 + 255 + 1;   /* sync+len+payload+crc */
 static constexpr size_t kBusFrameMinLen = 5;
@@ -72,8 +73,8 @@ uint8_t bus_crc8(const uint8_t* data, size_t len);
  * file has already paid for twice.  Small ints (all live throttle traffic
  * is 0..255) and strings are UNCHANGED.
  *
- * A tag can never be mistaken for a string length prefix: strings are
- * truncated at 200 bytes, so 0xFE/0xFF is not a length either tier emits. */
+ * A tag can never be mistaken for a string length prefix: a text over
+ * 200 bytes is refused, so 0xFE/0xFF is not a length either tier emits. */
 static constexpr uint8_t kBusValueTagInt32 = 0xFE;
 static constexpr uint8_t kBusValueTagFloat32 = 0xFF;
 
@@ -116,7 +117,13 @@ size_t bus_value_encode_u8(uint8_t v, uint8_t* out);
 size_t bus_value_encode_i32(int32_t v, uint8_t* out);
 /* float -> [0xFF][4-byte LITTLE-endian IEEE-754 float32] (struct "<f"). */
 size_t bus_value_encode_f32(float v, uint8_t* out);
-/* str -> [len][utf8...], truncated at kBusFrameMaxString. */
+/* The text bytes an output buffer of `cap` bytes can carry in one value: the lesser of kBusFrameMaxString and `cap - 1`
+ * (one byte is the length).  8 on a classic CAN frame gives 7; a buffer of 1 + kBusFrameMaxString gives 200. */
+size_t bus_value_text_room(size_t cap);
+/* str -> [len][utf8...].  A text longer than bus_value_text_room(cap) is REFUSED, never cut: nothing is written and the
+ * result is 0.  (A cut text is a different text, and can end inside a multi-byte character.)  The empty text is the one
+ * byte [0], so 0 means a refusal, a null `s` or a zero `cap`, and a caller that wants to tell them apart checks `s`
+ * and the room first.  Python: transport_uart.encode_value raises TextTooLong at the same edge. */
 size_t bus_value_encode_str(const char* s, uint8_t* out, size_t cap);
 /* `unknown` -> the single byte [0xFD], zero-length payload.  Always 1. */
 size_t bus_value_encode_unknown(uint8_t* out);
@@ -124,14 +131,20 @@ size_t bus_value_encode_unknown(uint8_t* out);
 /* ---- value decode (mirrors transport_uart.decode_value) ---- */
 
 enum class BusValueKind : uint8_t {
-    None,     /* empty value — Python returns None; drop it            */
+    None,     /* empty value — Python returns None (a null on a state)  */
     Number,   /* 1-byte int, tagged int32, or tagged float32            */
     String,   /* length-prefixed UTF-8                                  */
     Raw,      /* something this codec will not guess at — drop and log  */
     Unknown,  /* an explicit [0xFD] — "alive, and I do not know"        */
+    Oversize, /* a well-formed string longer than the room the caller   */
+              /* gave (str_cap - 1 bytes): refused whole, nothing written */
 };
 
-/* Decodes in PYTHON'S ORDER: a 5-byte TAGGED int32/float32 first (exact,
+/* A string that does not fit `str_cap - 1` bytes (and a terminator) is REFUSED: the result is `Oversize` and `str` is
+ * not touched.  It is never cut, because a cut text is a different text (and can end inside a multi-byte character).
+ * A caller that passes no buffer (`str` null or `str_cap` 0) does not ask for the text and gets `String` as before.
+ *
+ * Decodes in PYTHON'S ORDER: a 5-byte TAGGED int32/float32 first (exact,
  * never guessed); then 1 byte -> number; then a length-prefix that exactly
  * spans the rest and is valid UTF-8 -> string; else Raw.
  *

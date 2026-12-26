@@ -245,6 +245,35 @@ inline const char* reactive_primary_attr(const char* wtype) {
 /* Coercion (binding result -> typed attribute value)                  */
 /* ------------------------------------------------------------------ */
 
+/* What a bound attribute holds before its name has spoken, when the binding declares no default: the value the
+ * scene builder gives a key whose node is a binding map (compose_scene.cpp build_widget).  A bus null puts the
+ * attribute back to it.  false: the attribute has no such value here (a colour or label that is cleared instead,
+ * a geometry noted at wiring, or a list, selection or contacts attribute that has nothing to put back).  The host
+ * test (null_unset_host.cpp) draws every row before and after a null and compares the pictures, which is what
+ * keeps this table honest against the widgets' own constructors. */
+inline bool reactive_unset_value(RAttr attr, const char* wtype, DslValue& out) {
+    if (!wtype) return false;
+    switch (attr) {
+        case RAttr::Visible:     out = DslValue::boolean(false); return true;        /* hidden until the name speaks */
+        case RAttr::Text:        out = DslValue::string("", 0); return !strcmp(wtype, "label");
+        case RAttr::Unit:        out = DslValue::string("", 0); return !strcmp(wtype, "gauge");
+        case RAttr::Value:       out = DslValue::number(0.0); return !strcmp(wtype, "gauge");
+        case RAttr::State:       out = DslValue::string("off", 3); return !strcmp(wtype, "led");
+        case RAttr::Checked:     out = DslValue::boolean(false); return !strcmp(wtype, "checkbox");
+        case RAttr::CalloutText:
+        case RAttr::RelayValue:  out = DslValue::string("", 0); return true;
+        case RAttr::LabelText:
+            if (!strcmp(wtype, "gauge")) { out = DslValue::string("", 0); return true; }
+            if (!strcmp(wtype, "bus_monitor")) { out = DslValue::string("Bus Monitor", 11); return true; }
+            return false;                                                            /* led: no label at all */
+        case RAttr::FillColor:                                                       /* rect and circle's own teal */
+            out = DslValue::string("#26A69A", 7);
+            return true;
+        default:
+            return false;
+    }
+}
+
 /* Numeric attrs: the one dsl numeric-coercion rule (bool -> 1/0,
  * numeric string -> float64).  false => application withheld. */
 inline bool reactive_coerce_number(const DslValue& v, double& out) {

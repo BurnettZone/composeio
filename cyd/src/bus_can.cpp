@@ -10,6 +10,8 @@
 
 #include "bus_can.h"
 #include "bus_frame.h"
+#include "bus_route.h"
+#include "bus_text_refusal.h"
 #include "announce_pack.h"
 #include "config_bus.h"
 #include "restart.h"
@@ -226,6 +228,10 @@ static QueueHandle_t s_queue = nullptr;
 static volatile int64_t s_pending_since_us = 0;
 static volatile bool s_started = false;
 
+/* A text longer than the 7 bytes a classic-CAN frame has room for is not sent (bus_value_encode_str refuses it): counted,
+ * and said the first time and then at most once every 10 s with the total.  The receive side never meets such a text. */
+static BusTextRefusals s_send_refused;
+
 /* VALUES DROPPED FOR HAVING NO BYTES (DLC 0) — its own counter, on purpose.
  * The `BusValueKind::None` path used to `return;` with no log and no counter,
  * so a value THIS LEAF DISCARDED and a value the publisher NEVER SENT were
@@ -349,6 +355,12 @@ static void deliver(const twai_message_t& m) {
             ev.num = 0;
             break;
         case BusValueKind::None:
+            /* DLC == 0 on a STATE is a null (the value codec's empty value; Python decodes it to None): its own
+             * kind of event, which skips the restart intercept below.  Any other message type has no state: */
+            if (bus_empty_is_null(type)) {
+                ev.kind = BusEvent::Kind::Null;
+                break;
+            }
             /* DLC == 0: no value bytes at all.  COUNTED and said out loud —
              * until this line, a value the leaf discarded and a value never
              * sent were indistinguishable from every instrument on the board.
@@ -368,13 +380,19 @@ static void deliver(const twai_message_t& m) {
                 }
             }
             return;
+        case BusValueKind::Oversize:
+            /* A frame carries 7 text bytes and the cap is at least 8 (bus_transport.h): not reachable.  Refused,
+             * never cut, if a build ever makes it so. */
+            ESP_LOGW(TAG, "%s: text of %u bytes does not fit - dropped", ns, (unsigned)m.data_length_code - 1);
+            return;
         case BusValueKind::Raw:
             ESP_LOGW(TAG, "%s: %u value bytes this codec will not guess at — "
                      "dropped", ns, (unsigned)m.data_length_code);
             return;
     }
 
-    if (restart_on_bus_value(ev.ns, (int)ev.kind, ev.num, ev.b, ev.str,
+    if (bus_route(BusStage::Receive, ev.unknown, ev.kind).dest == BusDest::Sieve &&
+        restart_on_bus_value(ev.ns, (int)ev.kind, ev.num, ev.b, ev.str,
                              (uint32_t)(esp_timer_get_time() / 1000)))
         return;
 
@@ -708,13 +726,17 @@ public:
 
     void publish_state(const char* ns, const char* value) override {
         if (!value) return;
-        uint8_t v[8];
-        size_t n = bus_value_encode_str(value, v, sizeof(v));
-        if (!n || n > 8) {
-            ESP_LOGE(TAG, "%s: a %u-byte string does not fit a classic-CAN "
-                     "frame (7 chars + length).  DROPPED rather than "
-                     "truncated — a half string is a wrong value, not a late "
-                     "one.", ns, (unsigned)strlen(value));
+        uint8_t v[TWAI_FRAME_MAX_DLC];            /* the room of a text is bus_value_text_room(sizeof v): 7 */
+        size_t n = 0;
+        bool say = false;
+        if (!bus_send_text(s_send_refused, esp_timer_get_time(), value, v, sizeof(v), &n, &say)) {
+            /* bus_value_encode_str refuses a text over the room of a frame (7 bytes): nothing is cut.  Said the first
+             * time and then at most once every 10 s with the total (bus_route.h, bus_text_refusal.h). */
+            if (say)
+                ESP_LOGE(TAG, "%s: a %u-byte string does not fit a classic-CAN frame (%u chars + length).  DROPPED "
+                         "rather than truncated - a half string is a wrong value, not a late one (%lu refused in "
+                         "total; one line every 10 s at most).", ns, (unsigned)strlen(value),
+                         (unsigned)bus_value_text_room(sizeof(v)), (unsigned long)s_send_refused.total);
             return;
         }
         send(ns, BusMessageType::State, v, n);

@@ -289,6 +289,12 @@ class CarouselWidget(Container):
 
     # -- bus (goto command) --------------------------------------------------
 
+    def command_namespaces(self) -> tuple:
+        """The names this widget takes as INSTRUCTIONS: the render engine declares
+        each a command and delivers every receipt of it ([REQ-CAROUSEL-WIDGET-GOTO-
+        RECEIPT]). A goto is never retained; a late strip rests on initial_index."""
+        return (self.goto_ns,) if self.goto_ns else ()
+
     def on_bus_state(self, namespace: str, value: Any) -> None:
         if namespace == self.goto_ns and self._controller is not None:
             try:

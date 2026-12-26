@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 
+import composebus
 from composebus.bus import ComposeIOBus
 from composebus.transport import (ActuationAllowMixin, BusMessage, MessageType,
                                   Transport)
@@ -31,7 +32,7 @@ from composebus.transport_contract import FarSide, TransportProfile
 #: hello and hello_ok. Every wire test below that sends or reads a version uses this name.
 VERSION_KEY = "version"
 #: The composebus version of this build.
-COMPOSEBUS_VERSION = "0.1.6"
+COMPOSEBUS_VERSION = composebus.__version__
 
 
 # --------------------------------------------------------------------------- #

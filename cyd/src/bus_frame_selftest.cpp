@@ -77,15 +77,47 @@ int main(void) {
             case 3: n = bus_value_encode_f32(c.f32, v); break;
             case 4: n = bus_value_encode_str(c.str, v, sizeof(v)); break;
             case 5: n = bus_value_encode_unknown(v); break;
+            case 6: n = bus_value_encode_str(c.str, v, sizeof(v)); break;   /* a text over the room: Python refuses */
         }
         bool ok = (int)n == c.value_len &&
                   (n == 0 || memcmp(v, c.value, n) == 0);
         CHECK(ok, "%s: value bytes differ (Python %d, C++ %u)", c.id,
               c.value_len, (unsigned)n);
+        if (c.value_kind == 6)
+            CHECK(n == 0, "%s: Python refuses this text (no bytes) and C++ gave %u bytes: a cut or a send", c.id,
+                  (unsigned)n);
         if (!ok) {
             hexdump("python", c.value, c.value_len);
             hexdump("c++   ", v, (int)n);
         }
+    }
+
+    /* ---- the room of a text: named once, the same on both sides ----------
+     * The corpus above holds the edge cases against Python's encoder (200 bytes whole, 201 refused, a two-byte and a
+     * three-byte character at the edge, counted in bytes).  These pin what the corpus cannot: the room of a SMALL
+     * output buffer (a classic CAN frame is 8 bytes: 7 of text), nothing written on a refusal, and the empty text. */
+    {
+        CHECK(bus_value_text_room(1 + kBusFrameMaxString) == kBusFrameMaxString, "room of a full frame is 200");
+        CHECK(bus_value_text_room(1000) == kBusFrameMaxString, "a bigger buffer does not widen the room");
+        CHECK(bus_value_text_room(8) == 7, "a classic CAN frame holds 7 text bytes");
+        CHECK(bus_value_text_room(1) == 0 && bus_value_text_room(0) == 0, "no room for any text");
+        uint8_t can[8];
+        memset(can, 0xAA, sizeof can);
+        CHECK(bus_value_encode_str("1234567", can, sizeof can) == 8 && can[0] == 7 && !memcmp(can + 1, "1234567", 7),
+              "7 bytes fit a CAN frame whole");
+        memset(can, 0xAA, sizeof can);
+        CHECK(bus_value_encode_str("12345678", can, sizeof can) == 0, "8 bytes are refused on a CAN frame, not cut to 7");
+        bool untouched = true;
+        for (size_t k = 0; k < sizeof can; k++) untouched = untouched && can[k] == 0xAA;
+        CHECK(untouched, "a refused text writes nothing");
+        CHECK(bus_value_encode_str("caf\xC3\xA9" "s!!", can, sizeof can) == 0,
+              "a multi-byte character over the edge refuses the whole text (8 bytes)");
+        CHECK(bus_value_encode_str("caf\xC3\xA9" "s!", can, sizeof can) == 8 && can[0] == 7,
+              "a multi-byte character inside the room goes whole (7 bytes)");
+        CHECK(bus_value_encode_str("", can, sizeof can) == 1 && can[0] == 0,
+              "the empty text is the single byte 0 (read back as the number 0: a known limit of the wire form)");
+        CHECK(bus_value_encode_str(nullptr, can, sizeof can) == 0 && bus_value_encode_str("a", can, 0) == 0,
+              "no text and no buffer give nothing");
     }
 
     /* ---- the 253 carve-out, THROUGH THE u8 ENTRY POINT ------------
@@ -134,6 +166,7 @@ int main(void) {
     /* ---- whole frames -------------------------------------------- */
     for (int i = 0; i < kUartFrameCaseCount; i++) {
         const UartFrameCase& c = kUartFrameCases[i];
+        if (c.value_kind == 6) continue;          /* refused text: Python has no frame for it (checked above) */
 
         BusMessageType t;
         CHECK(bus_message_type_from_name(c.type_name, &t),

@@ -1071,7 +1071,7 @@ class CANMQTTBridge:
         except Exception as e:
             self.count_drop(ns, DROP_ENCODE)
             self._warn_once(ns, DROP_ENCODE,
-                            "%s value has no wire encoding (%r): %s — DROPPED. "
+                            "%s value has no wire encoding (%.80r): %s — DROPPED. "
                             "Further occurrences are counted, not logged.",
                             ns, msg.value, e)
             return

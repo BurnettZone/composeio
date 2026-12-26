@@ -452,6 +452,10 @@ LOOP_ALLOW = {
         "`_pace`, so this scan sees only this helper): one exception ends the window, which is visible on "
         "screen at once and no unattended source stays silent; the headless daemon is HeadlessRuntime.run, "
         "which IS guarded",
+    ("python/composeio/render/widgets/media_view.py", "_Feed.run"):
+        "the reader of a camera feed: the whole pass sits in `except Exception`, which counts the error and goes on "
+        "to the next pause (0.25 s doubling to 5 s); the widget shows a feed that does not deliver as not live; the "
+        "loop ends when its stop event is set",
     ("python/composeio/render/widgets/terminal.py", "TerminalWidget._read_loop"):
         "PTY reader: a read error ends the session by design and the widget shows 'disconnected'",
     ("python/composeio/transport_mcp.py", "MCPConnector._serve"):

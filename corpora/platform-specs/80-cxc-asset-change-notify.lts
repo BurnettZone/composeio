@@ -45,7 +45,7 @@ updated: 2026-08-19
 - no-identity: the event carries NO asset name or id and NO device targeting. A consumer self-selects by the hash it currently holds.
 - collision-safety: two assets never collide because their content hashes differ, so the hash pair alone is sufficient addressing — nothing else is needed to disambiguate which asset changed.
 - quote: David — "even asset-id is unnecessary. Just {old→new} is sufficient as long as widgets that sub for the old hash value and then sub for the new one when it arrives."
-- wire-forcing: never the full asset on the wire. The ESP32 bus payload cap is 512 B (2048 B on Qualia); a full scene YAML (~9.6 KB) would be dropped as "payload too large." The fingerprint-not-bytes rule is enforced BY THE WIRE, not merely elegant.
+- wire-forcing: never the full asset on the wire. The ESP32 bus payload cap is 512 B (2048 B on Qualia); a full scene YAML (~9.6 KB) would be dropped whole, counted, and logged as "arrives in parts, more than this board's receive buffer holds." The fingerprint-not-bytes rule is enforced BY THE WIRE, not merely elegant.
 - asset-type-agnostic: not limited to scene YAML — any bus_storage asset (fonts, icons, SVG, configs). David's example: "change the composeIO logo -> one old->new push."
 - relates-to: [CXC-VISION-COMPACT-WIRE]
 - status: ratified

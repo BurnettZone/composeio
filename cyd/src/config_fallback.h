@@ -35,32 +35,40 @@
 static constexpr uint32_t kConfigCacheAfterFailures = 2;
 
 /* 3. What counts as an answer, and when the default file is asked.  A board asks for its OWN file (displays/<id>.compose.yaml)
- * and, only if that file is missing, for the default file.  The answers:
- *   scene   an answer 200 with at least one byte that is not white space
- *   empty   an answer 200 with no body, or a body of nothing but white space (a lone newline)
- *   failed  anything else: 404, 500 or any other status, no answer at all, or an answer 200 whose body could not be read (over the
- *           32 KB limit of config_fetch.cpp, no memory for it, or a read error); http_fetch gives nothing for all of these
- * An empty answer is not a scene: it counts as a failed fetch (toward the fallback in config_use_cache_now), it does not confirm a
- * trial's store check (bus_binding_note_store_ok) and it is never built.  The store HAS the board's own file and it is empty, so
- * the default file is NOT asked: a generic scene must not replace the one that runs, nor be stored over its good copy.  Only a
- * missing own file (failed: 404, 500, no answer) goes on to the default file, as it always did.
+ * and only if the store says that file is missing (status 404) for the default file.  The answers:
+ *   scene    an answer 200 with at least one byte that is not white space
+ *   empty    an answer 200 with no body, or a body of nothing but white space (a lone newline)
+ *   missing  the status 404 and nothing else: the store answered and has no such file
+ *   failed   anything else: another status (403, 410, 500 ...), no answer at all, or an answer 200 whose body could not be read
+ *            (over the 32 KB limit of config_fetch.cpp, no memory for it, or a read error)
+ * http_fetch gives nothing for missing and failed alike; the status it saw tells them apart (config_fetch_last_status(): the
+ * status of that very request, 0 when none was read).  An empty or failed answer is not a scene: it counts as a failed fetch
+ * (toward the fallback in config_use_cache_now), it does not confirm a trial's store check (bus_binding_note_store_ok) and it is
+ * never built.  In both cases the store may well HAVE the board's own file, so the default file is NOT asked: a generic scene
+ * must not replace the one that runs, nor be stored over its good copy.  Only a missing own file goes on to the default file.
+ * A store or proxy that answers 403 or 410 for a file that is not there is a failed fetch by this rule, not a missing file.
  *
  *   own file       default file   fetch gives          running scene   stored copy   stale mark   trial store check
  *   ------------   ------------   ------------------   -------------   -----------   ----------   -----------------
  *   scene          (not asked)    own bytes            see section 2   see rule h    see section 2   confirmed
  *   empty / white  (not asked)    nothing (failed)     unchanged       unchanged     unchanged    not confirmed ("store-http-200")
- *   failed         scene          default bytes        see section 2   see rule h    see section 2   confirmed
- *   failed         empty / white  nothing (failed)     unchanged       unchanged     unchanged    not confirmed ("store-http-200")
- *   failed         failed         nothing (failed)     unchanged       unchanged     unchanged    not confirmed ("store-http-<status>"
+ *   failed         (not asked)    nothing (failed)     unchanged       unchanged     unchanged    not confirmed ("store-http-<status>"
+ *                                                                                                  or "store-unreachable"; a 200 whose
+ *                                                                                                  body was unreadable: "store-http-200")
+ *   missing        scene          default bytes        see section 2   see rule h    see section 2   confirmed
+ *   missing        empty / white  nothing (failed)     unchanged       unchanged     unchanged    not confirmed ("store-http-200")
+ *   missing        missing        nothing (failed)     unchanged       unchanged     unchanged    not confirmed ("store-http-404")
+ *   missing        failed         nothing (failed)     unchanged       unchanged     unchanged    not confirmed ("store-http-<status>"
  *                                                                                                  or "store-unreachable")
- *   200, body not  asked           as the three "failed" rows above, by what the default file answers.  Today this is a failed
- *   readable                       fetch that goes on to the default file, as for a missing own file, although the store HAS the
- *                                  file; it is stated as it is and is expected to change.
  *
  * "Nothing (failed)" at boot (no scene yet) counts toward kConfigCacheAfterFailures: after two in a row the stored copy runs,
  * marked stale (not during a trial).  While a scene runs, nothing happens: the poll keeps what runs.  "Rule h" is
  * config_cache_rule.h: bytes that build replace the stored copy, bytes that fail to build do not.  The rule is applied in
- * config_fetch, so every board that fetches its scene over http has it, qualia_display included (it has no fallback). */
+ * config_fetch, so every board that fetches its scene over http has it, qualia_display included (it has no fallback: a board
+ * whose own file fails keeps its splash and asks again at the next try, where before it ran default-qualia for that try).
+ * Time to the stored copy with the store's host away: each failed fetch is now ONE request (own file only; the default file is
+ * asked only after a 404), at most 10 s (the client's timeout), and the retry loop waits 5 s between fetches, so the stored
+ * copy runs after at most about 25 s of fetching (10 + 5 + 10) where two requests per fetch took up to about 45 s. */
 inline bool config_body_usable(const char* text, size_t len) {
     for (size_t i = 0; text && i < len; ++i) {
         const char c = text[i];
@@ -69,28 +77,31 @@ inline bool config_body_usable(const char* text, size_t len) {
     return false;
 }
 
-enum class ConfigAnswer : uint8_t { Scene, Empty, Failed };
+enum class ConfigAnswer : uint8_t { Scene, Empty, Missing, Failed };
 
-/* text: what the fetch returned (nullptr: it failed); len: its length. */
-inline ConfigAnswer config_classify(const char* text, size_t len) {
-    if (!text) return ConfigAnswer::Failed;
+/* text: what the fetch returned (nullptr: it failed); len: its length; status: the HTTP status of THAT request (0 when none was
+ * read).  Only the status 404 with no text is Missing; an unread status is 0, which is Failed. */
+inline ConfigAnswer config_classify(const char* text, size_t len, int status) {
+    if (!text) return status == 404 ? ConfigAnswer::Missing : ConfigAnswer::Failed;
     return config_body_usable(text, len) ? ConfigAnswer::Scene : ConfigAnswer::Empty;
 }
 
 /* Is the default file asked after this answer for the board's own file?  Only when the own file is missing. */
-inline bool config_default_file_after(ConfigAnswer own) { return own == ConfigAnswer::Failed; }
+inline bool config_default_file_after(ConfigAnswer own) { return own == ConfigAnswer::Missing; }
 
-/* The two-file fetch.  get_own(&len) and get_default(&len) each return malloc'd, NUL-terminated text or nullptr (get_default is
- * called only when the own file is missing).  Returns the text of the first file that is a scene, or nullptr; the text of an
- * answer that is not a scene is freed.  config_fetch and the host test both run this one function. */
+/* The two-file fetch.  get_own(&len, &status) and get_default(&len, &status) each return malloc'd, NUL-terminated text or nullptr and
+ * set the status of that request (get_default is called only when the own file is missing).  Returns the text of the first file
+ * that is a scene, or nullptr; the text of an answer that is not a scene is freed.  config_fetch and the host test both run this
+ * one function. */
 template <class GetOwn, class GetDefault>
 char* config_pick_scene(GetOwn get_own, GetDefault get_default, size_t* out_len) {
     size_t len = 0;
-    char* text = get_own(&len);
-    ConfigAnswer a = config_classify(text, len);
+    int status = 0;
+    char* text = get_own(&len, &status);
+    ConfigAnswer a = config_classify(text, len, status);
     if (config_default_file_after(a)) {
-        text = get_default(&len);
-        a = config_classify(text, len);
+        text = get_default(&len, &status);
+        a = config_classify(text, len, status);
     }
     if (a != ConfigAnswer::Scene) {
         free(text);
