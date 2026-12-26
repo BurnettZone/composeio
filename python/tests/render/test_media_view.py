@@ -1176,7 +1176,7 @@ def test_the_pause_starts_over_after_a_connection_that_gave_pictures_and_was_res
     def behave(h, srv, idx):
         head(h)
         part(h, jpeg())
-        wait_for(lambda: seen["widget"]._slot.view().seq > idx)       # reset only after the feed has taken the picture
+        wait_for(lambda: "widget" in seen and seen["widget"]._slot.view().seq > idx)       # reset only after the feed has taken the picture
         _reset(h)
 
     f = feeds(behave)
@@ -1272,7 +1272,7 @@ def test_the_pause_starts_over_however_a_connection_ends_after_a_picture(feeds, 
     def behave(h, srv, idx):
         head(h)
         part(h, jpeg())
-        wait_for(lambda: seen["widget"]._slot.view().seq > idx)
+        wait_for(lambda: "widget" in seen and seen["widget"]._slot.view().seq > idx)
         ending(h, srv)
 
     w = feeds.widget(feeds(behave), **LONG)
@@ -1298,9 +1298,9 @@ def test_the_pause_starts_over_when_a_rejected_part_follows_a_picture(feeds, mon
     def behave(h, srv, idx):
         head(h)
         part(h, jpeg())
-        wait_for(lambda: seen["widget"]._slot.view().seq > idx)       # the feed has taken the picture
+        wait_for(lambda: "widget" in seen and seen["widget"]._slot.view().seq > idx)       # the feed has taken the picture
         part(h, b"not a picture")
-        wait_for(lambda: seen["widget"]._box.feed.rejected > idx)     # and has turned the next part away
+        wait_for(lambda: "widget" in seen and seen["widget"]._box.feed.rejected > idx)     # and has turned the next part away
         ending(h, srv)
 
     w = feeds.widget(feeds(behave), **LONG)
