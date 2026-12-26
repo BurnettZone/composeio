@@ -87,8 +87,9 @@ inline void bus_topic_for_log(const char* topic, int topic_len, char* out, size_
 
 /* Copy the JSON string literal at p into buf (every JSON escape is understood: bus_json_text.h).  Returns false if it
  * is not a string, does not end, has an escape or bytes that cannot be taken, or does not fit `cap - 1` bytes;
- * *too_long (when given) says it was the last: the literal was well formed up to the room and had more text, and buf
- * then holds the head of it, which the caller must not use.  bus_json_read says which of the other reasons it was. */
+ * *too_long (when given) says it was the last: the literal was well formed up to the room and had more text.  buf is
+ * empty after any refusal of a string literal that was begun, and untouched when there was no string literal at p (see
+ * bus_json_read).  bus_json_read says which of the reasons it was. */
 inline bool bus_json_string(const char* p, char* buf, size_t cap, bool* too_long = nullptr) {
     const BusJsonRead r = bus_json_read(p, buf, cap);
     if (too_long) *too_long = (r == BusJsonRead::TooLong);

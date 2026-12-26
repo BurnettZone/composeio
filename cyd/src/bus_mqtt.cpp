@@ -34,6 +34,7 @@
 #include "bus_value_span.h"
 #include "bus_route.h"
 #include "bus_name.h"
+#include "bus_head.h"
 #include "bus_text_refusal.h"
 #include "bus_mqtt_json.h"
 
@@ -133,11 +134,6 @@ static const char* json_value(const char* s, const char* key) {
     return nullptr;
 }
 
-/* Copy a JSON string literal into buf (bus_text_refusal.h); too_long: it did not fit, and is refused, never cut. */
-static bool json_string(const char* p, char* buf, size_t cap, bool* too_long = nullptr) {
-    return bus_json_string(p, buf, cap, too_long);
-}
-
 /* A text longer than the room of an event is dropped whole (the board keeps its last value).  It is counted and said:
  * the first time and then at most once every 10 seconds, with the total, so a sender cannot fill the log. */
 static BusTextRefusals s_refused;
@@ -186,6 +182,21 @@ static void note_name_refused(const char* topic, int topic_len, BusNsFrom why) {
              why == BusNsFrom::TooLong ? "has more than the 95 bytes this board keeps"
                                        : "has an escape or bytes this board cannot read",
              (unsigned long)s_refused.total);
+}
+
+/* A message with a refused text at its head ("src", "type" or "scope", bus_head.h) is dropped whole and counted with the
+ * other refusals, said by the same rule.  Its name is not read yet, so the line gives the field and the topic. */
+static void note_head_refused(const char* topic, int topic_len, const BusHeadAnswer& a) {
+    if (!s_refused.note(esp_timer_get_time())) return;
+    char shown[64];
+    bus_topic_for_log(topic, topic_len, shown, sizeof(shown));
+    const char* field = a.field == BusHeadField::Src ? "src" : a.field == BusHeadField::Type ? "type" : "scope";
+    const char* why = a.why == BusJsonRead::TooLong ? "is longer than this board holds"
+                    : a.why == BusJsonRead::Unterminated ? "does not end"
+                    : a.why == BusJsonRead::BadEscape ? "has an escape that is not JSON, or one this board cannot hold"
+                                                      : "has bytes that are not UTF-8";
+    ESP_LOGW(TAG, "message on topic %s: its %s field %s - dropped (%lu refused in total; one line every 10 s at most)",
+             shown, field, why, (unsigned long)s_refused.total);
 }
 
 /* A subscription for a name over the room is not made: counted and said by the same rule (it is asked for when a scene
@@ -363,8 +374,12 @@ static void handle_data(const char* topic, int topic_len,
      * handler ran — the confirm plane was structurally unreachable.  The
      * exception is scoped to the `_device/<id>/bus_confirm` topic ALONE; every
      * OTHER self-publish is still dropped exactly as before. */
-    char src[48] = "";
-    json_string(json_value(payload, "src"), src, sizeof(src));
+    char src[kBusHeadSrcCap];
+    static_assert(sizeof(s_client_id) <= kBusHeadSrcCap, "the board's own id always fits the room of src");
+    {
+        const BusHeadAnswer head = bus_head_src(json_value(payload, "src"), src, sizeof(src));
+        if (head.say == BusHeadSay::Refused) { note_head_refused(topic, topic_len, head); return; }
+    }
     if (strcmp(src, s_client_id) == 0) {
         bool self_confirm = false;
         const char* cns = bus_binding_confirm_namespace();
@@ -381,10 +396,13 @@ static void handle_data(const char* topic, int topic_len,
      * framed transports agree on the vocabulary; an unrecognised name is
      * dropped exactly as a non-state type is — never treated as a state
      * ([BP-TYPE-CODES]). */
-    char type[24] = "state";
-    json_string(json_value(payload, "type"), type, sizeof(type));
+    char type[kBusHeadTypeCap];
     BusMessageType mtype;
-    if (!bus_message_type_from_name(type, &mtype)) return;
+    {
+        const BusHeadAnswer head = bus_head_type(json_value(payload, "type"), type, sizeof(type), &mtype);
+        if (head.say == BusHeadSay::Refused) { note_head_refused(topic, topic_len, head); return; }
+        if (head.say == BusHeadSay::Unknown) return;     /* a name nobody knows: dropped, not counted */
+    }
     /* ⛔ HEARTBEATS PASS TOO — see the long note at the same filter in
      * bus_uart.cpp.  Dropping every non-State message here is what made
      * NODE_SILENT structurally unreachable ([CXC-FRESH-HEARTBEAT-RX]).  They
@@ -423,8 +441,8 @@ static void handle_data(const char* topic, int topic_len,
             memcpy(ev.scope, s + 1, m);
             ev.scope[m] = '\0';
         } else {
-            json_string(json_value(payload, "scope"), ev.scope,
-                        sizeof(ev.scope));
+            const BusHeadAnswer head = bus_head_scope(json_value(payload, "scope"), ev.scope, sizeof(ev.scope));
+            if (head.say == BusHeadSay::Refused) { note_head_refused(topic, topic_len, head); return; }
         }
     }
     /* namespace: payload ns wins; else strip {prefix}/{scope}/ off the

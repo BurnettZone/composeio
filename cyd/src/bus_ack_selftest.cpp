@@ -199,6 +199,35 @@ static void binding_answers_for_a_name_that_does_not_fit() {
     CHECK(p.status == BindParse::Ok && strlen(p.fields.name) == kBindNameMax - 1, "a label of %u bytes is kept whole", (unsigned)(kBindNameMax - 1));
 }
 
+/* A reason or a note that does not fit its room is not shown cut: the answer says how long it was. */
+static void binding_answers_for_a_reason_or_note_that_does_not_fit() {
+    char ack[96];
+    /* the reason: 37 bytes are whole, 38 are not */
+    std::string r37(37, 'r'), r38(38, 'r'), r60(60, 'r'), r300(300, 'r');
+    size_t n = binding_ack_reverted(ack, sizeof(ack), "maker", r37.c_str());
+    CHECK(n > 0 && strcmp(ack, ("bus REVERTED from maker: " + r37).c_str()) == 0, "a reason of 37 bytes is whole: '%s'", ack);
+    n = binding_ack_reverted(ack, sizeof(ack), "maker", r38.c_str());
+    CHECK(n > 0 && strcmp(ack, "bus REVERTED from maker: (reason of 38 bytes)") == 0, "a reason of 38 bytes: '%s'", ack);
+    n = binding_ack_reverted(ack, sizeof(ack), "maker", r60.c_str());
+    CHECK(n > 0 && strcmp(ack, "bus REVERTED from maker: (reason of 60 bytes)") == 0, "a reason of 60 bytes: '%s'", ack);
+    n = binding_ack_reverted(ack, sizeof(ack), "maker", r300.c_str());
+    CHECK(n > 0 && strcmp(ack, "bus REVERTED from maker: (reason of 300 bytes)") == 0, "a reason of 300 bytes: '%s'", ack);
+    n = binding_ack_reverted(ack, sizeof(ack), "maker", nullptr);
+    CHECK(strcmp(ack, "bus REVERTED from maker: timeout") == 0, "no reason: '%s'", ack);
+    /* the note: 23 bytes are whole, 24 are not; a trial that needs the store has no note */
+    std::string n23(23, 'n'), n24(24, 'n'), n50(50, 'n');
+    n = binding_ack_confirmed(ack, sizeof(ack), "maker", false, n23.c_str());
+    CHECK(n > 0 && strcmp(ack, ("bus=maker confirmed (broker only, config_source=" + n23 + ")").c_str()) == 0, "a note of 23 bytes is whole: '%s'", ack);
+    n = binding_ack_confirmed(ack, sizeof(ack), "maker", false, n24.c_str());
+    CHECK(n > 0 && strcmp(ack, "bus=maker confirmed (broker only, config_source=(note of 24 bytes))") == 0, "a note of 24 bytes: '%s'", ack);
+    n = binding_ack_confirmed(ack, sizeof(ack), "maker", false, n50.c_str());
+    CHECK(n > 0 && strcmp(ack, "bus=maker confirmed (broker only, config_source=(note of 50 bytes))") == 0, "a note of 50 bytes: '%s'", ack);
+    n = binding_ack_confirmed(ack, sizeof(ack), "maker", false, "");
+    CHECK(strcmp(ack, "bus=maker confirmed (broker only, config_source=bus)") == 0, "empty note: '%s'", ack);
+    n = binding_ack_confirmed(ack, sizeof(ack), "maker", true, n50.c_str());
+    CHECK(strcmp(ack, "bus=maker confirmed") == 0, "the store plane needs no note: '%s'", ack);
+}
+
 int main() {
     room();
     echo_fits_and_does_not();
@@ -207,6 +236,7 @@ int main() {
     nothing_fits();
     binding_answers_worst_case();
     binding_answers_for_a_name_that_does_not_fit();
+    binding_answers_for_a_reason_or_note_that_does_not_fit();
     printf("bus_ack: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

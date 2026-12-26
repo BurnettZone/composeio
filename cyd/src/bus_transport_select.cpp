@@ -335,7 +335,7 @@ bool bus_transport_on_bus_value(const char* ns, int kind, double num,
     if (name_len >= sizeof(name)) {
         /* A name this long is no transport.  Nothing is applied (the wiring keys of a refused command are not
          * stored) and the answer says how long the word was instead of echoing a cut one. */
-        ESP_LOGE(TAG, "%s: a transport name of %u bytes is refused (the longest known is %u)", s_ctrl_ns,
+        ESP_LOGE(TAG, "%s: a transport name of %u bytes is refused (a name may have %u bytes here at most)", s_ctrl_ns,
                  (unsigned)name_len, (unsigned)(sizeof(name) - 1));
         char refused[96];
         if (bus_ack_selected(refused, sizeof(refused), "transport", nullptr, name_len, false, false) && s_status_ns[0])

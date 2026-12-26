@@ -418,15 +418,25 @@ bool binding_confirm_ready(const BindConfirmGate* g) {
 /* ------------------------------------------------------------------ */
 
 size_t binding_ack_reverted(char* out, size_t cap, const char* name, const char* reason) {
+    /* A reason that does not fit the tail is not shown cut: the answer says how long it was. */
+    const char* why = reason ? reason : "timeout";
     char tail[40];
-    snprintf(tail, sizeof(tail), ": %s", reason ? reason : "timeout");
+    int n = snprintf(tail, sizeof(tail), ": %s", why);
+    if (n < 0 || (size_t)n >= sizeof(tail)) snprintf(tail, sizeof(tail), ": (reason of %lu bytes)", (unsigned long)strlen(why));
     return bus_ack_echo(out, cap, "bus REVERTED from", " ", name, name ? strlen(name) : 0, tail);
 }
 
 size_t binding_ack_confirmed(char* out, size_t cap, const char* name, bool store_required, const char* note) {
     char tail[64];
-    if (store_required) snprintf(tail, sizeof(tail), " confirmed");
-    else snprintf(tail, sizeof(tail), " confirmed (broker only, config_source=%s)", note && note[0] ? note : "bus");
+    if (store_required) {
+        snprintf(tail, sizeof(tail), " confirmed");
+    } else {
+        /* A note that does not fit the tail is not shown cut: the answer says how long it was. */
+        const char* shown = note && note[0] ? note : "bus";
+        int n = snprintf(tail, sizeof(tail), " confirmed (broker only, config_source=%s)", shown);
+        if (n < 0 || (size_t)n >= sizeof(tail))
+            snprintf(tail, sizeof(tail), " confirmed (broker only, config_source=(note of %lu bytes))", (unsigned long)strlen(shown));
+    }
     return bus_ack_echo(out, cap, "bus", "=", name, name ? strlen(name) : 0, tail);
 }
 

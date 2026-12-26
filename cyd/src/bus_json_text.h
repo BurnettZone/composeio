@@ -22,6 +22,7 @@
  * an escape that does not exist, a \u that is not four hex digits, a lone surrogate, \u0000 (a C string cannot hold it),
  * and a result that is not well-formed UTF-8.  (Before, \u0041 was read as the five characters "u0041" and every
  * other escape lost its backslash.)  The room is counted in bytes of the result.
+ * A literal that was begun and is refused leaves its buffer empty; where there is no literal at all, the buffer is not touched.
  *
  * Pure C++ (no ESP-IDF), run by native_mqtt_json and native_mailbox.
  */
@@ -153,8 +154,8 @@ inline int32_t bus_hex4(const char* p) {
     return v;
 }
 
-/* Read the string literal at p into buf (cap bytes, terminator included).  buf holds the text only when Ok. */
-inline BusJsonRead bus_json_read(const char* p, char* buf, size_t cap) {
+/* The reading itself.  It may leave part of a refused text in buf, unterminated: bus_json_read below clears it. */
+inline BusJsonRead bus_json_read_into(const char* p, char* buf, size_t cap) {
     if (!p || *p != '"' || !buf || cap == 0) return BusJsonRead::NotString;
     p++;
     size_t n = 0;
@@ -215,6 +216,19 @@ inline BusJsonRead bus_json_read(const char* p, char* buf, size_t cap) {
     buf[n] = '\0';
     if (!bus_utf8_valid(buf, n)) return BusJsonRead::BadText;
     return BusJsonRead::Ok;
+}
+
+/* Read the string literal at p into buf (cap bytes, terminator included).
+ *   Ok:         buf holds the text, terminated.
+ *   a string literal that was begun and is refused (Unterminated, TooLong, BadEscape, BadText): buf is EMPTY
+ *               (buf[0] = 0).  No part of a refused text is left in it, so a caller that does not look at the answer
+ *               still never sees the head of a text that was refused.
+ *   NotString:  there is no string literal at p (a missing field, a number, null, a bracket): buf is NOT touched, so a
+ *               default the caller put there stays. */
+inline BusJsonRead bus_json_read(const char* p, char* buf, size_t cap) {
+    const BusJsonRead r = bus_json_read_into(p, buf, cap);
+    if (r != BusJsonRead::Ok && r != BusJsonRead::NotString) buf[0] = '\0';
+    return r;
 }
 
 #endif /* BUS_JSON_TEXT_H */

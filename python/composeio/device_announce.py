@@ -15,7 +15,7 @@ THE NAMESPACES
 --------------
 ==============================  ========================================
 ``_device/<id>/heartbeat``      uptime seconds; PRESENCE is the liveness
-``_device/<id>/build``          32-bit fingerprint (see below)  
+``_device/<id>/build``          32-bit fingerprint (see below)
 ``_device/<id>/transport``      packed u8: substrate + default-or-NVS
 ``_device/<id>/scene``          16-bit scene content hash (4 hex digits)
 ``_device/<id>/health``         packed u32: heap KB | reset | link | flags
