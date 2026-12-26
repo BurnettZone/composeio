@@ -24,7 +24,8 @@ from pathlib import Path
 
 import pytest
 
-from .conftest import GOLDEN, MEDIA_RATE, App, RELAY_PATH, load_relay, wait_until
+from .conftest import (GOLDEN, MEDIA_RATE, App, RELAY_PATH, load_relay, pin_send_buffer,
+                       wait_until)
 from .blackbox.mjpeg import Src
 
 REPO = Path(__file__).resolve().parents[3]
@@ -51,6 +52,10 @@ class Throttle:
     def __init__(self, to_port: int, rate: float):
         self.to_port, self.rate = to_port, rate
         self.srv = socket.socket()
+        # On the LISTENING socket, so each accepted one inherits it. Set after accept, macOS lets
+        # a loopback buffer grow on (588,160 bytes read back after 0.9 MB); set here it holds at
+        # 342,972 on macOS, and Linux applies it (doubled, and no longer autotuned).
+        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
         self.srv.bind(("127.0.0.1", 0))
         self.srv.listen(8)
         self.port = self.srv.getsockname()[1]
@@ -62,7 +67,6 @@ class Throttle:
                 c, _ = self.srv.accept()
             except OSError:
                 return
-            c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
             u = socket.create_connection(("127.0.0.1", self.to_port))
             threading.Thread(target=self._pipe, args=(c, u, self.rate), daemon=True).start()
             threading.Thread(target=self._pipe, args=(u, c, None), daemon=True).start()
@@ -292,8 +296,13 @@ def test_on_a_link_slower_than_the_budget_frame_age_stays_bounded(media_broker):
     """Uplink throttled to 250 kB/s, budget 2 MB/s, 30 fps of 32 KB for 10 s. With every frame
     handed to paho the received age rises without limit (to 8 s, 216 packets queued in paho,
     shed 0). Here paho holds at most one frame, shed rises, and the age stops growing: what is
-    left is the path's own buffer (the throttling proxy's receive buffer, about 330 KB on macOS,
-    so about 1.3 s here, plus the sockets), which levels off in the first seconds."""
+    left is the path's own buffer (RISK-MEDIA-AGE-PLATEAU), which levels off in the first
+    seconds. The test fixes that buffer so it cannot keep growing: the publishing socket's send
+    buffer is pinned to 64 KB (Linux reports 128 KB) and the proxy asks 64 KB of receive buffer
+    (Linux 128 KB; macOS holds about 343 KB on loopback), so the age levels off at about 1 to
+    3 s on either system. Left to the OS, the send buffer autotunes, to about 0.5 MB on macOS
+    and toward 4 MB on Linux, where the plateau lies past this run's 10 s and the age was still
+    rising at 8 s (CI run 51873651820)."""
     from composeio.media_lane_mqtt import MQTTMediaLane, MQTTMediaLaneOptions
     broker = media_broker()
     px = Throttle(broker.port, 250_000)
@@ -311,8 +320,11 @@ def test_on_a_link_slower_than_the_budget_frame_age_stays_bounded(media_broker):
         assert wait_until(lambda: pub.is_connected("camera") and sub.is_connected("camera"), 10)
         time.sleep(0.5)
         queued, shed_at = [], {}
-        paho = next(lc.client for key, lc in pub._clients.items()     # the publishing client
-                    if key in ("camera", ("camera", "pub")))
+        publishing = next(lc for key, lc in pub._clients.items()     # the publishing client
+                          if key in ("camera", ("camera", "pub")))
+        paho = publishing.client
+        pin_send_buffer(publishing)
+        connects = publishing.snapshot()["connects"]
         t0[0] = time.monotonic()
         for i in range(300):
             pub.publish_media("camera", "v640", b"\xff\xd8" + bytes(32766),
@@ -328,6 +340,9 @@ def test_on_a_link_slower_than_the_budget_frame_age_stays_bounded(media_broker):
               "late max", max(late, default=None), "late median",
               statistics.median(late) if late else None, "max queued", max(queued),
               "shed", shed_at, pub.counters())
+        snap = publishing.snapshot()
+        assert snap["connects"] == connects and snap["connected"], \
+            f"the publishing connection was replaced, so its send buffer is no longer pinned: {snap}"
         assert len(late) >= 10, "too few frames arrived to judge the age"
         assert statistics.median(late) <= statistics.median(early) + 1000, "the age grows"
         assert max(late) <= 6000, f"frame age is not bounded: {max(late)} ms"

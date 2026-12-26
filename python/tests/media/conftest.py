@@ -46,6 +46,27 @@ def load_relay():
     return mod
 
 
+#: The send buffer a test pins on a publishing lane socket, so the path's buffering is the
+#: test's and not the OS's. A loopback socket's send buffer autotunes: on macOS to about 0.5 MB
+#: during a stall, on Linux toward net.ipv4.tcp_wmem's maximum (4 MB on Ubuntu 24.04). There a
+#: 1.9 MB frame goes into the kernel at once, so it is written to the socket and nothing waits
+#: in paho (CI run 51873651820). Linux doubles a requested SO_SNDBUF; both readings are accepted.
+PINNED_SNDBUF = 65536
+
+
+def pin_send_buffer(lane_client, size: int = PINNED_SNDBUF) -> int:
+    """Pin SO_SNDBUF on ``lane_client``'s connected paho socket and return the size the OS
+    reports. Fails, rather than going on, if there is no socket or the OS kept a larger buffer:
+    a test built on an unpinned buffer would again measure the OS's defaults. The pin lasts
+    for this socket only; a reconnect opens a new one with the OS default."""
+    sock = lane_client.client.socket()
+    assert sock is not None, "the lane connection has no socket to pin"
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, size)
+    got = sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+    assert got <= 2 * size, f"SO_SNDBUF {size} asked, the OS kept {got}"
+    return got
+
+
 def _free_port() -> int:
     s = socket.socket()
     s.bind(("127.0.0.1", 0))

@@ -27,14 +27,17 @@ import pytest
 
 from composeio.media_lane_mqtt import publish_packet_size
 
-from .conftest import GOLDEN, MEDIA_RATE, App, RawWatcher, load_relay, wait_until
+from .conftest import (GOLDEN, MEDIA_RATE, App, RawWatcher, load_relay, pin_send_buffer,
+                       wait_until)
 from .blackbox.mjpeg import Src
 
 SLOW = os.environ.get("COMPOSEIO_MEDIA_SLOW") == "1"
 #: A frame the stalled path cannot take whole, so it is still waiting in paho. Under the local
-#: mosquitto's packet limit (2.1.2 drops a client at 2,000,000 bytes: "oversize packet"); the
-#: proxy's small receive buffer keeps the path from absorbing it (macOS loopback buffers
-#: absorbed all 1.9 MB once without it). Each test asserts the frame is waiting before it goes on.
+#: mosquitto's packet limit (2.1.2 drops a client at 2,000,000 bytes: "oversize packet"). The
+#: path is kept from absorbing it by the proxy's small receive buffer (macOS loopback buffers
+#: absorbed all 1.9 MB once without it) and by the publishing socket's send buffer, pinned by
+#: ``pin_send_buffer`` before each stall (Linux autotunes it to MBs and took all 1.9 MB). Each
+#: test asserts the frame is waiting before it goes on.
 BIG = 1_900_000
 #: The lane's own cap in these tests, above BIG (its default, 1,048,576, would refuse BIG); the
 #: broker's announced Maximum Packet Size, 2,000,000 on this mosquitto, still takes BIG.
@@ -154,6 +157,7 @@ def test_a_disconnect_between_hand_off_and_record_leaves_no_variant_waiting(
             pub.publish_media("camera", "v", b"a" * 100, capture_ms=1)
             time.sleep(0.05)
         assert wait_until(lambda: len(got) >= 4), (len(got), pub.counters())
+        pin_send_buffer(lc)
         px.stalled.set()                                # the uplink stops taking bytes
         pub.publish_media("camera", "v", b"z" * BIG, capture_ms=1)
         time.sleep(0.5)
@@ -213,6 +217,7 @@ def test_a_link_drop_forgets_the_frame_waiting_on_the_socket(media_broker):
         assert wait_until(lambda: pub.is_connected("camera") and sub.is_connected("camera"))
         time.sleep(0.3)
         lc = _pub_client(pub)
+        pin_send_buffer(lc)
         px.stalled.set()
         pub.publish_media("camera", "v", b"z" * BIG, capture_ms=1)
         time.sleep(0.5)
@@ -292,6 +297,7 @@ def test_one_frame_in_flight_per_variant_not_per_lane(media_broker):
         pub.open("camera")
         assert wait_until(lambda: pub.is_connected("camera"))
         time.sleep(0.3)
+        pin_send_buffer(_pub_client(pub))
         px.stalled.set()
         assert pub.publish_media("camera", "a", b"x" * BIG, capture_ms=1) is True
         time.sleep(0.3)
@@ -562,6 +568,7 @@ def test_stop_returns_within_2_s_on_a_stalled_link(media_broker):
         assert wait_until(lambda: lane.is_connected("camera"))
         time.sleep(0.3)
         lc = _pub_client(lane)
+        pin_send_buffer(lc)
         px.stalled.set()
         lane.publish_media("camera", "v", b"z" * BIG, capture_ms=1)
         time.sleep(0.3)

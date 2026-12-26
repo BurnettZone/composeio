@@ -1,4 +1,4 @@
-import os, re, socket, struct, subprocess, sys, threading, time, json, math
+import os, re, shutil, socket, struct, subprocess, sys, threading, time, json, math
 from pathlib import Path
 import pytest
 os.environ["COMPOSEIO_OVERLAY_ENV"] = "none"
@@ -10,6 +10,11 @@ def free_port():
 
 class Broker:
     def __init__(self, d):
+        # mosquitto as the repository's other real-broker tests find it: on PATH (Homebrew's sbin
+        # on macOS, /usr/sbin from apt on the Linux CI job); without it the row is a named skip
+        self.exe = shutil.which("mosquitto")
+        if self.exe is None:
+            pytest.skip("no `mosquitto` on PATH: the black-box real-broker rows of spec 108 were NOT run")
         self.port = free_port()
         self.log = d / "mosq.log"
         conf = d / "mosq.conf"
@@ -18,7 +23,7 @@ class Broker:
         self.conf = conf
         self.start()
     def start(self):
-        self.proc = subprocess.Popen(["/opt/homebrew/sbin/mosquitto", "-c", str(self.conf)],
+        self.proc = subprocess.Popen([self.exe, "-c", str(self.conf)],
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(100):
             try:
