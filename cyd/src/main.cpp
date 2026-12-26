@@ -54,6 +54,7 @@
 #include "capture_http.h"
 #include "config_fallback.h"
 #include "bus_transport.h"
+#include "bus_route.h"
 #include "config_bus.h"
 #include "config_source.h"
 #include "restart.h"
@@ -632,6 +633,8 @@ static void wire_scene(Scene* scene) {
              scene_binding_count(scene), (unsigned)n);
 }
 
+static_assert((int)BusEvent::Kind::Null == kSceneKindNull, "the scene's null kind is the event's null kind");
+
 /* CONTROL-PLANE-ONLY DRAIN — for the pre-scene boot retry loop.
  *
  * ⚠ IT FIXES A LATENT DEFECT, NOT ONLY THE POLL.  The retry loop below spins
@@ -649,6 +652,11 @@ static void wire_scene(Scene* scene) {
 static void drain_control_plane(void) {
     BusEvent ev;
     while (bus_transport().poll(&ev)) {
+        /* nothing here asks about a null, and there is no scene (bus_route.h) */
+        if (bus_route(BusStage::BootDrain, ev.unknown, ev.kind).dest == BusDest::Stop) {
+            ESP_LOGD(TAG, "pre-scene null on %s ignored — no scene yet", ev.ns);
+            continue;
+        }
         if (bus_transport_on_bus_value(ev.ns, (int)ev.kind, ev.num, ev.b,
                                        ev.str))
             continue;
@@ -720,7 +728,8 @@ static uint32_t drain_bus(Scene* scene, int* arrivals) {
          * ALIVE, and losing its attribution because its data was malformed
          * would condemn it for the wrong reason.  It consumes nothing and is
          * therefore not part of the sieve. */
-        if (ev.unknown) {
+        const BusRoute route = bus_route(BusStage::SceneDrain, ev.unknown, ev.kind);      /* bus_route.h */
+        if (route.fresh == BusFresh::Unknown) {
             /* An explicit 0xFD: "alive, and I know that I do not know."  It is
              * CONSUMED here and never routed to the scene — see
              * BusEvent::unknown for why a fourth Kind would arrive at a widget
@@ -728,7 +737,7 @@ static uint32_t drain_bus(Scene* scene, int* arrivals) {
             freshness_note_wire_unknown(ev.ns, now_ms);
             continue;
         }
-        freshness_note_arrival(ev.ns, now_ms);
+        if (route.fresh == BusFresh::Arrival) freshness_note_arrival(ev.ns, now_ms);
 
         switch (ev.kind) {
             case BusEvent::Kind::Number:
@@ -737,9 +746,20 @@ static uint32_t drain_bus(Scene* scene, int* arrivals) {
             case BusEvent::Kind::Bool:
                 ESP_LOGI(TAG, "BUS %s = %s", ev.ns, ev.b ? "true" : "false");
                 break;
+            case BusEvent::Kind::Null:
+                ESP_LOGI(TAG, "BUS %s = null", ev.ns);
+                break;
             default:
                 ESP_LOGI(TAG, "BUS %s = '%s'", ev.ns, ev.str);
                 break;
+        }
+        /* A null is the scene's alone: it reads as an unset name.  It is handed over BEFORE the control-plane sieve,
+         * so no command (restart, transport, config source, binding, announce) is ever asked about one, and the
+         * freshness receiver above has already counted it as a word from its publisher. */
+        if (route.dest == BusDest::SceneNull) {
+            dirty |= scene_on_bus_null(scene, ev.ns, t);
+            (*arrivals)++;
+            continue;
         }
         /* Transport control plane, consumed HERE and never routed to the
          * scene ([CXC-BOARD-HW-UART-SLAVE]). */

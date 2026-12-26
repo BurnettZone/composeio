@@ -80,14 +80,15 @@ size_t bus_value_encode_f32(float v, uint8_t* out) {
     return 5;
 }
 
+size_t bus_value_text_room(size_t cap) {
+    if (cap == 0) return 0;
+    return cap - 1 < kBusFrameMaxString ? cap - 1 : kBusFrameMaxString;
+}
+
 size_t bus_value_encode_str(const char* s, uint8_t* out, size_t cap) {
-    if (!s) return 0;
+    if (!s || cap == 0) return 0;
     size_t n = strlen(s);
-    if (n > kBusFrameMaxString) n = kBusFrameMaxString;   /* Python truncates */
-    if (n + 1 > cap) {
-        if (cap == 0) return 0;
-        n = cap - 1;
-    }
+    if (n > bus_value_text_room(cap)) return 0;           /* refused whole, as Python's TextTooLong */
     out[0] = (uint8_t)n;
     memcpy(out + 1, s, n);
     return n + 1;
@@ -161,8 +162,8 @@ BusValueKind bus_value_decode(const uint8_t* v, size_t n,
      * `str_len == len(data) - 1` branch). */
     if ((size_t)v[0] == n - 1 && utf8_valid(v + 1, n - 1)) {
         if (str && str_cap) {
-            size_t m = n - 1;
-            if (m > str_cap - 1) m = str_cap - 1;
+            const size_t m = n - 1;
+            if (m > str_cap - 1) return BusValueKind::Oversize;   /* refused, never cut */
             memcpy(str, v + 1, m);
             str[m] = '\0';
         }

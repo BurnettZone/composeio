@@ -42,6 +42,7 @@
 #include "asset_reload_bus.h"    /* [CXC-DEVICE-BASELINE-CAP-ASSET-RELOAD] */
 #include "capture_http_fb.h"
 #include "bus_transport.h"
+#include "bus_route.h"
 #include "config_bus.h"
 #include "config_source.h"
 #include "restart.h"
@@ -397,11 +398,12 @@ static uint32_t drain_bus(Scene* scene, int* arrivals) {
         /* THE FRESHNESS RECEIVER SEES EVERY ARRIVAL FIRST, before the
          * control-plane sieve: a peer whose value a later stage rejects is
          * still a peer that is ALIVE ([CXC-FRESH-HEARTBEAT-RX] ordering). */
-        if (ev.unknown) {
+        const BusRoute route = bus_route(BusStage::SceneDrain, ev.unknown, ev.kind);      /* bus_route.h */
+        if (route.fresh == BusFresh::Unknown) {
             freshness_note_wire_unknown(ev.ns, now_ms);
             continue;
         }
-        freshness_note_arrival(ev.ns, now_ms);
+        if (route.fresh == BusFresh::Arrival) freshness_note_arrival(ev.ns, now_ms);
 
         switch (ev.kind) {
             case BusEvent::Kind::Number:
@@ -410,9 +412,18 @@ static uint32_t drain_bus(Scene* scene, int* arrivals) {
             case BusEvent::Kind::Bool:
                 ESP_LOGI(TAG, "BUS %s = %s", ev.ns, ev.b ? "true" : "false");
                 break;
+            case BusEvent::Kind::Null:
+                ESP_LOGI(TAG, "BUS %s = null", ev.ns);
+                break;
             default:
                 ESP_LOGI(TAG, "BUS %s = '%s'", ev.ns, ev.str);
                 break;
+        }
+        /* A null is the scene's alone and is handed over before the control-plane sieve (see main.cpp). */
+        if (route.dest == BusDest::SceneNull) {
+            if (scene) dirty |= scene_on_bus_null(scene, ev.ns, t);
+            (*arrivals)++;
+            continue;
         }
         /* Transport control plane, consumed HERE and never routed to the
          * scene ([CXC-BOARD-HW-UART-SLAVE]). */

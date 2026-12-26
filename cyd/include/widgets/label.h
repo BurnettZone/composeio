@@ -24,6 +24,8 @@ public:
 
     /* Setters */
     void set_text(const char* t) { _text = t; }
+    const char* text() const { return _text; }
+    void set_default_color() { _color_r = 0xE0; _color_g = 0xE0; _color_b = 0xE0; }   /* as built without color: */
     void set_font_size(float s) { _font_size = s; }
     void set_color(uint8_t r, uint8_t g, uint8_t b) {
         _color_r = r; _color_g = g; _color_b = b;

@@ -149,6 +149,20 @@ uint32_t scene_on_bus_value(Scene* scene, const char* ns,
 
 /** True when the last scene_on_bus_value toggled an interactive
  * widget's visibility (caller should scene_register_touch again). */
+/* The `kind` of a bus null (BusEvent::Kind::Null in bus_transport.h, which this header does not include). */
+static constexpr int kSceneKindNull = 3;
+
+/* A bus null arrived for *ns*: every bare binding on that name puts its attribute back to what it held before
+ * the name spoke (the declared default, or what the widget was built with), and an expression that reads the name
+ * reads it as never set.  A null is its own kind of event and is not a value: it is never the empty text, false
+ * or 0.  Returns the dirty band mask, as scene_on_bus_value does; scene_on_bus_value(kind == kSceneKindNull)
+ * is this call. */
+uint32_t scene_on_bus_null(Scene* scene, const char* ns, double t);
+
+/* A built widget by id and whether its scene entry is visible (null when there is none).  For host tests and
+ * serial dumps. */
+Widget* scene_find_widget(Scene* scene, const char* id, bool* visible);
+
 bool scene_touch_dirty(Scene* scene);
 
 /* ------------------------------------------------------------------ *

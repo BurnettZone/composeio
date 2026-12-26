@@ -26,6 +26,8 @@
 #include "nvs.h"
 
 #include "bus_mailbox.h"
+#include "bus_route.h"
+#include "bus_text_refusal.h"
 
 static const char* TAG = "bus_uart";
 
@@ -240,6 +242,15 @@ static volatile uint32_t s_rx_frame_errors = 0;
  * that detects a real baud mismatch. */
 static volatile uint32_t s_rx_empty_values = 0;
 
+/* A text longer than the room of an event is refused whole, never cut: the board keeps its last value.  Counted, and
+ * said the first time and then at most once every 10 s with the total (bus_text_refusal.h).  Not a link fault, and
+ * not folded into s_rx_frame_errors for the same reason as the empty value above. */
+static BusTextRefusals s_refused;
+
+/* The sending side of the same rule: a text longer than the room of a frame is not sent (bus_value_encode_str refuses
+ * it), counted here, and said the first time and then at most once every 10 s with the total. */
+static BusTextRefusals s_send_refused;
+
 static const char* ns_for_hash(uint16_t h) {
     for (int i = 0; i < s_sub_count; i++)
         if (s_subs[i].hash == h) return s_subs[i].ns;
@@ -429,8 +440,8 @@ static void deliver(const BusFrame& f) {
              * path.  That one-word ambiguity is exactly how this decodes
              * correctly on the tier that wrote it and vanishes on the next.
              *
-             * The `None` case returns early because an empty value means "no
-             * state".  Folding unknown into it would SILENTLY DISCARD the one
+             * The `None` case delivers an empty State as a null and drops every
+             * other empty message.  Folding unknown into it would SILENTLY DISCARD the one
              * message whose entire content is "do not believe me" — the
              * failure this whole change exists to prevent, reintroduced by an
              * early return.
@@ -441,6 +452,13 @@ static void deliver(const BusFrame& f) {
             ev.num = 0;
             break;
         case BusValueKind::None:
+            /* An empty value on a STATE is a null (Python: encode_value(None) is b"" and decode_value(b"") is
+             * None): it is delivered as its own kind of event and skips the restart intercept below.  Any other
+             * message type with an empty value has no state to deliver: */
+            if (bus_empty_is_null(f.type)) {
+                ev.kind = BusEvent::Kind::Null;
+                break;
+            }
             /* Python decodes an empty value to None — no state to deliver.
              * COUNTED AND SAID OUT LOUD, because until this line a value the
              * leaf discarded and a value never sent looked identical from
@@ -461,6 +479,13 @@ static void deliver(const BusFrame& f) {
                 }
             }
             return;
+        case BusValueKind::Oversize:
+            if (s_refused.note(esp_timer_get_time()))
+                ESP_LOGW(TAG, "%s: text of %u bytes is longer than the %u this board holds - dropped, the last value "
+                         "stays (%lu refused in total; one line every 10 s at most)",
+                         ns, (unsigned)f.value_len - 1, (unsigned)sizeof(ev.str) - 1,
+                         (unsigned long)s_refused.total);
+            return;
         case BusValueKind::Raw:
             ESP_LOGW(TAG, "%s: %u value bytes this codec will not guess "
                      "at — dropped", ns, (unsigned)f.value_len);
@@ -471,7 +496,8 @@ static void deliver(const BusFrame& f) {
      * restart command is consumed at RECEIVE time so the boot-loop guard
      * sees the true arrival time and a restart works even if the render
      * loop is wedged. */
-    if (restart_on_bus_value(ev.ns, (int)ev.kind, ev.num, ev.b, ev.str,
+    if (bus_route(BusStage::Receive, ev.unknown, ev.kind).dest == BusDest::Sieve &&
+        restart_on_bus_value(ev.ns, (int)ev.kind, ev.num, ev.b, ev.str,
                              (uint32_t)(esp_timer_get_time() / 1000)))
         return;
 
@@ -697,7 +723,15 @@ public:
     void publish_state(const char* ns, const char* value) override {
         if (!value) return;
         uint8_t v[1 + kBusFrameMaxString];
-        size_t n = bus_value_encode_str(value, v, sizeof(v));
+        size_t n = 0;
+        bool say = false;
+        if (!bus_send_text(s_send_refused, esp_timer_get_time(), value, v, sizeof(v), &n, &say)) {
+            if (say)
+                ESP_LOGW(TAG, "%s: text of %u bytes is longer than the %u a frame carries - not sent (%lu refused in "
+                         "total; one line every 10 s at most)", ns, (unsigned)strlen(value),
+                         (unsigned)bus_value_text_room(sizeof(v)), (unsigned long)s_send_refused.total);
+            return;
+        }
         send(ns, BusMessageType::State, v, n);
         ESP_LOGI(TAG, "PUBLISH %s = %s", ns, value);
     }

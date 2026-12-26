@@ -164,6 +164,9 @@ int ReactiveCore::_arrival(const char* ns, const CoreValue& value,
     }
     _store(ns, value);
 
+    /* A null (kind Missing, only through on_bus_null, which needs the unset sink): a bare binding on the name
+     * has no value to show */
+    const bool is_null = value.kind == CoreValue::Kind::Missing && _unset_sink;
     int fired = 0;
     for (auto& bp : _bindings) {
         Binding& b = *bp;
@@ -171,6 +174,14 @@ int ReactiveCore::_arrival(const char* ns, const CoreValue& value,
         for (const auto& dep : b.deps)
             if (dep == ns) { reads = true; break; }
         if (!reads) continue;
+
+        if (is_null && !b.bare_ns.empty()) {
+            b.has_last = false;               /* the same value after a null must fire again */
+            fired++;
+            _unset_sink(_unset_user, b.output_ns.c_str());
+            fired += _arrival(b.output_ns.c_str(), CoreValue::missing(), depth + 1);
+            continue;
+        }
 
         DslValue result;
         if (!_evaluate(b, result)) continue;
@@ -189,9 +200,7 @@ int ReactiveCore::_arrival(const char* ns, const CoreValue& value,
     return fired;
 }
 
-int ReactiveCore::on_bus_value(const char* ns, const CoreValue& value,
-                               double t) {
-    if (!ns || !*ns) return 0;
+void ReactiveCore::_begin_tick(double t) {
     /* One external arrival == one tick: dt is the gap to the previous
      * tick (0.0 on the first), runtime.tick semantics. */
     _cur_dt = _ticked ? (t > _last_tick_t ? t - _last_tick_t : 0.0) : 0.0;
@@ -199,5 +208,17 @@ int ReactiveCore::on_bus_value(const char* ns, const CoreValue& value,
     _last_tick_t = t;
     _ticked = true;
     _eval_error.clear();
+}
+
+int ReactiveCore::on_bus_value(const char* ns, const CoreValue& value,
+                               double t) {
+    if (!ns || !*ns) return 0;
+    _begin_tick(t);
     return _arrival(ns, value, 0);
+}
+
+int ReactiveCore::on_bus_null(const char* ns, double t) {
+    if (!ns || !*ns || !_unset_sink) return 0;
+    _begin_tick(t);
+    return _arrival(ns, CoreValue::missing(), 0);
 }

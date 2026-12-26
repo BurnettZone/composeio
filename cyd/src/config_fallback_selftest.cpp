@@ -41,8 +41,13 @@ int main() {
      * that fail to build.  The store answers `store` (0 = away).  Mirrors try_fetch_scene in main.cpp. */
     const int kEmptyBody = 1000000;   /* the store answers 200 with nothing in it */
     const int kWhiteBody = 1000001;   /* the store answers 200 with only white space in it */
-    /* A file as the fake store hands it to config_pick_scene (the real two-file fetch): a number is a scene (text "#<n>"), 0 is a
-     * missing file (404, 500, no answer), the two special numbers are bodies that hold no scene. */
+    /* Answers that give http_fetch nothing but are not a missing file (status in the table of the body() below). */
+    const int kE500 = 1000002, kE403 = 1000003, kE410 = 1000004, kNoAnswer = 1000005, kUnreadable = 1000006;
+    const int kFailures[] = {kE500, kE403, kE410, kNoAnswer, kUnreadable};
+    /* A file as the fake store hands it to config_pick_scene (the real two-file fetch), with the status http_fetch would leave: a
+     * number is a scene (text "#<n>", status 200), 0 is a missing file (404), kEmptyBody and kWhiteBody are 200 bodies that hold
+     * no scene, the others are failures that are not a 404: another status (nothing read), no answer (status 0), a 200 whose body
+     * could not be read (status 200, no text). */
     struct Board {
         int running = 0;          /* R: bytes of the scene that runs, 0 = none yet */
         bool stale = false;       /* S */
@@ -52,9 +57,10 @@ int main() {
         bool published = false;   /* the mark as last given to the announcer */
         int store_ok = 0;         /* times a fetch confirmed a trial's store check (bus_binding_note_store_ok) */
         int default_asked = 0;    /* times the default file was asked for */
-        static char* body(int n, size_t* len) {
+        static char* body(int n, size_t* len, int* status) {
             *len = 0;
-            if (n == 0) return nullptr;
+            *status = n == 0 ? 404 : n == kE500 ? 500 : n == kE403 ? 403 : n == kE410 ? 410 : n == kNoAnswer ? 0 : 200;
+            if (n == 0 || n == kE500 || n == kE403 || n == kE410 || n == kNoAnswer || n == kUnreadable) return nullptr;
             char buf[32];
             const char* t = buf;
             if (n == kEmptyBody) t = "";
@@ -67,8 +73,8 @@ int main() {
         /* own: the answer for the board's own file; def: the answer for the default file (only asked after a missing own file) */
         void poll(int own, bool trial = false, int def = 0) {
             size_t len = 0;
-            char* t = config_pick_scene([&](size_t* n) { return body(own, n); },
-                                        [&](size_t* n) { ++default_asked; return body(def, n); }, &len);
+            char* t = config_pick_scene([&](size_t* n, int* st) { return body(own, n, st); },
+                                        [&](size_t* n, int* st) { ++default_asked; return body(def, n, st); }, &len);
             int store = 0;
             if (t) { store = t[0] == '#' ? atoi(t + 1) : kEmptyBody; free(t); }   /* a text that is no scene would be built: it counts as bytes */
             if (store == 0) {
@@ -118,11 +124,13 @@ int main() {
     CHECK(!config_body_usable("", 0) && !config_body_usable(nullptr, 0));
     CHECK(!config_body_usable("\n", 1) && !config_body_usable(" \t\r\n\v\f ", 6));          /* only white space is empty */
     CHECK(config_body_usable("a", 1) && config_body_usable("\n a\n", 4) && config_body_usable("#", 1));
-    CHECK(config_classify(nullptr, 0) == ConfigAnswer::Failed);
-    CHECK(config_classify("", 0) == ConfigAnswer::Empty && config_classify(" \n", 2) == ConfigAnswer::Empty);
-    CHECK(config_classify("x", 1) == ConfigAnswer::Scene);
+    CHECK(config_classify(nullptr, 0, 404) == ConfigAnswer::Missing);                    /* only a 404 is a missing file */
+    for (int st : {0, 200, 201, 204, 206, 301, 403, 410, 500, 503}) CHECK(config_classify(nullptr, 0, st) == ConfigAnswer::Failed);
+    CHECK(config_classify("", 0, 200) == ConfigAnswer::Empty && config_classify(" \n", 2, 200) == ConfigAnswer::Empty);
+    CHECK(config_classify("x", 1, 200) == ConfigAnswer::Scene);
     CHECK(!config_default_file_after(ConfigAnswer::Scene) && !config_default_file_after(ConfigAnswer::Empty));
-    CHECK(config_default_file_after(ConfigAnswer::Failed));
+    CHECK(config_default_file_after(ConfigAnswer::Missing));
+    CHECK(!config_default_file_after(ConfigAnswer::Failed));                              /* a failure is not a 404 */
     for (int empty : {kEmptyBody, kWhiteBody}) {
         {   /* the own file is empty at boot, the default file exists: two such answers load the stored copy, nothing is replaced */
             Board b; b.cache = 7;
@@ -151,7 +159,7 @@ int main() {
             CHECK(b.running == 7 && b.stale && b.store_ok == 0 && b.default_asked == 2);
         }
     }
-    {   /* the own file is missing (404, 500, no answer) and the default file is a scene: it runs, as before */
+    {   /* the own file is missing (404) and the default file is a scene: it runs, as before */
         Board b; b.cache = 7; b.poll(0, false, 9);
         CHECK(b.running == 9 && b.cache == 9 && b.store_ok == 1 && b.default_asked == 1);
         Board t; t.cache = 7; t.poll(0, true, 9);                                  /* in a trial it confirms the store check */
@@ -166,6 +174,32 @@ int main() {
         CHECK(b.running == 8 && b.cache == 8 && b.default_asked == 0);
         b.poll(-3, false, 9);
         CHECK(b.running == 8 && b.cache == 8 && b.default_asked == 0);
+    }
+    for (int f : kFailures) {
+        {   /* the own file fails without a 404 (500, 403, 410, no answer, unreadable 200), the default file exists: it is NOT asked,
+             * at boot two such failures load the stored copy, nothing is replaced and nothing is stored */
+            Board b; b.cache = 7;
+            b.poll(f, false, 9); CHECK(b.running == 0 && !b.stale);
+            b.poll(f, false, 9); CHECK(b.running == 7 && b.stale && b.published);
+            CHECK(b.store_ok == 0 && b.cache == 7 && b.default_asked == 0);
+        }
+        {   /* while a scene runs: the poll keeps what runs, the default never takes its place, the copy stays */
+            Board b; b.cache = 7; b.poll(7, false, 9);
+            b.poll(f, false, 9); b.poll(f, false, 9); b.poll(f, false, 9);
+            CHECK(b.running == 7 && !b.stale && b.cache == 7 && b.store_ok == 1 && b.default_asked == 0);
+        }
+        {   /* a trial: such an answer never confirms the store check and the default is not asked */
+            Board b; b.cache = 7; b.poll(f, true, 9); b.poll(f, true, 9); b.poll(f, true, 9);
+            CHECK(b.running == 0 && b.store_ok == 0 && b.default_asked == 0);
+        }
+        {   /* the own file is missing (404) and the default file fails in this way: a failed fetch, the default WAS asked */
+            Board b; b.cache = 7; b.poll(0, false, f); b.poll(0, false, f);
+            CHECK(b.running == 7 && b.stale && b.store_ok == 0 && b.default_asked == 2);
+        }
+        {   /* a good fetch after a failure of this kind runs the own file, as always */
+            Board b; b.cache = 7; b.poll(f, false, 9); b.poll(8, false, 9);
+            CHECK(b.running == 8 && b.cache == 8 && b.default_asked == 0 && b.store_ok == 1);
+        }
     }
     CHECK(live_texts == 0);                                           /* every text that was not handed on was freed */
     printf(fails ? "config_fallback: %d FAILED\n" : "config_fallback: all pass\n", fails);

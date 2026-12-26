@@ -844,6 +844,12 @@ static void drain(BusTransport& bus) {
                              ? bus_message_type_name(ev.type) : "?",
                          ev.scope);
                 break;
+            case BusEvent::Kind::Null:
+                ESP_LOGI(TAG, "RX  %s = null  (type=%s scope=%s)", ev.ns,
+                         bus_message_type_name(ev.type)
+                             ? bus_message_type_name(ev.type) : "?",
+                         ev.scope);
+                break;
         }
     }
 }
