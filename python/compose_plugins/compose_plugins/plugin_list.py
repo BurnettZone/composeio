@@ -462,7 +462,8 @@ def check_sources(sources: object) -> "tuple[ListSource, ...]":
         if source.name in seen:
             raise SourcesRefused(f"the name of source {n} is used twice") from None
         seen.add(source.name)
-    return sources
+    # both are shown: the values themselves, never what the host's own str subclass makes of them
+    return tuple(ListSource(str.__str__(s.name), str.__str__(s.address)) for s in sources)
 
 
 # --------------------------------------------------------------------------- #
@@ -739,7 +740,7 @@ def artifact_problem(url: object, repository: object) -> "str | None":
         return ("expected https://github.com/<repository>/releases/download/<tag>/<file>, "
                 "for example https://github.com/owner/name/releases/download/v1.0.0/x.whl")
     if m.group(1).lower() != repository.lower():
-        return f"the release is not of this entry's repository {str.__str__(repository)}"
+        return "the release is not of this entry's repository"
     return None
 
 

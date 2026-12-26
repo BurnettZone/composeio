@@ -366,7 +366,8 @@ free text. It is built only from:
 A custom transport's own message is not shown, only its class name, because the library cannot tell
 what a text it did not build holds; a `TransportError` it raises keeps its code, and its `part`
 becomes the address that was asked for. A refusal is raised `from None`, so a logged traceback holds
-no original exception. A list's own texts (names, descriptions) are shown on the page as its content.
+no original exception. A list's own texts (names, descriptions, requirements) are shown on the page as
+its content.
 A reason of an invalid entry names the field at fault, and quotes a duplicated domain or an unknown
 key only when it is a plain word; otherwise it says that it is withheld.
 
