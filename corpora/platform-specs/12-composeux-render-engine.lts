@@ -341,6 +341,63 @@ The platform backend implements these drawing functions. All coordinates are in 
 - changed-by: CXC-RM-CO-PATTERN-TILE-CACHE-SPEC
 - see-also: [CXC-R-DRAW-SAMPLING-LIMIT]
 
+### Pixel rows: Canvas.blit_rows / blit_rows_default [CXC-R-DRAW-BLIT-ROWS]
+
+- definition: `Canvas.blit_rows(x, y, rows)` draws the `PixelRows` `rows` (rows of pixels, tightly packed with no row padding, opaque, format `rgb565be`: 16 bits a pixel, red 5 / green 6 / blue 5, high byte first) with its top-left pixel at (x, y), one unit square a pixel, under the current clip, transform and opacity exactly as `fill_rect` would draw them. It answers True when it drew or the picture was empty (w or h is 0), False for bad input. `blit_rows_default(x, y, rows)` is the generic implementation, which draws runs of equal pixels with `fill_rect` inside `save()` / `restore()`; a backend override may call it for a case it does not speed up.
+- x-requirement-position-type: x and y MUST each be a `numbers.Integral` and not a bool. Anything else (None, a str, a float, a bool, `np.float64`, `np.bool_`, a complex number) raises TypeError, in Python. numpy integers are integers as positions (`np.int64(3)` is taken as 3), but not as `PixelRows` sizes: `w` and `h` must be an `int` (not a bool) from 0 to 32767, and a numpy integer there makes the picture bad.
+- x-requirement-bad-input: Bad picture data (not a `PixelRows`, an unknown format, a size that is not an int or is outside 0 to 32767 including a negative one, a buffer shorter than w * h * bytes of the format) and a position out of range (|n| > 32767, the largest being 32767 either way) never raise and answer False, with nothing drawn. A position out of range is bad input also for an empty picture. A buffer longer than needed is allowed and the rest is not read. An empty picture at valid positions draws nothing and answers True.
+- x-requirement-order: Both positions are typed before either is ranged, and both before any arithmetic on them, so a wrong type wins over a position out of range in the other argument and over a bad picture: the TypeError is raised whatever `rows` holds, while a bad picture with valid positions answers False.
+- x-requirement-save-rule: The TypeError is raised before anything is drawn or saved, so the canvas is as it was: no `save()` call, no read or write of the fill paint, no `fill_rect`, and the gradient, pattern paint, shadow, save depth and pixels unchanged. Otherwise the save stack, the fill colour, the shadow and the gradient are as the caller left them after the call, also when a refused call or a failing draw call ends it.
+- x-skia: `SkiaCanvas.blit_rows` calls `_blit_position(x, y)` first (a TypeError leaves the canvas untouched), then keeps the fill colour, the gradient paint, the pattern paint and the shadow it finds, calls `blit_rows_default`, and puts the four back in a `finally`, also when a draw call fails half way. It must, because the Skia canvas's own `save()` / `restore()` cover the transform and the clip but not the fill colour, the shadow or the gradient. The default keeps the paint promise only on a backend whose `save()` / `restore()` cover the paint; a canvas that inherits the default and whose `save()` does not cover it does not keep the promise.
+- scope: The TypeError rule is Python's. The embedded canvas contract (`cyd/include/canvas.h`, `check_blit_rows`) takes ints and says nothing about wrong types.
+- rationale: EMPTY
+- x-source: as built, PR #108; python/composeio/render/canvas.py (`blit_rows`, `blit_rows_default`, `_blit_position`, `PixelRows`), python/composeio/render/skia_backend.py (`SkiaCanvas.blit_rows`)
+- x-test: python/tests/render/test_canvas_blit_rows.py::test_a_wrong_typed_position_raises_type_error_and_nothing_is_drawn; python/tests/render/test_canvas_blit_rows.py::test_a_type_error_leaves_the_skia_canvas_untouched; python/tests/render/test_canvas_blit_rows.py::test_bad_input_draws_nothing_answers_false_and_never_raises; python/tests/render/test_canvas_blit_rows.py::test_a_position_outside_the_bound_is_bad_input_nothing_drawn_before_any_fill; python/tests/render/test_canvas_blit_rows.py::test_a_wrong_type_wins_over_a_position_out_of_range_and_a_bad_picture_is_not_a_type_error; python/tests/render/test_canvas_blit_rows.py::test_a_numpy_integer_position_is_taken_as_the_int_it_is; python/tests/render/test_canvas_blit_rows.py::test_the_skia_canvas_gives_back_the_callers_fill_colour_shadow_and_gradient_after_a_blit; python/tests/render/test_canvas_blit_rows.py::test_the_callers_paint_is_back_also_when_a_draw_call_fails_half_way; python/tests/render/test_canvas_blit_rows.py::test_a_blit_that_is_refused_leaves_the_paint_too
+- part-of: [CXC-R-DRAW-CONTRACT]
+- see-also: [CXC-R-DRAW-BLIT-ROWS-EVIDENCE], [CXC-R-DRAW-PATTERN-SHADER], [CXC-R-DRAW-SAVE-LAYER]
+- x-limit-transform: the position bound of 32767 holds for the positions given, before any transform. A very large scale can overflow afterwards, as a plain `fill_rect` can; the bound does not prevent that. The comment on `kMaxPixelRowsPos` in `cyd/include/canvas.h` says the same. No test of this limit is named: EMPTY.
+
+#### A wrong-typed position [SCEN-R-DRAW-BLIT-ROWS-WRONG-TYPED-POSITION]
+
+- when: blit_rows or blit_rows_default is called with x or y (or both) a None, a str, a float, a bool, a list, a tuple, bytes, an object, NaN, infinity, np.float64, np.bool_ or a complex number, with any picture argument (a good picture, an empty one, one of an unknown format, or None), also when the other position is out of range
+- then: TypeError is raised, no fill_rect runs and no pixel changes; on the Skia canvas the fill paint is not read, no save() happens, and the gradient, pattern paint, shadow, save depth and pixels are as they were
+- x-test: python/tests/render/test_canvas_blit_rows.py::test_a_wrong_typed_position_raises_type_error_and_nothing_is_drawn; python/tests/render/test_canvas_blit_rows.py::test_a_type_error_leaves_the_skia_canvas_untouched
+- part-of: [CXC-R-DRAW-BLIT-ROWS]
+
+#### A picture that is not valid [SCEN-R-DRAW-BLIT-ROWS-BAD-PICTURE]
+
+- when: blit_rows is called at a valid position with a picture that is not a PixelRows, has an unknown format, a negative, oversized, float, str, bool or None size, or a buffer shorter than its size needs
+- then: it does not raise, answers False, and draws nothing
+- x-test: python/tests/render/test_canvas_blit_rows.py::test_bad_input_draws_nothing_answers_false_and_never_raises
+- part-of: [CXC-R-DRAW-BLIT-ROWS]
+
+#### A position beyond 32767 [SCEN-R-DRAW-BLIT-ROWS-POSITION-OUT-OF-RANGE]
+
+- when: blit_rows or blit_rows_default is called with an int x or y of absolute value above 32767 (32768, 2**31, 2**40, 10**400 and their negatives), with a good picture or an empty one
+- then: it does not raise, answers False, and runs no fill_rect before answering; a position of exactly 32767 or -32767 is accepted, answers True, and draws what falls on the surface
+- x-test: python/tests/render/test_canvas_blit_rows.py::test_a_position_outside_the_bound_is_bad_input_nothing_drawn_before_any_fill; python/tests/render/test_canvas_blit_rows.py::test_the_edges_of_the_range_are_accepted_and_far_off_the_surface
+- part-of: [CXC-R-DRAW-BLIT-ROWS]
+
+#### A wrong type beside a far position [SCEN-R-DRAW-BLIT-ROWS-TYPE-BEFORE-RANGE]
+
+- when: blit_rows is called with one position of the wrong type and the other beyond 32767, or with a far position and a picture that is None, of an unknown format, or not a PixelRows
+- then: a wrong-typed position raises TypeError whichever argument is out of range; a far position with a bad picture answers False
+- x-test: python/tests/render/test_canvas_blit_rows.py::test_a_wrong_type_wins_over_a_position_out_of_range_and_a_bad_picture_is_not_a_type_error
+- part-of: [CXC-R-DRAW-BLIT-ROWS]
+
+### Evidence slots: pixel rows [CXC-R-DRAW-BLIT-ROWS-EVIDENCE]
+
+- x-slot-purpose: per [DX-SPEC-CARRIES-ITS-EVIDENCE], every slot stays `EMPTY` until a real run fills it. `EMPTY` is the record that it has not run.
+- x-tests-python-blit-rows: ran at main ce313e61a5ed, Python on macOS with SDL_VIDEODRIVER=dummy: python/tests/render/test_canvas_blit_rows.py, 239 passed (the writer of this node ran it). The builder reported the same count, 239, for the same file. The tests cover the pixels against the C++ canvases' golden picture, the byte order, the clip, transform and opacity, the paint put back on the Skia canvas, bad input, the position bound and its edges, and the wrong-typed position.
+- x-tests-python-media-view: ran at main ce313e61a5ed: python/tests/render/test_media_view.py, 270 passed (the writer of this node ran it), covering the widget that calls blit_rows ([CXC-PRIM-MEDIA-VIEW-TIER]).
+- x-source: as built, PR #108; the two test files above
+- x-tier-embedded-cpp: EMPTY
+- x-tier-embedded-wrong-type-rule: EMPTY
+- x-golden-skia-blit-rows-other-platform: EMPTY
+- x-glass-gate: EMPTY
+- x-limit-python-only: Python only so far: no run of the C++ canvases (`cyd/include/canvas.h`, `check_blit_rows`) and no run on an embedded device is recorded in this node.
+- part-of: [CXC-R-DRAW-BLIT-ROWS]
+
 ### [CXC-R-DRAW-SAMPLING-LIMIT] Known limit: linear-filtered sampling under rotation is not bit-identical across Skia builds
 
 - known-limit: [A] architect, 2026-12-02: linear-filtered image sampling under rotation is NOT bit-identical across Skia builds. Measured between macOS arm64 and linux aarch64 (Raspberry Pi 5), both skia-python 144.0.post2: the same unrotated or axis-aligned draws are identical, but a plain `draw_image` under rotate/scale with linear sampling differed in 12 of 18 transforms (1 to 37 pixels, max channel delta 4), with a byte-identical source image; the tile images of the pattern path were identical and only the filtered sample differed (nearest sampling identical in the sweep, cubic differed). The cause is not confirmed.
