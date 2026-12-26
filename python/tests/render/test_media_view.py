@@ -1283,6 +1283,34 @@ def test_the_pause_starts_over_however_a_connection_ends_after_a_picture(feeds, 
     assert w._slot.view().seq >= 5
 
 
+@pytest.mark.parametrize("ending, error", [
+    (lambda h, srv: None, "cut: end"),                       # the server closes: end of file
+    (lambda h, srv: _reset(h), "ConnectionResetError"),      # the real reset
+], ids=["close", "reset"])
+def test_the_pause_starts_over_when_a_rejected_part_follows_a_picture(feeds, monkeypatch, ending, error):
+    """A part that is no picture, after a picture on the same connection, does not take the picture back: the
+    connection still gave an accepted picture, so the pause after it is the first pause again."""
+    monkeypatch.setattr(mv, "BACKOFF_FIRST", 0.05)
+    monkeypatch.setattr(mv, "BACKOFF_MAX", 1.0)
+    waits = _record_pauses(monkeypatch, stop_after=5)
+    seen = {}
+
+    def behave(h, srv, idx):
+        head(h)
+        part(h, jpeg())
+        wait_for(lambda: seen["widget"]._slot.view().seq > idx)       # the feed has taken the picture
+        part(h, b"not a picture")
+        wait_for(lambda: seen["widget"]._box.feed.rejected > idx)     # and has turned the next part away
+        ending(h, srv)
+
+    w = feeds.widget(feeds(behave), **LONG)
+    seen["widget"] = w
+    assert wait_for(lambda: len(waits) >= 5), waits
+    assert [pause for pause, _ in waits] == [0.05] * 5, waits                     # no pause grew
+    assert all(kind == error for _, kind in waits), waits
+    assert w._slot.view().seq >= 5 and w._box.feed.rejected >= 5                 # each connection gave both parts
+
+
 # One failed attempt after another must wait longer each time, whatever the attempt failed on: a kind of failure
 # that started the pause over would ask its source four times a second for ever.
 
