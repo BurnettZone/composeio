@@ -93,6 +93,7 @@ from composeio.transport import (
     PRIORITY_BITS, WIRE_TYPE_CODE_BITS,
     message_type_for_wire_code, priority_for, wire_code_for_type,
 )
+from composeio.transport_uart import TextRefusals, TextTooLong
 from composebus.transport import (
     ActuationAllowMixin, claim_namespace_hash, is_relayed, namespace_hash,
 )
@@ -409,6 +410,8 @@ class CANTransport(ActuationAllowMixin, Transport):
         # Counters (read-only by convention; integers that only rise).
         self.hash_collisions = 0
         self.oversize_refused = 0
+        #: Texts over the 200 a framed value holds: they have no wire form at all (also counted in oversize_refused).
+        self.refused_texts = TextRefusals()
         self.own_src_seen = 0
         self.relayed_send_refused = 0
         #: Always 0: a CAN frame carries no gw, ttl_ms or present_at, so it
@@ -505,8 +508,12 @@ class CANTransport(ActuationAllowMixin, Transport):
         return priority_for(message.namespace, message.type)
 
     def encoded_size(self, message: BusMessage) -> int:
-        """The length of the CAN frame data for this message."""
-        return len(self._encode_value(message.value))
+        """The length of the CAN frame data for this message. A text too long to have a wire form is not encoded: the size
+        it would take is returned (always over 8), so a size check refuses it like any other oversize state."""
+        try:
+            return len(self._encode_value(message.value))
+        except TextTooLong as exc:
+            return 1 + exc.size
 
     # -- lifecycle ---------------------------------------------------------- #
     def start(self) -> None:
@@ -625,7 +632,17 @@ class CANTransport(ActuationAllowMixin, Transport):
         # The SIZE CHECK COMES FIRST ([REQ-CAN-OVERSIZE-STATE]): a message refused
         # for its size sends nothing, so it must not claim its name's hash
         # either, or a later colliding name that could be sent is refused.
-        data = self._encode_value(message.value)
+        try:
+            data = self._encode_value(message.value)
+        except TextTooLong as exc:
+            # Too long to have a wire form at all (over WIRE_TEXT_ROOM): refused like any other oversize state, and
+            # said the first time and then one line in 10 s, so a repeated state does not fill the log.
+            self.oversize_refused += 1
+            if self.refused_texts.note():
+                logger.warning(
+                    "CAN: %s: %s - DROPPED, not truncated: refused (oversize_refused=%d; one line every %d s at most).",
+                    message.namespace, exc, self.oversize_refused, int(TextRefusals.LOG_INTERVAL_S))
+            return
         if not check_state_size(len(data), self.profile.link):
             # HONEST DEGRADATION, not silent truncation: a classic CAN frame is
             # 8 bytes and no fragmenter ships ([REQ-CAN-OVERSIZE-STATE]).

@@ -107,7 +107,12 @@ static constexpr int BUS_EVENT_STR_CAP =
         : BUS_EVENT_STR_CAP_CAN;
 
 struct BusEventBase {
-    enum class Kind : uint8_t { Number, Bool, String };
+    /* Null: the publisher says "nothing set".  It is its own kind, never the empty text, false or 0: a null event
+     * carries num 0 and an empty str only so that a reader that forgets to look at `kind` reads nothing at all.
+     * Only the scene is told about one (scene_on_bus_null); every control consumer is asked about values, so the
+     * drains hand a null to the scene before the control-plane sieve and the transports skip their receive-time
+     * intercepts for it.  Its int value is kSceneKindNull in compose_scene.h. */
+    enum class Kind : uint8_t { Number, Bool, String, Null };
 };
 
 template <int STR>

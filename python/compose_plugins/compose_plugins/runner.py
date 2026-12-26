@@ -78,6 +78,7 @@ from typing import Any, Callable, ClassVar, Iterable, Iterator
 from composebus.transport import BusMessage, MessageType, Transport
 
 from .errors import PluginContractRefusal
+from .kernel_calls import kernel_call
 from .manifest import is_notice, notice_covers
 from .weight import DIGITS_MAX, MESSAGE_WEIGHT_MAX, has_long_digit_run, is_too_heavy, too_heavy_unparsed
 
@@ -354,6 +355,12 @@ class _TrackingBus:
         self._subs.append(("pattern", pattern, callback))
         return self._bus.subscribe_pattern(pattern, callback)
 
+    def subscribe_receipts(self, name, callback):
+        # A composebus without the call (PyPI's 0.1.6) is named, never a bare AttributeError.
+        call = kernel_call(self._bus, "subscribe_receipts")
+        self._subs.append(("receipt", name, callback))
+        return call(name, callback)
+
     def on_message(self, callback):
         self._subs.append(("message", "", callback))
         return self._bus.on_message(callback)
@@ -365,6 +372,8 @@ class _TrackingBus:
                     self._bus.unsubscribe_pattern(name, cb)
                 elif kind == "message":
                     self._bus.off_message(cb)
+                elif kind == "receipt":
+                    self._bus.unsubscribe_receipts(name, cb)
                 else:
                     ns = self._bus.get_namespace(name)
                     if ns is None:

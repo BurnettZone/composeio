@@ -68,10 +68,23 @@ static constexpr int kMaxSceneBindings = 24;
 
 /* One live reactive binding: a core output routed to a widget attr.
  * The core's synthetic output namespace is "b<index>". */
+/* What a bus null puts the attribute back to (SceneBinding::prior).  The declared default is not copied: the
+ * binding points at its node in the scene's YAML, which lives as long as the scene.  4 bytes a binding in all. */
+enum : uint8_t {
+    kPriorBuilt = 0,              /* nothing declared: what the widget builder gave the attribute (reactive_unset_value) */
+    kPriorDefault,                /* the declared default, read again from the scene                                      */
+    kPriorFloat,                  /* geometry, rotation, scale: the one number noted when the binding was wired            */
+};
+
 struct SceneBinding {
     int entry;                    /* index into Scene::entries          */
     RAttr attr;
+    uint8_t prior;                /* kPrior*: what a bus null puts back  */
     const char* attr_name;        /* static string (candidate table)    */
+    union {
+        const YamlNode* dflt;     /* kPriorDefault                      */
+        float own;                /* kPriorFloat                        */
+    };
     char text[64];                /* owned storage for string attrs     */
 };
 
@@ -277,7 +290,7 @@ static void describe_dsl_value(const DslValue& v, char* buf, size_t n) {
  * unchanged visible).  reactive_apply.h owns the pure decisions; this
  * is the thin widget-setter dispatch. */
 static uint32_t apply_binding_value(Scene* s, int bi, const DslValue& v,
-                                    bool log) {
+                                    bool log, bool clear = false) {
     SceneBinding& b = s->bindings[bi];
     SceneEntry& e = s->entries[b.entry];
     Widget* w = e.widget;
@@ -343,7 +356,10 @@ static uint32_t apply_binding_value(Scene* s, int bi, const DslValue& v,
             }
             break;
         case RAttr::LabelText:
-            if (reactive_format_text(v, b.text, sizeof(b.text))) {
+            if (clear && !strcmp(wt, "led")) {            /* a led built without label: none at all */
+                static_cast<LEDWidget*>(w)->set_label(nullptr);
+                applied = true;
+            } else if (reactive_format_text(v, b.text, sizeof(b.text))) {
                 if (!strcmp(wt, "gauge")) {
                     static_cast<GaugeWidget*>(w)->set_label(b.text);
                     applied = true;
@@ -509,7 +525,15 @@ static uint32_t apply_binding_value(Scene* s, int bi, const DslValue& v,
         case RAttr::FillColor:
         case RAttr::StrokeColor: {
             uint8_t c[4];
-            if (reactive_parse_color(v, c)) {
+            if (clear) {                                  /* a stroke goes back to none */
+                if (!strcmp(wt, "rectangle")) {
+                    static_cast<RectangleWidget*>(w)->clear_stroke();
+                    applied = true;
+                } else if (!strcmp(wt, "circle")) {
+                    static_cast<CircleWidget*>(w)->clear_stroke();
+                    applied = true;
+                }
+            } else if (reactive_parse_color(v, c)) {
                 if (!strcmp(wt, "rectangle")) {
                     auto* r = static_cast<RectangleWidget*>(w);
                     if (b.attr == RAttr::FillColor)
@@ -530,7 +554,15 @@ static uint32_t apply_binding_value(Scene* s, int bi, const DslValue& v,
         }
         case RAttr::TextColor: {
             uint8_t c[4];
-            if (reactive_parse_color(v, c)) {
+            if (clear) {                                  /* the colour the widget was built with */
+                if (!strcmp(wt, "label")) {
+                    static_cast<LabelWidget*>(w)->set_default_color();
+                    applied = true;
+                } else if (!strcmp(wt, "led")) {
+                    static_cast<LEDWidget*>(w)->clear_custom_color();
+                    applied = true;
+                }
+            } else if (reactive_parse_color(v, c)) {
                 if (!strcmp(wt, "label")) {
                     static_cast<LabelWidget*>(w)->set_color(c[0], c[1], c[2]);
                     applied = true;
@@ -678,6 +710,57 @@ static void scene_reactive_sink(void* user, const char* output_ns,
     s->dirty_mask |= apply_binding_value(s, bi, v, true);
 }
 
+/* The declared default of a binding, as the value wiring applies it. */
+static DslValue declared_value(const YamlNode* dflt) {
+    bool bv;
+    float fv;
+    if (dflt->as_bool(bv)) return DslValue::boolean(bv);
+    if (dflt->as_float(fv)) return DslValue::number((double)fv);
+    return DslValue::string(dflt->scalar, strlen(dflt->scalar));
+}
+
+/* Attributes a null puts back by clearing, not by a value: the stroke of a rect or circle, the colour of a
+ * label or led, the label of a led. */
+static bool unset_clears(RAttr attr, const char* wt) {
+    switch (attr) {
+        case RAttr::StrokeColor: return !strcmp(wt, "rectangle") || !strcmp(wt, "circle");
+        case RAttr::TextColor:   return !strcmp(wt, "label") || !strcmp(wt, "led");
+        case RAttr::LabelText:   return !strcmp(wt, "led");
+        default:                 return false;
+    }
+}
+
+/* A bus null on the name of a bare binding: the attribute goes back to what it held before the name spoke
+ * (the declared default, else what the widget was built with).  Returns the dirty band mask. */
+static uint32_t unset_binding(Scene* s, int bi) {
+    SceneBinding& b = s->bindings[bi];
+    const char* wt = s->entries[b.entry].widget->widget_type();
+    DslValue v;
+    bool clear = false;
+    if (b.prior == kPriorDefault) {
+        v = declared_value(b.dflt);
+    } else if (b.prior == kPriorFloat) {
+        v = DslValue::number((double)b.own);
+    } else if (unset_clears(b.attr, wt)) {
+        v = DslValue::string("(unset)", 7);
+        clear = true;
+    } else if (!reactive_unset_value(b.attr, wt, v)) {
+        ESP_LOGI(TAG, "WIDGET %s.%s <- null: nothing declared to put back, left as it is",
+                 s->entries[b.entry].widget->widget_id(), b.attr_name);
+        return 0;
+    }
+    return apply_binding_value(s, bi, v, true, clear);
+}
+
+/* ReactiveCore unset sink: "b<N>" -> binding N, whose name was set to null. */
+static void scene_reactive_unset(void* user, const char* output_ns) {
+    Scene* s = static_cast<Scene*>(user);
+    if (!output_ns || output_ns[0] != 'b') return;
+    int bi = atoi(output_ns + 1);
+    if (bi < 0 || bi >= s->binding_count) return;
+    s->dirty_mask |= unset_binding(s, bi);
+}
+
 /* Register one binding on the scene core.  *source* is a bare
  * namespace or "expr: <dsl>" (ReactiveCore::add_binding grammar).
  * *dflt* (nullable YAML scalar) is the value until the bus speaks. */
@@ -710,20 +793,29 @@ static void add_scene_binding(Scene* s, int entry_idx, const char* wtype,
     b.attr = kind;
     b.attr_name = attr_name;
     b.text[0] = '\0';
+    /* What a bus null puts back, noted before the default or any value is applied */
+    SceneEntry& be = s->entries[entry_idx];
+    const bool declared = dflt && dflt->type == YamlNode::Type::Scalar && dflt->scalar;
+    b.prior = kPriorBuilt;
+    b.dflt = nullptr;
+    if (declared) {
+        b.prior = kPriorDefault;
+        b.dflt = dflt;
+    } else if (kind == RAttr::PosX || kind == RAttr::PosY || kind == RAttr::Width || kind == RAttr::Height ||
+               kind == RAttr::Rotation || kind == RAttr::Scale) {
+        b.prior = kPriorFloat;
+        b.own = kind == RAttr::PosX ? be.rect.x : kind == RAttr::PosY ? be.rect.y
+              : kind == RAttr::Width ? be.rect.w : kind == RAttr::Height ? be.rect.h
+              : kind == RAttr::Rotation ? be.rotation : be.scale;
+    }
     int bi = s->binding_count++;
 
     ESP_LOGI(TAG, "BINDING %s.%s <- %s", wid, attr_name, source);
 
     /* Initial state: the declared default, or (visible only) the M4
      * hidden-until-the-namespace-speaks semantics. */
-    if (dflt && dflt->type == YamlNode::Type::Scalar && dflt->scalar) {
-        DslValue v;
-        bool bv;
-        float fv;
-        if (dflt->as_bool(bv)) v = DslValue::boolean(bv);
-        else if (dflt->as_float(fv)) v = DslValue::number((double)fv);
-        else v = DslValue::string(dflt->scalar, strlen(dflt->scalar));
-        apply_binding_value(s, bi, v, false);
+    if (declared) {
+        apply_binding_value(s, bi, declared_value(dflt), false);
     } else if (kind == RAttr::Visible) {
         s->entries[entry_idx].visible = false;
     }
@@ -1635,6 +1727,7 @@ Scene* scene_build(const char* yaml_text, size_t len,
     s->screen_w = geo.width;
     s->core = new ReactiveCore();          /* R3: the R1 core, reused */
     s->core->set_sink(scene_reactive_sink, s);
+    s->core->set_unset_sink(scene_reactive_unset, s);
 
     const YamlNode* design = root->get("design");
     const char* title = "ComposeUX";
@@ -1873,6 +1966,7 @@ uint32_t scene_on_bus_value(Scene* s, const char* ns,
                             int kind, double num, bool b,
                             const char* str, double t) {
     if (!s || !s->core || !ns) return 0;
+    if (kind == kSceneKindNull) return scene_on_bus_null(s, ns, t);   /* never read as a string */
     CoreValue cv;
     switch (kind) {
         case 0: cv = CoreValue::number(num); break;
@@ -1889,6 +1983,24 @@ uint32_t scene_on_bus_value(Scene* s, const char* ns,
     if (fired == 0 && *s->core->last_eval_error())
         ESP_LOGW(TAG, "EVAL WITHHELD: %s", s->core->last_eval_error());
     return s->dirty_mask;
+}
+
+uint32_t scene_on_bus_null(Scene* s, const char* ns, double t) {
+    if (!s || !s->core || !ns) return 0;
+    s->dirty_mask = 0;               /* as scene_on_bus_value: the caller ORs across a drain */
+    s->core->on_bus_null(ns, t);
+    return s->dirty_mask;
+}
+
+Widget* scene_find_widget(Scene* s, const char* id, bool* visible) {
+    for (int i = 0; s && id && i < s->count; i++) {
+        Widget* w = s->entries[i].widget;
+        if (w && !strcmp(w->widget_id(), id)) {
+            if (visible) *visible = s->entries[i].visible;
+            return w;
+        }
+    }
+    return nullptr;
 }
 
 bool scene_touch_dirty(Scene* s) {

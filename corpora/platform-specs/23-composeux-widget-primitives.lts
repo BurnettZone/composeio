@@ -292,6 +292,273 @@ Each is a `components:` entry (`params` + `defaults` + `widget` template); `{{pa
 
 - part-of: [SPEC:CXC-PRIM]
 
+### [CXC-PRIM-MEDIA-VIEW-TIER] The media_view widget: Python render tier
+
+- definition: `media_view` shows the newest JPEG of an HTTP multipart feed (`multipart/x-mixed-replace`). Its input is a stream description (a JSON object with `"schema": "composeio.media/1"`) read from a bus value, so a scene holds no address. A thread reads the feed and keeps only the newest picture; `draw` decodes it with Skia, scales it by nearest neighbour to the widget's rectangle and hands the rows to `Canvas.blit_rows` ([CXC-R-DRAW-BLIT-ROWS]) as `PixelRows` in `rgb565be`. The widget is live when a picture arrived no more than `no_signal_after_ms` ago (default 2000 ms) by the monotonic clock and has not been found not to decode (the decoder runs only in `draw`, see [REQ-PRIM-MEDIA-VIEW-LANE]); a widget that is not live, or whose description says `live` is false, draws black, never the old picture.
+- x-tier: Python render tier only (python/composeio/render/widgets/media_view.py). The widget is a library: it is not registered with the scene parser or the palette, so a scene cannot name it, and it is built in Python as `MediaViewWidget(widget_id, descriptor, options)` (media_view.py:756-775).
+- x-test: python/tests/render/test_media_view.py::test_the_widget_is_not_registered_with_the_scene_parser
+- x-tier-embedded: EMPTY. No C++ on main reads the media description or draws a media_view: at main ce313e6 `git grep -l composeio.media` finds only this spec file, a documentation page, the widget and its test, and no line of a .c, .cpp, .h, .hpp or .ino file holds both the word `live` and `media`. Nothing in this node says what a board does with the description or with `live`.
+- x-fact-two-widgets: two widgets on one feed open two connections; nothing is shared between them (media_view.py:64-65).
+- x-fact-two-widgets-test: python/tests/render/test_media_view.py::test_two_widgets_on_one_feed_do_not_disturb_each_other
+- x-fact-decode: a picture that starts like a JPEG and has a frame header of 1 to 1024 pixels a side, but does not decode, or a decoder that is missing, leaves the rectangle black, makes the lane `no_signal` from the first `draw` that tries it (until then the lane reads `live`, and the screen is black in both cases), and is counted once in `decode_errors` (`decoder_missing` is set for a missing decoder); it is never an error of the feed (media_view.py:852-869).
+- x-fact-decode-test: python/tests/render/test_media_view.py::test_a_picture_that_does_not_decode_is_black_and_counted; python/tests/render/test_media_view.py::test_a_missing_decoder_is_black_and_counted_never_an_error
+- x-risk-non-picture-parts: a source that sends well-formed parts that are never pictures keeps its one connection for ever: each part is read within its limits, none of them counts as a picture, and nothing ends the connection. Known and open: this is not built and NOT a requirement met.
+- x-test-gap: no test sends an endless run of well-formed non-picture parts (see x-risk-non-picture-parts); no test stalls a real connect (a stand-in socket checks that the 3 s limit is handed over and that a timeout is one failed attempt); the resolve limit is tested with a stand-in resolver and no real mDNS answer is tested. EMPTY: any run on a display, a camera or a board.
+- x-not-covered: this node does not state: the JPEG decoder itself beyond `Skia decodes it` (media_view.py:313-323); the scaling arithmetic and the `contain` / `cover` fits (`fit_rect`, `scale_rows`, media_view.py:326-347; tests test_fit_rect, test_scale_rows_is_nearest_with_the_high_byte_first, test_widget_draws_the_picture_exactly); the widget's size options (`measure`, `MediaViewOptions`); a binding from a bus value to this widget, and the media lane that produces the description (neither is on main; the bus itself is); any firmware widget (none is on main).
+- rationale: EMPTY
+- x-source: as built, PR #110; python/composeio/render/widgets/media_view.py (module text :1-80, constants :98-113, `MediaViewWidget` :751-906), python/composeio/render/canvas.py and python/composeio/render/skia_backend.py (`blit_rows`)
+- see-also: [REQ-PRIM-MEDIA-VIEW-ADDRESS-RULE], [REQ-PRIM-MEDIA-VIEW-VARIANT-CHOICE], [REQ-PRIM-MEDIA-VIEW-DESCRIPTION-ORDER], [REQ-PRIM-MEDIA-VIEW-CHANGE-RULE], [REQ-PRIM-MEDIA-VIEW-LIVE-FLAG], [REQ-PRIM-MEDIA-VIEW-PAINT], [REQ-PRIM-MEDIA-VIEW-HEAD-TIME], [REQ-PRIM-MEDIA-VIEW-CHUNKED], [REQ-PRIM-MEDIA-VIEW-STOP], [REQ-PRIM-MEDIA-VIEW-PAUSE], [REQ-PRIM-MEDIA-VIEW-READING-LIMITS], [REQ-PRIM-MEDIA-VIEW-LANE], [CXC-PRIM-MEDIA-VIEW-EVIDENCE], [CXC-R-DRAW-BLIT-ROWS], [CXC-PRIM-TIER-PARITY]
+
+### [REQ-PRIM-MEDIA-VIEW-ADDRESS-RULE] Which addresses a feed may be read from
+
+- definition: The address of a variant is `http://` (lower case) followed by a numeric IPv4 address (four decimal parts, no leading zeros) or a `.local` name, an optional `:port` (1 to 65535, default 80) and a path that starts with `/` and holds only printable ASCII without `#`, `@` or a backslash; no user name, no fragment, no other scheme. Every address it is, or resolves to, MUST lie in 127/8, 10/8, 172.16/12, 192.168/16 or 169.254/16. 0.0.0.0, 255.255.255.255, multicast, public addresses, one-number, hex, octal and short forms, and IPv6 are refused: the variant is then not one this tier can play. A name is resolved once for each attempt (a time limit `RESOLVE_SECONDS` of 3 s, in a thread `stop` does not wait for; at most one resolution is out at a time for a feed, and an attempt that finds one still out is a cut, `resolver busy`); IPv6 answers are left out; the answers are checked; the connection is made to the first answer's address and to no other; the `Host` header carries the name; and the connected peer is checked again against the address chosen. A name whose answers include one outside the ranges is refused whole, and an empty answer too. No proxy environment variable is read, and a redirect is not followed (a 3xx answer is a failed attempt).
+- x-source: python/composeio/render/widgets/media_view.py:115-168 (`_URL`, `parse_http_url`, `address_allowed`, `pick_address`, `resolve_ipv4`), :513-531 (`_Lookup`), :584-640 (`_address`, `_resolved`, `_session`)
+- x-status: as built
+- part-of: [CXC-PRIM-MEDIA-VIEW-TIER]
+- see-also: [SCEN-PRIM-MEDIA-VIEW-ADDRESS-RANGES], [SCEN-PRIM-MEDIA-VIEW-ADDRESS-WRITTEN-FORMS], [SCEN-PRIM-MEDIA-VIEW-ADDRESS-NAME-RESOLVED-ONCE], [SCEN-PRIM-MEDIA-VIEW-ADDRESS-NO-REDIRECT-NO-PROXY]
+
+#### [SCEN-PRIM-MEDIA-VIEW-ADDRESS-RANGES] A numeric address inside and outside the ranges
+
+- when: a variant names a numeric address at both edges of each allowed range, just outside each range (126.255.255.255, 128.0.0.0, 172.15.255.255, 172.32.0.0, 192.167.255.255, 192.169.0.0, 169.253.255.255, 169.255.0.0, 8.8.8.8 and others), or one of 0.0.0.0, 255.255.255.255, multicast; and a feed is handed a public numeric address directly
+- then: the edges are accepted and the variant is playable; every address outside is refused and the description is `unsupported`; the feed handed a public address makes no connection
+- x-test: python/tests/render/test_media_view.py::test_each_range_is_allowed_at_both_edges; python/tests/render/test_media_view.py::test_addresses_just_outside_the_ranges_and_the_never_addresses_are_refused; python/tests/render/test_media_view.py::test_a_public_numeric_address_is_never_connected_to_even_when_it_gets_past_the_description
+- part-of: [REQ-PRIM-MEDIA-VIEW-ADDRESS-RULE]
+
+#### [SCEN-PRIM-MEDIA-VIEW-ADDRESS-WRITTEN-FORMS] Other ways of writing an address
+
+- when: a variant's address is written as one number, hex, octal, a short form, with a leading zero, with a trailing dot, in full-width or other-script digits, as IPv6 (also one that maps an allowed address), `localhost`, a bare name, a name that does not end in `.local`, with a user name, a fragment, port 0 or above 65535, a different scheme or scheme case, or is not a text
+- then: each is refused: the address is not playable and `address_allowed` answers False for any value that is not a text
+- x-test: python/tests/render/test_media_view.py::test_other_ways_of_writing_an_address_are_refused; python/tests/render/test_media_view.py::test_variant_url_forms; python/tests/render/test_media_view.py::test_address_allowed_takes_only_text; python/tests/render/test_media_view.py::test_no_text_of_an_ipv6_address_is_accepted_also_not_one_that_maps_an_allowed_address
+- part-of: [REQ-PRIM-MEDIA-VIEW-ADDRESS-RULE]
+
+#### [SCEN-PRIM-MEDIA-VIEW-ADDRESS-NAME-RESOLVED-ONCE] A .local name, resolved once and connected by address
+
+- when: a variant names a `.local` host; the resolver answers an allowed address, or answers differently on the second attempt (a public address), or answers with one outside address among allowed ones, or fails, or takes too long, or answers several allowed addresses; and the connected peer is a different address than the one chosen
+- then: one resolution is made for each attempt and the connection goes to that address while the request names the host; a public answer is never connected to; an answer with any outside address is refused whole (`cut: address`); a failed or slow resolution is a failed attempt and attempts do not pile up (`resolver busy`); with several allowed answers the first is taken; IPv6 answers are ignored; a peer that is not the address chosen is cut (`peer`) before any request is sent
+- x-test: python/tests/render/test_media_view.py::test_a_local_name_is_resolved_once_connected_by_that_address_and_asked_for_by_name; python/tests/render/test_media_view.py::test_a_name_that_answers_differently_the_second_time_cannot_redirect_the_connection; python/tests/render/test_media_view.py::test_a_local_name_with_one_answer_outside_the_ranges_is_refused_whole; python/tests/render/test_media_view.py::test_a_resolver_that_fails_is_a_failed_attempt; python/tests/render/test_media_view.py::test_with_several_allowed_answers_the_first_one_is_taken; python/tests/render/test_media_view.py::test_the_system_resolver_is_asked_for_ipv4_and_ipv6_answers_are_ignored; python/tests/render/test_media_view.py::test_the_connected_peer_is_checked_against_the_address_chosen; python/tests/render/test_media_view.py::test_a_resolution_that_takes_too_long_is_a_failed_attempt_and_they_do_not_pile_up; python/tests/render/test_media_view.py::test_the_rule_for_several_answers_is_the_first_if_all_are_allowed_else_none
+- part-of: [REQ-PRIM-MEDIA-VIEW-ADDRESS-RULE]
+
+#### [SCEN-PRIM-MEDIA-VIEW-ADDRESS-NO-REDIRECT-NO-PROXY] No redirect and no proxy
+
+- when: a source answers a 3xx status with a Location that names another source; and proxy variables are set in the environment (HTTP_PROXY, http_proxy, ALL_PROXY, all_proxy, HTTPS_PROXY, https_proxy)
+- then: the other source is never asked and the attempt fails; the feed is read from the host the description names and the proxy is never used
+- x-test: python/tests/render/test_media_view.py::test_a_redirect_is_not_followed; python/tests/render/test_media_view.py::test_proxy_settings_of_the_environment_are_not_used
+- part-of: [REQ-PRIM-MEDIA-VIEW-ADDRESS-RULE]
+
+### [REQ-PRIM-MEDIA-VIEW-VARIANT-CHOICE] Which variant of a description plays
+
+- definition: Of the variants this tier can play (codec `jpeg`, transport kind `http-mjpeg`, an address the address rule accepts, width and height ints from 16 to 1024, `max_frame_bytes` an int of at least 1 and, when the caller gives a cap, at most the cap), the one with the largest area (width times height) wins, then the highest `max_fps` (above 0 and at most 240; a missing or wrong rate, including a bool, NaN and infinity, counts as the lowest), then the earliest in the list. A variant that this tier cannot play takes no part in the choice.
+- x-source: python/composeio/render/widgets/media_view.py:203-238 (`_usable`, `_rate`, `_best_variant`)
+- x-status: as built
+- part-of: [CXC-PRIM-MEDIA-VIEW-TIER]
+- see-also: [SCEN-PRIM-MEDIA-VIEW-VARIANT-CHOICE]
+
+#### [SCEN-PRIM-MEDIA-VIEW-VARIANT-CHOICE] Which variant of a description plays
+
+- when: a description lists several variants this tier can play, with different areas, rates (also missing or wrong ones) and positions in the list, and some variants it cannot play (a public address, another codec, a frame limit over the caller's cap)
+- then: the variant with the largest area plays, then the highest max_fps, then the earliest; a missing or wrong rate ranks lowest; a variant it cannot play never wins
+- x-test: python/tests/render/test_media_view.py::test_the_largest_area_wins_then_the_highest_rate_then_the_earliest; python/tests/render/test_media_view.py::test_a_missing_or_wrong_rate_counts_as_the_lowest; python/tests/render/test_media_view.py::test_only_variants_this_tier_can_play_take_part_in_the_choice
+- part-of: [REQ-PRIM-MEDIA-VIEW-VARIANT-CHOICE]
+
+### [REQ-PRIM-MEDIA-VIEW-DESCRIPTION-ORDER] The order a description is checked in
+
+- definition: `choose_variant` answers with the first check that fails, in this order: (1) None: `gone`; (2) a text or bytes of more than 1024 bytes (`MAX_DESCRIPTION`, counted in UTF-8 bytes, before parsing): `unsupported`; (3) a text that is empty, `null` or `{}` after stripping, or an empty object: `gone`; (4) text that is not JSON, or a value that is not an object: `bad`; (5) a `schema` other than `composeio.media/1`: `unsupported`; (6) `live` missing or not a bool: `bad`; (7) `variants` not a list of 1 to 8 entries, or an entry that is not an object: `bad`; (8) no variant this tier can play: `unsupported`; (9) otherwise `ok` when `live` is true and `stopped` when it is false, with the chosen variant. So with no playable variant, a `live` that is not a bool is `bad`, not `unsupported`: `live` is looked at before the variants. It matters because `on_descriptor` keeps the running feed and its picture for `bad`, and ends them for `unsupported`, `gone` and `stopped`.
+- x-source: python/composeio/render/widgets/media_view.py:171-196 (`_load_description`), :241-267 (`choose_variant`), :778-794 (`on_descriptor`)
+- x-status: as built
+- part-of: [CXC-PRIM-MEDIA-VIEW-TIER]
+- see-also: [SCEN-PRIM-MEDIA-VIEW-LIVE-AND-VARIANT-ORDER], [SCEN-PRIM-MEDIA-VIEW-DESCRIPTION-LIMITS]
+
+#### [SCEN-PRIM-MEDIA-VIEW-LIVE-AND-VARIANT-ORDER] A description with no playable variant and a live that is not a bool
+
+- when: a description with the schema `composeio.media/1` whose variants hold nothing this tier can play (a codec of h264 over a bus transport) and whose `live` is true, false, the integer 1, or missing
+- then: true and false give `unsupported` and end the running feed; 1 and missing give `bad`, and the running feed and its picture are kept
+- x-test-gap: no test sets `live` to a non-bool with nothing playable. test_live_false_is_stopped_and_live_must_be_true_or_false asserts nothing-playable only with `live` false, where the order cannot be seen; calling `choose_variant` of media_view.py at main on such a description gives `bad` for `live` 1 and for `live` missing, and `unsupported` for true and for false
+- part-of: [REQ-PRIM-MEDIA-VIEW-DESCRIPTION-ORDER]
+
+#### [SCEN-PRIM-MEDIA-VIEW-DESCRIPTION-LIMITS] The size limits of a description
+
+- when: a description of exactly 1024 bytes and of 1025 bytes, as text and as bytes, with three-byte characters counted as three; a `variants` list of no entries, of 9 entries, or with an entry that is not an object; a variant with a width or height of 15 or 1025, a width that is a bool or a float, a `max_frame_bytes` of 0 or a bool, or over the caller's cap
+- then: 1024 bytes is read and 1025 is `unsupported`; a variants list of none, of 9 or with a non-object entry is `bad`; a variant outside the limits is not playable and a description with none is `unsupported`; widths and heights of 16 and 1024 are accepted
+- x-test: python/tests/render/test_media_view.py::test_description_size_limit_is_1024_bytes; python/tests/render/test_media_view.py::test_choose_variant_statuses; python/tests/render/test_media_view.py::test_only_variants_this_tier_can_play_take_part_in_the_choice
+- x-test-gap: 8 variants (the upper edge) as accepted, and a `max_frame_bytes` of exactly 1, are not asserted by name
+- part-of: [REQ-PRIM-MEDIA-VIEW-DESCRIPTION-ORDER]
+
+### [REQ-PRIM-MEDIA-VIEW-CHANGE-RULE] A new description for a running feed
+
+- definition: A new description that differs in ANY key of the chosen variant (id, width, height, host, port, path, `max_frame_bytes`; also only the frame limit) ends the running feed, forgets its picture (the widget shows `starting` until the new feed delivers) and starts a new feed. An equal description changes nothing while the feed runs. After `stop` or unmount an equal description starts the feed again. The rate (`max_fps`) is not kept in the variant: a change of the rate alone restarts nothing, unless it changes which variant is chosen (rates decide between variants of equal area), and then the chosen variant is a different one.
+- x-source: python/composeio/render/widgets/media_view.py:778-814 (`on_descriptor`, `_unchanged`, `_start`)
+- x-status: as built
+- part-of: [CXC-PRIM-MEDIA-VIEW-TIER]
+- see-also: [SCEN-PRIM-MEDIA-VIEW-CHANGED-VARIANT]
+
+#### [SCEN-PRIM-MEDIA-VIEW-CHANGED-VARIANT] A new description for a running feed
+
+- when: a widget is live and a new description changes any one key of the chosen variant, or only its frame limit, or changes nothing; or the feed was stopped and the same description arrives again
+- then: a changed key ends the feed, forgets its picture and starts a new feed; an equal description changes nothing while the feed runs and starts the feed again after a stop
+- x-test: python/tests/render/test_media_view.py::test_every_key_of_the_variant_counts_for_the_same_description; python/tests/render/test_media_view.py::test_a_change_of_only_the_frame_limit_restarts_the_feed_and_forgets_the_picture; python/tests/render/test_media_view.py::test_no_description_is_black_and_a_new_description_replaces_the_feed; python/tests/render/test_media_view.py::test_unmount_and_stop_end_the_feed_and_the_same_description_starts_it_again
+- x-test-gap: no test changes only `max_fps`, so the rate case (restarts nothing unless the chosen variant changes) has no test
+- part-of: [REQ-PRIM-MEDIA-VIEW-CHANGE-RULE]
+
+### [REQ-PRIM-MEDIA-VIEW-LIVE-FLAG] The live flag of a description
+
+- definition: The description's `live` MUST be true or false; a missing or other value (an integer included) makes the whole description `bad` and the widget keeps what it had (the order of the checks is in [REQ-PRIM-MEDIA-VIEW-DESCRIPTION-ORDER]). With `live` false and a playable variant no connection is made, the lane is `no_signal` (black), and a held picture is forgotten. When `live` turns true the widget connects; when it turns false the running feed ends. An equal stopped description changes nothing.
+- x-source: python/composeio/render/widgets/media_view.py:241-267, :778-814, :831-846
+- x-status: as built
+- part-of: [CXC-PRIM-MEDIA-VIEW-TIER]
+- see-also: [SCEN-PRIM-MEDIA-VIEW-LIVE-FLAG]
+
+#### [SCEN-PRIM-MEDIA-VIEW-LIVE-FLAG] The live flag of a description
+
+- when: a description has live false, live missing, or live of another type, or its live changes between false and true
+- then: false with a playable variant makes no connection and shows no_signal black; missing or not a boolean makes the description bad and changes nothing; true connects and a change to false ends the feed and forgets the picture
+- x-test: python/tests/render/test_media_view.py::test_live_false_is_stopped_and_live_must_be_true_or_false; python/tests/render/test_media_view.py::test_live_false_makes_no_connection_and_shows_no_signal_black; python/tests/render/test_media_view.py::test_live_turning_true_connects_and_turning_false_ends_the_feed_and_forgets_the_picture; python/tests/render/test_media_view.py::test_a_description_without_a_boolean_live_is_bad_and_changes_nothing
+- part-of: [REQ-PRIM-MEDIA-VIEW-LIVE-FLAG]
+
+### [REQ-PRIM-MEDIA-VIEW-PAINT] What draw leaves on the canvas, and what it hands blit_rows
+
+- definition: `draw` saves the canvas, clears the shadow, sets a black fill colour, fills the rectangle black, draws the picture if the lane is `live`, and restores. After `draw` on the Skia canvas the paint is the widget's own black ground: the fill colour is black, the shadow is cleared and the gradient is gone, and the save depth is as it was, because the Skia canvas's `save()` / `restore()` do not cover those three and a widget cannot read a canvas's paint back to mend it. The picture leaves nothing of its own: `SkiaCanvas.blit_rows` keeps the paint it finds (the black ground's) and puts it back ([CXC-R-DRAW-BLIT-ROWS]). On a canvas whose `save()` / `restore()` cover the paint (the drawing contract) the caller's fill colour, shadow and gradient are as they were. A caller sets its paint before each draw. The widget hands `blit_rows` plain ints (type `int`, not a numpy integer) for the position and for the picture's size, also when the rectangle is made of numpy numbers (`np.int64`, `np.int32`, `np.uint8`, `np.float32`, `np.float64`); a numpy size would make the picture bad. `draw` never raises for the rectangle: the black ground is filled with the rectangle as given, not floored (NaN and infinity included); the picture's rectangle is that rectangle floored to whole numbers (`_rect_ints`, media_view.py:741-748), and the bound is applied after the floor: when x, y, w or h is NaN or infinity, or once floored has an absolute value above 2**30 (`MAX_RECT`), the rectangle gets the black ground only (x = 2**30 + 0.5 floors to 2**30 and still gets the picture; x = 2**30 + 1, and x = -(2**30) - 0.5, which floors to -(2**30) - 1, do not); a picture is handed to `blit_rows` only at positions from -32767 to 32767 and at most 32767 wide and high, cut to that; and a visible part of more than 2**24 pixels (`MAX_OUTPUT_PIXELS`) is not drawn, the black ground only, while the lane says `live`. A TypeError from `blit_rows` is therefore not reachable from the widget.
+- x-source: python/composeio/render/widgets/media_view.py:741-748 (`_rect_ints`), :871-906 (`draw`, `_draw_picture`)
+- x-status: as built
+- part-of: [CXC-PRIM-MEDIA-VIEW-TIER]
+- see-also: [SCEN-PRIM-MEDIA-VIEW-SKIA-PAINT], [SCEN-PRIM-MEDIA-VIEW-PLAIN-INT-ARGUMENTS], [SCEN-PRIM-MEDIA-VIEW-DEGENERATE-RECTANGLE]
+
+#### [SCEN-PRIM-MEDIA-VIEW-SKIA-PAINT] Paint after draw on the Skia canvas
+
+- when: a live widget draws on a Skia canvas whose caller set a fill colour, a shadow and a gradient (or a red fill colour and a picture whose last run is noisy)
+- then: a picture is on the canvas; the fill colour is black, the shadow is cleared, the gradient is gone, the fill colour after blit_rows is the black ground's, and the save count is 1 as before
+- x-test: python/tests/render/test_media_view.py::test_on_the_skia_canvas_the_widgets_own_black_ground_stays_and_the_picture_leaves_nothing; python/tests/render/test_media_view.py::test_the_picture_leaves_the_skia_canvas_paint_as_the_black_ground_set_it_also_with_a_noisy_last_run; python/tests/render/test_media_view.py::test_on_a_canvas_that_keeps_the_paint_the_widget_leaves_the_callers_paint; python/tests/render/test_media_view.py::test_the_callers_shadow_is_not_cast_by_the_black_ground
+- part-of: [REQ-PRIM-MEDIA-VIEW-PAINT]
+
+#### [SCEN-PRIM-MEDIA-VIEW-PLAIN-INT-ARGUMENTS] Positions and sizes handed to blit_rows
+
+- when: a live widget draws, in contain and in cover fit, into a rectangle of numpy numbers (int64, int32, uint8, float32, float64, also a negative origin) on a Skia canvas that records the types it is handed
+- then: every call to blit_rows gets (int, int, int, int) for x, y, w and h, and the picture shows
+- x-test: python/tests/render/test_media_view.py::test_the_widget_hands_blit_rows_plain_ints_also_for_a_rectangle_of_numpy_numbers; python/tests/render/test_media_view.py::test_a_numpy_integer_is_an_int_for_the_position_but_not_for_the_size_of_a_picture
+- part-of: [REQ-PRIM-MEDIA-VIEW-PAINT]
+
+#### [SCEN-PRIM-MEDIA-VIEW-DEGENERATE-RECTANGLE] A rectangle that is far out, not a number, empty or huge
+
+- when: a live widget draws into a rectangle that lies far outside the canvas, holds NaN or infinity, has no size or a negative size, or has a side or an origin of absolute value above 2**30 (and exactly 2**30)
+- then: draw never raises; blit_rows is handed only positions from -32767 to 32767 and sizes from 1 to 32767; a rectangle beyond 2**30 gets the black ground only; a rectangle of exactly 2**30 still gets its picture; a rectangle that reaches the canvas from far outside still draws what it can
+- x-test: python/tests/render/test_media_view.py::test_a_rectangle_far_outside_or_with_nan_or_infinity_never_raises_and_blit_rows_only_gets_good_positions; python/tests/render/test_media_view.py::test_a_rectangle_with_a_side_beyond_the_limit_gets_black_only_so_the_scaling_stays_exact; python/tests/render/test_media_view.py::test_a_rectangle_that_reaches_the_canvas_from_far_outside_still_draws_what_it_can; python/tests/render/test_media_view.py::test_degenerate_rectangles_draw_black_or_nothing
+- x-test-gap: no test sets a visible part above 2**24 pixels, so the rule that it gets the black ground only while the lane says live has no test
+- part-of: [REQ-PRIM-MEDIA-VIEW-PAINT]
+
+### [REQ-PRIM-MEDIA-VIEW-HEAD-TIME] The time on the head of the feed's answer
+
+- definition: The status line and the headers of the feed's answer, from sending the request to the blank line, have `PART_SECONDS` (10 s) IN TOTAL, however slowly the bytes come: a timer hangs up the connection (`_HeadDeadline`, `_Feed._ask`), the attempt ends as a cut (`head time`, not an error count) and the feed asks again after its pause. The connect has its own limit, `CONNECT_SECONDS` (3 s), by the socket's time limit; a failed connect is one failed attempt. The timer is cancelled and joined (1 s at most) when the head came, on stop, on a cut and when the widget is dropped; it never hangs up a later connection.
+- x-source: python/composeio/render/widgets/media_view.py:402-434 (`_HeadDeadline`), :501-510 (`_open_socket`), :642-656 (`_ask`)
+- x-status: as built
+- part-of: [CXC-PRIM-MEDIA-VIEW-TIER]
+- see-also: [SCEN-PRIM-MEDIA-VIEW-HEAD-TIME]
+
+#### [SCEN-PRIM-MEDIA-VIEW-HEAD-TIME] The time on the head of the feed's answer
+
+- when: a source trickles or withholds the status line and headers of its answer, or sends them in time
+- then: a head that runs past PART_SECONDS in total is hung up on, recorded as a cut and asked again after the pause; a head that comes in time is not cut later and leaves no timer behind
+- x-test: python/tests/render/test_media_view.py::test_a_source_that_trickles_or_withholds_its_http_head_is_cut_in_total_and_asked_again; python/tests/render/test_media_view.py::test_a_head_that_comes_in_time_is_not_cut_later_and_leaves_no_timer; python/tests/render/test_media_view.py::test_the_timer_ends_with_stop_during_the_head_with_a_dropped_widget_and_after_a_cut; python/tests/render/test_media_view.py::test_the_head_timer_hangs_up_its_own_socket_once_and_never_after_it_is_over; python/tests/render/test_media_view.py::test_a_connect_has_its_own_time_limit_and_a_failed_one_is_one_failed_attempt
+- part-of: [REQ-PRIM-MEDIA-VIEW-HEAD-TIME]
+
+### [REQ-PRIM-MEDIA-VIEW-CHUNKED] An answer with a chunked transfer coding
+
+- definition: An answer whose Transfer-Encoding is or lists `chunked` (any letter case, parameters dropped, alone or in a list of codings, also on two header lines, also with a Content-Length) is refused as soon as its head is read, as a cut (`chunked`, not an error count), because `http.client` would read the chunk framing itself inside one read, outside the limits. A coding that is not chunked (`identity`) plays as before. The rule is `_is_chunked`, a function of the head alone, and it is wider than the decoder's own. An answer that is chunked and also has a status other than 200, or a type other than `multipart/x-mixed-replace` with a boundary, is refused by that check first: no `chunked` cut and no error counted, but still refused at the head.
+- x-source: python/composeio/render/widgets/media_view.py:437-442 (`_boundary_of`), :490-498 (`_is_chunked`), :630-634 (`_session`)
+- x-status: as built
+- part-of: [CXC-PRIM-MEDIA-VIEW-TIER]
+- see-also: [SCEN-PRIM-MEDIA-VIEW-CHUNKED-ANSWER]
+
+#### [SCEN-PRIM-MEDIA-VIEW-CHUNKED-ANSWER] An answer with a chunked transfer coding
+
+- when: a source answers with Transfer-Encoding chunked, in any of its forms, trickling its chunk framing or not; or with a coding that is not chunked
+- then: a chunked answer is refused when its head is read, as a cut, asked again after the pause, with no error counted and nothing drawn; a coding that is not chunked still plays
+- x-test: python/tests/render/test_media_view.py::test_a_chunked_source_that_trickles_is_refused_at_once_with_the_limits_far_away; python/tests/render/test_media_view.py::test_a_correct_chunked_feed_is_refused_in_every_form_of_the_header_and_shows_no_picture; python/tests/render/test_media_view.py::test_a_feed_with_a_transfer_coding_that_is_not_chunked_still_plays; python/tests/render/test_media_view.py::test_the_chunked_rule_is_one_function_of_the_head_alone
+- x-test-gap: a chunked answer that is also not status 200 or not multipart is not tested as a case of its own
+- part-of: [REQ-PRIM-MEDIA-VIEW-CHUNKED]
+
+### [REQ-PRIM-MEDIA-VIEW-STOP] The end of a feed that is waiting
+
+- definition: `stop` returns at once (with `wait` above 0 it waits for the thread for that many seconds) and ends the waits of the feed at once, with two exceptions: a connect that stalls runs to its own limit (`CONNECT_SECONDS`, 3 s from the start of the connect) before the feed's thread ends; a name still resolving does not hold the feed's thread (it ends at once) and the resolver's own thread ends when the system call returns, at most one out at a time for a feed. A widget that is dropped without `stop` ends its thread too. `stop` also wakes the pause between two tries.
+- x-source: python/composeio/render/widgets/media_view.py:555-561 (`_Feed.stop`), :705-718 (`_FeedBox`), :816-827 (`MediaViewWidget.stop`, `on_unmount`)
+- x-status: as built
+- part-of: [CXC-PRIM-MEDIA-VIEW-TIER]
+- see-also: [SCEN-PRIM-MEDIA-VIEW-STOP-DURING-WAITS]
+
+#### [SCEN-PRIM-MEDIA-VIEW-STOP-DURING-WAITS] The feed during a stop while it connects or resolves
+
+- when: stop is called while the feed is connecting, resolving a name or waiting between tries, or the widget is dropped without a stop
+- then: stop returns at once; a stalled connect ends the feed's thread when the connect gives up, no later than 3 s after the connect began; a resolving name does not hold the feed's thread; a pause between tries is woken; a dropped widget's thread ends
+- x-test: python/tests/render/test_media_view.py::test_stop_while_connecting; python/tests/render/test_media_view.py::test_stop_is_not_held_up_by_a_resolution_and_the_thread_ends_when_it_returns; python/tests/render/test_media_view.py::test_stop_during_the_pause_between_two_tries; python/tests/render/test_media_view.py::test_stop_while_the_feed_stalls_in_a_read; python/tests/render/test_media_view.py::test_stop_while_waiting_for_a_header; python/tests/render/test_media_view.py::test_a_widget_that_is_dropped_without_stop_ends_its_thread
+- x-test-gap: the 3 s of a stalled connect is not exercised: test_stop_while_connecting uses a stand-in connect that the test releases itself and that has no time limit of its own
+- part-of: [REQ-PRIM-MEDIA-VIEW-STOP]
+
+### [REQ-PRIM-MEDIA-VIEW-PAUSE] The pause after a failed attempt
+
+- definition: After every kind of failed attempt (address refused, resolver failed, connect refused, wrong status or type, no boundary, head out of time, chunked answer, a part over its size limit, endless part headers, a stalled part, an answer that ends after the head or after parts that were no picture) the pause before the next try grows: 0.25 s, doubling to 5 s (`BACKOFF_FIRST`, `BACKOFF_MAX`). After a connection that gave at least one accepted picture the next pause is 0.25 s again, however that connection ended: the source closed it, a limit or a time was passed, a reset, an error from `http.client`, or an error while it was closed up; a failure after it pauses 0.5 s. Each accepted picture is counted in the feed as it is taken (`_Feed._pictures`, set to 0 before each connection), so the count stands whatever ends the connection. A connection that ends before any picture makes the pause grow, a reset included; a part that is no picture and a connection that only opened are not counted, and a part that is no picture does not undo a picture taken before it on the same connection. A read that raises an error that is not a cut (for example a connection reset) counts as an error (`errors` plus one, `last_error` the exception's class name), also when pictures arrived on that connection before it; the pause starts over all the same. `stop` wakes the pause.
+- x-source: python/composeio/render/widgets/media_view.py:563-577 (`run`), :658-670 (`_read_parts`, `_offer`), :457-468 (`_fill`)
+- x-status: as built
+- part-of: [CXC-PRIM-MEDIA-VIEW-TIER]
+- see-also: [SCEN-PRIM-MEDIA-VIEW-PAUSE-AFTER-FAILURE]
+
+#### [SCEN-PRIM-MEDIA-VIEW-PAUSE-AFTER-FAILURE] The pause after a failed attempt
+
+- when: attempts fail one after another, of each of the kinds listed in the requirement, or a connection gives a picture and then ends in any way (the source closes it, a reset, a part over its length limit, a bad delimiter, a read that times out, an `http.client` error, an error while it is closed up), or gives a picture, then a part that is no picture, and is then closed or reset; or a connection is reset before any picture
+- then: each gap before the next try is longer than the one before, up to 5 s; a connection that gave a picture, however it ended and whatever part came after the picture, starts the pause over at 0.25 s (a reset is still counted in `errors`); a reset before any picture makes the pause grow
+- x-test: python/tests/render/test_media_view.py::test_the_pause_grows_after_every_kind_of_failed_attempt; python/tests/render/test_media_view.py::test_reconnects_pause_longer_each_time_up_to_a_limit; python/tests/render/test_media_view.py::test_the_pause_starts_over_after_a_connection_that_gave_a_picture; python/tests/render/test_media_view.py::test_the_pause_starts_over_after_a_connection_that_gave_pictures_and_was_reset; python/tests/render/test_media_view.py::test_the_pause_grows_after_a_reset_before_any_picture; python/tests/render/test_media_view.py::test_the_pause_starts_over_however_a_connection_ends_after_a_picture; python/tests/render/test_media_view.py::test_the_pause_starts_over_when_a_rejected_part_follows_a_picture
+- part-of: [REQ-PRIM-MEDIA-VIEW-PAUSE]
+
+### [REQ-PRIM-MEDIA-VIEW-READING-LIMITS] What the reader of a feed accepts
+
+- definition: Reading is bounded. A feed that passes one of the limits below, other than the connect, is hung up on and recorded as a cut: `last_error` is set to `cut: <label>` (no counter of cuts exists), `errors` does not rise, and the feed asks again after the pause. The connect is not a cut: it takes at most `CONNECT_SECONDS` (3 s), by the socket's time limit, and a connect that passes it raises TimeoutError, which comes out of `_session` and is counted in `errors` (plus one, `last_error` `TimeoutError`; `_Feed.run`, media_view.py:571-572), as any other failed connect is. Waits that are cuts: a name resolves within `RESOLVE_SECONDS` (3 s) (`resolve time`; a resolver that fails, `resolve failed`, or one still out from an earlier try, `resolver busy`, is a cut too); the status line and headers take at most `PART_SECONDS` (10 s) in total ([REQ-PRIM-MEDIA-VIEW-HEAD-TIME]; `head time`); the wait for a part's delimiter, the blank lines before it and the delimiter line, takes at most `READ_SECONDS` (10 s) in total; each part, from its delimiter to its last byte (its header lines and its body), takes at most `PART_SECONDS` (10 s) in total (both `time`); no single read waits longer than the time left of the limit it belongs to. Sizes that are cuts: a line of a part (a part's header lines, and the blank lines and the delimiter line before it) has at most 1024 bytes (`MAX_LINE`; `line`), a part has at most 16 header lines (`MAX_HEADERS`; `headers`), and at most 8 blank lines come before a delimiter (`MAX_BLANK`; `blank lines`); a line before a part that is not the delimiter (`--` and the boundary) is a cut (`delimiter`), where a boundary that itself starts with `--` is also accepted as it stands as the delimiter line (`_delimiter`): `boundary=--x` plays with `--x` and with `----x`; a part needs a `Content-Length` of ASCII digits from 1 up to the picture limit, which is the smaller of 262144 bytes (`MAX_PICTURE`) and the variant's `max_frame_bytes` (`length`). The status line and the headers of the HTTP answer are not under `MAX_LINE` and `MAX_HEADERS`: `http.client` reads them under its own limits (65536 bytes a line and 100 header lines in Python 3.13.2: `http.client._MAXLINE`, `_MAXHEADERS`), and a head that passes those raises an exception that is counted in `errors`, not a cut; what bounds the head otherwise is `PART_SECONDS` in total. A picture is shown only if it starts like a JPEG and its frame header gives 1 to 1024 pixels (`MAX_DIM`) a side; anything else is dropped, counted in `rejected` (neither a cut nor an error), and does not make the lane live.
+- x-source: python/composeio/render/widgets/media_view.py:98-110 (limits), :449-487 (`_Reader`), :665-702 (`_offer`, `_delimiter`, `_one_part`), :276-310 (`jpeg_size`, `acceptable_picture`)
+- x-status: as built
+- part-of: [CXC-PRIM-MEDIA-VIEW-TIER]
+- see-also: [SCEN-PRIM-MEDIA-VIEW-READING-LIMITS], [SCEN-PRIM-MEDIA-VIEW-PICTURE-ACCEPTED]
+
+#### [SCEN-PRIM-MEDIA-VIEW-READING-LIMITS] A feed that breaks a size or time limit
+
+- when: a source sends endless header lines, endless blank lines, an endless line, a Content-Length that is huge, negative, 0, not digits, over 262144 or over the variant's frame limit, no Content-Length, another delimiter, or an empty part; or names a boundary that starts with `--` and writes the delimiter line as the boundary or as `--` and the boundary; or trickles, stalls in a body or stays silent; or a connect passes its 3 s
+- then: the connection is hung up at once or when its time runs out, nothing is shown, the lane stays `starting`, the feed asks again, and the feed's thread stays alive; each of these is a cut, recorded in `last_error` (`errors` does not rise) except the connect, which is counted in `errors`; a delimiter line that is either form of a `--` boundary plays
+- x-test: python/tests/render/test_media_view.py::test_a_feed_that_breaks_a_size_limit_is_hung_up_on_at_once_and_nothing_is_shown; python/tests/render/test_media_view.py::test_a_feed_that_is_too_slow_is_hung_up_on_and_nothing_is_shown; python/tests/render/test_media_view.py::test_an_answer_that_is_not_a_feed_shows_nothing; python/tests/render/test_media_view.py::test_a_missing_boundary_is_a_clean_refusal; python/tests/render/test_media_view.py::test_the_limit_is_the_variants_own_when_it_is_smaller; python/tests/render/test_media_view.py::test_a_boundary_in_quotes_and_with_dashes_is_understood
+- x-test-gap: those tests shorten `READ_SECONDS` and `PART_SECONDS` together, so none tells the 10 s wait for a delimiter from the 10 s of a part. test_a_connect_has_its_own_time_limit_and_a_failed_one_is_one_failed_attempt (python/tests/render/test_media_view.py:2169-2193) shows that a connect past its limit raises TimeoutError out of `_session`; no test runs `_Feed.run` over it to show the count in `errors`, and none sends an oversize status line or too many headers to `http.client`. For a boundary that starts with `--`, test_a_boundary_in_quotes_and_with_dashes_is_understood plays `boundary="--myframe"` with the delimiter line `--myframe` only; no test writes the delimiter line as `----myframe`
+- part-of: [REQ-PRIM-MEDIA-VIEW-READING-LIMITS]
+
+#### [SCEN-PRIM-MEDIA-VIEW-PICTURE-ACCEPTED] Which parts count as a picture
+
+- when: a part's body is a JPEG of 1 to 1024 pixels a side, is larger than 1024 pixels, has a zero-sized frame, does not start like a JPEG, or is not a picture at all, followed by a good one
+- then: only a body that starts like a JPEG with a frame header of 1 to 1024 pixels a side is kept; anything else is dropped and the next good one shows; a feed of only rejected parts never makes the lane live
+- x-test: python/tests/render/test_media_view.py::test_jpeg_size_reads_the_frame_header; python/tests/render/test_media_view.py::test_what_is_not_a_picture_is_not_accepted; python/tests/render/test_media_view.py::test_a_zero_sized_frame_is_not_accepted; python/tests/render/test_media_view.py::test_pictures_that_are_not_allowed_are_dropped_and_the_next_good_one_shows; python/tests/render/test_media_view.py::test_only_rejected_pictures_never_make_it_live
+- part-of: [REQ-PRIM-MEDIA-VIEW-READING-LIMITS]
+
+### [REQ-PRIM-MEDIA-VIEW-LANE] The five lane words
+
+- definition: `lane` is one of five words: `no_bus` (no description, or one that is gone), `unsupported` (a description this tier cannot play), `starting` (a feed is running and no picture has arrived; the word is also what the lane reads after `stop` when no picture had arrived, though no feed runs then, because only the description's status and the held picture decide the lane), `live` (a picture arrived no more than `no_signal_after_ms` ago by the monotonic clock and has not been found not to decode; the default is 2000 ms, and a value below 1 means the default), `no_signal` (the description says `live` is false, or the newest picture is older than that, or it was found not to decode). A picture is found not to decode only when `draw` tries it, since the decoder runs only there: a picture that does not decode reads `live` until the first `draw` tries it and `no_signal` after, and the screen is black in both cases. Only `live` draws a picture; every other lane draws the black ground. The age is measured by a clock that never steps back, so neither the wall clock nor the producer's capture time can make an old picture look new.
+- x-source: python/composeio/render/widgets/media_view.py:831-846 (`lane`), :724-748 (`MediaViewOptions`, `_number`)
+- x-status: as built
+- part-of: [CXC-PRIM-MEDIA-VIEW-TIER]
+- see-also: [SCEN-PRIM-MEDIA-VIEW-LANE-WORDS]
+
+#### [SCEN-PRIM-MEDIA-VIEW-LANE-WORDS] The lane in each state of a widget
+
+- when: a widget has no description, a description this tier cannot play, a playable description before its first picture, a picture newer than the limit, a picture older than the limit, a description with live false, or a picture that does not decode (before and after the first draw); a stop with no picture arrived; and the clock steps
+- then: the lane reads no_bus, unsupported, starting, live, no_signal, no_signal and no_signal in turn; a picture that does not decode reads live until the first draw tries it, then no_signal, black in both; after a stop with no picture the lane still reads starting; a clock step changes nothing; a new picture makes a dark lane live again
+- x-test: python/tests/render/test_media_view.py::test_no_description_is_black_and_a_new_description_replaces_the_feed; python/tests/render/test_media_view.py::test_a_dead_feed_is_never_shown_as_live_and_a_clock_step_changes_nothing; python/tests/render/test_media_view.py::test_a_new_picture_makes_it_live_again; python/tests/render/test_media_view.py::test_live_false_makes_no_connection_and_shows_no_signal_black; python/tests/render/test_media_view.py::test_a_picture_that_does_not_decode_is_black_and_counted; python/tests/render/test_media_view.py::test_the_age_of_a_picture_is_measured_by_a_clock_that_does_not_step; python/tests/render/test_media_view.py::test_a_real_clock_goes_dark_after_the_time
+- x-test-gap: test_a_picture_that_does_not_decode_is_black_and_counted shows the lane `live` before the draw and `no_signal` after it; no test reads the lane after a `stop` with no picture arrived
+- part-of: [REQ-PRIM-MEDIA-VIEW-LANE]
+
+### [CXC-PRIM-MEDIA-VIEW-EVIDENCE] Evidence slots: media_view
+
+- slot-purpose: per [DX-SPEC-CARRIES-ITS-EVIDENCE], a slot says what ran and where; it reads `EMPTY` only where nothing has run.
+- tests-python-macos: ran on macOS with SDL_VIDEODRIVER=dummy at main ce313e6: python/tests/render/test_media_view.py 270 passed and python/tests/render/test_canvas_blit_rows.py 239 passed (509 passed in one run, exit 0).
+- tests-python-ci-linux-aarch64: CI's `render` job (Linux aarch64, skia-python 144.0.post2; part of the gate that guards the merge) runs python/tests/render whole. In the merge-queue run 51882690077 of PR #110 it passed: 4745 passed, 30 skipped, 6 xfailed, 1 xpassed. python/tests/render/test_media_view.py and media_view.py itself did not change between PR #110's merge (f1bd13c) and main (ce313e6). No per-test result was read, and which 30 tests were skipped is not recorded here; test_media_view.py has no skip marker.
+- tests-python-ci-x86-64-advisory: the x86_64 advisory job of the same run failed 14 tests, in the pattern, missing-golden, conformance and SVG-animation tests; none is in test_media_view.py.
+- tests-python-pause-fix: run by the author of the change on a tree whose python/ is identical to this branch's, on macOS with SDL_VIDEODRIVER=dummy: the 281 tests of python/tests/render/test_media_view.py pass, 11 of them new since main ce313e6 (the pause tests of [REQ-PRIM-MEDIA-VIEW-PAUSE]), and 520 pass together with python/tests/render/test_canvas_blit_rows.py (exit 0); python/tests whole: 6754 passed, 30 skipped (20 of them need a local .mcp.json, which a clone does not have), 6 xfailed, 1 xpassed, none failed.
+- tier-embedded: EMPTY: no C++ tier of media_view exists on main (see [CXC-PRIM-MEDIA-VIEW-TIER], x-tier-embedded).
+- real-source: EMPTY: no run against a real camera, a real stalled connect or a real mDNS name is recorded.
+- glass-gate: EMPTY: no look at a live picture on a display or a board is recorded.
+- x-source: as built, PR #110; python/tests/render/test_media_view.py
+- part-of: [CXC-PRIM-MEDIA-VIEW-TIER]
+- see-also: [CXC-R-DRAW-BLIT-ROWS-EVIDENCE]
+
 ---
 
 ## 7. Compliance

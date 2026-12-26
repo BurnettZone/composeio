@@ -53,7 +53,7 @@ from pathlib import Path
 
 import pytest
 
-from composeio.transport_uart import encode_value, decode_value
+from composeio.transport_uart import TextTooLong, encode_value, decode_value
 
 _REPO = Path(__file__).resolve().parents[2]
 
@@ -205,11 +205,13 @@ def test_an_untagged_four_byte_value_is_refused_not_guessed():
 def test_the_tag_bytes_cannot_collide_with_a_string_length_prefix():
     """Why 0xFE/0xFF are safe tag values, asserted rather than asserted-in-prose.
 
-    A string encodes as [len][utf8] and `encode_value` truncates at 200 bytes,
-    so no string this encoder emits can lead with 0xFE or 0xFF.
+    A string encodes as [len][utf8] and `encode_value` refuses a text over 200
+    bytes, so no string this encoder emits can lead with 0xFE or 0xFF.
     """
-    longest = encode_value("x" * 500)
+    longest = encode_value("x" * 200)
     assert longest[0] == 200 and len(longest) == 201
     assert longest[0] < 0xFE
+    with pytest.raises(TextTooLong):
+        encode_value("x" * 500)
     # And a 5-byte string still decodes as a string, not as a tagged number.
     assert decode_value(encode_value("abcd")) == "abcd"

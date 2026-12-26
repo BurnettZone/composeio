@@ -1212,7 +1212,7 @@ dialect wherever it is wired. The reference implementation is
 | `int` 0..255 | 1 byte |
 | `int` otherwise | `[0xFE][4 bytes little-endian signed int32]` |
 | `float` | `[0xFF][4 bytes little-endian IEEE-754 float32]` |
-| `str` | `[len][UTF-8]`, truncated at 200 bytes |
+| `str` | `[len][UTF-8]`, at most 200 bytes of text; a longer text is refused, never cut (below) |
 | `bytes` | verbatim, no prefix — the frame's own length delimits it (config chunks) |
 
 **THE VALUE IS SELF-DESCRIBING. This is a REQUIREMENT, not an optimisation.**
@@ -1228,8 +1228,11 @@ on two substrates is precisely the fork that [BP-TYPE-CODES] and this clause bot
 prevent. In-band also makes `decode(encode(x)) == x` a property of the codec alone.
 `type_scope` bits 1..0 remain reserved.
 
-`0xFE`/`0xFF` cannot collide with a string's length prefix because strings are truncated at
+`0xFE`/`0xFF` cannot collide with a string's length prefix because a string is at most
 200 bytes.
+
+**A text longer than the room of a transport is refused, never cut:** a receiver drops it whole
+and counts it, and a sender does not send it and reports the refusal.
 
 **REQUIREMENT — no guessing.** An **untagged** value of four bytes MUST NOT be read as a
 float32. It MUST be surfaced as opaque/raw so that a frame from a peer speaking the retired

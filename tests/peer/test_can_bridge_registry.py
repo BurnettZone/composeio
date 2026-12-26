@@ -218,6 +218,24 @@ def test_oversize_value_is_dropped_not_truncated(monkeypatch, caplog):
     assert len(warns) == 1, "warn once per namespace, then count"
 
 
+def test_a_text_over_the_room_of_a_value_is_dropped_whole_and_counted(monkeypatch, caplog):
+    """A text over 200 bytes has no wire form at all (the encoder refuses it): the bridge counts it as a drop, says so
+    once for the name, sends nothing and goes on with the next value."""
+    mod = _load_bridge(monkeypatch)
+    bridge = mod.CANMQTTBridge()
+    bridge._can_bus = _Bus()
+
+    with caplog.at_level("WARNING"):
+        for _ in range(4):
+            _deliver(bridge, "dradis/notes", "y" * 300)
+        _deliver(bridge, "dradis/notes", "ok")
+
+    assert len(bridge._can_bus.sent) == 1, "only the short text crosses"
+    assert bridge.drops["dradis/notes"][mod.DROP_ENCODE] == 4
+    warns = [r for r in caplog.records if "no wire encoding" in r.message]
+    assert len(warns) == 1 and "300 bytes" in warns[0].message and "y" * 100 not in warns[0].message
+
+
 def test_truncation_expression_is_gone_from_the_source():
     """The specific shape of the old bug, asserted textually so a revert is
     caught even on a different code path."""

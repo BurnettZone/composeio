@@ -44,6 +44,8 @@ from composeio.config import namespace_hash  # noqa: E402
 from composeio.freshness import UNKNOWN, is_unknown  # noqa: E402
 from composeio.transport import BusMessage, MessageType  # noqa: E402
 from composeio.transport_uart import (  # noqa: E402
+    TextTooLong,
+    WIRE_TEXT_ROOM,
     _crc8,
     encode_message,
     encode_value,
@@ -108,6 +110,16 @@ CASES = [
     # signal rides in is itself pinned to the Python bytes.
     ("heartbeat_uptime", "_device/ctrl-01/heartbeat", MessageType.STATE,
      "global", 42),
+    # ---- the edge of the room of a text (WIRE_TEXT_ROOM = 200 bytes) -------
+    # At the room the text goes out whole; one byte over it is REFUSED, never cut, and the corpus says so as a case
+    # with no frame (value kind 6). Counted in BYTES: a two-byte or a three-byte character at the edge counts whole.
+    ("state_str_200",    "fun/edge/text", MessageType.STATE, "global", "a" * WIRE_TEXT_ROOM),
+    ("state_str_201",    "fun/edge/text", MessageType.STATE, "global", "a" * (WIRE_TEXT_ROOM + 1)),
+    ("state_str_2byte_200", "fun/edge/text", MessageType.STATE, "global", "\u00e9" * (WIRE_TEXT_ROOM // 2)),
+    ("state_str_2byte_201", "fun/edge/text", MessageType.STATE, "global",
+     "\u00e9" * (WIRE_TEXT_ROOM // 2) + "a"),
+    ("state_str_3byte_198", "fun/edge/text", MessageType.STATE, "global", "\u20ac" * 66 + "ab"),
+    ("state_str_3byte_201", "fun/edge/text", MessageType.STATE, "global", "\u20ac" * 67),
 ]
 
 # Namespaces whose CRC-16/CCITT is checked directly.
@@ -134,13 +146,57 @@ def cstr(s: str) -> str:
         elif 32 <= ord(ch) < 127:
             out += ch
         else:
-            out += "\\x%02x" % ord(ch)
+            # The UTF-8 BYTES of the character, as octal escapes (at most three digits, so a digit that follows is
+            # not swallowed, which a \x escape would do): the firmware reads a C string as bytes.
+            out += "".join("\\%03o" % b for b in ch.encode("utf-8"))
     return out + '"'
 
 
-def main() -> int:
-    L: list[str] = []
-    w = L.append
+def _encode_case(msg: BusMessage, value) -> tuple[bytes, bytes, bool]:
+    """The oracle's frame and value bytes, and whether it REFUSED the text (a text over the room has no bytes)."""
+    try:
+        return encode_message(msg), encode_value(value), False
+    except TextTooLong:
+        return b"", b"", True
+
+
+def _c_array(name: str, data: bytes) -> str:
+    """A C byte array; an empty one is a single 0 (C has no zero-length array), and its length is carried apart."""
+    return "static const uint8_t %s[] = %s;" % (name, cbytes(data)) if data else "static const uint8_t %s[1] = {0};" % name
+
+
+def _value_kind(value, refused: bool) -> tuple[int, int, int, float, str]:
+    """The harness's value kind for a corpus value, and the C fields it needs: (kind, u8, i32, f32, str)."""
+    if refused:
+        # kind 6: the harness checks that bus_value_encode_str refuses it too (returns 0); there is no frame.
+        return 6, 0, 0, 0.0, value
+    elif value is None:
+        return 0, 0, 0, 0.0, ""
+    elif is_unknown(value):
+        # kind 5: the harness calls bus_value_encode_unknown().
+        return 5, 0, 0, 0.0, ""
+    elif isinstance(value, bool):
+        return 1, (1 if value else 0), 0, 0.0, ""
+    elif isinstance(value, int):
+        # ⛔ ASK THE ENCODER, DO NOT RESTATE ITS RULE.  This branch used to
+        # carry its own `0 <= value <= 255` copy, and that copy did NOT gain
+        # the 253 carve-out when transport_uart.encode_value did — so the
+        # generator could tell the C++ harness "call encode_u8" while the
+        # oracle emitted a tagged int32, and the resulting failure would be
+        # reported against bus_frame.cpp, which was right. A generator that
+        # can disagree with its own oracle is worse than no generator.
+        if fits_small_int(value):
+            return 1, value, 0, 0.0, ""
+        else:
+            return 2, 0, value, 0.0, ""
+    elif isinstance(value, float):
+        return 3, 0, 0, value, ""
+    else:
+        return 4, 0, 0, 0.0, value
+
+
+def _emit_preamble(w) -> None:
+    """The file's leading comment, the includes and the case struct."""
     w("/*")
     w(" * uart_frame_corpus_generated.h — AUTO-GENERATED. DO NOT HAND-EDIT.")
     w(" *")
@@ -160,7 +216,8 @@ def main() -> int:
     w("/* Value kind as the Python encoder chose it, so the harness can call")
     w(" * the matching bus_value_encode_* entry point:")
     w(" *   0 none, 1 u8 (bool/int 0..255), 2 i32, 3 f32, 4 string,")
-    w(" *   5 unknown (tag 0xFD, ZERO-length payload) */")
+    w(" *   5 unknown (tag 0xFD, ZERO-length payload),")
+    w(" *   6 a text over the room: REFUSED, no frame, no value bytes */")
     w("struct UartFrameCase {")
     w("    const char* id;")
     w("    const char* ns;")
@@ -178,53 +235,9 @@ def main() -> int:
     w("};")
     w("")
 
-    rows = []
-    for i, (cid, ns, mtype, scope, value) in enumerate(CASES):
-        msg = BusMessage(namespace=ns, type=mtype, value=value, scope=scope)
-        frame = encode_message(msg)
-        vbytes = encode_value(value)
 
-        if value is None:
-            kind, u8, i32, f32, s = 0, 0, 0, 0.0, ""
-        elif is_unknown(value):
-            # kind 5: the harness calls bus_value_encode_unknown().
-            kind, u8, i32, f32, s = 5, 0, 0, 0.0, ""
-        elif isinstance(value, bool):
-            kind, u8, i32, f32, s = 1, (1 if value else 0), 0, 0.0, ""
-        elif isinstance(value, int):
-            # ⛔ ASK THE ENCODER, DO NOT RESTATE ITS RULE.  This branch used to
-            # carry its own `0 <= value <= 255` copy, and that copy did NOT gain
-            # the 253 carve-out when transport_uart.encode_value did — so the
-            # generator could tell the C++ harness "call encode_u8" while the
-            # oracle emitted a tagged int32, and the resulting failure would be
-            # reported against bus_frame.cpp, which was right. A generator that
-            # can disagree with its own oracle is worse than no generator.
-            if fits_small_int(value):
-                kind, u8, i32, f32, s = 1, value, 0, 0.0, ""
-            else:
-                kind, u8, i32, f32, s = 2, 0, value, 0.0, ""
-        elif isinstance(value, float):
-            kind, u8, i32, f32, s = 3, 0, 0, value, ""
-        else:
-            kind, u8, i32, f32, s = 4, 0, 0, 0.0, value
-
-        w("static const uint8_t k_uf%d_frame[] = %s;" % (i, cbytes(frame)))
-        if vbytes:
-            w("static const uint8_t k_uf%d_value[] = %s;" % (i, cbytes(vbytes)))
-        else:
-            w("static const uint8_t k_uf%d_value[1] = {0};" % i)
-        rows.append((i, cid, ns, mtype.value, scope, kind, u8, i32, f32, s,
-                     len(frame), len(vbytes)))
-    w("")
-    w("static const UartFrameCase kUartFrameCases[] = {")
-    for (i, cid, ns, tname, scope, kind, u8, i32, f32, s, flen,
-         vlen) in rows:
-        w("    {%s, %s, %s, %s, %d, %d, %d, %rf, %s, k_uf%d_frame, %d, "
-          "k_uf%d_value, %d},"
-          % (cstr(cid), cstr(ns), cstr(tname), cstr(scope), kind, u8, i32,
-             f32, cstr(s), i, flen, i, vlen))
-    w("};")
-    w("static const int kUartFrameCaseCount = %d;" % len(rows))
+def _emit_tables(w) -> None:
+    """The namespace-hash and CRC-8 tables, and the end of the header."""
     w("")
     w("/* CRC-16/CCITT-FALSE namespace hashes (composeio.config.namespace_hash) */")
     w("struct NsHashCase { const char* ns; uint16_t hash; };")
@@ -249,6 +262,35 @@ def main() -> int:
     w("")
     w("#endif /* UART_FRAME_CORPUS_GENERATED_H */")
     w("")
+
+
+def main() -> int:
+    L: list[str] = []
+    w = L.append
+    _emit_preamble(w)
+
+    rows = []
+    for i, (cid, ns, mtype, scope, value) in enumerate(CASES):
+        msg = BusMessage(namespace=ns, type=mtype, value=value, scope=scope)
+        frame, vbytes, refused = _encode_case(msg, value)
+
+        kind, u8, i32, f32, s = _value_kind(value, refused)
+
+        w(_c_array("k_uf%d_frame" % i, frame))
+        w(_c_array("k_uf%d_value" % i, vbytes))
+        rows.append((i, cid, ns, mtype.value, scope, kind, u8, i32, f32, s,
+                     len(frame), len(vbytes)))
+    w("")
+    w("static const UartFrameCase kUartFrameCases[] = {")
+    for (i, cid, ns, tname, scope, kind, u8, i32, f32, s, flen,
+         vlen) in rows:
+        w("    {%s, %s, %s, %s, %d, %d, %d, %rf, %s, k_uf%d_frame, %d, "
+          "k_uf%d_value, %d},"
+          % (cstr(cid), cstr(ns), cstr(tname), cstr(scope), kind, u8, i32,
+             f32, cstr(s), i, flen, i, vlen))
+    w("};")
+    w("static const int kUartFrameCaseCount = %d;" % len(rows))
+    _emit_tables(w)
 
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     with open(OUT, "w", encoding="utf-8") as f:
