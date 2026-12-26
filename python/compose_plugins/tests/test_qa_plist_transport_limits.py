@@ -10,6 +10,7 @@ from __future__ import annotations
 import gc
 import json
 import os
+import select
 import shutil
 import socket
 import ssl
@@ -324,30 +325,296 @@ def _sink_call(url, ctx, timeout_s, max_bytes=8 << 20):
         return (exc.code, bytes(got))
 
 
-# REQ-PLIST-TRANSPORT: the deadline covers connect, TLS, headers and body, so it runs from
-# the CALL. The tests at the deadline therefore time the server's bytes from the call's start
-# (the client's clock, read in this same process), never from when the server begins to answer:
-# a time counted from the handler leaves out connect, TLS and the request, and a margin left
-# after them measures the machine (with 0.15 s added to each connect, such a test timed out every call).
-# Every connect attempt is also slowed (slow_connect), so setup is a real part of the budget.
+# REQ-PLIST-TRANSPORT: the deadline covers connect, TLS, headers and body, so it runs from the
+# CALL. Its three uses of time (the end, the timer that shuts the call's sockets down, and the time
+# left handed to each socket's timeout) come from one seam, pl._deadline_clock. The tests below
+# drive all three from ONE fake clock, so where a body ends against the deadline is exact and owes
+# nothing to how fast the machine is. One test on real clocks follows them, with wide margins.
+FRAMINGS = ["content-length", "chunked", "close"]
+START = 1000.0       # the fake clock when a call begins
+T = 8.0              # the deadline, in seconds of the fake clock
+CONNECT_S = 1.0      # each connect attempt takes this much of it
+HEAD_AT = 2.0        # the server answers (its head and the body's first half) at START + HEAD_AT
+EPS = 2.0 ** -20     # about 1 us; START + T +- EPS is exact in binary
+
+
+class FakeClock:
+    """A fake monotonic clock and its timers, for the deadline's one seam. It moves only when the
+    test moves it (:meth:`set`, :meth:`advance`), and a timer due by then fires in the thread that
+    moved it, before the move returns, as a real timer at that instant would."""
+
+    def __init__(self):
+        self.start, self.now, self.timers, self.sock_timeouts = START, START, [], []
+        self.lock = threading.Lock()
+
+    def monotonic(self):
+        with self.lock:
+            return self.now
+
+    def Timer(self, interval, function):      # noqa: N802 -- threading.Timer's own name
+        return _FakeTimer(self, interval, function)
+
+    def set(self, offset):
+        """Moves the clock forward to ``offset`` s after the call began (never back)."""
+        self._move(self.start + offset)
+
+    def advance(self, seconds):
+        with self.lock:
+            target = self.now + seconds
+        self._move(target)
+
+    def _move(self, target):
+        with self.lock:
+            self.now = max(self.now, target)
+            due = [t for t in self.timers if t.armed and t.due <= self.now]
+        for t in due:
+            t.fire()
+
+
+class _FakeTimer:
+    """What the deadline uses of threading.Timer (daemon, start, cancel), on a FakeClock."""
+
+    def __init__(self, clock, interval, function):
+        self.clock, self.interval, self.function = clock, interval, function
+        self.daemon, self.armed, self.due, self.fired_at = False, False, None, None
+
+    def start(self):
+        with self.clock.lock:
+            self.due, self.armed = self.clock.now + self.interval, True
+            self.clock.timers.append(self)
+        self.clock.advance(0.0)            # a timer already due fires now
+
+    def cancel(self):
+        with self.clock.lock:
+            self.armed = False
+
+    def fire(self):
+        with self.clock.lock:
+            if not self.armed:
+                return
+            self.armed, self.fired_at = False, self.clock.now
+        self.function()
+
+
 @pytest.fixture
-def slow_connect(monkeypatch):
-    """``slow_connect(s)``: each connect attempt of the transport waits ``s`` first, inside the
-    deadline (a slow runner's connect). Returns ``s``."""
+def fake_deadline(monkeypatch):
+    """``fake_deadline()`` gives the FakeClock of the NEXT transport call. Each connect attempt
+    takes CONNECT_S of it, and the timeout the connect handed to its socket is kept in
+    ``clock.sock_timeouts``."""
+    state = {}
+    monkeypatch.setattr(pl, "_deadline_clock", lambda: (state["clock"].monotonic, state["clock"].Timer))
     real = pl._Deadline.connect
 
-    def slowed(seconds):
-        def connect(self, address, timeout, source_address=None):
-            time.sleep(seconds)
-            return real(self, address, timeout, source_address)
-        monkeypatch.setattr(pl._Deadline, "connect", connect)
-        return seconds
-    return slowed
+    def connect(self, address, timeout, source_address=None):
+        state["clock"].advance(CONNECT_S)
+        sock = real(self, address, timeout, source_address)
+        state["clock"].sock_timeouts.append(sock.gettimeout())
+        return sock
+    monkeypatch.setattr(pl._Deadline, "connect", connect)
+
+    def new():
+        state["clock"] = FakeClock()
+        return state["clock"]
+    return new
+
+
+def _framed(framing, body):
+    """(the head with the body's first half, the rest of the body) in ``framing``."""
+    half = len(body) // 2
+    if framing == "content-length":
+        return head(200, [("Content-Length", len(body))]) + body[:half], body[half:]
+    if framing == "chunked":
+        rest = body[half:]
+        return (head(200, [("Transfer-Encoding", "chunked")]) + f"{half:x}\r\n".encode() + body[:half] + b"\r\n",
+                f"{len(rest):x}\r\n".encode() + rest + b"\r\n0\r\n\r\n")
+    return head(200) + body[:half], body[half:]
+
+
+def _cut_seen(s, wait):
+    """True when the client's socket was shut down (its end of the connection is readable, at EOF)
+    within ``wait`` s of real time. The deadline's timer shuts it down in the thread that moved the
+    clock, before the move returned, so a cut is here at once; ``wait`` only bounds a fault."""
+    if not select.select([s], [], [], wait)[0]:
+        return False
+    try:
+        return s.recv(1) == b""
+    except OSError:            # ssl.SSLError is one: an EOF in the middle of TLS
+        return True
+
+
+class _FakeServer:
+    """A TLS server on loopback whose handler moves the call's FakeClock. ``plans[path]`` says what
+    the call of that path gets: its clock, then either ``redirect`` (a 302 there) or ``steps``,
+    each ("at", offset) to move the clock, ("cut", wait) to note whether the client's socket was
+    shut down yet, or ("rest", None) to send the rest of the body."""
+
+    def __init__(self, pki, body, framing):
+        self.plans, self.body, self.framing = {}, body, framing
+        self.srv = Srv(pki, self._handle)
+
+    def _handle(self, sv, s, path):
+        r = self.plans[path]
+        r["began"] = True
+        try:
+            r["clock"].set(HEAD_AT)
+            if "redirect" in r:
+                send(s, head(302, [("Location", r["redirect"]), ("Content-Length", 0)]))
+                return
+            first, rest = _framed(self.framing, self.body)
+            send(s, first)
+            for step, arg in r["steps"]:
+                if step == "at":
+                    r["clock"].set(arg)
+                elif step == "cut":
+                    r["cut"].append(_cut_seen(s, arg))
+                else:
+                    send(s, rest)
+        finally:
+            r["done"].set()
+
+    def plan(self, path, clock, steps=(), redirect=None):
+        self.plans[path] = dict(clock=clock, steps=list(steps), cut=[], done=threading.Event())
+        if redirect:
+            self.plans[path]["redirect"] = self.srv.url(redirect)
+        return self.plans[path]
+
+    def call(self, ctx, path, sink=None):
+        """One transport call of ``path`` (planned first), with the deadline T: (code, the bytes the
+        sink got). It then waits for the server's handler of each planned path, if that began."""
+        got = bytearray()
+        try:
+            pl.https_transport(ssl_context=ctx)(self.srv.url(path), sink=sink or got.extend, max_bytes=8 << 20,
+                                                timeout_s=T, max_redirects=5)
+            code = "ok"
+        except TransportError as exc:
+            code = exc.code
+        for p, r in self.plans.items():
+            assert "began" not in r or r["done"].wait(10), f"{p}: the server's handler did not finish"
+        return code, bytes(got)
+
+
+def _last_part_at(srv, new_clock, ctx, n, offset):
+    """The body's second half sent at ``offset`` s after the call began: (code, bytes got)."""
+    srv.plan(f"/c{n}", new_clock(), [("at", offset), ("rest", None)])
+    return srv.call(ctx, f"/c{n}")
+
+
+@pytest.mark.parametrize("framing", FRAMINGS)
+def test_last_part_at_deadline_minus_epsilon_is_ok_and_whole(pki, ctx, fake_deadline, framing):
+    """The body's last part arrives 1 us before the deadline (connect and the server's answer
+    inside it): the call is ok and the sink holds the body, byte for byte."""
+    body = os.urandom(256 * 1024)
+    srv = _FakeServer(pki, body, framing)
+    code, got = _last_part_at(srv, fake_deadline, ctx, 0, T - EPS)
+    assert code == "ok", code
+    assert got == body, f"{len(got)} bytes, {'the same length' if len(got) == len(body) else 'short'}, not the body"
+
+
+@pytest.mark.parametrize("framing", FRAMINGS)
+def test_last_part_at_deadline_plus_epsilon_is_timeout_never_before(pki, ctx, fake_deadline, framing):
+    """The clock stands 1 us before the deadline with the body half sent: the call's socket is not
+    cut. Then 1 us after it, when the last part is sent: the call is a timeout."""
+    body = os.urandom(256 * 1024)
+    srv = _FakeServer(pki, body, framing)
+    plan = srv.plan("/c0", fake_deadline(), [("at", T - EPS), ("cut", 0.2), ("at", T + EPS), ("rest", None)])
+    code, got = srv.call(ctx, "/c0")
+    assert plan["cut"] == [False], "the call's socket was cut before the deadline"
+    assert code == "timeout", (code, len(got), got == body)
+
+
+@pytest.mark.parametrize("framing", FRAMINGS)
+def test_sweep_around_deadline_at_fixed_points(pki, ctx, fake_deadline, framing):
+    """The body's last part sent at fixed points from well before the deadline to well after it.
+    Before it: ok and whole, byte for byte. At it and after: timeout, never a body of any kind."""
+    body = os.urandom(256 * 1024)
+    srv = _FakeServer(pki, body, framing)
+    points = [HEAD_AT, T / 2, T - 2.0 ** -6, T - EPS, T, T + EPS, T + 2.0 ** -6, 1.5 * T]
+    seen = {}
+    for n, offset in enumerate(points):
+        code, got = _last_part_at(srv, fake_deadline, ctx, n, offset)
+        seen[offset - T] = "ok whole" if code == "ok" and got == body else f"{code} {len(got)} bytes"
+    print(f"\n[{framing}, last part at deadline +] " + "; ".join(f"{d:+.7f}: {c}" for d, c in seen.items()))
+    want = {offset - T: "ok whole" if offset < T else "timeout" for offset in points}
+    wrong = {d: c for d, c in seen.items() if not c.startswith(want[d])}
+    assert not wrong, f"{len(wrong)} of {len(points)} points wrong (want {want}): {wrong}"
+
+
+@pytest.mark.parametrize("framing", FRAMINGS)
+def test_timer_cuts_the_sockets_at_the_deadline(pki, ctx, fake_deadline, framing):
+    """The server sends half the body and then nothing. The deadline's timer is set for exactly the
+    deadline; 1 us before it the call's socket is still open; at it, the socket is shut down (the
+    server sees the client's end at EOF while it still holds the rest) and the call is a timeout."""
+    body = os.urandom(256 * 1024)
+    srv = _FakeServer(pki, body, framing)
+    clock = fake_deadline()
+    plan = srv.plan("/c0", clock, [("at", T - EPS), ("cut", 0.2), ("at", T), ("cut", 2.0)])
+    code, got = srv.call(ctx, "/c0")
+    assert [t.interval for t in clock.timers] == [T], f"timers on the deadline's clock: {[t.interval for t in clock.timers]}"
+    assert plan["cut"] == [False, True], f"socket cut 1 us before / at the deadline: {plan['cut']}"
+    assert clock.timers[0].fired_at == START + T, clock.timers[0].fired_at
+    assert code == "timeout", (code, len(got))
+
+
+@pytest.mark.parametrize("framing", FRAMINGS)
+def test_short_body_is_never_taken_as_whole(pki, ctx, fake_deadline, framing):
+    """Half the body is sent, the clock passes the deadline, and the server closes its end: the
+    body is short, so the call is a timeout and never ok, whatever the framing says."""
+    body = os.urandom(256 * 1024)
+    srv = _FakeServer(pki, body, framing)
+    srv.plan("/c0", fake_deadline(), [("at", T + EPS)])
+    code, got = srv.call(ctx, "/c0")
+    assert code == "timeout", (code, len(got))
+    assert len(got) < len(body)
+
+
+@pytest.mark.parametrize("framing", FRAMINGS)
+def test_stall_past_deadline_after_last_byte_is_timeout(pki, ctx, fake_deadline, framing):
+    """The whole body arrives 1 us before the deadline, but the sink holds its last byte until the
+    clock is past the deadline: the call is a timeout, never ok."""
+    body = os.urandom(256 * 1024)
+    srv = _FakeServer(pki, body, framing)
+    clock, got = fake_deadline(), bytearray()
+
+    def slow_sink(chunk):
+        got.extend(chunk)
+        if len(got) >= len(body):
+            clock.set(T + EPS)
+    srv.plan("/c0", clock, [("at", T - EPS), ("rest", None)])
+    code, _ = srv.call(ctx, "/c0", sink=slow_sink)
+    assert bytes(got) == body, "the body did not reach the sink: this test did not stall where it means to"
+    assert code == "timeout", code
+
+
+@pytest.mark.parametrize("offset,want", [(T - EPS, "ok"), (T + EPS, "timeout")])
+def test_deadline_spans_redirects_on_one_clock(pki, ctx, fake_deadline, offset, want):
+    """A redirect answered at HEAD_AT, then the second address's body ending 1 us either side of the
+    deadline: ONE deadline for both hops, and each hop's socket is given the time left on it."""
+    body = os.urandom(64 * 1024)
+    srv = _FakeServer(pki, body, "content-length")
+    clock = fake_deadline()
+    srv.plan("/c0", clock, [("at", offset), ("rest", None)])
+    srv.plan("/r0", clock, redirect="/c0")
+    code, got = srv.call(ctx, "/r0")
+    # hop 1 connects at 0 (+CONNECT_S); hop 2 at HEAD_AT, its answer (+CONNECT_S)
+    assert clock.sock_timeouts == [(START + T) - (START + CONNECT_S), (START + T) - (START + HEAD_AT + CONNECT_S)]
+    assert code == want, (code, len(got))
+    assert code != "ok" or got == body, f"{len(got)} bytes, not the body"
+
+
+def test_socket_timeout_is_the_time_left_on_the_deadline_clock(pki, ctx, fake_deadline):
+    """The connect takes CONNECT_S of the clock first: the socket's timeout is the time left on
+    the deadline then, exactly, not the whole limit."""
+    srv = _FakeServer(pki, os.urandom(1024), "content-length")
+    clock = fake_deadline()
+    srv.plan("/c0", clock, [("rest", None)])
+    code, _ = srv.call(ctx, "/c0")
+    assert code == "ok", code
+    assert clock.sock_timeouts == [(START + T) - (START + CONNECT_S)], clock.sock_timeouts
 
 
 class _Calls:
-    """One record per call, keyed by the request path ``/c<n>``: when the call began, when the
-    server's handler began, and when its last byte was sent, all on time.monotonic()."""
+    """One record per call, keyed by the request path ``/c<n>``: its plan and when it began (``t0``,
+    on time.monotonic())."""
 
     def __init__(self):
         self.rec = {}
@@ -365,91 +632,41 @@ class _Calls:
         time.sleep(max(0.0, r["t0"] + offset - time.monotonic()))
 
 
-@pytest.mark.parametrize("framing", ["content-length", "close", "chunked"])
-def test_sweep_around_deadline(pki, ctx, slow_connect, framing):
-    """The server sends a 256 KiB body in two halves: the second at d s after the call began,
-    for d around the deadline (0.5 s), with each connect taking 0.15 s of it.
-    Every outcome must be ('ok', the whole body) or ('timeout', anything); never ok with a short body."""
-    connect_s = slow_connect(0.15)
+REAL_T = 2.0         # the deadline of the one test on real clocks
+
+
+def test_real_clock_last_part_at_half_the_deadline_is_whole_at_twice_it_is_timeout(pki, ctx):
+    """Real clocks and sockets, wide margins: the body's second half is sent a quarter or half of
+    the deadline after the call began (ok, and whole byte for byte), or at twice the deadline (a
+    timeout, within the limit plus 1 s), in each framing. A slow machine only delays a send, and
+    a send planned at half the deadline has the other half to arrive in; the exact cases are the
+    fake-clock tests above. Each call ends by itself, so no call waits on a server it never
+    reached, and a failure gives every wrong case with the counts."""
     body = os.urandom(256 * 1024)
     calls = _Calls()
 
     def h(sv, s, p):
         r = calls.of(p)
-        r["handler"] = time.monotonic()
-        half = len(body) // 2
-        if framing == "content-length":
-            send(s, head(200, [("Content-Length", len(body))]) + body[:half])
-            calls.until(r, r["d"])
-            send(s, body[half:])
-        elif framing == "chunked":
-            send(s, head(200, [("Transfer-Encoding", "chunked")]) + f"{half:x}\r\n".encode() + body[:half] + b"\r\n")
-            calls.until(r, r["d"])
-            rest = body[half:]
-            send(s, f"{len(rest):x}\r\n".encode() + rest + b"\r\n0\r\n\r\n")
-        else:
-            send(s, head(200) + body[:half])
-            calls.until(r, r["d"])
-            send(s, body[half:])
-    srv = Srv(pki, h)
-    outcomes = {}
-    for i in range(0, 41):
-        d = 0.30 + i * 0.01           # 0.30 .. 0.70 s from the call's start, against a 0.5 s deadline
-        n = calls.begin(i, d=d)
-        code, got = _sink_call(srv.url(f"/c{n}"), ctx, 0.5)
-        if code == "ok":
-            assert got == body, f"short body taken as whole at d={d}: {len(got)}"
-        else:
-            assert code == "timeout", (d, code)
-        outcomes[round(d, 2)] = code
-    print(f"\n[sweep {framing}] " + " ".join(f"{d}:{c[0]}" for d, c in outcomes.items()))
-    # the slowed connect was inside what this test counts (the instrument's own control)
-    assert calls.rec[0]["handler"] - calls.rec[0]["t0"] >= connect_s
-    # sanity: well before the deadline it is read; well after it is a timeout
-    assert outcomes[0.3] == "ok" and outcomes[0.7] == "timeout"
-    srv.close()
-
-
-def test_completes_just_before_deadline_never_timeout(pki, ctx, slow_connect):
-    """The last byte of a body is sent 0.85 s after the call began, against a 1.0 s deadline,
-    with every connect taking 0.3 s of it: 30 runs, always ok and whole. The same body with its
-    last byte sent at 1.15 s: 10 runs, always timeout, within the limit plus 1 s. Times count
-    from the call's start, the point the deadline runs from (REQ-PLIST-TRANSPORT)."""
-    connect_s = slow_connect(0.3)
-    body = os.urandom(64 * 1024)
-    calls = _Calls()
-
-    def h(sv, s, p):
-        r = calls.of(p)
-        r["handler"] = time.monotonic()
-        send(s, head(200, [("Content-Length", len(body))]) + body[:-1])
+        first, rest = _framed(r["framing"], body)
+        send(s, first)
         calls.until(r, r["last_at"])
-        r["sent"] = time.monotonic() - r["t0"]
-        send(s, body[-1:])
+        send(s, rest)
     srv = Srv(pki, h)
-    in_time, late = [], []
-    for n in range(40):
-        last_at = 0.85 if n < 30 else 1.15
-        calls.begin(n, last_at=last_at)
-        t = time.monotonic()
-        code, got = _sink_call(srv.url(f"/c{n}"), ctx, 1.0)
-        (in_time if n < 30 else late).append((n, code, len(got), time.monotonic() - t))
+    rows = []
+    for framing in FRAMINGS:
+        for last_at in (REAL_T / 4, REAL_T / 2, 2 * REAL_T):
+            n = calls.begin(len(rows), framing=framing, last_at=last_at)
+            code, got = _sink_call(srv.url(f"/c{n}"), ctx, REAL_T)
+            rows.append((framing, last_at, code, got == body, len(got), round(time.monotonic() - calls.rec[n]["t0"], 3)))
     srv.close()
-    # the test's own preconditions: the slowed connect was inside what it counts, and every
-    # in-time last byte really left the server in time (a sleep that overran is not a code fault)
-    setup = [calls.rec[n]["handler"] - calls.rec[n]["t0"] for n, *_ in in_time]
-    assert min(setup) >= connect_s, setup
-    sent = [calls.rec[n].get("sent") for n, *_ in in_time]
-    assert all(x is not None and x < 0.95 for x in sent), sent
-    bad = [(code, size) for _, code, size, _ in in_time if code != "ok" or size != len(body)]
-    print(f"\n[last byte at 0.85 of 1.0 s, 0.3 s connect, 30 runs] setup max={max(setup):.3f} "
-          f"last byte sent max={max(sent):.3f} bad={bad}")
-    assert not bad
-    not_timeout = [(code, size) for _, code, size, _ in late if code != "timeout"]
-    slow = [round(el, 3) for *_, el in late if el >= 2.0]
-    print(f"[last byte at 1.15 of 1.0 s, 10 runs] not timeout={not_timeout} over 2 s={slow}")
-    assert not not_timeout, "a body whose last byte came after the deadline was taken"
-    assert not slow, slow
+    print("\n[real clock, deadline 2 s] " + "; ".join(f"{f} {a}: {c} whole={w} {el}s" for f, a, c, w, _, el in rows))
+    in_time = [r for r in rows if r[1] < REAL_T]
+    late = [r for r in rows if r[1] > REAL_T]
+    bad_in_time = [r for r in in_time if r[2:4] != ("ok", True)]
+    bad_late = [r for r in late if r[2] != "timeout" or not REAL_T / 2 <= r[5] < REAL_T + 1]
+    assert not bad_in_time and not bad_late, (
+        f"{len(bad_in_time)} of {len(in_time)} in time not ok and whole: {bad_in_time}; "
+        f"{len(bad_late)} of {len(late)} late not a timeout within the limit plus 1 s: {bad_late}")
 
 
 def test_server_sends_exactly_at_deadline_then_closes(pki, ctx):

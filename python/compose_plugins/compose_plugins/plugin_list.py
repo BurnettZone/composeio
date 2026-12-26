@@ -17,7 +17,8 @@ the sources a host names, mark each entry, and download one artifact.
   their consent, as by hand.
 
 The limits below are module constants, read when used (a test patches them);
-they are not public API. The clock is :func:`now`.
+they are not public API. The clock is :func:`now`; the transport's deadline takes
+its own clock and timer from :func:`_deadline_clock`.
 """
 from __future__ import annotations
 
@@ -469,6 +470,15 @@ def check_sources(sources: object) -> "tuple[ListSource, ...]":
 # --------------------------------------------------------------------------- #
 # The transport
 # --------------------------------------------------------------------------- #
+def _deadline_clock():
+    """The clock and the timer of every :class:`_Deadline`: ``time.monotonic`` and
+    ``threading.Timer``, looked up when the deadline is made. The deadline's end, the timer
+    that cuts its sockets and the time left handed to each socket's timeout all come from
+    this pair, so a test that replaces this one function drives all three from one fake
+    clock. Not public API."""
+    return time.monotonic, threading.Timer
+
+
 class _Deadline:
     """ONE wall-clock deadline for a whole transport call, redirects included. At the
     deadline a timer shuts down every socket of the call, so it binds the TLS handshake,
@@ -477,14 +487,15 @@ class _Deadline:
     the time left (:meth:`connect`). Name resolution is the one step it cannot cut."""
 
     def __init__(self, seconds: float):
-        self.end, self.fired, self._socks = time.monotonic() + seconds, False, []
+        self._clock, timer = _deadline_clock()
+        self.end, self.fired, self._socks = self._clock() + seconds, False, []
         self._guard = threading.Lock()
-        self._timer = threading.Timer(seconds, self._fire)
+        self._timer = timer(seconds, self._fire)
         self._timer.daemon = True
         self._timer.start()
 
     def left(self, url: str) -> float:
-        left = self.end - time.monotonic()
+        left = self.end - self._clock()
         if self.fired or left <= 0:
             raise _failure("timeout", f"no answer in time from {safe_url(url)}")
         return left
@@ -497,7 +508,7 @@ class _Deadline:
         is watched through a duplicate (a shutdown of either reaches it under TLS)."""
         error: OSError = OSError(f"no address for {address[0]}")
         for family, kind, proto, _, addr in socket.getaddrinfo(*address, 0, socket.SOCK_STREAM):
-            left = self.end - time.monotonic()
+            left = self.end - self._clock()
             if self.fired or left <= 0:
                 raise TimeoutError
             sock = None

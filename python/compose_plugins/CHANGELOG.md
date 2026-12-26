@@ -32,6 +32,8 @@
   as UTF-8, or whose `contract` or `requires_python` has a number of more than 9 digits, is
   `invalid`; the other entries and the page are shown as usual. The version rule refuses a
   contract number of more than 9 digits as malformed.
+- **The transport's deadline takes its clock and timer from one internal function**, `_deadline_clock`, so a test can drive
+  the deadline from a fake clock. Not public API; no change of behaviour.
 
 ## 0.6.1 (2026-12-24)
 
