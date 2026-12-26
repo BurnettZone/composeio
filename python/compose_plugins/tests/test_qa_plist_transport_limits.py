@@ -396,11 +396,20 @@ class _FakeTimer:
         self.function()
 
 
+class _ClockWhoseTimerNeverFires(FakeClock):
+    """A FakeClock whose timers are armed but never fire, like a timer thread that has not woken
+    yet: the deadline's end time, checked by ``left()``, must then end the call by itself."""
+
+    def _move(self, target):
+        with self.lock:
+            self.now = max(self.now, target)
+
+
 @pytest.fixture
 def fake_deadline(monkeypatch):
-    """``fake_deadline()`` gives the FakeClock of the NEXT transport call. Each connect attempt
-    takes CONNECT_S of it, and the timeout the connect handed to its socket is kept in
-    ``clock.sock_timeouts``."""
+    """``fake_deadline()`` gives the FakeClock of the NEXT transport call (``fake_deadline(kind)``
+    one of that FakeClock subclass). Each connect attempt takes CONNECT_S of it, and the timeout
+    the connect handed to its socket is kept in ``clock.sock_timeouts``."""
     state = {}
     monkeypatch.setattr(pl, "_deadline_clock", lambda: (state["clock"].monotonic, state["clock"].Timer))
     real = pl._Deadline.connect
@@ -412,8 +421,8 @@ def fake_deadline(monkeypatch):
         return sock
     monkeypatch.setattr(pl._Deadline, "connect", connect)
 
-    def new():
-        state["clock"] = FakeClock()
+    def new(kind=FakeClock):
+        state["clock"] = kind()
         return state["clock"]
     return new
 
@@ -610,6 +619,81 @@ def test_socket_timeout_is_the_time_left_on_the_deadline_clock(pki, ctx, fake_de
     code, _ = srv.call(ctx, "/c0")
     assert code == "ok", code
     assert clock.sock_timeouts == [(START + T) - (START + CONNECT_S)], clock.sock_timeouts
+
+
+def test_the_deadline_clock_in_production_is_time_monotonic_and_threading_timer():
+    """The fake-clock tests replace the seam, so its own body is pinned here: the deadline reads
+    time.monotonic (never the wall clock, never a scaled clock) and arms threading.Timer itself,
+    unwrapped, so the timer is set for exactly the limit."""
+    got = pl._deadline_clock()
+    assert type(got) is tuple and len(got) == 2, got
+    assert got[0] is time.monotonic, f"the deadline's clock is {got[0]!r}, not time.monotonic"
+    assert got[1] is threading.Timer, f"the deadline's timer is {got[1]!r}, not threading.Timer"
+
+
+@pytest.mark.parametrize("framing", FRAMINGS)
+def test_end_time_alone_times_the_call_out_when_the_timer_never_fires(pki, ctx, fake_deadline, framing):
+    """The deadline's timer is armed for the limit but never fires, so no socket is cut and the
+    whole body always reaches the sink. The end time alone decides: the body's last part 1 us
+    before the deadline is ok; at the deadline and 1 us after it, the call is a timeout. The
+    first half is read at HEAD_AT, so an end that moved on with each chunk would let them through."""
+    body = os.urandom(256 * 1024)
+    srv = _FakeServer(pki, body, framing)
+    seen, want = {}, {-EPS: "ok", 0.0: "timeout", EPS: "timeout"}
+    for n, d in enumerate(want):
+        clock = fake_deadline(_ClockWhoseTimerNeverFires)
+        code, got = _last_part_at(srv, lambda: clock, ctx, n, T + d)
+        timers = [(t.interval, t.fired_at) for t in clock.timers]
+        seen[d] = (code, "whole" if got == body else f"{len(got)} bytes, not the body", timers)
+    print(f"\n[{framing}, the timer never fires, last part at deadline +] {seen}")
+    wrong = {d: c for d, c in seen.items() if c != (want[d], "whole", [(T, None)])}
+    assert not wrong, f"{len(wrong)} of {len(want)} points wrong (want {want}, the body whole, the timer armed for {T} and unfired): {wrong}"
+
+
+def test_timer_cuts_every_socket_of_the_call_the_last_hop_too(pki, ctx, fake_deadline):
+    """A 302 at HEAD_AT, then the second address sends half its body and nothing more: at the
+    deadline the timer shuts down the second hop's socket too, not only the first one the call
+    opened, and the call is a timeout."""
+    body = os.urandom(64 * 1024)
+    srv = _FakeServer(pki, body, "content-length")
+    clock = fake_deadline()
+    plan = srv.plan("/c0", clock, [("at", T - EPS), ("cut", 0.2), ("at", T), ("cut", 2.0)])
+    srv.plan("/r0", clock, redirect="/c0")
+    code, got = srv.call(ctx, "/r0")
+    assert len(clock.sock_timeouts) == 2, f"{len(clock.sock_timeouts)} connects, not one per hop"
+    assert plan["cut"] == [False, True], f"the second hop's socket cut 1 us before / at the deadline: {plan['cut']}"
+    assert code == "timeout", (code, len(got))
+
+
+def test_each_address_is_given_the_time_left_when_it_is_tried(pki, ctx, fake_deadline, monkeypatch):
+    """The server's name resolves to two addresses. The first refuses the connect, and trying it
+    takes 2 s of the clock; the second is then given the time left at that point, exactly
+    8 - 1 - 2 = 5 s, not what was left when the first was tried."""
+    srv = _FakeServer(pki, os.urandom(1024), "content-length")
+    srv.plan("/c0", fake_deadline(), [("rest", None)])
+    dead = socket.socket()
+    dead.bind(("127.0.0.1", 0))        # bound, never listening: a connect to it is refused at once
+    real, tried = socket.getaddrinfo, []
+
+    def two_addresses(port):
+        yield (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", dead.getsockname()[1]))
+        tried.append("refused")
+        srv.plans["/c0"]["clock"].advance(2.0)
+        yield (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))
+
+    def getaddrinfo(host, port, *a, **k):
+        if (host, port) == ("127.0.0.1", srv.srv.port):
+            return two_addresses(port)
+        return real(host, port, *a, **k)
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    try:
+        code, _ = srv.call(ctx, "/c0")
+    finally:
+        dead.close()
+    assert tried == ["refused"], "the first address was not tried and refused: this test did not try two"
+    assert code == "ok", code
+    clock = srv.plans["/c0"]["clock"]
+    assert clock.sock_timeouts == [(START + T) - (START + CONNECT_S + 2.0)], clock.sock_timeouts
 
 
 class _Calls:
