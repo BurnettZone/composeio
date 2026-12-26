@@ -48,9 +48,9 @@ What the widget accepts from the bus, and what it does with it:
   runs to its own limit (``CONNECT_SECONDS``, 3 s) before the feed's thread ends.  A name that is still
   resolving does not hold the feed's thread: that thread ends at once, and the resolver's own thread (the
   system call cannot be interrupted) ends when the call returns.
-* The description's ``live`` must be true or false (the media lane's description, which is not in this
-  branch, asks the same: a missing or other value makes the whole description 'bad', and the widget keeps
-  what it had).  With ``live`` false
+* The description's ``live`` must be true or false (the description of the media lane is not part of this
+  repository yet; this widget asks it of any description: a missing or other value makes the whole
+  description 'bad', and the widget keeps what it had).  With ``live`` false
   the producer says the stream is not running: no connection is made, and the lane is 'no_signal' (black).
   When it turns true the widget connects; when it turns false the running feed ends and its picture is
   forgotten.
@@ -241,8 +241,8 @@ def _best_variant(variants: List[Dict[str, Any]], cap: int) -> Optional[Dict[str
 def choose_variant(description: Any, max_frame_bytes: int = 0) -> Tuple[str, Optional[Dict[str, Any]]]:
     """('ok', variant) | ('stopped', variant) | ('unsupported', None) | ('gone', None) | ('bad', None).
 
-    This chooser is the widget's own for now: once the media library's shared chooser (which is not in this
-    branch) is on main, this one goes in favour of it.
+    This chooser is the widget's own for now: the media library's shared chooser is not part of this
+    repository yet, and once it is, this one is to give way to it.
 
     'stopped' is a description whose ``live`` is false (the producer says the stream is not running) with a
     variant this tier can play.  ``live`` must be true or false: a missing or other value is 'bad'.
