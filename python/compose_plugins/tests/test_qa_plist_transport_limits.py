@@ -666,17 +666,15 @@ def test_timer_cuts_every_socket_of_the_call_the_last_hop_too(pki, ctx, fake_dea
 
 
 def test_each_address_is_given_the_time_left_when_it_is_tried(pki, ctx, fake_deadline, monkeypatch):
-    """The server's name resolves to two addresses. The first refuses the connect, and trying it
-    takes 2 s of the clock; the second is then given the time left at that point, exactly
+    """The server's name resolves to two addresses. The first fails the connect at once (port 0),
+    and trying it takes 2 s of the clock; the second is then given the time left at that point, exactly
     8 - 1 - 2 = 5 s, not what was left when the first was tried."""
     srv = _FakeServer(pki, os.urandom(1024), "content-length")
     srv.plan("/c0", fake_deadline(), [("rest", None)])
-    dead = socket.socket()
-    dead.bind(("127.0.0.1", 0))        # bound, never listening: a connect to it is refused at once
     real, tried = socket.getaddrinfo, []
 
     def two_addresses(port):
-        yield (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", dead.getsockname()[1]))
+        yield (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))   # port 0: no socket listens there, the connect fails at once
         tried.append("refused")
         srv.plans["/c0"]["clock"].advance(2.0)
         yield (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))
@@ -686,10 +684,7 @@ def test_each_address_is_given_the_time_left_when_it_is_tried(pki, ctx, fake_dea
             return two_addresses(port)
         return real(host, port, *a, **k)
     monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
-    try:
-        code, _ = srv.call(ctx, "/c0")
-    finally:
-        dead.close()
+    code, _ = srv.call(ctx, "/c0")
     assert tried == ["refused"], "the first address was not tried and refused: this test did not try two"
     assert code == "ok", code
     clock = srv.plans["/c0"]["clock"]
