@@ -19,7 +19,7 @@ Every bus message consists of seven mandatory fields and zero or more optional f
 
 | Field | JSON Key | Type | Description |
 |-------|----------|------|-------------|
-| Namespace | `ns` | string (a board keeps at most 95 bytes) | A name, often of `/`-separated segments. The one namespace validator in the Python tree is `validate_name` (`python/composeio/ns_announce.py:174`, with `MAX_NAME_BYTES = 95` at line 156 and `_NAME_RE` at line 167): a name a device announces is non-empty, at most 95 bytes, ASCII, starts with a letter, digit or `_`, and continues with letters, digits and `_ . / : @ + -`. The bus itself checks no length and no character class when a name is registered or published; it refuses `#`, `+` and `*` in a name given to an exact subscribe (`require_exact_name`, `python/composebus/composebus/bus.py:118`) and takes as a subscription pattern only an exact name, `*`, or a name ending in `/*` (`validate_pattern`, `bus.py:109`). A board keeps a name of at most 95 bytes whole and refuses and counts a longer one: on MQTT in a message and in a subscription, on UART and CAN in a subscription (their frames carry a hash of the name, never the name); on MQTT it does not send a name with `+` or `#` (`cyd/src/bus_name.h`, `cyd/src/bus_mqtt.cpp`). Examples: `ftl_arm`, `office_lights`, `_bus/time`, `_device/<id>/status`, `plugins/<domain>/<name>` |
+| Namespace | `ns` | string (a board keeps at most 95 bytes) | A name, often of `/`-separated segments. The Python tree has two namespace validators, each for its own input. `validate_name` (`python/composeio/ns_announce.py:174`, with `MAX_NAME_BYTES = 95` at line 156 and `_NAME_RE` at line 167) checks the names a device announces: such a name is non-empty, at most 95 bytes, ASCII, starts with a letter, digit or `_`, and continues with letters, digits and `_ . / : @ + -`. `_check_namespace` (`python/composeio/render/engine/hookup.py:532-541`, its `_NAMESPACE` pattern at line 532, called at lines 864 and 866) checks the namespaces in a hookup's `subscribes` and `publishes` with a narrower grammar: a name of `/`-separated segments, no empty segment, the first character a letter or `_` (not a digit), every character a letter, digit, `_`, `.` or `-`, so `:`, `@` and `+` are refused there. The bus itself checks no length and no character class when a name is registered or published; it refuses `#`, `+` and `*` in a name given to an exact subscribe (`require_exact_name`, `python/composebus/composebus/bus.py:118`) and takes as a subscription pattern only an exact name, `*`, or a name ending in `/*` (`validate_pattern`, `bus.py:109`). A board keeps a name of at most 95 bytes whole and refuses and counts a longer one: on MQTT in a message and in a subscription, on UART and CAN in a subscription (their frames carry a hash of the name, never the name); on MQTT it does not send a name with `+` or `#` (`cyd/src/bus_name.h`, `cyd/src/bus_mqtt.cpp`). Examples: `ftl_arm`, `office_lights`, `_bus/time`, `_device/<id>/status`, `plugins/<domain>/<name>` |
 | Message Type | `type` | enum (4-bit) | One of: `state`, `event`, `config_push`, `config_request`, `heartbeat`, `discovery`, `time_sync`, `binding`, `ack`. Numeric wire codes are allocated ONCE in [BP-TYPE-CODES] — code 9 (`log_entry`) is a PERMANENT TOMBSTONE, retired and never reallocated ([BP-TYPE-CODES-RETIRE-9]) |
 | Value | `val` | varies by type | Semantic value. String for state/event, binary blob for config_push, CRC-32 for config_request, JSON object for discovery/binding |
 | Source Module | `src` | string, max 32 chars | Unique identifier of the publishing module. Format: `{role}-{instance}` (e.g., `panel-1`, `relay-2`, `hub-main`) |
@@ -121,7 +121,7 @@ Used by: MQTT, HTTP, in-process (Python), WebSocket.
 }
 ```
 
-Field names use short keys to stay within the 256-byte limit. All JSON messages MUST be valid UTF-8. Whitespace is optional (compact serialization preferred for MQTT). A text in a message (a value, a namespace, a source name) is escaped as JSON requires: the quote, the backslash and every control character under U+0020, as `\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t` or `\u00xx`; a receiver takes every JSON escape, including `\uXXXX` and surrogate pairs. A text that is not well-formed UTF-8, and a number that is not finite, cannot be made valid JSON: a sender does not send it and reports the refusal, and a receiver drops a text it cannot read, whole, and counts it. A board keeps a namespace of at most 95 bytes whole; a longer one, in a message or in a subscription, is refused and counted, never cut, because a cut name is the name of something else.
+Field names use short keys to stay within the 256-byte limit. All JSON messages MUST be valid UTF-8. Whitespace is optional (compact serialization preferred for MQTT). A text in a message (a value, a namespace, a source name) is escaped as JSON requires: the quote, the backslash and every control character under U+0020, as `\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t` or `\u00xx`; a receiver takes every JSON escape, including `\uXXXX` and surrogate pairs. Nothing else is escaped: `/`, the byte 0x7f and every non-ASCII character go out unescaped, as UTF-8, which is what Python's `json.dumps(text, ensure_ascii=False)` writes, and a control character goes out in the lower-case `\u00xx` form (`cyd/src/bus_json_text.h:7-12`). A board receiver refuses `\u0000`, because a C string cannot hold it, together with a lone surrogate, a bad `\u` and any other escape JSON does not have (`bus_json_text.h:22-23`, `BadEscape` at line 134); the Python reader takes `\u0000`. A text that is not well-formed UTF-8, and a number that is not finite, cannot be made valid JSON: a sender does not send it and reports the refusal, and a receiver drops a text it cannot read, whole, and counts it. A board keeps a namespace of at most 95 bytes whole; a longer one, in a message or in a subscription, is refused and counted, never cut, because a cut name is the name of something else. A board does not send a name that holds `+` or `#` on MQTT, because an MQTT topic may not hold a wildcard: the message is not sent and the refusal is counted and logged (`cyd/src/bus_mqtt_json.h:58`, `cyd/src/bus_mqtt.cpp:160-161`).
 
 Type enum string values — the authoritative allocation is [BP-TYPE-CODES]:
 
@@ -651,8 +651,8 @@ device-tier identifier scheme ([SPEC:CXC-SUBFILTER], `root/group/leaf`) presumes
 flat-namespace rule migrating alongside a hierarchical priority table would put two opposed claims
 into the graph as equally authoritative.
 
-- **Lowercase alphanumeric, underscore, hyphen, and `/` as the level separator**
-- Maximum 64 characters
+- **Lowercase alphanumeric, underscore, hyphen, and `/` as the level separator** for a name that is allocated; the code accepts a wider set (the `ns` row of [BP-MSG-FIELDS] states what each validator takes)
+- A board keeps a name of at most 95 bytes and refuses and counts a longer one; the Python bus checks no length when a name is registered or published (the `ns` row of [BP-MSG-FIELDS])
 - **Hierarchical, up to three levels**: `root/group/leaf` (e.g. `bsg/dradis/contact`). A canonical
   namespace of more than three levels has NO device-tier identifier and MUST be refused at
   allocation time — never truncated or hashed ([SPEC:CXC-SUBFILTER])
@@ -665,9 +665,10 @@ into the graph as equally authoritative.
   `_device/{device_id}/config` on the bus path ([SPEC:CXC-CONFIG-BUS])
 - Log channel namespaces use `_bus/log/{module_id}`
 
-⚠ **The only namespace validator in the tree is `ns_announce.py`'s `_NAME_RE`**
-(`^[A-Za-z0-9_][A-Za-z0-9_./:@+-]*$`), which is broader still — it admits uppercase, dots and
-colons. Nothing enforces the rule above at publish time. A binding MUST NOT assume a namespace has
+⚠ **The tree has two namespace validators, `ns_announce.py`'s `_NAME_RE`**
+(`^[A-Za-z0-9_][A-Za-z0-9_./:@+-]*$`, for announced names), which is broader than the rule above — it admits
+uppercase, dots and colons — **and `hookup.py`'s `_NAMESPACE`** (for a hookup's `subscribes` and `publishes`; see
+the `ns` row of [BP-MSG-FIELDS]). Nothing enforces the rule above at publish time. A binding MUST NOT assume a namespace has
 been validated.
 
 ### 3.2 Auto-Resolution Algorithm [BP-NS-AUTO-RESOLVE]

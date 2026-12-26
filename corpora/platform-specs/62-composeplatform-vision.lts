@@ -103,7 +103,7 @@ created: 2026-08-13
 - what-adaptivity-buys: An announced / adaptive registry converts collisions from SILENT-AND-WRONG into VISIBLE-AND-REFUSED. That is the difference between a corrupted control surface and an alarm. It buys NO headroom whatsoever.
 - endpoint: Stop hashing and ALLOCATE ids from a registrar over the same announcement channel. Wire ids need only be unique among namespaces crossing THIS segment, so a registrar can assign them and distribute the mapping — collisions impossible BY CONSTRUCTION rather than merely detectable. The trade is a STATEFUL segment: a node that misses the broadcast cannot decode until the next one, bounded by the publication interval. Not now; recorded so no layout decision forecloses it.
 - part-of: [SPEC:CXC-VISION]
-- see-also: [CXC-VISION-ANNOUNCE-BIND], [DP-CIO-6], [CXC-CONFIG-BUS-BUDGET], [CXC-CONFIG-BUS-ASBUILT], [BP-CAN-ID]
+- see-also: [CXC-VISION-ANNOUNCE-BIND], [DP-CIO-6], [CXC-CONFIG-BUS-BUDGET], [CXC-CONFIG-BUS-ASBUILT], [BP-CAN-ID], [CXC-REPOINT-ANNOUNCE-WORD-FORMS]
 
 ---
 

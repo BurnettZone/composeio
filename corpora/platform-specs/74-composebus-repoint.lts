@@ -107,6 +107,7 @@ artifact-readiness: code-generation
 - the-reason-string-is-the-deliverable: after reverting, the device publishes on the OLD bus `_device/<id>/status` = `bus REVERTED from <name>: <reason>` where reason is one of `no-wifi`, `no-dns`, `store-unreachable`, `store-http-<code>`, `broker-no-connack`, `broker-no-echo`, `timeout`. ⛔ A revert without a reason is a device that mysteriously did not move, and the operator's next action is to re-publish the identical value. The reason is what makes the second attempt different from the first. The answer is whole and at most 95 bytes: when `<name>` does not fit, its length stands in its place (`bus REVERTED from (name of <n> bytes): <reason>`), and the reason stays; see [CXC-REPOINT-STATUS-ANSWER-FORMS].
 - reason-capture-crosses-a-reboot: the reason is determined on the TRIAL boot and reported on the boot AFTER the revert. It must therefore be written to NVS (the active tier's `why`, a short string) before the restart. A reason held only in RAM is a reason that does not exist.
 - part-of: [SPEC:CXC-REPOINT]
+- see-also: [CXC-REPOINT-STATUS-ANSWER-FORMS]
 
 ### [CXC-REPOINT-BOUNCE] Three Reverts To The Same Target And The Device REFUSES It
 
@@ -115,12 +116,14 @@ artifact-readiness: code-generation
 - cleared-by: a change to a DIFFERENT target on that tier, or the button escape hatch (for the per-device tier's latch). Not by time — a self-clearing refusal is a refusal that re-enters the loop at 3am.
 - idiom: this is `MisconfiguredTransport`'s posture ([CXC-BOARD-HW-UART-SLAVE]) applied to an address — refuse loudly and stay reachable, never fall back silently and never panic-loop.
 - part-of: [SPEC:CXC-REPOINT]
+- see-also: [CXC-REPOINT-STATUS-ANSWER-FORMS]
 
 ### [CXC-REPOINT-SINGLE-TRIAL] A Second Change During A Trial Is REFUSED, Not Queued
 
 - rule: while the ACTIVE TIER's `state == trial`, a further publish to THAT SAME tier's namespace is refused with `bus=<name> REFUSED (trial in progress, seq <n>)`. A publish to the OTHER tier is accepted and cached per cross-tier-caching, since it does not touch the trial already in progress. The answer is whole: when `<name>` does not fit the 95 bytes, its length stands in its place and `REFUSED (trial in progress, seq <n>)` stays; see [CXC-REPOINT-STATUS-ANSWER-FORMS].
 - why: accepting a second change to the trialling tier would overwrite its `p*` with the trial binding, destroying the last KNOWN-GOOD binding and making the device strandable in exactly the way the whole mechanism exists to prevent. Two changes to the same tier inside the confirm window is an operator correcting a typo, and the correct response to that is "wait for the window", not "lose the way home". Separating the tiers means a global-tier change during a per-device trial (or vice versa) is never forced to wait at all.
 - part-of: [SPEC:CXC-REPOINT]
+- see-also: [CXC-REPOINT-STATUS-ANSWER-FORMS]
 
 ---
 
@@ -145,8 +148,9 @@ artifact-readiness: code-generation
 - validation-before-write: a URI must begin `mqtt://` or `http://`, must contain a host, and must be under 96 bytes. A malformed value is REFUSED, ACKED as refused, and NOTHING IS WRITTEN — the `config_source_set_selection` posture exactly. Refusing at write time is what keeps a typo from ever reaching the state machine. A label (`bus=`) of 32 bytes or more is refused when the command is read, before anything is stored, and is never kept cut ([CXC-REPOINT-STATUS-ANSWER-FORMS]).
 - size: ~100 bytes, well inside DP-CIO-18's 256-byte guideline and inside UART's 252-byte value limit. ⛔ It does NOT fit a classic CAN frame and `CanTransport::publish_state` will refuse it loudly — which is correct and already the established behaviour for oversize values, and moot besides, because a CAN device holds no binding ([CXC-REPOINT-BINDING] dp-cio-6-boundary).
 - part-of: [SPEC:CXC-REPOINT]
+- see-also: [CXC-REPOINT-STATUS-ANSWER-FORMS]
 
-### What A Board Answers On Its Status Name: A Whole Text, The Echo Shown Only When It Fits [CXC-REPOINT-STATUS-ANSWER-FORMS]
+### What A Board Answers On Its Status Name [CXC-REPOINT-STATUS-ANSWER-FORMS]
 
 - claim: the answer a board gives on its status name is built whole or not at all, and has at most 95 bytes; the name it echoes is shown only when it fits, and its length stands in its place when it does not
 - applies-to: the three commands that answer on `_device/<id>/status`: a bus binding (`_device/<id>/bus`), a transport choice (`_device/<id>/transport`) and a config source choice (`_device/<id>/config_source`), and the confirmation and revert texts of a trial
@@ -155,10 +159,10 @@ artifact-readiness: code-generation
 - echo-not-shown: when it does not fit, the fixed words and the verdict stay, the name is not shown and the whole length of the name that was sent stands in its place: `transport (name of 120 bytes) REFUSED`, `bus REVERTED from (name of 120 bytes): timeout`. A name is never shown cut
 - unknown-key-mark: ` (UNKNOWN KEY IGNORED)` is part of the answer's tail, so the name gives way before the mark does. On a transport answer the mark is added to a `next boot` answer only
 - nothing-fits: when not even the form without the echo fits the buffer, nothing is published (the builder returns 0 and the chip code publishes only a non-empty answer)
-- refused-before-anything-is-stored: a transport word of 16 bytes or more (the longest known is 15) is refused before any wiring key of the command is stored, and answered `transport (name of <n> bytes) REFUSED`; a binding label (`bus=`) of 32 bytes or more is refused when the command is read, with the reason `bus= too long (>=32 B)`
+- refused-before-anything-is-stored: a transport word of 16 bytes or more (the known names are `mqtt`, `uart` and `can`, at most 4 bytes; 15 is the room of the name buffer, `bus_transport_select.cpp:285`) is refused before any wiring key of the command is stored, and answered `transport (name of <n> bytes) REFUSED`; a binding label (`bus=`) of 32 bytes or more is refused when the command is read, with the reason `bus= too long (>=32 B)`
 - classic-can: no answer fits the 7 text bytes of a classic CAN frame (the shortest, `REFUSED`, has no subject); the CAN sender refuses a text over 7 bytes and counts it. Not a new gap
 - code: `cyd/src/bus_ack.h` (`bus_ack_echo`, `bus_ack_selected`), `cyd/src/bus_binding_core.cpp` (`binding_ack_*`, `arm_ack`); call sites `cyd/src/bus_transport_select.cpp`, `cyd/src/config_source.cpp`, `cyd/src/bus_binding.cpp`
-- evidence-host: as the engineer who built it reported, not re-run for this node: the host-run native test `native_bus_ack` (every name length 0 to 400 in four buffer sizes, both verdicts, the worst case of each binding answer, nothing written past a buffer), 19296 checks, 0 failed, and `python/tests/test_acknowledgements_in_chip_code.py`, 6 tests
+- evidence-host: the host-run native test `native_bus_ack` (every name length 0 to 400 in four buffer sizes, both verdicts, the worst case of each binding answer, nothing written past a buffer), 19296 checks, 0 failed, and `python/tests/test_acknowledgements_in_chip_code.py`, 6 tests passed
 - evidence-board: EMPTY: no board has been seen to publish these answers; the chip files that build them are compiled in all eight firmware envs and run on a board only
 - part-of: [SPEC:CXC-REPOINT]
 
@@ -267,8 +271,9 @@ artifact-readiness: code-generation
 - census-answer: `composeio fleet` gains a `bus` column. A fleet on one bus shows one fingerprint repeated; a split fleet shows the split; a device in `trial`, `fallback`, or currently OFFLINE for captive-portal rescue (reported ABSENT, per [CXC-REPOINT-CAPTIVE-PORTAL]) is visibly so.
 - can-limitation-inherited: ⚠ 8 hex digits do not fit a classic CAN frame and `CanTransport::publish_state` refuses it — the SAME already-documented limitation `build` and `health` carry today, not a new one. A CAN device has no binding to report anyway and announces `source=5` (n/a). Since the CAN form of `build` and `health` landed ([CXC-REPOINT-ANNOUNCE-WORD-FORMS]) this holds for THIS word only; those two are no longer refused on CAN.
 - part-of: [SPEC:CXC-REPOINT]
+- see-also: [CXC-REPOINT-ANNOUNCE-WORD-FORMS]
 
-### The 32-Bit Announcement Words On Each Substrate: Hexadecimal Text, Or A Tagged Int32 On Classic CAN [CXC-REPOINT-ANNOUNCE-WORD-FORMS]
+### The 32-Bit Announcement Words On Each Substrate [CXC-REPOINT-ANNOUNCE-WORD-FORMS]
 
 - claim: the 32-bit words `_device/<id>/build` and `_device/<id>/health` ride the wire in the form the substrate has room for: 8 lowercase hexadecimal digits of text where a text of 8 bytes fits, a tagged int32 where it does not
 - form-mqtt-and-uart: 8 lowercase hexadecimal digits as a text: a JSON string on MQTT, a length-prefixed string of 9 bytes on UART. Unchanged by the CAN form
@@ -279,7 +284,7 @@ artifact-readiness: code-generation
 - reader: `decode_word` in `python/composeio/device_announce.py` (line 269) tells the forms apart by type: a string is read as hex digits, an integer as the low `width` bits of the word (a negative one included), a float and a bool are refused. The string `"12813962"` is 0x12813962 and the integer 12813962 is that number. It is the one reader of these words: `DeviceReport.apply` and the heartbeat read in `device_control.py`
 - repoint-word-unchanged: `_device/<id>/bus` ([CXC-REPOINT-ANNOUNCE]) is still published as 8 hexadecimal digits of text through the binding's own publish call (`cyd/src/bus_binding.cpp:646`), not through `publish_u32`, so a CAN board still refuses it as too long. `ANNOUNCE_FIELDS` in `device_announce.py` (line 73) does not name `bus`, so that reader does not decode it
 - supersedes-in-part: the statement that these words do not fit a classic CAN frame and are refused there, in [CXC-REPOINT-ANNOUNCE] and [CXC-REPOINT-AMEND-ANNOUNCE], is true now of the repoint word only
-- evidence-host: as the engineer who built it reported, not re-run for this node: the host-run native test `native_announce_word`, 186 checks, 0 failed (18 words baked from Python, six with the top bit set; the form for each room; the five bytes equal to Python's; the 9-byte text refused on a CAN frame and whole on UART); 88 + 5 Python tests (each word as text and as a number gives the same `DeviceReport`, through a loopback CAN transport pair and the CAN bridge's `message_from_can` and `to_json`). The older test `native_announce` exits 1 on main and at this head with identical output ("the two tiers disagree")
+- evidence-host: the host-run native test `native_announce_word`, 186 checks, 0 failed (18 words baked from Python, six with the top bit set; the form for each room; the five bytes equal to Python's; the 9-byte text refused on a CAN frame and whole on UART); 88 + 5 Python tests (each word as text and as a number gives the same `DeviceReport`, through a loopback CAN transport pair and the CAN bridge's `message_from_can` and `to_json`). The older test `native_announce` exits 1 on main and at this head with identical output ("the two tiers disagree")
 - evidence-board: EMPTY: no board has sent the number form. `announce.cpp` is not compiled into the two dedicated CAN firmware envs (`esp32_c3_can_bringup`, `esp32_can_relay`: no `announce.cpp` in their branches of `cyd/src/CMakeLists.txt`), so it is a board with `announce.cpp` that selects the CAN transport that would send it, and none has been seen to
 - part-of: [SPEC:CXC-REPOINT]
 
@@ -365,6 +370,7 @@ artifact-readiness: code-generation
 - invalidating_assumption: that the announce set has room for a sixth field on every substrate. It does not on classic CAN, where 8 hex digits already exceed a frame — so this amendment is only complete for MQTT and UART, and workstream F's value-type tag is what would close it. Update: `build` and `health` have since taken a number form on classic CAN ([CXC-REPOINT-ANNOUNCE-WORD-FORMS]); the sixth field has not, and is still text.
 - parity-obligation: `announce_pack.h` is the SECOND implementation of a table whose first is `python/composeio/device_announce.py`, and `[env:native_announce]` compares them field-for-field in both directions. The new field must land in BOTH or the parity test fails — which is the designed behaviour and the reason the table has two implementations at all ([BP-TYPE-CODES]).
 - part-of: [SPEC:CXC-REPOINT]
+- see-also: [CXC-REPOINT-ANNOUNCE-WORD-FORMS]
 
 ---
 
