@@ -144,6 +144,7 @@ from composeio.state_engine import (
 )
 from composeio.module import Module
 from composeio.app import ComposeApp, AppModule
+from composeio.app_dictionary import ArgSpec, DictionaryError
 from composeio.web import WebBusModule
 from composeio.transport_replay import ReplayTransport
 from composeio.transport_synthetic import SyntheticTransport
@@ -154,6 +155,9 @@ __all__ = [
     "ComposeIOBus",
     "ComposeApp",
     "AppModule",
+    "ArgSpec",
+    "DictionaryError",
+    "park",
     "WebBusModule",
     "Namespace",
     "StateEngine",
@@ -169,3 +173,12 @@ __all__ = [
     "BusCapture",
     "generate_trace",
 ]
+
+
+def __getattr__(name):
+    # `park` is composeio.source_bus.park, resolved on first use: importing source_bus
+    # here would add it (and composebus.tick) to every `import composeio`.
+    if name == "park":
+        from composeio.source_bus import park
+        return park
+    raise AttributeError(f"module 'composeio' has no attribute {name!r}")

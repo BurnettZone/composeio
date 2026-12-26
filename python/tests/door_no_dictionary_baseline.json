@@ -1,0 +1,387 @@
+{
+ "apps": {
+  "from_config": {
+   "broker": [
+    {
+     "from": "app",
+     "ns": "_bus/time",
+     "retain": false,
+     "scope": "global",
+     "src": "baseline-config-external",
+     "type": "time_sync",
+     "val": "<clock>"
+    },
+    {
+     "from": "app",
+     "ns": "_bus/heartbeat",
+     "retain": true,
+     "scope": "global",
+     "src": "baseline-config-external",
+     "type": "heartbeat",
+     "val": {
+      "interval_s": 5.0,
+      "node": "baseline-config-external",
+      "uptime_s": "<uptime>"
+     }
+    },
+    {
+     "data": {
+      "app_id": "baseline-config",
+      "engines": {
+       "events": "json",
+       "line_speed": "continuous_0_255",
+       "plant/alarm": "binary"
+      },
+      "exports": {
+       "alarm": "plant/alarm",
+       "events": "events",
+       "line_speed": "line_speed"
+      },
+      "namespaces": [
+       "line_speed",
+       "plant/alarm",
+       "events"
+      ],
+      "routes": {}
+     },
+     "evt": "discovery",
+     "from": "app",
+     "ns": "_bus/discovery",
+     "retain": false,
+     "scope": "auto",
+     "src": "baseline-config",
+     "type": "event"
+    },
+    {
+     "from": "peer",
+     "ns": "remote/cmd",
+     "retain": true,
+     "scope": "global",
+     "src": "agent-a1",
+     "type": "state",
+     "val": {
+      "go": 1
+     }
+    },
+    {
+     "from": "peer",
+     "ns": "remote/setpoint",
+     "retain": true,
+     "scope": "global",
+     "src": "agent-a1",
+     "type": "state",
+     "val": 9
+    },
+    {
+     "from": "peer",
+     "ns": "baseline-config/cmd/set_mode",
+     "retain": true,
+     "scope": "global",
+     "src": "agent-a1",
+     "type": "state",
+     "val": {
+      "mode": "idle"
+     }
+    }
+   ],
+   "external_log": [
+    {
+     "ns": "_bus/time",
+     "scope": "global",
+     "src": "baseline-config-external",
+     "type": "time_sync",
+     "val": "<clock>"
+    },
+    {
+     "ns": "_bus/heartbeat",
+     "scope": "global",
+     "src": "baseline-config-external",
+     "type": "heartbeat",
+     "val": {
+      "interval_s": 5.0,
+      "node": "baseline-config-external",
+      "uptime_s": "<uptime>"
+     }
+    },
+    {
+     "data": {
+      "app_id": "baseline-config",
+      "engines": {
+       "events": "json",
+       "line_speed": "continuous_0_255",
+       "plant/alarm": "binary"
+      },
+      "exports": {
+       "alarm": "plant/alarm",
+       "events": "events",
+       "line_speed": "line_speed"
+      },
+      "namespaces": [
+       "line_speed",
+       "plant/alarm",
+       "events"
+      ],
+      "routes": {}
+     },
+     "evt": "discovery",
+     "ns": "_bus/discovery",
+     "scope": "auto",
+     "src": "baseline-config",
+     "type": "event"
+    }
+   ],
+   "external_namespaces": [
+    "_bus/heartbeat",
+    "_bus/time",
+    "events",
+    "line_speed",
+    "plant/alarm",
+    "remote/setpoint"
+   ],
+   "internal_log": [
+    {
+     "ns": "setpoint",
+     "scope": "local",
+     "src": "crossover",
+     "type": "state",
+     "val": 9
+    }
+   ],
+   "subscriptions": [
+    "remote/setpoint",
+    "remote/setpoint"
+   ]
+  },
+  "programmatic": {
+   "broker": [
+    {
+     "from": "app",
+     "ns": "_bus/time",
+     "retain": false,
+     "scope": "global",
+     "src": "baseline-app-external",
+     "type": "time_sync",
+     "val": "<clock>"
+    },
+    {
+     "from": "app",
+     "ns": "_bus/heartbeat",
+     "retain": true,
+     "scope": "global",
+     "src": "baseline-app-external",
+     "type": "heartbeat",
+     "val": {
+      "interval_s": 5.0,
+      "node": "baseline-app-external",
+      "uptime_s": "<uptime>"
+     }
+    },
+    {
+     "data": {
+      "app_id": "baseline-app",
+      "engines": {
+       "baseline/mode": "enum",
+       "test_progress": "continuous_0_255",
+       "test_status": "enum"
+      },
+      "exports": {
+       "test_progress": "test_progress",
+       "test_status": "test_status"
+      },
+      "namespaces": [
+       "test_status",
+       "test_progress",
+       "baseline/mode"
+      ],
+      "routes": {
+       "_app/mode": "BRIDGED -> baseline/mode"
+      }
+     },
+     "evt": "discovery",
+     "from": "app",
+     "ns": "_bus/discovery",
+     "retain": false,
+     "scope": "auto",
+     "src": "baseline-app",
+     "type": "event"
+    },
+    {
+     "from": "app",
+     "ns": "test_progress",
+     "retain": true,
+     "scope": "global",
+     "src": "crossover",
+     "type": "state",
+     "val": 7
+    },
+    {
+     "from": "app",
+     "ns": "test_status",
+     "retain": true,
+     "scope": "global",
+     "src": "crossover",
+     "type": "state",
+     "val": "running"
+    },
+    {
+     "from": "app",
+     "ns": "baseline/mode",
+     "retain": true,
+     "scope": "global",
+     "src": "crossover",
+     "type": "state",
+     "val": "setup"
+    },
+    {
+     "from": "peer",
+     "ns": "remote/cmd",
+     "retain": true,
+     "scope": "global",
+     "src": "agent-a1",
+     "type": "state",
+     "val": {
+      "go": 1
+     }
+    },
+    {
+     "from": "peer",
+     "ns": "remote/setpoint",
+     "retain": true,
+     "scope": "global",
+     "src": "agent-a1",
+     "type": "state",
+     "val": 9
+    },
+    {
+     "from": "peer",
+     "ns": "baseline-app/cmd/set_mode",
+     "retain": true,
+     "scope": "global",
+     "src": "agent-a1",
+     "type": "state",
+     "val": {
+      "mode": "idle"
+     }
+    }
+   ],
+   "external_log": [
+    {
+     "ns": "_bus/time",
+     "scope": "global",
+     "src": "baseline-app-external",
+     "type": "time_sync",
+     "val": "<clock>"
+    },
+    {
+     "ns": "_bus/heartbeat",
+     "scope": "global",
+     "src": "baseline-app-external",
+     "type": "heartbeat",
+     "val": {
+      "interval_s": 5.0,
+      "node": "baseline-app-external",
+      "uptime_s": "<uptime>"
+     }
+    },
+    {
+     "data": {
+      "app_id": "baseline-app",
+      "engines": {
+       "baseline/mode": "enum",
+       "test_progress": "continuous_0_255",
+       "test_status": "enum"
+      },
+      "exports": {
+       "test_progress": "test_progress",
+       "test_status": "test_status"
+      },
+      "namespaces": [
+       "test_status",
+       "test_progress",
+       "baseline/mode"
+      ],
+      "routes": {
+       "_app/mode": "BRIDGED -> baseline/mode"
+      }
+     },
+     "evt": "discovery",
+     "ns": "_bus/discovery",
+     "scope": "auto",
+     "src": "baseline-app",
+     "type": "event"
+    },
+    {
+     "ns": "test_progress",
+     "scope": "global",
+     "src": "crossover",
+     "type": "state",
+     "val": 7
+    },
+    {
+     "ns": "test_status",
+     "scope": "global",
+     "src": "crossover",
+     "type": "state",
+     "val": "running"
+    },
+    {
+     "ns": "baseline/mode",
+     "scope": "global",
+     "src": "crossover",
+     "type": "state",
+     "val": "setup"
+    }
+   ],
+   "external_namespaces": [
+    "_bus/heartbeat",
+    "_bus/time",
+    "baseline/mode",
+    "remote/cmd",
+    "test_progress",
+    "test_status"
+   ],
+   "internal_log": [
+    {
+     "ns": "test_progress",
+     "scope": "local",
+     "src": "counter",
+     "type": "state",
+     "val": 7
+    },
+    {
+     "ns": "test_status",
+     "scope": "local",
+     "src": "baseline-app",
+     "type": "state",
+     "val": "running"
+    },
+    {
+     "ns": "_app/mode",
+     "scope": "local",
+     "src": "baseline-app",
+     "type": "state",
+     "val": "setup"
+    },
+    {
+     "ns": "remote_cmd",
+     "scope": "local",
+     "src": "crossover",
+     "type": "state",
+     "val": {
+      "go": 1
+     }
+    }
+   ],
+   "subscriptions": [
+    "remote/cmd",
+    "remote/cmd"
+   ]
+  }
+ },
+ "composeio": [
+  "base",
+  "python",
+  "composeio"
+ ],
+ "recorded_from": "origin/main 0bb246609433f9efc646e62ab55a7b511bda18a0"
+}

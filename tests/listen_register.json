@@ -8,6 +8,8 @@
  "python/compose_plugins/compose_plugins/lifecycle.py": {"listens": false, "what": "a message that refuses this address as a link", "hits": {"0.0.0.0": 1}},
  "python/composebus/composebus/peer/hub.py": {"listens": true, "what": "PeerHub, the port that other buses connect to", "hits": {"bind": 1, "listen": 1}},
  "python/composebus/composebus/peer/listen_policy.py": {"listens": false, "what": "a copy of the shared decision, word for word; the word stands in its messages", "hits": {"listen": 2}},
+ "python/composeio/agent_door/__main__.py": {"listens": false, "what": "starts the door of server.py, which reads requests from standard input and answers on standard output", "hits": {"agent_door.server": 1}},
+ "python/composeio/agent_door/server.py": {"listens": false, "what": "the agent's door: reads MCP requests from standard input and answers on standard output; its buses are clients", "hits": {"mcp.server": 2, "Server": 2, "serve": 1}},
  "python/composeio/cli.py": {"listens": false, "what": "help texts of a command that reads the bus as a client", "hits": {"listen": 2}},
  "python/composeio/composer/app.py": {"listens": false, "what": "starts a window", "hits": {"app.run": 1}},
  "python/composeio/composer/bindpanel.py": {"listens": false, "what": "texts of a panel that binds a widget to a name on the bus", "hits": {"bind": 3}},

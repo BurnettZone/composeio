@@ -46,7 +46,7 @@ from composeio.command_shape import is_command_shape
 
 ROOT = Path(__file__).resolve().parents[2]
 SCAN_DIRS = ("compose_projects", "python/composeio", "services")
-SUBSCRIBE_CALLS = ("subscribe", "subscribe_pattern", "_sub")
+SUBSCRIBE_CALLS = ("subscribe", "subscribe_pattern", "subscribe_receipts", "_sub")
 #: Where the topic is when it is not the first argument: the MQTT transport subscribes through its
 #: `_sub(client, topic, options)` helper (one place for the subscription options), and the topic is
 #: the SECOND argument.
@@ -92,6 +92,11 @@ SUBSCRIPTIONS: dict[tuple[str, str], tuple] = {
     (f"{_PC}/render/widgets/terminal.py", "intelligence/*/out"): (
         "state", "renders the Intelligence's replies in a terminal pane; it acts on nothing it reads"),
     (f"{_PC}/composer/discovery.py", "*"): ("state", "the composer's own local design bus: it lists what it hears"),
+    (f"{_PC}/agent_door/attachment.py", "*"): (
+        "state", "the agent's door ([SPEC:CXC-AGENT-DOOR]) records every message of an attached bus for "
+                 "`observe`, and reads the dictionaries `_dict/<app_id>`, its own `agent/<id>/rules` and "
+                 "`alive`, and `<root>/health` and `<root>/cmd/_refused` as state or events; it executes no "
+                 "command it hears, and declares each announced tell a command on its own bus"),
     (f"{_PC}/composer/monitor.py", "_bus/headless/*"): ("state", "reads headless-bus traces for display"),
     (f"{_PC}/composer/ui.py", "composer/selection/widget_id"): ("state", "composer UI selection (local, in-process bus)"),
     (f"{_PC}/composer/ui.py", "composer/wc/active_tab"): ("state", "composer UI tab (local, in-process bus)"),
@@ -101,10 +106,10 @@ SUBSCRIPTIONS: dict[tuple[str, str], tuple] = {
         "state", "a TRANSPORT subscription: reads device heartbeats and restart acks, acts on no restart"),
     (f"{_PC}/fleet.py", "_device/*"): ("state", "a TRANSPORT subscription: reads device announces and status for a report"),
     (f"{_PC}/transport_mqtt.py", "*/+/*"): (
-        "state", "the MQTT transport's own broker topic filter; the bus's dispatch drops a retained command it delivers"),
-    (f"{_PC}/transport_mqtt.py", "*/+/_bus/#"): (
-        "state", "the MQTT transport's own filter for the bus's infrastructure topics (`_bus/time`, "
-                 "liveness): states, never a command; the scan reads it now that it reads `_sub`"),
+        "state", "the MQTT transport's own broker topic filters, each subscribed through `_sub` with its "
+                 "subscription identifier: a namespace's, a pattern's, and the bus's infrastructure topics "
+                 "(`_bus/#`: `_bus/time`, liveness, states, never a command); the bus's dispatch drops a "
+                 "retained command it delivers"),
     ("services/can_mqtt_bridge/bridge.py", "*/#"): (
         "state", "OPEN ITEM, not a claim of safety: a bus-less bridge hands a broker-retained copy of a wired "
                  "namespace to the CAN side as a fresh frame ([CXC-CBK-COMMAND-NAMESPACE] open items)"),
@@ -476,3 +481,25 @@ def test_the_scan_over_a_planted_git_tree_goes_red_and_green(tmp_path):
                        '    bus.subscribe("unit/robot/play", cb)\n')
     git("add", "services/robot.py")
     assert violations(_sources_of(repo, _tracked(repo, env)), {}, {}) == []
+
+
+def test_scen_bus_receipt_subscription_scan():
+    """SCEN-BUS-RECEIPT-SUBSCRIPTION-SCAN ([SPEC:CXC-INTENT-DELIVERY] [REQ-BUS-RECEIPT-SUBSCRIPTION]):
+    `subscribe_receipts` is a subscription to the scan. A planted file that calls it on an undeclared
+    name fails; the tree passes, and the scan's count of subscriptions is above zero. Control: the
+    same planted call on a declared command is clean, and it is counted as one more subscription."""
+    tree = repo_sources()
+    subs, _declared, _dyn, _sym = analyse(tree)
+    assert len(subs) > 0, "the scan counted no subscription in the tree: the instrument is blind"
+    assert violations(tree) == [], "the tree does not pass the scan"
+    print(f"\ncommand scan over the tree: {len(subs)} subscriptions")
+    ns = "unit/robot/goto"
+    plant = {"python/composeio/zz_planted.py":
+             f'def f(bus, cb):\n    bus.subscribe_receipts("{ns}", cb)\n'}
+    planted_subs, *_ = analyse(_with(plant))
+    assert len(planted_subs) == len(subs) + 1, "the planted subscribe_receipts was not counted"
+    bad = [b for b in violations(_with(plant)) if "zz_planted" in b]
+    assert len(bad) == 1 and ns in bad[0], bad
+    fixed = {"python/composeio/zz_planted.py":
+             f'def f(bus, cb):\n    bus.declare_command("{ns}")\n    bus.subscribe_receipts("{ns}", cb)\n'}
+    assert not [b for b in violations(_with(fixed)) if "zz_planted" in b]

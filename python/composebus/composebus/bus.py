@@ -31,7 +31,7 @@ from composebus.bus_clock import BusClock, shared_clock
 from composebus.state_engine import StateEngine
 from composebus.transport import (
     Transport, BusMessage, MessageType, pattern_matches, check_gateway_id,
-    _check_transport_id, _OWN_ID_ADVICE,
+    reset_delivery_marks, _check_transport_id, _OWN_ID_ADVICE,
     MESSAGE_TYPE_PRIORITY, PRIORITY_MASK,
     priority_for_namespace as _module_priority_for_namespace,
 )
@@ -437,6 +437,18 @@ class ComposeIOBus:
         # empty at construction; the module table is never touched by it.
         self._priority_table: dict[str, int] = {}
         self._priority_lock = threading.Lock()
+        # RECEIPT SUBSCRIBERS ([REQ-BUS-RECEIPT-SUBSCRIPTION]): exact name -> callbacks
+        # handed the BusMessage of every STATE receipt, change or not.
+        self._receipt_subs: dict[str, list] = {}
+        # One subscribe or unsubscribe of a pattern, or one attach, at a time: a
+        # connector attached later is told every pattern subscription, none missed.
+        self._pattern_lock = threading.RLock()
+        # (pattern, name) -> the value that pattern's subscribers last saw for the
+        # name, kept while an arrived copy for ANOTHER subscription has changed the
+        # name without reaching them (`_notify_pattern_subs`). Own lock, never held
+        # across a callback.
+        self._pattern_old: dict[tuple, Any] = {}
+        self._pattern_old_lock = threading.Lock()
 
     def _install_default_plugins(self, chosen: frozenset) -> None:
         """Install the default plug-ins named in `chosen`, in DEFAULT_PLUGINS'
@@ -675,17 +687,38 @@ class ComposeIOBus:
         transport_id that contains ':' or is held by another transport raises
         ValueError and nothing changes. Then calls `on_attach(bus)` on each
         transport newly registered, after the snapshot that holds it is in
-        place; an exception it raises is logged and does not undo the attach."""
+        place; an exception it raises is logged and does not undo the attach.
+
+        An external connector new to the bus is told every pattern subscription
+        the bus already holds (`subscribe_pattern`), as one made after it was
+        attached would be. A transport that routes each copy to the subscriptions
+        it was sent for (`BusMessage.delivered_for`, MQTT 5) sends a pattern it
+        was never asked for no copy at all, so without this a pattern subscribed
+        before the attach would hear nothing over it. Done under the lock every
+        pattern subscribe takes, so none is missed."""
+        with self._pattern_lock:
+            self._commit_connectors_locked(changes)
+
+    def _commit_connectors_locked(self, changes: dict) -> None:
         with self._registry_lock:
             lists = {k: list(getattr(self, k, []))
                      for k in self._CONNECTOR_LISTS.values()}
             lists.update({k: list(v) for k, v in changes.items()})
             entries = self._validated_entries(lists)
             before = {id(t) for t in self._registered_transports()}
+            external_before = {id(t) for t in self._external_connectors}
             for key, value in lists.items():
                 self.__dict__[key] = value
             self._transport_entries = entries
             self._publish_attachments()
+        for t in self._external_connectors:
+            if id(t) in external_before:
+                continue
+            sub = getattr(t, "subscribe_pattern", None)
+            if sub is None:
+                continue
+            for pattern, _cb in list(getattr(self, "_pattern_subs", ())):
+                sub(pattern)
         # A CONNECTOR ATTACHED TO A STARTED BUS is wired by the kernel itself,
         # arrival stamp included ([REQ-BUS-ARRIVAL-STAMP]): a late connector with no
         # stamp would let its messages reach the guard looking native. Done
@@ -921,22 +954,32 @@ class ComposeIOBus:
                                    is_local: bool) -> None:
         """One message a wired transport delivered: dropped when it is this
         bus's own (`_is_own_return`), else stamped and dispatched to the
-        namespace objects and the message callbacks."""
+        namespace objects and the message callbacks.
+
+        ONE COPY PER SUBSCRIPTION. A transport that receives a copy per matching
+        subscription (MQTT 5) says which subscriptions a copy is for
+        (`BusMessage.delivered_for`) and marks the one copy of a publish that
+        is also the bus's (`BusMessage.for_bus`): the freshness receiver,
+        events and the on_message monitors take that copy only. The
+        namespace's value is set from every copy; its change subscribers are
+        called on a change only, so a second copy of one value calls nobody."""
         if self._is_own_return(msg, is_local):
             return
         # THE ARRIVAL STAMP, on a COPY: the delivering side may hand one
         # object to several buses ([REQ-BUS-ARRIVAL-STAMP]).
         msg = self._stamp_arrival(msg, transport)
-        self._note_present_at(msg)
-        # THE FRESHNESS RECEIVER SEES EVERY INBOUND MESSAGE, and it sees it
-        # FIRST — before any engine validation can reject the payload and
-        # `return` out of this function. A peer whose value violates our
-        # engine is still a peer that is ALIVE, and losing its heartbeat
-        # attribution because its data was malformed would condemn it for
-        # the wrong reason. ⛔ HEARTBEAT messages reach neither branch below
-        # (they are neither STATE nor EVENT), so before this line a beat
-        # arrived at the bus and was counted by nothing at all.
-        self._dispatch_freshness(msg)
+        for_bus = getattr(msg, "for_bus", True)
+        if for_bus:
+            self._note_present_at(msg)
+            # THE FRESHNESS RECEIVER SEES EVERY INBOUND MESSAGE, and it sees it
+            # FIRST — before any engine validation can reject the payload and
+            # `return` out of this function. A peer whose value violates our
+            # engine is still a peer that is ALIVE, and losing its heartbeat
+            # attribution because its data was malformed would condemn it for
+            # the wrong reason. ⛔ HEARTBEAT messages reach neither branch below
+            # (they are neither STATE nor EVENT), so before this line a beat
+            # arrived at the bus and was counted by nothing at all.
+            self._dispatch_freshness(msg)
         ns = self._namespaces.get(msg.namespace)
         if ns is None:
             # An UNKNOWN external namespace has an unknown value shape:
@@ -951,23 +994,37 @@ class ComposeIOBus:
         # external delivery passes before a subscriber ([CXC-CBK-COMMAND-
         # NAMESPACE]). A dropped one falls through to the monitors below.
         if msg.type == MessageType.STATE and not self._drops_retained_command(ns, msg):
-            old = ns.value
-            try:
-                ns.publish_state(msg.value, source=msg.source)
-            except ValueError as e:
-                # a REGISTERED engine rejecting an external value is a
-                # peer contract violation — log, don't crash dispatch
-                logger.warning(
-                    f"External value rejected on '{msg.namespace}': {e}")
+            if not self._apply_incoming_state(ns, msg):
                 return
-            self._notify_pattern_subs(msg.namespace, ns.value, old)
-        elif msg.type == MessageType.EVENT:
+        elif msg.type == MessageType.EVENT and for_bus:
             ns.publish_event(msg.event_type, data=msg.data, source=msg.source)
-        # Bus monitors ([CXC-FL-DISCOVERY] fix): externally-received
-        # traffic is bus traffic — without this, on_message() monitors
-        # were deaf to the outside world (they only saw local sends).
-        # A COPY of the list, taken as the walk starts
-        # ([REQ-BUS-MESSAGE-CALLBACK-WALK]).
+        if for_bus:
+            self._notify_message_callbacks(msg)
+
+    def _apply_incoming_state(self, ns: Namespace, msg: BusMessage) -> bool:
+        """Set the namespace from an arrived STATE copy and call the pattern and
+        receipt subscribers the copy is for. -> False when the namespace's
+        engine refused the value (logged; nothing else is called)."""
+        old = ns.value
+        try:
+            ns.publish_state(msg.value, source=msg.source)
+        except ValueError as e:
+            # a REGISTERED engine rejecting an external value is a
+            # peer contract violation — log, don't crash dispatch
+            logger.warning(
+                f"External value rejected on '{msg.namespace}': {e}")
+            return False
+        only = getattr(msg, "delivered_for", None)
+        self._notify_pattern_subs(msg.namespace, ns.value, old, only=only)
+        if only is None or msg.namespace in only:
+            self._notify_receipt_subs(msg)
+        return True
+
+    def _notify_message_callbacks(self, msg: BusMessage) -> None:
+        """Bus monitors ([CXC-FL-DISCOVERY] fix): externally-received traffic
+        is bus traffic — without this, on_message() monitors were deaf to the
+        outside world (they only saw local sends). A COPY of the list, taken as
+        the walk starts ([REQ-BUS-MESSAGE-CALLBACK-WALK])."""
         for cb in list(self._on_message_callbacks):
             try:
                 cb(msg)
@@ -1650,9 +1707,12 @@ class ComposeIOBus:
             sequence=self._next_seq(source, resolved_ns),
         )
         if entry_id is None:
-            self._send_message(msg)
+            sent = self._send_message(msg)
         else:
-            self._send_message(msg, entry_id=entry_id)
+            sent = self._send_message(msg, entry_id=entry_id)
+        # The local view the connectors got; `msg` when a wrapper of `_send_message`
+        # returns nothing (the subscribers above were told already, either way).
+        self._notify_receipt_subs(sent if sent is not None else msg)
 
         # REACTIVE BINDINGS (DP-CIO-10) now run through the POST-PUBLISH HOOKS —
         # the default state_manager engine is registered as one, fired at the
@@ -1715,6 +1775,7 @@ class ComposeIOBus:
         out.arrived_via = ""
         out.via_gateway = False
         out.loopback_token = None
+        reset_delivery_marks(out)
         out.timestamp = time.time()
         ns = self.ensure_namespace(dst_ns)
         if not ns.check_publish_access(out.source):
@@ -1763,6 +1824,12 @@ class ComposeIOBus:
         An EXACT name only, and called only when the value CHANGED
         ([CXC-PS-DELIVERY]). A name with a ``*`` raises ``ValueError``
         ([CXC-PS-NO-SILENT-SUBSCRIBE]): use ``subscribe_pattern``; so does a ``#`` or ``+``.
+
+        A LATER SUBSCRIBER (see ``subscribe_receipts``) is handed nothing at the
+        join: its first call is the next change. A caller that wants the current
+        value reads ``get_state``.
+
+        -> False: the bus hands this subscriber no value at the join.
         """
         require_exact_name(namespace, "subscribe")
         ns = self.ensure_namespace(namespace)
@@ -1770,6 +1837,7 @@ class ComposeIOBus:
         # Also subscribe on transports so they deliver messages for this namespace
         for connector in (*self._local_connectors, *self._external_connectors):
             connector.subscribe(namespace, lambda msg: None)
+        return False
 
     def subscribe_events(self, namespace: str, callback: Callable):
         """Subscribe to events on a namespace.
@@ -1789,6 +1857,51 @@ class ComposeIOBus:
         for connector in self._external_connectors:
             connector.subscribe(namespace, lambda msg: None)
 
+    def subscribe_receipts(self, name: str,
+                           callback: Callable[[BusMessage], None]) -> bool:
+        """Call ``callback(message)`` with the ``BusMessage`` of EVERY STATE receipt on
+        the exact name ``name``, also when the value equals the last one, for a local
+        publish and for a transport delivery ([REQ-BUS-RECEIPT-SUBSCRIPTION]).
+
+        For an INSTRUCTION, which acts each time it is sent: ``subscribe`` stays on
+        change only and ``subscribe_pattern`` keeps its contract ([CXC-PS-DELIVERY]).
+        It runs after the retained-command drop, so a retained copy on a declared
+        command never reaches it; declare the command BEFORE this call. A ``*``, ``#``
+        or ``+`` raises ``ValueError`` ([CXC-PS-NO-SILENT-SUBSCRIBE]).
+
+        A LATER SUBSCRIBER, one that joins a name already subscribed on the bus
+        (a second consumer, or one that returns after ``unsubscribe_receipts``),
+        is handed nothing by the bus at the join: it gets the deliveries from its
+        subscription on. Over MQTT the broker sends it nothing either: the
+        transport subscribes each broker filter once per connection. A caller
+        that wants the current value reads ``get_state``, the last value this
+        bus accepted.
+
+        -> False: the bus hands this subscriber no value at the join.
+        """
+        require_exact_name(name, "subscribe_receipts")
+        self.ensure_namespace(name)
+        self._receipt_subs.setdefault(name, []).append(callback)
+        for connector in (*self._local_connectors, *self._external_connectors):
+            connector.subscribe(name, lambda msg: None)
+        return False
+
+    def unsubscribe_receipts(self, name: str,
+                             callback: Callable[[BusMessage], None]) -> None:
+        """Remove one ``subscribe_receipts`` callback; an unknown one is a no-op. The
+        connectors keep the name (harmless surplus traffic, as for ``unsubscribe_pattern``)."""
+        try:
+            self._receipt_subs.get(name, []).remove(callback)
+        except ValueError:
+            pass
+
+    def _notify_receipt_subs(self, message: BusMessage) -> None:
+        for cb in list(self._receipt_subs.get(message.namespace, ())):
+            try:
+                cb(message)
+            except Exception as e:
+                logger.error(f"Receipt subscriber error ({message.namespace}): {e}")
+
     def subscribe_pattern(self, pattern: str, callback: Callable):
         """Subscribe to state changes on EVERY namespace matching a
         trailing-glob pattern ([CXC-FL-PATTERN]) — including namespaces
@@ -1798,7 +1911,9 @@ class ComposeIOBus:
         — the actual matching namespace is passed, so a family subscriber
         knows which member spoke.  The callback fires on every matching
         publish (old may equal new: liveness, not just change — discovery
-        needs the pulse).  STATES ONLY: an event or a log entry never reaches
+        needs the pulse). `old` is the value this pattern's subscribers last
+        saw for that name, also where another subscription's copy of the
+        publish set the name first (see `_notify_pattern_subs`).  STATES ONLY: an event or a log entry never reaches
         a pattern subscriber, and an exact name given here (no glob) keeps the
         on-change contract of ``subscribe`` ([CXC-PS-DELIVERY]).
 
@@ -1810,16 +1925,25 @@ class ComposeIOBus:
         Transports that can subscribe broadly do (MQTT maps 'prefix/*' to
         its native '#' wildcard), so matching EXTERNAL traffic arrives even
         for namespaces this bus never registered.
+
+        A LATER SUBSCRIBER of a pattern a connector already holds is handed
+        nothing at the join (see ``subscribe_receipts``).
+
+        -> False: the bus hands this subscriber no value at the join.
         """
         validate_pattern(pattern)
         if not is_pattern(pattern):
             # exact name: plain subscription semantics, one mechanism
             return self.subscribe(pattern, callback)
-        self._pattern_subs.append((pattern, callback))
-        for transport in self._external_connectors:
-            sub = getattr(transport, "subscribe_pattern", None)
-            if sub is not None:
-                sub(pattern)
+        with self._pattern_lock:
+            if not any(p == pattern for p, _cb in self._pattern_subs):
+                self._forget_pattern_old(pattern)
+            self._pattern_subs.append((pattern, callback))
+            for transport in self._external_connectors:
+                sub = getattr(transport, "subscribe_pattern", None)
+                if sub is not None:
+                    sub(pattern)
+        return False
 
     # --- Foreign channels (peer protocols on the same substrate) --------- #
     # [SPEC:CXC-SOURCES-ON-BUS] [CXC-SOB-THESIS], extended 2026-08-11. The full
@@ -1888,21 +2012,61 @@ class ComposeIOBus:
 
     def unsubscribe_pattern(self, pattern: str, callback: Callable):
         """Remove a pattern subscription (transport-level wildcard stays —
-        harmless surplus traffic; transports dedupe filters)."""
-        try:
-            self._pattern_subs.remove((pattern, callback))
-        except ValueError:
-            pass
+        harmless surplus traffic; transports dedupe filters). The bus stops
+        calling it; no transport is told, so a pattern subscribed again needs
+        no new filter and is sent no retained copy."""
+        with self._pattern_lock:
+            try:
+                self._pattern_subs.remove((pattern, callback))
+            except ValueError:
+                return
+            if not any(p == pattern for p, _cb in self._pattern_subs):
+                self._forget_pattern_old(pattern)
 
-    def _notify_pattern_subs(self, namespace: str, new_value, old_value):
+    def _forget_pattern_old(self, pattern: str) -> None:
+        with self._pattern_old_lock:
+            for key in [k for k in self._pattern_old if k[0] == pattern]:
+                del self._pattern_old[key]
+
+    def _notify_pattern_subs(self, namespace: str, new_value, old_value,
+                             only: "frozenset | None" = None):
+        """Call the pattern subscribers that match `namespace`; with `only`, just
+        those whose pattern is in it (the subscriptions an arrived copy is for,
+        `BusMessage.delivered_for`).
+
+        `old` IS THE VALUE THE SUBSCRIPTION LAST SAW. Over overlapping
+        subscriptions a transport hands one copy per subscription, and the copy
+        for another subscription (an exact name, or a second pattern) may set
+        the name first. A pattern it skipped keeps the value from before that
+        copy, and is given it as `old` with its own next copy, so a change
+        reaches it as (new, old), never as (new, new)."""
         if not self._pattern_subs:
             return
+        olds: dict = {}
         for pattern, cb in list(self._pattern_subs):
-            if pattern_matches(pattern, namespace):
-                try:
-                    cb(namespace, new_value, old_value)
-                except Exception as e:
-                    logger.error(f"Pattern subscriber error ({pattern}): {e}")
+            if not pattern_matches(pattern, namespace):
+                continue
+            if only is not None and pattern not in only:
+                self._keep_pattern_old(pattern, namespace, old_value)
+                continue
+            if pattern not in olds:
+                olds[pattern] = self._take_pattern_old(pattern, namespace, old_value)
+            try:
+                cb(namespace, new_value, olds[pattern])
+            except Exception as e:
+                logger.error(f"Pattern subscriber error ({pattern}): {e}")
+
+    def _keep_pattern_old(self, pattern: str, namespace: str, old_value) -> None:
+        """A copy changed `namespace` without reaching `pattern`: keep what the
+        pattern last saw, unless an earlier skipped copy already kept it."""
+        with self._pattern_old_lock:
+            self._pattern_old.setdefault((pattern, namespace), old_value)
+
+    def _take_pattern_old(self, pattern: str, namespace: str, old_value):
+        """-> the `old` for `pattern`'s copy: what it last saw, if a skipped copy
+        kept it, else `old_value` (the value the name held before this copy)."""
+        with self._pattern_old_lock:
+            return self._pattern_old.pop((pattern, namespace), old_value)
 
     def on_message(self, callback: Callable[[BusMessage], None]):
         """Subscribe to ALL bus messages (monitoring/debugging).
@@ -2110,14 +2274,17 @@ class ComposeIOBus:
         callback of the other bus would see it unstamped, looking native: the C1
         hole, by a shared object. So arrived_via, via_gateway, loopback_token,
         publish_ordinal, ttl_ms and the do-not-hold/do-not-retain marks are set
-        on a shallow copy, as the incoming path's stamp already is.
+        on a shallow copy, as the incoming path's stamp already is. The delivery
+        marks `delivered_for` and `for_bus`, which say what a copy is for on the
+        bus that received it, are reset on that copy (`reset_delivery_marks`):
+        what this bus sends is a new delivery for every subscriber of the next.
 
         `entry_id` (`publish_entry`, [REQ-BUS-PUBLISH-ENTRY]): every LOCAL
         delivery (the local connectors, the message log, the on_message
         callbacks) gets a second copy that differs only in arrived_via =
         entry_id and via_gateway False. Global and remote connectors get the
         plain local publish, as without it."""
-        message = copy.copy(message)
+        message = reset_delivery_marks(copy.copy(message))
         self._resolve_send_marks(message, stamp_ttl=stamp_ttl)
         message.arrived_via = ""
         message.via_gateway = False
@@ -2156,6 +2323,7 @@ class ComposeIOBus:
                 cb(local_view)
             except Exception as e:
                 logger.error(f"Message callback error: {e}")
+        return local_view
 
     def _resolve_send_marks(self, message: BusMessage, *,
                             stamp_ttl: bool = True) -> None:

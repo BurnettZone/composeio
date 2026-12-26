@@ -222,11 +222,19 @@ MQTT5_ADOPTION: dict[str, dict] = {
                "noLocal at the protocol level.",
     },
     "subscription_identifiers": {
-        "status": "declined",
-        "why": "Lets a client learn WHICH of its filters matched. We already "
-               "route by parsing the namespace out of the topic and by "
-               "`_topic_matches`, one tested matcher shared by reference. A "
-               "second, protocol-level routing key is a fork of that decision.",
+        "status": "adopted",
+        "why": "Every broker filter this transport subscribes carries its own "
+               "identifier. Overlapping subscriptions (an exact name beside a "
+               "pattern over it, or '*') make the broker send one copy of a "
+               "publish per matching filter (mosquitto 2.1.2, measured), and a "
+               "retained value is sent again only for a new filter, so only the "
+               "identifier says which filter a copy is for: each copy goes to "
+               "the subscribers of exactly those filters, once, and equal bytes "
+               "never suppress a publish. The matcher (`_topic_matches`) still "
+               "assigns each subscriber to its filter; the identifier routes "
+               "copies, not names. A broker whose CONNACK says Subscription "
+               "Identifiers Available = 0 gets subscriptions without them, one "
+               "WARNING at connect, and every copy delivered as it comes.",
     },
     "request_response": {
         "status": "deferred",
@@ -358,6 +366,19 @@ def _publish_properties(expiry_s: int):
         return None
     props = Properties(PacketTypes.PUBLISH)
     props.MessageExpiryInterval = expiry_s
+    return props
+
+
+def _subscribe_properties(subscription_id: int):
+    """An MQTT 5 SUBSCRIBE property bag carrying `SubscriptionIdentifier`, or
+    None if paho is unavailable (the subscription is then made without one)."""
+    try:
+        from paho.mqtt.properties import Properties
+        from paho.mqtt.packettypes import PacketTypes
+    except ImportError:                                      # pragma: no cover
+        return None
+    props = Properties(PacketTypes.SUBSCRIBE)
+    props.SubscriptionIdentifier = int(subscription_id)
     return props
 
 
@@ -702,6 +723,109 @@ class LinkHealth:
                 "loop_alive": loop_alive, "loop_crashes": loop_crashes,
                 "send_dropped_permanent": send_dropped_permanent,
                 "send_dropped_transient": send_dropped_transient}
+
+
+def _reason_value(code) -> int:
+    """A SUBACK reason code (paho's ReasonCodes, or 3.1.1's granted-QoS int) as an int."""
+    try:
+        return int(getattr(code, "value", code))
+    except (TypeError, ValueError):
+        return 0x80
+
+
+def _subscription_ids(mqtt_msg) -> list:
+    """The MQTT 5 Subscription Identifiers an arrived copy carries ([] for none)."""
+    props = getattr(mqtt_msg, "properties", None)
+    ids = getattr(props, "SubscriptionIdentifier", None) if props is not None else None
+    if ids is None:
+        return []
+    return list(ids) if isinstance(ids, (list, tuple)) else [ids]
+
+
+class _SubscriptionRoutes:
+    """Each broker filter this transport subscribes: its MQTT 5 subscription
+    identifier, the bus subscription it serves, and the routing of an arrived
+    copy by the identifiers it carries. See MQTT5_ADOPTION["subscription_identifiers"].
+
+    MQTT 5 §3.3.4: a client whose subscriptions overlap gets one copy of a
+    publish per matching subscription, each carrying that subscription's
+    identifier, or one copy carrying all of them (mosquitto 2.1.2 sends one
+    per filter, measured). A retained value is sent again only for the
+    subscription just made. So the identifier, and only the identifier, says
+    which filter a copy is for, and a copy goes to the subscribers of exactly
+    those filters. `_topic_matches` still assigns each subscriber to its
+    filter; the identifier routes copies, not names.
+
+    NO FILTER IS EVER UNSUBSCRIBED, as before identifiers: an exact name's filter
+    stays because the bus keeps its names, and a pattern's because the bus only
+    stops calling a pattern whose last subscriber left. So a filter keeps its
+    identifier for the life of the transport, and a pattern subscribed again
+    needs no new filter and is sent no retained copy.
+
+    THE BUS'S OWN COPY. The bus's consumers that belong to no one subscription
+    (freshness, events, on_message monitors) are attached to the OLDEST live
+    filter that matches the topic: the lowest identifier, since an identifier
+    is never reused and a newer filter always has a higher one. A publish comes
+    once for that filter; a retained value re-sent for a newer subscription
+    does not. A filter the broker refused is never the owner (nothing would
+    ever arrive for it).
+
+    Every field is read and written under the transport's `_pending_lock`.
+    """
+
+    #: the largest identifier MQTT 5 allows (a Variable Byte Integer, never 0)
+    MAX_ID = 268435455
+
+    def __init__(self):
+        self.ids: dict[str, int] = {}
+        self.by_id: dict[int, str] = {}
+        #: filter -> the bus subscription it serves: an exact name or a pattern
+        self.keys: dict[str, str] = {}
+        #: the filters that are not one exact name's (patterns, `_bus/#`)
+        self.wide: set[str] = set()
+        #: filters subscribed on this connection, and those the broker refused
+        self.live: set[str] = set()
+        self.refused: set[str] = set()
+        #: SUBSCRIBE packet id -> filter, until its SUBACK
+        self.pending: dict[int, str] = {}
+        self._next = 1
+
+    def add(self, flt: str, key: "str | None" = None, wide: bool = False) -> int:
+        """The identifier of `flt`, given at its first use and kept for the life of the transport."""
+        sid = self.ids.get(flt)
+        if sid is None:
+            while self._next in self.by_id:
+                self._next = self._next % self.MAX_ID + 1
+            sid = self._next
+            self._next = self._next % self.MAX_ID + 1
+            self.ids[flt], self.by_id[sid] = sid, flt
+        if key is not None:
+            self.keys[flt] = key
+        if wide:
+            self.wide.add(flt)
+        return sid
+
+    def new_connection(self) -> None:
+        """A fresh session (clean start): nothing is subscribed or refused yet."""
+        self.live.clear()
+        self.refused.clear()
+        self.pending.clear()
+
+    def route(self, topic: str, exact_filter: str, ids) -> tuple:
+        """-> (the bus subscriptions this copy is for, whether it is the bus's own copy)."""
+        matched = [f for f in (self.by_id.get(i) for i in ids)
+                   if f is not None and _topic_matches(f, topic)]
+        keys = frozenset(self.keys[f] for f in matched if f in self.keys)
+        owner = self._owner(topic, exact_filter)
+        return keys, (owner in matched) if owner is not None else bool(matched)
+
+    def _owner(self, topic: str, exact_filter: str) -> "str | None":
+        candidates = [f for f in self.wide if _topic_matches(f, topic)]
+        if exact_filter in self.ids:
+            candidates.append(exact_filter)
+        candidates = [f for f in candidates
+                      if f in self.live and f not in self.refused]
+        return min(candidates, key=self.ids.__getitem__, default=None)
 
 
 class MQTTTransport(ActuationAllowMixin, Transport):
@@ -1298,13 +1422,15 @@ class MQTTTransport(ActuationAllowMixin, Transport):
                 del self._retained_cache[topic]
 
     def subscribe(self, namespace: str, callback: Callable[[BusMessage], None]):
-        """Subscribe to a namespace via MQTT."""
+        """Subscribe to a namespace via MQTT: one broker filter for both its
+        global and local topics, subscribed once per connection (a second
+        SUBSCRIBE of a filter makes the broker send its retained value again,
+        to every subscriber of that filter)."""
+        topic = f"{self._topic_prefix}/+/{namespace}"
         with self._pending_lock:            # see `_on_connect_ok`
             self._subscribers[namespace].append(callback)
-        if self._connected and self._client:
-            # Subscribe to both global and local topics for this namespace
-            self._sub(self._client, f"{self._topic_prefix}/+/{namespace}",
-                      self._subscribe_options())
+            self._routes().add(topic, key=namespace)
+            self._subscribe_if_up(topic)
 
     def subscribe_all(self, callback: Callable[[BusMessage], None]):
         """Subscribe to ALL incoming messages (for bus-level dispatch)."""
@@ -1324,14 +1450,91 @@ class MQTTTransport(ActuationAllowMixin, Transport):
 
     def subscribe_pattern(self, pattern: str):
         """[CXC-FL-PATTERN]: widen reception via MQTT's native wildcard —
-        matching traffic arrives even for namespaces never registered."""
+        matching traffic arrives even for namespaces never registered.
+
+        Called once for each bus subscription of `pattern`; the filter is
+        subscribed once per connection and never unsubscribed
+        (`_SubscriptionRoutes`)."""
         topic = self._pattern_topic(pattern)
         with self._pending_lock:            # see `_on_connect_ok`
-            if topic in self._pattern_topics:
-                return
             self._pattern_topics.add(topic)
-        if self._connected and self._client:
-            self._sub(self._client, topic, self._subscribe_options())
+            self._routes().add(topic, key=pattern, wide=True)
+            self._subscribe_if_up(topic)
+
+    # ------------------------------------------------------------------ #
+    # SUBSCRIPTION IDENTIFIERS — see MQTT5_ADOPTION["subscription_identifiers"]
+    # and `_SubscriptionRoutes`. Made at first use, so `__init__` is not
+    # touched. `_sub_ids` is what the CONNACK of the current connection said.
+    # ------------------------------------------------------------------ #
+    _route_table = None
+    _sub_ids = False
+    _sub_ids_warned = False
+    #: copies that carried identifiers of no filter with a subscriber, and were
+    #: not the bus's own copy (the copy of `_bus/#`, which serves no subscription,
+    #: where an older filter such as '*' owns the topic)
+    copies_for_no_subscriber = 0
+
+    def _routes(self) -> _SubscriptionRoutes:
+        if self._route_table is None:
+            self._route_table = _SubscriptionRoutes()
+        return self._route_table
+
+    def _note_connack(self, properties) -> None:
+        """Read Subscription Identifiers Available from the CONNACK (absent
+        means available, MQTT 5 §3.2.2.3.12). Without them nothing is
+        subscribed with an identifier and every copy is delivered as it comes;
+        a broker that says 0 is told ONCE in a WARNING. With no v5 property
+        bag at all (a 3.1.1 callback, a test double) nothing is said: this
+        transport always connects with MQTT 5, whose CONNACK always has one."""
+        if properties is None or _subscribe_properties(1) is None:
+            self._sub_ids = False
+            return
+        available = bool(getattr(properties, "SubscriptionIdentifierAvailable", 1))
+        self._sub_ids = available
+        if not available and not self._sub_ids_warned:
+            self._sub_ids_warned = True
+            self._log(logging.WARNING,
+                      f"MQTT broker {self._broker}:{self._port} offers no subscription "
+                      f"identifiers: where this bus's subscriptions overlap (an exact name "
+                      f"beside a pattern over it, or '*'), a publish may be delivered once "
+                      f"per matching subscription")
+
+    def _subscribe_if_up(self, topic: str) -> None:
+        """Subscribe `topic` now if the link is up and it is not yet subscribed
+        on this connection; otherwise the next CONNACK subscribes it. The lock
+        is held."""
+        if self._connected and self._client is not None \
+                and topic not in self._routes().live:
+            self._subscribe_filter(self._client, topic, self._subscribe_options())
+
+    def _subscribe_filter(self, client, topic: str, options) -> None:
+        """One SUBSCRIBE of a composeio/ filter, with its identifier when the
+        broker takes them. The lock is held."""
+        routes = self._routes()
+        props = _subscribe_properties(routes.add(topic)) if self._sub_ids else None
+        result = self._sub(client, topic, options, props)
+        rc, mid = result if isinstance(result, tuple) and len(result) == 2 else (0, None)
+        if rc not in (0, None):
+            return
+        routes.live.add(topic)
+        if mid is not None:
+            routes.pending[mid] = topic
+
+    def _on_subscribe(self, client, userdata, mid, reason_codes, properties=None):
+        """A SUBACK. A refused filter delivers nothing, so it is said once and
+        never made the owner of the bus's own copy (`_SubscriptionRoutes`)."""
+        codes = (list(reason_codes) if isinstance(reason_codes, (list, tuple))
+                 else [reason_codes])
+        with self._pending_lock:
+            routes = self._routes()
+            topic = routes.pending.pop(mid, None)
+            if topic is None or not any(_reason_value(c) >= 0x80 for c in codes):
+                return
+            routes.refused.add(topic)
+            routes.live.discard(topic)
+            self._log(logging.WARNING,
+                      f"MQTT broker refused the subscription '{topic}' "
+                      f"({', '.join(str(c) for c in codes)}): nothing arrives for it")
 
     # ------------------------------------------------------------------ #
     # FOREIGN CHANNELS — see the block comment on `Transport.send_foreign`.
@@ -1445,6 +1648,7 @@ class MQTTTransport(ActuationAllowMixin, Transport):
         self._client.on_connect_fail = self._on_connect_fail
         self._client.on_message = self._on_message
         self._client.on_disconnect = self._on_disconnect
+        self._client.on_subscribe = self._on_subscribe
 
         # A host that can never resolve: one loud, recorded error, no loop
         # thread. It cannot become valid without a config change, so retrying
@@ -1697,6 +1901,7 @@ class MQTTTransport(ActuationAllowMixin, Transport):
             # flushed here, in order) or sees the link up after it (and goes
             # straight out, after everything held). [CXC-SOB-PRE-START-HOLD]
             with self._pending_lock:
+                self._note_connack(properties)
                 self._on_connect_ok(client)
         else:
             # NAME THE REASON. A refused v5 CONNECT is the GOOD failure mode —
@@ -1735,19 +1940,13 @@ class MQTTTransport(ActuationAllowMixin, Transport):
                       f"MQTT connected to {self._broker}:{self._port} "
                       f"(MQTT 5)")
             opts = self._subscribe_options()
-            namespaces = list(self._subscribers)
-            patterns = list(self._pattern_topics)
             foreign = list(self._foreign_subs)
-            # Re-subscribe to all namespaces
-            for ns in namespaces:
-                self._resub(lambda ns=ns: self._sub(
-                    client, f"{self._topic_prefix}/+/{ns}", opts), ns)
-            # Re-subscribe wildcard pattern filters ([CXC-FL-PATTERN])
-            for topic in patterns:
-                self._resub(lambda t=topic: self._sub(client, t, opts), topic)
-            # Subscribe to infrastructure topics
-            self._resub(lambda: self._sub(
-                client, f"{self._topic_prefix}/+/_bus/#", opts), "_bus/#")
+            # Re-subscribe every composeio/ filter (each exact namespace, each
+            # wildcard pattern [CXC-FL-PATTERN], and the infrastructure topics),
+            # oldest identifier first, so the broker confirms them in the order
+            # `_SubscriptionRoutes` takes the bus's own copy from.
+            for topic, what in self._filters_for_new_connection():
+                self._resub(lambda t=topic: self._subscribe_filter(client, t, opts), what)
             # Re-subscribe FOREIGN channels (peer protocols on this substrate).
             # NoLocal is NOT applied here even when enabled: a foreign channel is
             # another protocol's topic, and suppressing our own echo on it would
@@ -1777,6 +1976,20 @@ class MQTTTransport(ActuationAllowMixin, Transport):
                 self._log(logging.ERROR,
                           f"MQTT retained replay failed: {type(e).__name__}")
             self._ensure_retry()
+
+    def _filters_for_new_connection(self) -> list:
+        """(filter, what a failure names) for every composeio/ filter of this
+        transport, each given its identifier, oldest first, for a new
+        connection. The lock is held."""
+        routes = self._routes()
+        routes.new_connection()
+        named = {f"{self._topic_prefix}/+/{ns}": ns for ns in list(self._subscribers)}
+        named.update({topic: topic for topic in list(self._pattern_topics)})
+        named[f"{self._topic_prefix}/+/_bus/#"] = "_bus/#"
+        for topic, what in named.items():
+            routes.add(topic, key=what if what in self._subscribers else None,
+                       wide=what not in self._subscribers)
+        return sorted(named.items(), key=lambda item: routes.ids[item[0]])
 
     def _replay_retained(self, connect_started: float) -> int:
         """Re-publish each cached retained STATE value, byte for byte, with its
@@ -1851,12 +2064,13 @@ class MQTTTransport(ActuationAllowMixin, Transport):
                       f"{type(e).__name__}: {e}")
 
     @staticmethod
-    def _sub(client, topic: str, options) -> None:
-        """Subscribe, passing v5 SubscribeOptions only when we have some."""
+    def _sub(client, topic: str, options, properties=None):
+        """Subscribe, passing v5 SubscribeOptions and SUBSCRIBE properties (a
+        subscription identifier) only when we have some. -> paho's (rc, mid)."""
+        extra = {} if properties is None else {"properties": properties}
         if options is None:
-            client.subscribe(topic, qos=1)
-        else:
-            client.subscribe(topic, options=options)
+            return client.subscribe(topic, qos=1, **extra)
+        return client.subscribe(topic, options=options, **extra)
 
     def _flush_pending(self) -> int:
         """Publish everything held, in order, from the front. -> how many went
@@ -2084,44 +2298,82 @@ class MQTTTransport(ActuationAllowMixin, Transport):
         msg.age_s = max(0.0, float(published) - float(remaining))
 
     def _on_message(self, client, userdata, mqtt_msg):
-        """Handle incoming MQTT message — deserialize and dispatch to subscribers."""
+        """Handle incoming MQTT message — deserialize and dispatch to subscribers.
+
+        ONE COPY PER FILTER ([MQTT5_ADOPTION] "subscription_identifiers"). A
+        copy that carries subscription identifiers goes to the subscribers of
+        the filters it was sent for, each at most once, and is the bus's own
+        copy only for the oldest live filter of its topic
+        (`_SubscriptionRoutes`). A copy for no filter with a subscriber, that is
+        not the bus's own, is counted and goes nowhere. A copy without
+        identifiers (a broker that offers none) goes to everyone, as it comes.
+        Equal bytes never suppress anything."""
         try:
             payload = json.loads(mqtt_msg.payload.decode())
-            try:
-                msg = BusMessage.from_json(payload)
-            except UnknownMessageTypeName:
-                raise
-            except ValueError as e:
-                # The kernel refused the envelope's gw, ttl_ms or present_at:
-                # drop it, deliver nothing, count it
-                # ([REQ-TRANSPORT-MALFORMED-ENVELOPE]).
-                self.malformed += 1
-                logger.warning(
-                    f"Malformed envelope on {getattr(mqtt_msg, 'topic', '?')} "
-                    f"dropped (malformed={self.malformed}): {e}")
+            route = self._route_copy(mqtt_msg)
+            if route is not None and not route[0] and not route[1]:
+                self.copies_for_no_subscriber += 1
                 return
-            # The link does not declare clock_shared True, so present_at is
-            # removed here, before the bus sees it ([REQ-LINK-DECLARATION-
-            # CLOCK-SHARED], [REQ-LINK-DECLARATION-CLOCK-SHARED]).
-            msg, degraded = apply_link_time_relation(msg, self.profile.link)
-            if degraded:
-                self.present_at_degraded += 1
+            msg = self._message_from(payload, mqtt_msg)
+            if msg is None:
+                return
             self._annotate_age(msg, payload, mqtt_msg)
             self._forget_if_superseded(getattr(mqtt_msg, "topic", None), payload,
                                        mqtt_msg)
+            self._dispatch_copy(msg, route)
+        except Exception as e:
+            logger.error(f"Failed to process MQTT message: {e}")
 
-            # Dispatch to namespace-specific subscribers
+    def _route_copy(self, mqtt_msg) -> "tuple | None":
+        """(the bus subscriptions a copy is for, whether it is the bus's own
+        copy), or None when it carries no identifiers to route by."""
+        ids = _subscription_ids(mqtt_msg) if self._sub_ids else []
+        if not ids:
+            return None
+        topic = mqtt_msg.topic
+        exact = f"{self._topic_prefix}/+/{self._namespace_from_topic(topic)[0]}"
+        with self._pending_lock:
+            return self._routes().route(topic, exact, ids)
+
+    def _message_from(self, payload: dict, mqtt_msg) -> "BusMessage | None":
+        """The BusMessage of an arrived envelope, or None for one the kernel
+        refused (counted in `malformed`)."""
+        try:
+            msg = BusMessage.from_json(payload)
+        except UnknownMessageTypeName:
+            raise
+        except ValueError as e:
+            # The kernel refused the envelope's gw, ttl_ms or present_at:
+            # drop it, deliver nothing, count it
+            # ([REQ-TRANSPORT-MALFORMED-ENVELOPE]).
+            self.malformed += 1
+            logger.warning(
+                f"Malformed envelope on {getattr(mqtt_msg, 'topic', '?')} "
+                f"dropped (malformed={self.malformed}): {e}")
+            return None
+        # The link does not declare clock_shared True, so present_at is
+        # removed here, before the bus sees it ([REQ-LINK-DECLARATION-
+        # CLOCK-SHARED], [REQ-LINK-DECLARATION-CLOCK-SHARED]).
+        msg, degraded = apply_link_time_relation(msg, self.profile.link)
+        if degraded:
+            self.present_at_degraded += 1
+        return msg
+
+    def _dispatch_copy(self, msg: BusMessage, route) -> None:
+        """Hand one copy to the namespace subscribers of its exact filter and to
+        the bus (`subscribe_all`), which reads `delivered_for` and `for_bus`."""
+        keys = None if route is None else route[0]
+        if keys is None or msg.namespace in keys:
             for cb in self._subscribers.get(msg.namespace, []):
                 try:
                     cb(msg)
                 except Exception as e:
                     logger.error(f"Subscriber callback error: {e}")
-
-            # Dispatch to wildcard subscribers (bus-level dispatch)
-            for cb in self._all_subscribers:
-                try:
-                    cb(msg)
-                except Exception as e:
-                    logger.error(f"All-subscriber callback error: {e}")
-        except Exception as e:
-            logger.error(f"Failed to process MQTT message: {e}")
+        if route is not None:
+            msg.delivered_for, msg.for_bus = route
+        # Dispatch to wildcard subscribers (bus-level dispatch)
+        for cb in self._all_subscribers:
+            try:
+                cb(msg)
+            except Exception as e:
+                logger.error(f"All-subscriber callback error: {e}")
