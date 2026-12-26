@@ -1,5 +1,57 @@
 # composebus changelog
 
+## Unreleased
+
+For 0.1.7: the kernel half of the ComposeBus media lane ([SPEC:BUS-MEDIA-LANE], spec 108). The version in
+`pyproject.toml` is not moved here; 0.1.7 is cut later with the rest of its contents.
+
+- **`LinkDeclaration` has an 18th field, `media_bytes_per_s`** (None, unknown, by default; finite and
+  not negative when set; 0 means the link carries no media bytes). It is checked like the other rate
+  fields and listed by `unknown_fields()` when None. Code that counts the fields, or builds a
+  declaration from all of them, sees one more.
+- **`composebus.media`** (new, standard library only): the 28-byte little-endian frame header
+  (`pack_frame`, `unpack_frame`, `MalformedFrame`); `MediaLaneTransport` with `publish_media`,
+  `subscribe_media` and `counters` (the sequence per lane and variant, a one-frame newest-wins slot per
+  subscription, the over-budget holder that sheds to `media_bytes_per_s` in a one-second window);
+  `MediaSubscription` (counters `received`, `delivered`, `superseded`, `dropped_oversize`,
+  `dropped_malformed`, `dropped_out_of_order`, `late`, `present_at_degraded`; `stalled` after
+  `no_signal_after_ms`, default 2000; `last_age_ms`); `require_media_link` and `MediaRouteRefused` (a
+  media route on a link whose `carried_kinds` does not hold `media`, unknown included, is refused at
+  start); the in-process lane `InProcessMediaLane(media_bytes_per_s, clock, *, options=None)`, whose
+  budget is required (leaving it out raises ValueError naming it; there is no `LINK_IN_PROCESS_MEDIA`
+  constant). Optional settings are frozen dataclasses passed as `options=`: `InProcessMediaLaneOptions`
+  (`hub`, `link`, `monotonic`, `beyond_home`) and `MediaSubscriptionOptions` (`no_signal_after_ms`,
+  `clock_shared`, `bus_time`, `monotonic`, `on_close`; the lane's `subscribe_media` gives every one).
+- **The gate refuses unknown and off-home links.** `require_media_link` refuses a link whose
+  `media_bytes_per_s` is None (unknown is read as the weakest) and a lane the operator marks `beyond_home`
+  (such a link carries state, event and log one way only). A budget of 0 is refused at start too: the link carries no media.
+- **Newest wins down to the network.** A frame goes out only when the budget window allows it and the
+  lane's network has sent the frame of that variant handed to it before (`_ready`); otherwise it waits,
+  one per lane and variant, and a newer one replaces it, counted `shed`. A frame still waiting at
+  `stop()` is counted `shed`, so `published + shed + send_failed` is every frame offered. A variant
+  that waits on its network never holds up another.
+  `MediaLaneTransport.counters()` also gives `connect_failures` (0 for a lane in memory), and
+  `published_count(lane, variant)` the frames of one lane and variant handed to the network.
+- **A frame too large for the link is refused at publish.** `publish_media` raises
+  `MediaFrameTooLarge` (a ValueError) for a
+  frame whose header and codec bytes exceed the link's `max_payload_bytes`; a lane's subclass may add a
+  limit of its network's in `_check_payload` (the MQTT lane adds the broker's Maximum Packet Size).
+- **`stop()` closes the lane first.** It marks the lane stopped under its lock before it closes
+  anything; a `publish_media` or `subscribe_media` that had not taken the lock by then raises
+  RuntimeError and reaches no network, and the lane's timer sends no held frame after it. A closed lane
+  refuses before it looks at the arguments. `stop()` returns within 2 seconds although a subscription's
+  callback blocks: every subscription is told to close first, their threads share one deadline, and one
+  still running is left and counted `stuck_callbacks`.
+- **A held frame can be withdrawn.** `discard_held(lane, variant)` drops the frame the lane holds for
+  that lane and variant, if any, counts it `shed` and returns whether one was dropped. A `present_at`
+  whose milliseconds do not fit 64 bits raises ValueError.
+- **Time on the lane** follows the bus bridge's rule for time: a receiver acts
+  on a frame's `present_at` and counts `late` only when the lane's link declares `clock_shared` True;
+  otherwise it treats `present_at` as now and counts `present_at_degraded`. Late and age are judged with
+  the lane's `clock` (an app passes its bus's `bus_time`), else with the same held wall clock
+  (`HeldWallClock`).
+- The kernel `ComposeIOBus` is not changed. A bus that never opens a lane never imports the module.
+
 ## 0.1.6 (December 2026)
 
 The kernel half of the general bus bridge ([SPEC:BUS-BRIDGE] r4, [SPEC:PEER-TRANSPORT] r3,

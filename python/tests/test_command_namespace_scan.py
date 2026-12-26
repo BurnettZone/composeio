@@ -128,6 +128,10 @@ DYNAMIC: dict[str, str] = {
     f"{_PC}/render/engine/runtime.py": "scene (YAML) bindings: declared in the scene, published through the funnel "
                                        "that declares an intent by shape",
     f"{_PC}/transport_mqtt.py": "the transport's own per-namespace broker subscriptions",
+    f"{_PC}/media.py": "spec 108 DemandTracker: the demand records under `<stream namespace>/demand/*` are "
+                       "retained STATE (IF-MEDIA-DEMAND), read for their arrival time; no command",
+    f"{_PC}/media_lane_mqtt.py": "spec 108's MQTT media lane: raw `_media/<lane>/<variant>` frame topics on its "
+                                 "own connection, never a bus namespace and never retained",
     f"{_PC}/web.py": "watched namespaces a subclass names (state for the page)",
     "services/time_service/service.py": "`time/base`, a state",
     "services/uart_mqtt_bridge/bridge.py": "namespaces from the bridge config, handed to a bus-less raw transport: "
