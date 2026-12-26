@@ -18,6 +18,7 @@ import time
 
 import pytest
 
+import composebus
 from peer_support import Tape, wait_until
 
 #: The last commit before the peer transport moved into composebus.
@@ -71,7 +72,7 @@ def test_old_edge_against_new_hub_is_refused(lab, old_tree):
     last = json.loads(out.strip().splitlines()[-1])
     assert last["connected"] is False and last["auth_rejected"] is True
     assert hub.version_refused >= 1
-    assert tuple(hub.last_version_refusal)[1:] == ("unknown", "peer-version-mismatch", "0.1.6")
+    assert tuple(hub.last_version_refusal)[1:] == ("unknown", "peer-version-mismatch", composebus.__version__)
     assert hub.session_count == 0
     assert tape.arrivals() == []
 
@@ -107,7 +108,7 @@ def test_new_edge_against_old_hub_is_refused(lab, old_tree):
     edge.publish_event("jumpdrive/alert", "x", data={}, source="panel")
     rest, _ = p.communicate(timeout=30)
     assert link.is_connected is False
-    assert tuple(link.last_version_refusal)[1:] == ("unknown", "peer-version-mismatch", "0.1.6")
+    assert tuple(link.last_version_refusal)[1:] == ("unknown", "peer-version-mismatch", composebus.__version__)
     assert link.resolve_state("jumpdrive/s1").value != "old-value"
     assert tape.arrivals() == []
     assert "SEEN []" in rest

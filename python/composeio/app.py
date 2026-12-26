@@ -68,12 +68,17 @@ Programmatic setup:
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
+from composeio.app_dictionary import (
+    ArgSpec, CommandSpec, DictionaryError, announce_findings, announce_payload, check_args,
+    command_findings, finding, make_spec, verb_findings,
+)
 from composeio.bus import ComposeIOBus
 from composeio.namespace import Scope
 from composeio.transport import BusMessage, MessageType
@@ -229,6 +234,23 @@ def _ignore_event(ns_name, event_type, data) -> None:
     """The event twin of `_ignore_change`."""
 
 
+def _config_app_id(config: dict, config_type: str) -> str:
+    """The app id a config names: `app.id` of an app-format config, else its `module`."""
+    if config_type != "app":
+        return config.get("module", "compose-app")
+    app_block = config.get("app", {})
+    return app_block.get("id", "compose-app") if isinstance(app_block, dict) else "compose-app"
+
+
+def _config_access(access_block) -> tuple[list | None, list | None]:
+    """(access_publish, access_subscribe) of a namespace's `access:` block; None = anyone."""
+    if not isinstance(access_block, dict):
+        return None, None
+    publish, subscribe = access_block.get("publish"), access_block.get("subscribe")
+    return (publish if isinstance(publish, list) else None,
+            subscribe if isinstance(subscribe, list) else None)
+
+
 class ComposeApp:
     """Base class for bus-native Python applications.
 
@@ -280,6 +302,10 @@ class ComposeApp:
     """
 
     APP_ID: str = "compose-app"
+    #: The root of the app's command names ([REQ-DOOR-TELL-NAMESPACE]): its tells, `health`,
+    #: `cmd/_refused` and its dictionary entry. None means the app id; a plug-in-hosted app sets
+    #: `plugins/<domain>` ([CXC-SCL-BUS-NAMESPACE], Q-DOOR-HOSTED-DICT-PLACE).
+    COMMAND_ROOT: str | None = None
 
     def __init__(self, app_id: str | None = None):
         self._app_id = app_id or self.APP_ID
@@ -301,8 +327,10 @@ class ComposeApp:
         # (bus, on_message callback) pairs: the crossovers ride the bus's message
         # stream, not the change callback (see _wire_crossover).
         self._state_subs: list[tuple[Any, Any]] = []
-        # Imported names whose transport subscription is made (see _subscribe_transports).
+        # Imported names whose transport subscription is made in THIS run (see
+        # _subscribe_transports): cleared at stop(), which drops every transport.
         self._subscribed_imports: set[str] = set()
+        self._import_event_noops: set[str] = set()   # for the app's life: see _subscribe_transports
 
         # Feedback-loop guard for bidirectional crossover (APP-C7).
         # When a crossover forwarder is actively publishing, this set
@@ -318,6 +346,20 @@ class ComposeApp:
 
         # Lifecycle state
         self._started = False
+        self._setup_done = False
+
+        # The command dictionary ([SPEC:CXC-AGENT-DOOR]): opt-in, empty unless command() is called.
+        self._commands: dict[str, CommandSpec] = {}
+        self._setup_commands: set[str] = set()    # declared while setup() ran: it declares them again
+        self._in_setup = False
+        self._tell_index: dict[str, CommandSpec] = {}
+        self._subscribed_tells: set[str] = set()
+        self._tell_listening = False
+        self._dict_open = False                     # past start()'s announce point, until stop()
+        self._dict_revision = 0
+        self._dict_warnings: list[dict] = []
+        self._refusals: dict[str, int] = {}
+        self._stopping = False
 
     @classmethod
     def from_config(
@@ -342,19 +384,10 @@ class ComposeApp:
         Returns:
             A configured ComposeApp instance (not yet started).
         """
-        from composeio.config import load_config, apply_config, _detect_config_type, ConfigError
+        from composeio.config import load_config, apply_config, _detect_config_type
 
         config = load_config(config_path)
-        config_type = _detect_config_type(config)
-
-        # Extract app/module ID based on config type
-        if config_type == "app":
-            app_block = config.get("app", {})
-            config_id = app_block.get("id", "compose-app") if isinstance(app_block, dict) else "compose-app"
-        else:
-            config_id = config.get("module", "compose-app")
-
-        app = cls(app_id=app_id or config_id)
+        app = cls(app_id=app_id or _config_app_id(config, _detect_config_type(config)))
         app._config = config
         app._config_path = config_path
 
@@ -363,73 +396,13 @@ class ComposeApp:
 
         # Determine config format: app-style (has namespace dicts with export/import)
         # vs traditional module config (has 'role' key → export all non-_ namespaces)
-        is_module_config = "role" in config
-
-        if is_module_config:
+        if "role" in config:
             # Legacy behavior: export all non-_ namespaces
             for ns_name in app._internal_bus.namespaces:
                 if not ns_name.startswith("_"):  # Don't export infrastructure
                     app.export(ns_name)
         else:
-            # App-format config: respect per-namespace export/import/route_external
-            # and bus protocol extension fields (mode, retention, access)
-            ns_list = config.get("namespaces", [])
-            for ns_def in ns_list:
-                if isinstance(ns_def, dict):
-                    name = ns_def.get("name", "")
-
-                    # Parse bus extension fields (BP-EXT-LOG, BP-EXT-ACCESS)
-                    ns_mode = ns_def.get("mode", "state")
-                    ns_retention = ns_def.get("retention", 100)
-                    access_block = ns_def.get("access", {})
-                    ns_access_publish = None
-                    ns_access_subscribe = None
-                    if isinstance(access_block, dict):
-                        ap = access_block.get("publish")
-                        if ap is not None:
-                            ns_access_publish = ap if isinstance(ap, list) else None
-                        asub = access_block.get("subscribe")
-                        if asub is not None and asub != "any":
-                            ns_access_subscribe = asub if isinstance(asub, list) else None
-
-                    # Re-register on internal bus with extension fields
-                    # (apply_config already registered the namespace with engine;
-                    #  update mode/retention/access on the existing namespace)
-                    int_ns_obj = app._internal_bus.get_namespace(name)
-                    if int_ns_obj:
-                        int_ns_obj.mode = ns_mode
-                        int_ns_obj.retention = ns_retention
-                        int_ns_obj.access_publish = ns_access_publish
-                        int_ns_obj.access_subscribe = ns_access_subscribe
-                        if ns_mode == "log":
-                            import collections
-                            int_ns_obj._log_entries = collections.deque(maxlen=ns_retention)
-
-                    if ns_def.get("export"):
-                        ext_name = ns_def.get("export_as")
-                        app.export(name, ext_name)
-                    if ns_def.get("import"):
-                        import_from = ns_def.get("import_from")
-                        app.import_namespace(import_from or name, name if import_from else None)
-                    if name.startswith("_app/") and ns_def.get("route_external"):
-                        route_as = ns_def.get("route_as")
-                        if route_as:
-                            app.route_external(name, route_as)
-                        else:
-                            raise ConfigError(
-                                f"route_as is required when routing an _app/ namespace "
-                                f"to external bus: '{name}'"
-                            )
-
-            # P1-3: Connect transports from app.transports[] in the YAML
-            app_block = config.get("app", {})
-            if isinstance(app_block, dict):
-                for transport_entry in app_block.get("transports", []):
-                    if isinstance(transport_entry, dict):
-                        t_type = transport_entry.get("type")
-                        if t_type:
-                            t_kwargs = {k: v for k, v in transport_entry.items() if k != "type"}
-                            app.connect_transport(t_type, **t_kwargs)
+            app._apply_app_format(config)
 
         # Connect transport if specified via kwargs (legacy single-transport shortcut)
         transport_type = transport_kwargs.pop("transport", None)
@@ -437,6 +410,58 @@ class ComposeApp:
             app.connect_transport(transport_type, **transport_kwargs)
 
         return app
+
+    def _apply_app_format(self, config: dict) -> None:
+        """An app-format config: per-namespace export/import/route_external and the bus
+        protocol extension fields, then the `commands:` of the app block
+        ([REQ-DOOR-DICT-YAML]), then its transports (P1-3)."""
+        for ns_def in config.get("namespaces", []):
+            if isinstance(ns_def, dict):
+                self._apply_namespace_def(ns_def)
+        app_block = config.get("app", {})
+        if isinstance(app_block, dict):
+            for entry in app_block.get("commands") or []:
+                self._declare_from_entry(entry)
+            for transport_entry in app_block.get("transports", []):
+                if isinstance(transport_entry, dict) and transport_entry.get("type"):
+                    t_kwargs = {k: v for k, v in transport_entry.items() if k != "type"}
+                    self.connect_transport(transport_entry["type"], **t_kwargs)
+
+    def _apply_namespace_def(self, ns_def: dict) -> None:
+        """One namespace of an app-format config (BP-EXT-LOG, BP-EXT-ACCESS, the crossovers)."""
+        from composeio.config import ConfigError
+
+        name = ns_def.get("name", "")
+        ns_mode = ns_def.get("mode", "state")
+        ns_retention = ns_def.get("retention", 100)
+        ns_access_publish, ns_access_subscribe = _config_access(ns_def.get("access", {}))
+
+        # Re-register on internal bus with extension fields
+        # (apply_config already registered the namespace with engine;
+        #  update mode/retention/access on the existing namespace)
+        int_ns_obj = self._internal_bus.get_namespace(name)
+        if int_ns_obj:
+            int_ns_obj.mode = ns_mode
+            int_ns_obj.retention = ns_retention
+            int_ns_obj.access_publish = ns_access_publish
+            int_ns_obj.access_subscribe = ns_access_subscribe
+            if ns_mode == "log":
+                import collections
+                int_ns_obj._log_entries = collections.deque(maxlen=ns_retention)
+
+        if ns_def.get("export"):
+            self.export(name, ns_def.get("export_as"))
+        if ns_def.get("import"):
+            import_from = ns_def.get("import_from")
+            self.import_namespace(import_from or name, name if import_from else None)
+        if name.startswith("_app/") and ns_def.get("route_external"):
+            route_as = ns_def.get("route_as")
+            if not route_as:
+                raise ConfigError(
+                    f"route_as is required when routing an _app/ namespace "
+                    f"to external bus: '{name}'"
+                )
+            self.route_external(name, route_as)
 
     # --- Namespace registration ---
 
@@ -639,6 +664,254 @@ class ComposeApp:
         """Subscribe to state changes on the internal bus."""
         self._internal_bus.subscribe(namespace, callback)
 
+    # --- The command dictionary ([SPEC:CXC-AGENT-DOOR], build step 1) ---
+    #
+    # OPT-IN ([REQ-DOOR-DICT-PRESENCE]): an app that never calls command() announces nothing,
+    # publishes and subscribes to nothing new, and starts exactly as before. ONE declaration
+    # derives the announced entry, both views and the args' check (composeio.app_dictionary).
+
+    def command(self, name: str, args: Sequence[ArgSpec] = (), kind: str = "tell", *,
+                human: str, agent: str, **options) -> CommandSpec:
+        """Declare one command, checked at once ([REQ-DOOR-DICT-DECLARATION]).
+
+        `kind` answers ONE question, "does the caller need an outcome": `tell` is a plain
+        message on `<root>/cmd/<name>` (or `namespace=`), fire and forget, never retained;
+        `ask` is a layer 1 verb, `<app_id>_<name>` (or `verb=`). Until layer 1 is built (build
+        step 2) an ask is announced and the conformance check reports `ask-without-host`.
+        `human` and `agent` are the two views; the agent LINE is derived from the typed args.
+        Options: `agent_callable` (default True: an agent is a caller like any other, CXC-CREDO),
+        `namespace` (a tell's topic), `verb` (an ask's verb). Raises DictionaryError with the
+        rule's code, or TypeError for an unknown option; nothing is declared then.
+        Called in setup(), which runs again at every start(). The dictionary is fixed from
+        start() to stop(): a call after start() raises DictionaryError `after-start`."""
+        self._refuse_after_start(name)
+        spec = make_spec((self._command_root(), self._app_id), name, args, kind,
+                         {"human": human, "agent": agent, **options})
+        found = command_findings(spec, self._commands) or self._admission_findings(spec)
+        if found:
+            raise DictionaryError(found[0]["code"], found[0]["command"], found[0]["text"])
+        self._commands[spec.name] = spec
+        if self._in_setup:
+            self._setup_commands.add(spec.name)
+        self._index_tells()
+        if spec.kind == "tell":
+            # BEFORE any subscription ([CXC-SCL-COMMAND-NAMESPACE-DECLARED]).
+            self._external_bus.declare_command(spec.topic)
+        return spec
+
+    def remove_command(self, name: str) -> None:
+        """Withdraw one command before start(); after start() it raises `after-start`."""
+        self._refuse_after_start(name)
+        if name not in self._commands:
+            raise DictionaryError("unknown-command", str(name), "no command of that name is declared")
+        del self._commands[name]
+        self._setup_commands.discard(name)
+        self._index_tells()
+
+    def _refuse_after_start(self, name) -> None:
+        """Loud, never silent: a change of the dictionary while the app runs is refused, so no
+        command is announced in one run and lost at the next start()."""
+        if self._dict_open:
+            logger.error(f"dictionary refused: after-start {name!r} (app '{self._app_id}')")
+            raise DictionaryError("after-start", str(name),
+                                  "the dictionary is fixed from start() to stop(): declare commands in setup()")
+
+    def on_command(self, name: str, args: dict, caller: str) -> None:
+        """The handler of every `tell` ([REQ-DOOR-DICT-HANDLERS]): `args` checked, defaults
+        filled; `caller` the sender's stamp as received. An app with a tell overrides this."""
+        raise NotImplementedError(f"{type(self).__name__} declares tell {name!r} and has no on_command")
+
+    def answer(self, name: str, args: dict, caller: str) -> dict:
+        """The handler of every `ask`, returning a JSON object (layer 1's answer, build step 2).
+        An app with an ask overrides this."""
+        raise NotImplementedError(f"{type(self).__name__} declares ask {name!r} and has no answer")
+
+    def health(self) -> dict:
+        """The app's own health, a JSON object published as state at `<root>/health`.
+        Not `status()`, which stays the framework's diagnostics (Q-DOOR-STATUS-NAME)."""
+        return {"ok": True}
+
+    def publish_health(self) -> None:
+        """Publish `health()` as retained state at `<root>/health` on the external bus."""
+        self._external_bus.publish_state(f"{self._command_root()}/health", self.health(),
+                                         source=self._app_id)
+
+    def dictionary(self) -> dict:
+        """The announced payload, at the current revision ([SCHEMA-DOOR-DICTIONARY-ANNOUNCE])."""
+        return self._dict_payload()
+
+    def _command_root(self) -> str:
+        return self.COMMAND_ROOT or self._app_id
+
+    def _dict_topic(self) -> str:
+        if self.COMMAND_ROOT:
+            return f"{self.COMMAND_ROOT}/_dict/{self._app_id}"
+        return f"_dict/{self._app_id}"
+
+    def _dict_payload(self, gone: bool = False) -> dict:
+        return announce_payload(self._app_id, self._external_bus.bus_id, self._dict_revision,
+                                list(self._commands.values()), gone=gone)
+
+    def _layer1_owner(self):
+        """THE STEP-2 SEAM (CMP-DOOR-APP-ASK-ADAPTER): the layer 1 owner that would carry this
+        app's asks. None in build step 1, so every ask is `ask-without-host`."""
+        return None
+
+    def _has_handler(self, kind: str) -> bool:
+        method = "on_command" if kind == "tell" else "answer"
+        return getattr(type(self), method) is not getattr(ComposeApp, method)
+
+    def _admission_findings(self, spec: CommandSpec) -> list[dict]:
+        """What command() refuses beyond the declaration's own rules: an announce over D-11."""
+        payload = announce_payload(self._app_id, self._external_bus.bus_id, self._dict_revision,
+                                   [*self._commands.values(), spec])
+        return announce_findings(payload)
+
+    def _dictionary_findings(self) -> list[dict]:
+        """Every finding of the dictionary as it stands: the declaration rules again (a cap may
+        have changed), a handler per command, the asks' verbs and host, the topics declared
+        commands, the announce size. start() and composeio.app_conformance both call this."""
+        specs, out, taken = list(self._commands.values()), [], set()
+        for spec in specs:
+            out += command_findings(spec, taken)
+            taken.add(spec.name)
+            if not self._has_handler(spec.kind):
+                out.append(finding("no-handler", spec.name, f"a {spec.kind} needs its handler"))
+            out += self._binding_findings(spec)
+        out += verb_findings(specs, self._app_id)
+        if specs:
+            out += announce_findings(self._dict_payload())
+        return out
+
+    def _binding_findings(self, spec: CommandSpec) -> list[dict]:
+        if spec.kind == "ask":
+            if self._layer1_owner() is None:
+                return [finding("ask-without-host", spec.name,
+                                "no layer 1 owner serves this ask; a caller reads the app's state")]
+            return []
+        ns = self._external_bus.get_namespace(spec.topic)
+        if ns is None or not ns.command:
+            return [finding("bad-topic", spec.name, f"{spec.topic!r} is not declared a command")]
+        return []
+
+    def _dictionary_preflight(self) -> None:
+        """start()'s check, before any bus starts: a command with no handler REFUSES the start
+        (the one refusal); every other finding is a WARNING and an entry of status()."""
+        found = self._dictionary_findings()
+        missing = tuple(f["command"] for f in found if f["code"] == "no-handler")
+        if missing:
+            logger.error(f"dictionary refused: no-handler {list(missing)} (app '{self._app_id}')")
+            raise DictionaryError("no-handler", missing[0],
+                                  f"no handler for {list(missing)}: override on_command / answer",
+                                  missing)
+        self._dict_warnings = found
+        if found:
+            codes = ", ".join(f"{f['code']} {f['command']}" for f in found)
+            logger.warning(f"dictionary warning: {codes} (app '{self._app_id}'): "
+                           + "; ".join(f["text"] for f in found))
+
+    def _index_tells(self) -> None:
+        self._tell_index = {s.topic: s for s in self._commands.values() if s.kind == "tell"}
+
+    def _open_dictionary(self) -> None:
+        """At EVERY start(), after the crossovers and discovery: receive every tell with both
+        hooks, then announce, then publish the health. Nothing at all for an app with no command."""
+        self._dict_open = True
+        if not self._commands and self._dict_revision == 0:
+            return
+        if not self._tell_listening:   # listening BEFORE subscribing: nothing arrives unheard
+            self._tell_listening = True
+            self._external_bus.on_message(self._on_tell)
+        for spec in self._tell_index.values():
+            if spec.topic not in self._subscribed_tells:
+                self._subscribed_tells.add(spec.topic)
+                self._external_bus.subscribe_pattern(spec.topic, _ignore_change)
+        self._announce()
+        self.publish_health()
+
+    def _announce(self, gone: bool = False, changed: bool = True) -> None:
+        """Publish `_dict/<app_id>` as retained state: the revision is raised on a change and
+        kept on a re-announce (a transport attached after start)."""
+        self._dict_revision += 1 if changed else 0
+        self._external_bus.publish_state(self._dict_topic(), self._dict_payload(gone=gone),
+                                         source=self._app_id)
+
+    def _reannounce_dictionary(self) -> None:
+        if self._dict_open and self._dict_revision:
+            self._announce(changed=False)
+
+    def _withdraw_dictionary(self) -> None:
+        """At stop(): the `gone` entry at the next revision, then no more tells. Only the
+        commands setup() declared go, since setup() declares them again at the next start();
+        one declared before start() outside setup() (or by from_config) is kept."""
+        if self._dict_revision:
+            self._announce(gone=True)
+        if self._tell_listening:
+            self._tell_listening = False
+            self._external_bus.off_message(self._on_tell)
+        for topic in self._subscribed_tells:    # the next start() subscribes on ITS transports
+            with contextlib.suppress(AttributeError, ValueError):
+                self._external_bus.get_namespace(topic).unsubscribe(_ignore_change)
+        self._subscribed_tells.clear()
+        self._dict_open = False
+        self._commands = {n: s for n, s in self._commands.items() if n not in self._setup_commands}
+        self._setup_commands.clear()
+        self._index_tells()
+
+    def _on_tell(self, msg) -> None:
+        """One message of the external bus: a tell is checked, then handled or refused. A
+        retained copy is never acted on (the kernel has dropped and counted it already)."""
+        spec = self._tell_index.get(msg.namespace)
+        if spec is None or msg.type is not MessageType.STATE or msg.retained:
+            return
+        args, reason, detail = self._screen_tell(spec, msg.value, msg.source)
+        if reason:
+            self._refuse(spec.name, msg.source, reason, detail)
+            return
+        try:
+            self.on_command(spec.name, args, msg.source)
+        except Exception:
+            logger.exception(f"on_command {spec.name!r} of app '{self._app_id}' raised")
+
+    def _screen_tell(self, spec: CommandSpec, value, caller: str):
+        """(args, "", "") for a tell to hand over, or (None, reason, detail) to refuse it."""
+        if self._stopping:
+            return None, "app-stopping", "the app is stopping"
+        if not spec.agent_callable and caller.startswith(("agent-", "harness:agent-")):
+            return None, "not-agent-callable", f"{spec.name!r} does not accept an agent caller"
+        args, why = check_args(spec, value)
+        return (args, "", "") if args is not None else (None, "bad-args", why)
+
+    def _refuse(self, command: str, caller: str, reason: str, detail: str) -> None:
+        self._refusals[reason] = self._refusals.get(reason, 0) + 1
+        self._external_bus.publish_event(
+            f"{self._command_root()}/cmd/_refused", "refused",
+            data={"command": command, "caller": caller, "reason": reason, "detail": detail},
+            source=self._app_id)
+
+    def _declare_from_entry(self, entry) -> CommandSpec:
+        """One entry of a `.compose.yaml` `commands:` list as the same command() call
+        ([CFG-DOOR-COMPOSE-YAML-COMMANDS]): every field is command()'s, checked the same way."""
+        if not isinstance(entry, dict):
+            raise DictionaryError("bad-command", str(entry), "a commands: entry is a mapping")
+        fields = dict(entry)
+        name = fields.pop("name", None)
+        try:
+            args = [ArgSpec(**a) for a in (fields.pop("args", None) or [])]
+        except TypeError as exc:
+            raise DictionaryError("bad-arg", str(name), f"an args: entry: {exc}") from exc
+        try:
+            spec = self.command(name, args, fields.pop("kind", "tell"),
+                                human=fields.pop("human", ""), agent=fields.pop("agent", ""),
+                                **fields)
+        except TypeError as exc:
+            raise DictionaryError("bad-command", str(name), f"{exc}") from exc
+        return spec
+
+    def _dictionary_status(self) -> dict:
+        return {"commands": list(self._commands), "revision": self._dict_revision,
+                "warnings": list(self._dict_warnings), "refused": dict(self._refusals)}
+
     # --- Transport management ---
 
     def connect_transport(self, transport_type: str, **kwargs) -> None:
@@ -728,6 +1001,8 @@ class ComposeApp:
                 for pattern, _cb in self._external_bus._pattern_subs:
                     sub_pat(pattern)
             transport.start()
+            # The retained dictionary again, at the same revision, for the new link.
+            self._reannounce_dictionary()
         logger.info(f"Transport '{name}' connected to external bus")
 
     def _create_mqtt_transport(self, **kwargs) -> Any:
@@ -791,6 +1066,14 @@ class ComposeApp:
         """
         pass
 
+    def _run_setup(self) -> None:
+        """setup(), with the commands it declares marked as setup()'s ([REQ-DOOR-DICT-DECLARATION])."""
+        self._in_setup = True
+        try:
+            self.setup()
+        finally:
+            self._in_setup = False
+
     def on_ready(self):
         """Override for post-start initialization.
 
@@ -808,9 +1091,15 @@ class ComposeApp:
         if self._started:
             return
 
-        # 1. Let subclass define namespaces and modules (skip if from_config)
-        if self._config is None:
-            self.setup()
+        # 1. Let subclass define namespaces and modules (skip if from_config). Once: the
+        #    conformance check may have run it already ([REQ-DOOR-DICT-CONFORMANCE]).
+        if self._config is None and not self._setup_done:
+            self._run_setup()
+        self._setup_done = True
+
+        # 1b. A declared command with no handler refuses the start, before any bus starts
+        #     ([REQ-DOOR-DICT-HANDLERS]); nothing at all for an app with no command.
+        self._dictionary_preflight()
 
         # 2. Start buses.
         #
@@ -842,6 +1131,10 @@ class ComposeApp:
         # 4b. Publish discovery on external bus (APP-C6)
         self._publish_discovery()
 
+        # 4c. The command dictionary: tells received, `_dict/<app_id>` and `<root>/health`
+        #     announced (announce-then-bind, [REQ-DOOR-DICT-ANNOUNCE]). No-op with no command.
+        self._open_dictionary()
+
         # 5. Notify modules
         for module in self._modules.values():
             module.on_ready()
@@ -867,12 +1160,14 @@ class ComposeApp:
         if not self._started:
             return
 
+        self._stopping = True       # a tell from now on is refused `app-stopping`
         self.on_stop()
 
         for module in self._modules.values():
             module.on_stop()
             module.destroy()
 
+        self._withdraw_dictionary()  # the `gone` entry, while the transports are still up
         self._teardown_crossovers()
 
         for name in list(self._transports):
@@ -882,6 +1177,8 @@ class ComposeApp:
         self._internal_bus.stop()
 
         self._started = False
+        self._stopping = False
+        self._setup_done = False     # setup() runs again at the next start(), as it always has
         logger.info(f"App '{self._app_id}' stopped")
 
     def run_forever(self) -> None:
@@ -933,6 +1230,7 @@ class ComposeApp:
                 name: {"connected": t.is_connected}
                 for name, t in self._transports.items()
             },
+            "dictionary": self._dictionary_status(),
         }
 
     # --- Internal: crossover wiring ---
@@ -1034,13 +1332,20 @@ class ComposeApp:
         over; a broker hands over only what was subscribed. Subscribing through the
         bus tells each connected transport, creates the namespace so that a transport
         connected LATER is subscribed to it by `_add_transport`, and an MQTT reconnect
-        replays it. Once per name, not once per start: a stop and start must not pile
-        up no-op callbacks."""
+        replays it. Once per name per run: stop() drops every transport, and a transport
+        connected before the next start() is told nothing by `_add_transport` or by the
+        bus's start(), so `_teardown_crossovers` takes the state no-op off and clears the
+        record, and the next start() tells ITS transports. The event no-op stays on the
+        namespace for the app's life (composebus has no unsubscribe for it; the state
+        subscribe already tells the transports the name), so restarts pile up no no-op
+        callback."""
         if external_ns in self._subscribed_imports:
             return
         self._subscribed_imports.add(external_ns)
         self._external_bus.subscribe(external_ns, _ignore_change)
-        self._external_bus.subscribe_events(external_ns, _ignore_event)
+        if external_ns not in self._import_event_noops:
+            self._import_event_noops.add(external_ns)
+            self._external_bus.subscribe_events(external_ns, _ignore_event)
 
     def _publish_discovery(self):
         """Publish discovery message on external bus listing exported namespaces (APP-C6).
@@ -1080,7 +1385,12 @@ class ComposeApp:
             )
 
     def _teardown_crossovers(self):
-        """Remove the crossover forwarders (exports, imports, and _app/ routes)."""
+        """Remove the crossover forwarders (exports, imports, and _app/ routes), and the
+        imports' transport record: the next start() subscribes on ITS transports."""
         for bus, cb in self._state_subs:
             bus.off_message(cb)
         self._state_subs.clear()
+        for name in self._subscribed_imports:
+            with contextlib.suppress(AttributeError, ValueError):
+                self._external_bus.get_namespace(name).unsubscribe(_ignore_change)
+        self._subscribed_imports.clear()

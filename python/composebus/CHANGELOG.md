@@ -1,5 +1,40 @@
 # composebus changelog
 
+## 0.1.7 (not yet released)
+
+Instruction receipts and one delivery per subscription ([SPEC:CXC-INTENT-DELIVERY]). composeio and
+compose-plugins pin `composebus==0.1.7`: both call `subscribe_receipts`, which 0.1.6 lacks, and composeio's MQTT
+transport sets the delivery marks below, which 0.1.6 ignores (there two overlapping patterns each get a publish twice).
+
+**What can break you.**
+- **A pattern subscriber is called once per copy meant for it, with the value it last saw as `old`.** Where a
+  transport sets `delivered_for`, a pattern subscriber gets only the copies for its own subscription; when another
+  subscription's copy of the publish set the name first, the subscriber is still given the value from before it as
+  `old`, so a change reaches it as (new, old), never (new, new). `unsubscribe_pattern` tells no transport, as in 0.1.6.
+- **A later subscriber is handed nothing at the join, as in 0.1.6.** `subscribe`, `subscribe_receipts` and
+  `subscribe_pattern` hand a subscriber that joins a name or pattern the bus already subscribes no value: it gets the
+  deliveries from its subscription on. A caller that wants the current value reads `get_state`. Handing a later
+  subscriber the far side's stored value is left to a later release.
+- **A connector attached after a pattern subscription is told it.** `attach_connector` (and every connector-list
+  change) calls a new external connector's `subscribe_pattern` for each pattern subscription the bus holds: a
+  transport that sets `delivered_for` sends a pattern it was never asked for no copy at all.
+
+**Added.**
+- `ComposeIOBus.subscribe_receipts(name, callback)`: `callback(message)` with the `BusMessage` of every STATE receipt
+  on the exact name, also when the value equals the last, for a local publish and for a transport delivery; it runs
+  after the retained-command drop. `unsubscribe_receipts(name, callback)` removes one.
+- The delivery marks `BusMessage.delivered_for` (the subscriptions of the receiving bus a copy is for, a frozenset of
+  exact names and patterns, or None for all) and `BusMessage.for_bus` (False on a copy that serves only those). A
+  transport that receives one copy of a publish per matching subscription (composeio's MQTT transport routes each copy
+  by its MQTT 5 subscription identifier) sets them, and the bus hands the copy's state to the pattern and receipt
+  subscribers it names; the freshness receiver, events and the on_message monitors take the copy marked `for_bus`.
+  Neither is serialised. A transport that sets neither delivers to everyone, as before.
+- `composebus.transport.reset_delivery_marks(msg)`. The marks mean something only on the bus whose transport set
+  them, so every re-send path resets them on its copy: `send_message` (and every publish through it), `forward` and
+  `with_gateway`. A message one bus received and relays or forwards reaches every subscriber of the next bus.
+- `ComposeIOBus.subscribe`, `subscribe_receipts` and `subscribe_pattern` return False: the bus hands the new
+  subscriber no value at the join (above).
+
 ## 0.1.6 (December 2026)
 
 The kernel half of the general bus bridge ([SPEC:BUS-BRIDGE] r4, [SPEC:PEER-TRANSPORT] r3,
