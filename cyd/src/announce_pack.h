@@ -45,34 +45,25 @@
  * republish its full set immediately; `_device/<id>/announce` polls one.
  *
  * ---------------------------------------------------------------------------
- * ⚠ HOW A 32-BIT WORD RIDES THE WIRE TODAY, AND WHY IT IS NOT A NUMBER
+ * HOW A 32-BIT WORD RIDES THE WIRE, ON EACH SUBSTRATE
  * ---------------------------------------------------------------------------
- * The plan calls `build` and `health` u32.  On the FRAMED substrates there is
- * no u32 encoding: bus_frame.h offers 1-byte, int32, float32 and a
- * length-prefixed string, and int32 and float32 are INDISTINGUISHABLE on the
- * wire — deliberately unfixed
- * because the fix is a wire bit that lands in workstream F.  Both publish
- * paths therefore destroy a 32-bit word today:
+ * `build` and `health` are 32-bit words.  They are never sent as a float: a float32 has a 24-bit mantissa, so
+ * 0xDEADBEEF does not round-trip, and MQTT's "%g" turned 4294967295 into "4.29497e+09".  A build fingerprint that is
+ * silently mangled reports a DIFFERENT build, which is the one question the reflash campaign asks it.  Two exact
+ * forms exist, and the substrate's room for a text chooses between them (ann_word_form below):
  *
- *   - UART/CAN `publish_number` encodes float32.  A 24-bit mantissa cannot
- *     hold a CRC-32; 0xDEADBEEF does not round-trip.
- *   - MQTT `mqtt_publish_number` formatted with "%g" (6 significant digits)
- *     turned 4294967295 into "4.29497e+09".  (That is now "%.10g" — see
- *     bus_mqtt.cpp — which fixes uptime past 11.5 days but still cannot carry
- *     32 significant bits.)
+ *   - as TEXT, 8 lowercase hexadecimal digits: on MQTT (a JSON string) and on UART (a length-prefixed string, 9
+ *     bytes).  Readable in a console log.
+ *   - as a NUMBER, a tagged int32 (the value tag 0xFE of bus_frame.h, then 4 bytes little-endian: 5 bytes): on a
+ *     classic CAN frame, whose text room is 7 bytes, so the 8 digits do not fit.  Until this form existed a CAN
+ *     board's build and health words were refused by the sender and never went out at all.  The word is the 32 bits
+ *     of the int32: a word with its top bit set is a NEGATIVE int32 on the wire (0xDEADBEEF is -559038737), and a
+ *     reader takes the same 32 bits back.
  *
- * So a 32-bit WORD is published as its 8 lowercase HEX DIGITS and a 16-bit
- * word as 4 — exact on MQTT and on UART, readable in a console log, and
- * comparable by a machine.  It is ONE encoding on every substrate (the
- * DP-CIO-6 property), it is simply 9 bytes rather than 4, so a classic CAN
- * frame cannot carry it and `CanTransport::publish_state` REFUSES it loudly
- * rather than truncating.  That refusal is correct: a truncated fingerprint
- * decodes cleanly as a DIFFERENT build, which is the worst possible failure
- * for the one field the reflash campaign is checked against.
- *
- * WHEN WORKSTREAM F LANDS (a value type tag on the wire), flip
- * announce_publish_u32/u16 in announce.cpp to a real 4-byte integer.  That is
- * ONE function, and this comment is the reason it is one function.
+ * A reader needs no guess to tell the two forms apart: the wire carries the type.  A text arrives as a string, a
+ * tagged int32 as an integer, and device_announce.decode_word reads a string as hex digits and an integer as the
+ * 32 bits of the word (a negative one included).  A float is refused, as it always was.  The 16-bit scene hash is 4
+ * digits, 5 bytes as a text, and fits a CAN frame as text: it is not changed.
  */
 
 #ifndef ANNOUNCE_PACK_H
@@ -269,6 +260,27 @@ inline void ann_hex16(uint16_t v, char* out) {
     static const char* d = "0123456789abcdef";
     for (int i = 3; i >= 0; i--) { out[i] = d[v & 0xF]; v >>= 4; }
     out[4] = '\0';
+}
+
+/* ------------------------------------------------------------------ */
+/* the form of a 32-bit word on a substrate                            */
+/* ------------------------------------------------------------------ */
+/*
+ * `text_room` is what BusTransport::text_room() says: the longest text one frame carries.  The 8 hexadecimal digits
+ * go as text when they fit, and as a tagged int32 when they do not.  Only a classic CAN frame (room 7) takes the
+ * second form today.
+ */
+enum class AnnWordForm : uint8_t { HexText, Int32 };
+static constexpr size_t kAnnWordHexDigits = 8;
+inline AnnWordForm ann_word_form(size_t text_room) {
+    return text_room >= kAnnWordHexDigits ? AnnWordForm::HexText : AnnWordForm::Int32;
+}
+
+/* The 32 bits of a word as an int32 (the value on the wire is signed): 0x80000000 and up are negative. */
+inline int32_t ann_word_as_int32(uint32_t v) {
+    int32_t r;
+    memcpy(&r, &v, sizeof(r));
+    return r;
 }
 
 /* ------------------------------------------------------------------ */

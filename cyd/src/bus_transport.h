@@ -281,6 +281,12 @@ public:
      * baked into the format ([CXC-CONFIG-BUS-BUDGET]). */
     virtual size_t max_raw_value() const = 0;
 
+    /* The longest text, in bytes, that publish_state() carries on this substrate.  A text over it is refused, never
+     * cut, so a sender that has a choice of forms asks first: the build and health words of the announcement are 8
+     * hexadecimal digits as text where they fit and a number where they do not (announce_pack.h).  Unlimited unless a
+     * substrate says otherwise: MQTT has no frame, UART's is 200 and classic CAN's is 7. */
+    virtual size_t text_room() const { return (size_t)-1; }
+
     /* THE ONE GENERIC HEALTH FACT — the substrate's own error state, summarised
      * to the five values in announce_pack.h (kAnnLink*).  Fed into
      * `_device/<id>/health` by announce.cpp, which therefore never names a

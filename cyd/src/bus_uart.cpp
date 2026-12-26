@@ -776,6 +776,9 @@ public:
      * assuming, which is what lets the SAME format run at 8 bytes on CAN. */
     size_t max_raw_value() const override { return kBusFrameMaxValue; }
 
+    /* the room of a text in one UART frame (bus_frame.h) */
+    size_t text_room() const override { return bus_value_text_room(1 + kBusFrameMaxString); }
+
     /* STOPPED or UNKNOWN — never Ok, and that is deliberate.
      *
      * A point-to-point UART has NO link state.  The driver being installed

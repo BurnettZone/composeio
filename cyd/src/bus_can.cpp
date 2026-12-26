@@ -778,6 +778,9 @@ public:
      * name a substrate. */
     size_t max_raw_value() const override { return 8; }
 
+    /* SEVEN: one byte of an eight-byte frame is the length of the text. */
+    size_t text_room() const override { return bus_value_text_room(TWAI_FRAME_MAX_DLC); }
+
     /* ---------------------------------------------------------------- */
     /* THE GENERIC HALF OF THE TWAI INSTRUMENT ([SPEC:CXC-BOARD-HW] H2a) */
     /* ---------------------------------------------------------------- */

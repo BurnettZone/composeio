@@ -67,13 +67,12 @@ def test_hex_string_is_the_wire_form_today() -> None:
     assert da.decode_word("0x12813962", width=32) == 0x12813962
 
 
-def test_plain_integer_is_accepted_for_when_workstream_f_lands() -> None:
+def test_plain_integer_is_accepted_for_a_word_from_can() -> None:
     """A real u32 on the wire must decode too.
 
-    The hex-string form is a workaround for the framed substrates having no
-    int32/float32 discriminator.  When workstream F puts a type tag on the wire
-    and the firmware flips to a real integer, the tooling must keep working
-    without a flag day.
+    A classic CAN frame cannot carry the 8 hex digits, so a CAN board sends the
+    word as a tagged int32 and the tooling reads both forms (see
+    test_announce_words_on_can.py for the negative ones and the whole path).
     """
     assert da.decode_word(0x12813962, width=32) == 0x12813962
     assert da.decode_word(42, width=8) == 42
