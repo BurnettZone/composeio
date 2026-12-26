@@ -8,14 +8,19 @@
  *     well-formed UTF-8, or does not fit the room): the message is dropped whole, and bus_head_decide (below)
  *     counts it once;
  *   - one exception: a "src" that is too long.  The board's own id is shorter than the room of src (kBusHeadSrcCap),
- *     so such a src is never this board; the message goes on as one from another sender, with an empty src;
+ *     so such a src is never this board; the message goes on as one from another sender, with an empty src.  The
+ *     reader takes the text from left to right: a bad escape, a backslash at the end of the payload, or a payload that
+ *     ends before the closing quote, met before the room is full or just as it has been filled (47 bytes), refuses the
+ *     src as for any other field; a src that passes the room first (a 48th plain byte, or a good escape that would
+ *     decode past byte 47) goes on, whatever follows; bytes that are not UTF-8 are judged only when the text has ended
+ *     inside the room (pinned at 46, 47 and 48 bytes in bus_head_selftest.cpp);
  *   - a well-formed type nobody knows is dropped, and not counted.
  * The text of a field is in the buffer given only when the answer is Use.
  *
- * Pure C++ (no ESP-IDF), run by native_bus_head.  bus_head_decide at the end is the one step bus_mqtt.cpp's handle_data
- * calls for the head of a message: it owns the order (own echo with its confirm exception, type, scope) and counts a
- * refused message exactly once, in the BusTextRefusals it is given, and not at all otherwise.  handle_data only
- * writes the log line the step says is due.  The name and the value come after it and are not part of it.
+ * Pure C++ (no ESP-IDF), run by native_bus_head.  bus_head_decide at the end is the step for the head of a message: it
+ * owns the order (own echo with its confirm exception, type, scope) and counts a refused message exactly once, in the
+ * BusTextRefusals it is given, and not at all otherwise.  bus_mqtt_read.h calls it, then reads the name and the value;
+ * bus_mqtt.cpp's handle_data calls that.
  */
 #ifndef BUS_HEAD_H
 #define BUS_HEAD_H
@@ -30,7 +35,8 @@
 #include "bus_text_refusal.h"
 #include "bus_wire_codes.h"
 
-enum class BusHeadField : uint8_t { Src, Type, Scope };
+/* The first three are read by bus_head_decide; Ns and Val are read by bus_mqtt_read (bus_mqtt_read.h), which names its refusals the same way. */
+enum class BusHeadField : uint8_t { Src, Type, Scope, Ns, Val };
 
 enum class BusHeadSay : uint8_t {
     Use,       /* go on with the text in the buffer */

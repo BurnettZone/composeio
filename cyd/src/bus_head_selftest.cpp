@@ -333,8 +333,9 @@ static void step_own_echo_and_confirm() {
     CHECK(c.refused.total == 0 && d.refused.total == 0 && g.refused.total == 0);
 }
 
-/* A src over the room goes on as another sender's, whether the rest of the text is broken or not: the reader stops at
- * the room and never sees what follows.  One pin, so that a change of that rule is a decision. */
+/* A src over the room goes on as another sender's.  What the reader does with the text of src, from left to right, with
+ * a room of 47 bytes (48 with the terminator): see step_src_at_the_edge_of_the_room for the edge.  Far past the room,
+ * whatever follows is never seen.  One pin, so that a change of that rule is a decision. */
 static void step_src_over_the_room() {
     Rig g;
     goes_on(g, kTopic, msg(q(std::string(47, 's')), "\"state\""));      /* 47 fit */
@@ -348,6 +349,66 @@ static void step_src_over_the_room() {
     /* a bad escape inside the room is met before the room ends: refused, however long the rest */
     dropped_counted(g, kTopic, msg("\"s\\q" + std::string(60, 's') + "\"", "\"state\""), BusHeadField::Src, BusJsonRead::BadEscape);
     dropped_counted(g, kTopic, msg("\"s\xff\"", "\"state\""), BusHeadField::Src, BusJsonRead::BadText);   /* short and not UTF-8 */
+}
+
+/* The edge of the room of src.  The reader takes the text from left to right (bus_json_read_into):
+ *   - a bad escape (one JSON does not have, a short \u, \u0000, a lone surrogate), a backslash at the end of the payload,
+ *     or a payload that ends before the closing quote, met before the room is full or exactly when it has just been
+ *     filled (after 47 bytes), refuses the src: the message is dropped and counted;
+ *   - a src that passes the room first (a 48th plain byte, or an escape that is good but would decode past byte 47)
+ *     goes on as another sender's, with an empty src, whatever follows;
+ *   - bytes that are not UTF-8 are judged only when the text has ended inside the room.
+ * Each case is built at 46, 47 and 48 bytes. */
+static void step_src_at_the_edge_of_the_room() {
+    struct Tail { const char* what; std::string text; bool closed; };
+    const std::vector<Tail> tails = {
+        { "closes",               "\"",            true },
+        { "bad escape \\q",       "\\q\"",         true },
+        { "\\u0000",              "\\u0000\"",     true },
+        { "lone surrogate",       "\\ud800\"",     true },
+        { "short \\u",            "\\u00\"",       true },
+        { "good escape \\n",      "\\n\"",         true },
+        { "good escape \\u00e9",  "\\u00e9\"",     true },
+        { "plain byte",           "x\"",           true },
+        { "not UTF-8",            "\xff\"",         true },
+        { "backslash at the end", "\\",           false },
+        { "no closing quote",     "",             false },
+    };
+    /* expected[tail][0 .. 2] for 46, 47 and 48 bytes: 'o' = goes on, 'B' BadEscape, 'U' Unterminated, 'T' BadText */
+    const char* expected[] = {
+        "ooo",   /* closes: 46 and 47 fit; 48 is only too long */
+        "BBo",   /* bad escape: met inside the room or exactly at its end: refused; after 48 bytes the 48th byte came first */
+        "BBo",
+        "BBo",
+        "BBo",
+        "ooo",   /* 46 + 1 = 47 fits; 47 + 1 and 48 + 1 are too long: goes on */
+        "ooo",   /* 46 + 2 does not fit, 47 + 2 does not fit */
+        "ooo",   /* 46 + 1 = 47 fits; 47 + 1 is too long; 48 is too long */
+        "Too",   /* 46 bytes then 0xff: the text ended in the room, so it is judged; at 47 or 48 the room is passed first */
+        "UUo",   /* a backslash at the end of the payload */
+        "UUo",   /* the payload ends before the closing quote */
+    };
+    const size_t sizes[] = { 46, 47, 48 };
+    for (size_t t = 0; t < tails.size(); t++) {
+        for (size_t k = 0; k < 3; k++) {
+            Rig g;
+            const std::string pre = "{\"ns\":\"x/y\",\"type\":\"state\",\"val\":7,\"src\":\"" + std::string(sizes[k], 's') + tails[t].text;
+            g.send(kTopic, tails[t].closed ? pre + "}" : pre);
+            const char want = expected[t][k];
+            bool ok;
+            if (want == 'o') ok = g.on() && !g.r.refused && g.counted == 0;
+            else {
+                const BusJsonRead why = want == 'B' ? BusJsonRead::BadEscape : want == 'U' ? BusJsonRead::Unterminated : BusJsonRead::BadText;
+                ok = !g.on() && g.r.refused && g.counted == 1 && g.r.field == BusHeadField::Src && g.r.why == why;
+            }
+            if (!ok) printf("  src edge: %zu bytes then %s: wanted '%c', got go=%d refused=%d why=%d\n", sizes[k], tails[t].what, want, (int)g.r.go, (int)g.r.refused, (int)g.r.why);
+            CHECK(ok);
+        }
+    }
+    /* a src that went on past the room is another sender's, with an empty src: the own id is not it, even when it begins the text */
+    Rig g;
+    g.send(kTopic, "{\"ns\":\"x/y\",\"type\":\"state\",\"val\":7,\"src\":\"cyd-01" + std::string(48, 's') + "\"}");
+    CHECK(g.on() && g.counted == 0);
 }
 
 static void step_the_topic_scope() {
@@ -407,6 +468,7 @@ int main() {
     step_says_when_a_line_is_due();
     step_own_echo_and_confirm();
     step_src_over_the_room();
+    step_src_at_the_edge_of_the_room();
     step_the_topic_scope();
     step_a_val_text_that_does_not_end_is_counted();
     step_finds_a_field_and_skips_string_literals();

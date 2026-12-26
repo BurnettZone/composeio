@@ -22,25 +22,32 @@ def _function(text: str, signature: str) -> str:
 
 
 def test_mqtt_resolves_a_name_in_one_place_and_never_cuts_it():
-    assert MQTT.count("bus_ns_resolve(") == 1          # the delivery path; the confirm exception is in bus_head.h
+    assert MQTT.count("bus_ns_resolve(") == 0          # the delivery path is in bus_mqtt_read.h, the confirm exception in bus_head.h
+    assert (SRC / "bus_mqtt_read.h").read_text().count("bus_ns_resolve(") == 1
     assert (SRC / "bus_head.h").read_text().count("bus_ns_resolve(") == 1
     assert not re.search(r'snprintf\(\s*ev\.ns\b', MQTT), "a name copied with snprintf is kept cut"
     assert "extract_ns(" not in MQTT, "one place resolves a name"
 
 
 def test_a_message_with_a_name_that_cannot_be_kept_is_dropped_and_counted_before_it_is_read():
-    body = _function(MQTT, "static void handle_data(")
-    resolve = body.index("bus_ns_resolve(")
-    assert body.index("note_name_refused(", resolve) < body.index('bus_json_value(payload, "val")')
-    refusal = body[resolve:body.index('bus_json_value(payload, "val")')]
+    # the order and the count are held by the host test (native_bus_read); here, that the line for it is written
+    body = _function(MQTT, "static void say_refused(")
+    assert "if (r.field == BusHeadField::Ns) say_name_refused(topic, topic_len, r.ns_why);" in body
+    read = (SRC / "bus_mqtt_read.h").read_text()
+    resolve = read.index("bus_ns_resolve(")
+    assert resolve < read.index('bus_json_value(in.payload, "val")')
+    refusal = read[resolve:read.index('bus_json_value(in.payload, "val")')]
     assert "BusNsFrom::TooLong" in refusal and "BusNsFrom::Unreadable" in refusal and "return;" in refusal
-    assert "note_name_refused(topic, topic_len, from)" in refusal
 
 
 def test_the_refusal_of_a_name_is_counted_with_the_other_refusals():
-    for fn in ("note_name_refused", "note_subscription_refused"):
-        body = _function(MQTT, f"static void {fn}(")
-        assert "s_refused.note(" in body and "s_refused.total" in body, fn
+    # the step counts a refused name once, in the board's counter; its line counts nothing; a subscription counts itself
+    body = _function(MQTT, "static void note_subscription_refused(")
+    assert "s_refused.note(" in body and "s_refused.total" in body
+    body = _function(MQTT, "static void say_name_refused(")
+    assert "s_refused.note(" not in body and "s_refused.total" in body
+    read = (SRC / "bus_mqtt_read.h").read_text()
+    assert "bus_read_refuse(BusHeadField::Ns" in read
 
 
 def test_mqtt_subscriptions_check_the_name_before_they_store_it():
@@ -61,5 +68,5 @@ def test_uart_and_can_check_the_name_before_a_subscription_is_stored():
 
 
 def test_the_event_holds_a_name_in_the_room_the_rule_gives_it():
-    assert "static_assert(sizeof(ev.ns) == kBusNameBytes" in MQTT
+    assert "static_assert(sizeof(ev.ns) == kBusNameBytes" in (SRC / "bus_mqtt_read.h").read_text()
     assert "static constexpr size_t kMaxNsBytes = kBusNameBytes;" in MQTT

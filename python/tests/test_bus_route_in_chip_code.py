@@ -74,7 +74,7 @@ def test_the_receive_paths_skip_the_intercepts_for_a_null_by_asking_the_route():
         assert "bus_empty_is_null(" in text, name
     text = (SRC / "bus_mqtt.cpp").read_text()
     assert re.search(r"bus_route\(BusStage::Receive[^;]*?\.dest == BusDest::Sieve\s*&&\s*rx_intercepted\(ev\)", text, re.S)
-    assert "bus_empty_is_null(mtype)" in text
+    assert "bus_empty_is_null(ev.type)" in (SRC / "bus_mqtt_read.h").read_text()     # the null of the MQTT step
     intercepts = _function("bus_mqtt.cpp", "static bool rx_intercepted(")
     assert _first(intercepts, ("restart_on_bus_value(",)) < _first(intercepts, ("bus_binding_on_bus_value(",))
 

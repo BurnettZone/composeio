@@ -35,6 +35,7 @@
 #include "bus_route.h"
 #include "bus_name.h"
 #include "bus_head.h"
+#include "bus_mqtt_read.h"
 #include "bus_text_refusal.h"
 #include "bus_mqtt_json.h"
 
@@ -130,20 +131,19 @@ static bool publish_fits(const char* ns, int n_payload, size_t payload_cap, int 
     return false;
 }
 
-/* A text that arrived with an escape this board cannot take, with bytes that are not UTF-8, or that does not end, is
- * dropped whole and counted with the others, said by the same rule. */
-static void note_text_unreadable(const char* ns, BusJsonRead why) {
-    if (!s_refused.note(esp_timer_get_time())) return;
+/* The lines for a refusal of the incoming message.  bus_mqtt_read (bus_mqtt_read.h) has dropped the message and counted
+ * it once, and says when its line is due; nothing below counts.  Only a subscription (further down) counts here. */
+
+/* A text that arrived with an escape this board cannot take, with bytes that are not UTF-8, or that does not end. */
+static void say_text_unreadable(const char* ns, BusJsonRead why) {
     ESP_LOGW(TAG, "%.60s: text %s - dropped, the last value stays (%lu refused in total; one line every 10 s at most)",
              ns, why == BusJsonRead::BadEscape ? "with an escape that is not JSON, or one this board cannot hold (\\u0000, a lone surrogate)"
                  : why == BusJsonRead::Unterminated ? "that does not end" : "with bytes that are not UTF-8",
              (unsigned long)s_refused.total);
 }
 
-/* A message whose name is over the room, or cannot be read, is dropped whole and counted with the other refusals, said by
- * the same rule.  Its name is not known, so the line gives the topic it came on. */
-static void note_name_refused(const char* topic, int topic_len, BusNsFrom why) {
-    if (!s_refused.note(esp_timer_get_time())) return;
+/* A message whose name is over the room, or cannot be read.  Its name is not known, so the line gives the topic it came on. */
+static void say_name_refused(const char* topic, int topic_len, BusNsFrom why) {
     char shown[64];
     bus_topic_for_log(topic, topic_len, shown, sizeof(shown));
     ESP_LOGW(TAG, "message on topic %s: its name %s - dropped (%lu refused in total; one line every 10 s at most)", shown,
@@ -152,15 +152,14 @@ static void note_name_refused(const char* topic, int topic_len, BusNsFrom why) {
              (unsigned long)s_refused.total);
 }
 
-/* The line for a message whose head (bus_head.h) held a refused text: bus_head_decide has dropped and counted it, and
- * says when the line is due.  Its name is not read yet, so the line gives the field and the topic. */
-static void say_head_refused(const char* topic, int topic_len, const BusHeadResult& r) {
+/* A message whose head (bus_head.h) held a refused text.  Its name is not read yet, so the line gives the field and the topic. */
+static void say_head_refused(const char* topic, int topic_len, BusHeadField f, BusJsonRead w) {
     char shown[64];
     bus_topic_for_log(topic, topic_len, shown, sizeof(shown));
-    const char* field = r.field == BusHeadField::Src ? "src" : r.field == BusHeadField::Type ? "type" : "scope";
-    const char* why = r.why == BusJsonRead::TooLong ? "is longer than this board holds"
-                    : r.why == BusJsonRead::Unterminated ? "does not end"
-                    : r.why == BusJsonRead::BadEscape ? "has an escape that is not JSON, or one this board cannot hold"
+    const char* field = f == BusHeadField::Src ? "src" : f == BusHeadField::Type ? "type" : "scope";
+    const char* why = w == BusJsonRead::TooLong ? "is longer than this board holds"
+                    : w == BusJsonRead::Unterminated ? "does not end"
+                    : w == BusJsonRead::BadEscape ? "has an escape that is not JSON, or one this board cannot hold"
                                                       : "has bytes that are not UTF-8";
     ESP_LOGW(TAG, "message on topic %s: its %s field %s - dropped (%lu refused in total; one line every 10 s at most)",
              shown, field, why, (unsigned long)s_refused.total);
@@ -175,11 +174,21 @@ static void note_subscription_refused(size_t name_len) {
              (unsigned long)s_refused.total);
 }
 
-static void note_text_refused(const char* ns, size_t room) {
-    if (!s_refused.note(esp_timer_get_time())) return;
+/* A value text longer than the room of an event's text (a string, or a structured value). */
+static void say_text_refused(const char* ns, size_t room) {
     ESP_LOGW(TAG, "%s: text longer than the %u bytes this board holds - dropped, the last value stays "
              "(%lu refused in total; one line every 10 s at most)",
              ns, (unsigned)room, (unsigned long)s_refused.total);
+}
+
+/* The line a refusal of bus_mqtt_read is owed, when its answer says it is due.  `ns` is the event's name, which a refused
+ * value has by then. */
+static void say_refused(const char* topic, int topic_len, const char* ns, size_t room, const BusReadResult& r) {
+    if (!r.log_due) return;
+    if (r.field == BusHeadField::Ns) say_name_refused(topic, topic_len, r.ns_why);
+    else if (r.field != BusHeadField::Val) say_head_refused(topic, topic_len, r.field, r.why);
+    else if (r.why == BusJsonRead::TooLong) say_text_refused(ns, room);
+    else say_text_unreadable(ns, r.why);
 }
 
 /* ------------------------------------------------------------------ */
@@ -321,8 +330,9 @@ static void handle_data(const char* topic, int topic_len,
     memcpy(payload, data, data_len);
     payload[data_len] = '\0';
 
-    /* The head of the message (bus_head.h): who sent it, what kind it is and its scope.  One step decides and counts
-     * (a refused text, once); this function only writes the line it says is due.
+    /* One step (bus_mqtt_read.h) turns the message into the event: it reads the head (bus_head.h: who sent it, what kind
+     * it is and its scope), then the name, then the value, decides what is dropped and counts a refused text once.  This
+     * function copies the payload, writes the line the step says is due, returns on a drop, and hands the event on.
      *
      * Loop guard: our own publishes are never re-ingested off the broker echo, with ONE scoped exception.
      * [CXC-REPOINT-CONFIRM]: the commit-confirmed broker plane REQUIRES the device to receive its OWN confirm
@@ -341,79 +351,14 @@ static void handle_data(const char* topic, int topic_len,
      * The topic is `{prefix}/{scope}/{ns}`: segment 2 IS the scope on this substrate (a framed transport carries it
      * in two bits); a payload `"scope"` is the fallback (transport_mqtt.py builds the topic FROM the scope). */
     static_assert(sizeof(s_client_id) <= kBusHeadSrcCap, "the board's own id always fits the room of src");
-    static_assert(sizeof(MqttEvent::scope) == kBusHeadScopeCap, "the event holds a scope in the room bus_head.h gives it");
-    BusHeadResult head;
+    static MqttEvent ev;              /* mqtt-task-only, like payload */
+    BusReadResult r;
     {
         const BusHeadIn in = { payload, topic, topic_len, s_client_id, bus_binding_confirm_namespace() };
-        bus_head_decide(in, s_refused, esp_timer_get_time(), head);
+        bus_mqtt_read(in, s_refused, esp_timer_get_time(), ev, r);
     }
-    if (head.go == BusHeadGo::Drop) {
-        if (head.refused && head.log_due) say_head_refused(topic, topic_len, head);
-        return;
-    }
-
-    static MqttEvent ev;              /* mqtt-task-only, like payload */
-    static_assert(sizeof(ev.ns) == kBusNameBytes, "the event holds a name in the room bus_name.h gives it");
-    memset(&ev, 0, sizeof(ev));
-    const BusMessageType mtype = head.type;
-    ev.type = mtype;
-    memcpy(ev.scope, head.scope, sizeof(ev.scope));
-    /* namespace: payload ns wins; else strip {prefix}/{scope}/ off the
-     * topic (namespaces may contain '/', so only two segments strip). */
-    {
-        const BusNsFrom from = bus_ns_resolve(bus_json_value(payload, "ns"), topic, topic_len, ev.ns, sizeof(ev.ns));
-        if (from == BusNsFrom::TooLong || from == BusNsFrom::Unreadable) {
-            note_name_refused(topic, topic_len, from);       /* never kept cut: a cut name is another name */
-            return;
-        }
-        if (from == BusNsFrom::None) return;
-    }
-
-    const char* val = bus_json_value(payload, "val");
-    if (!val) return;
-    if (*val == '"') {
-        const BusJsonRead got = bus_json_read(val, ev.str, sizeof(ev.str));
-        if (got != BusJsonRead::Ok) {
-            if (got == BusJsonRead::TooLong) note_text_refused(ev.ns, sizeof(ev.str) - 1);
-            else if (bus_val_counts(got)) note_text_unreadable(ev.ns, got);
-            return;
-        }
-        ev.kind = BusEvent::Kind::String;
-    } else if (strncmp(val, "true", 4) == 0) {
-        ev.kind = BusEvent::Kind::Bool;
-        ev.b = true;
-    } else if (strncmp(val, "false", 5) == 0) {
-        ev.kind = BusEvent::Kind::Bool;
-        ev.b = false;
-    } else if (strncmp(val, "null", 4) == 0) {
-        /* A null state: the publisher says "nothing set".  A null of any other message type means nothing.  It goes
-         * straight to the mailbox as its own kind of event: the intercepts below (restart, binding, confirm echo)
-         * are commands that ask for a value and must never see one (bus_route.h). */
-        if (!bus_empty_is_null(mtype)) return;
-        ev.kind = BusEvent::Kind::Null;
-    } else if (*val == '[' || *val == '{') {
-        /* Structured JSON value (e.g. the dradis/contacts array,
-         * [contacts-contract]): capture the balanced bracket span
-         * VERBATIM as a String event — the consuming widget parses it.
-         * String-aware depth scan so brackets inside literals can't
-         * truncate the span (bus_value_span.h, host-tested). */
-        size_t n = 0;
-        const BusSpan sp = bus_structured_span(val, sizeof(ev.str), &n);
-        if (sp == BusSpan::Unbalanced) return;  /* unbalanced — not a state */
-        if (sp == BusSpan::Oversize) {
-            note_text_refused(ev.ns, sizeof(ev.str) - 1);
-            return;
-        }
-        memcpy(ev.str, val, n);
-        ev.str[n] = '\0';
-        ev.kind = BusEvent::Kind::String;
-    } else {
-        char* end = nullptr;
-        double d = strtod(val, &end);
-        if (end == val) return;            /* nested structure / garbage */
-        ev.kind = BusEvent::Kind::Number;
-        ev.num = d;
-    }
+    say_refused(topic, topic_len, ev.ns, sizeof(ev.str) - 1, r);
+    if (r.go == BusHeadGo::Drop) return;
 
     if (bus_route(BusStage::Receive, ev.unknown, ev.kind).dest == BusDest::Sieve && rx_intercepted(ev)) return;
 
