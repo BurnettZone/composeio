@@ -22,6 +22,24 @@
 - A plug-in that calls `subscribe_receipts` on a composebus without it (PyPI's 0.1.6) gets `KernelTooOld`, naming
   composebus 0.1.7, at the call (`compose_plugins.kernel_calls`), not a bare `AttributeError`; nothing is recorded
   for `stop` to remove.
+- **The plug-in list** (spec 102). `compose_plugins.plugin_list` reads the lists of the sources a host
+  names (`ListSource`), marks each entry `runnable`, `blocked` or `invalid` with its reasons, and
+  `PluginManager.fetch` downloads one artifact, a GitHub release asset of the entry's own repository,
+  pinned by its sha256, into `<state_root>/downloads/`; the install then goes through the consent
+  screen as by hand. `make_app` takes `list_sources` (a tuple, or a callable read on every request),
+  `style_url`, `list_transport` and `list_environment`; the index gets a list section and two
+  routes, `list/fetch` and `list/reload`. No source is built in, and with neither `list_sources` nor
+  `style_url` passed every page is what it was. The class names and codes are in the README. The contract stays 0.6.
+  Each request has one deadline for the whole call (connect, TLS, headers, body, redirects), so a
+  slow server is cut off too; a name's addresses are tried in turn within it. Name resolution is
+  outside that deadline: the system resolver bounds it, the library does not. A body that ends
+  before its `Content-Length` is `unreachable`. An `unreachable` from an exception names it (`cause`, on the page and in the log). No credential or signed query is ever shown or logged by a refusal: its texts are built only from the code, addresses as `safe_url` renders them (user part, query and fragment replaced by markers; an address that does not render cleanly, or whose host is over 253 characters, replaced whole), the class name of an underlying exception, the listed fields of the standard library's own exceptions, the HTTP status code, numbers, the source's configured name and field values of the right form. A custom transport's own message is not shown, only its class name, because the library cannot tell what that text holds. The host's `style_url` is linked as given, query included; one with a user part is refused. Proxies are ignored; `SSL_CERT_FILE` and `SSL_CERT_DIR` are honoured.
+  A disabled install is offered no upgrade from the list. An entry whose text cannot be written
+  as UTF-8, or whose `contract` or `requires_python` has a number of more than 9 digits, is
+  `invalid`; the other entries and the page are shown as usual. The version rule refuses a
+  contract number of more than 9 digits as malformed.
+- **The transport's deadline takes its clock and timer from one internal function**, `_deadline_clock`, so a test can drive
+  the deadline from a fake clock. Not public API; no change of behaviour.
 
 ## 0.6.1 (2026-12-24)
 

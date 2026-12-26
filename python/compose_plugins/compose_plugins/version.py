@@ -14,7 +14,8 @@ from .errors import ContractVersionRefused
 #: The ONE contract version this library (and so a host built on it) implements.
 HOST_CONTRACT = "0.6"
 
-_CONTRACT_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+#: MAJOR and MINOR are numbers of at most 9 digits, so int() is never asked for more
+_CONTRACT_RE = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
 
 _MISSING = object()
 

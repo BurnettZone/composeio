@@ -65,6 +65,7 @@ that is not ComposeIO can use the library on its own.
 | `compose_plugins.peers` | (0.6) notices on the bus: the base classes `Emitter`, `Collector` and `Watchdog`, the data classes of a notice, `format_line`, and the stores `MemoryStore` and `FileStore` |
 | `compose_plugins.store` | the install records (the registry), stored config, and the append-only install event log `InstallLog` with its findings |
 | `compose_plugins.web` | the plain Plugin Manager: server-rendered HTML, a mountable WSGI app that is correct under any URL prefix, with the host's auth hook and CSRF defence |
+| `compose_plugins.plugin_list` | the plug-in list: reading the lists of the sources a host names, marking each entry, and downloading one artifact into the consent screen (below) |
 | `compose_plugins.conformance` | the conformance script (below) |
 | `compose_plugins.fixtures` | the hello-world v1 and v2 conformance plug-ins, and `hello-world-eula` (contract 0.2, declares a EULA); unmodified since 0.2 |
 
@@ -252,6 +253,135 @@ for domain in pm.installs.domains():
         if status.startswith(("failed(", "parked(")):
             log.warning("%s: %s", domain, status)    # your call: retry later, alert, skip
 ```
+
+## The plug-in list (for hosts)
+
+A host can show lists of plug-ins in the Plugin Manager and offer each one through the
+consent screen. The list section exists only when the host passes sources; with neither `list_sources` nor
+`style_url` passed, every page is what it was. The library has no list source of its own: no constant, setting or
+environment variable names one.
+
+```python
+from compose_plugins.plugin_list import ListSource
+from compose_plugins.web import make_app
+
+def sources():          # called on every request: a change of the settings needs no restart
+    return tuple(ListSource(s["name"], s["address"]) for s in settings["plugin_lists"])
+
+app = make_app(manager, list_sources=sources, style_url="/static/plugin-manager.css")
+```
+
+- `list_sources` is a tuple of `ListSource(name, address)`, or a callable of no arguments that
+  returns one. A name is 1 to 40 characters on one line and unique; an address is `https://`
+  with a host. Build them only from the operator's own settings, never from a request. An
+  invalid tuple refuses `make_app`; an invalid set from the callable shows the installed
+  plug-ins and one line, `The list "sources" could not be read: bad-sources: ...`.
+- The file of a source is `{"list_version": 1, "plugins": [entry, ...]}`. An entry has exactly
+  `domain`, `name`, `description`, `repository` (`owner/name`), `version`, `artifact_url`,
+  `sha256`, `contract`, `hosts`, `requirements`, and may have `requires_python` (`>=3.10`)
+  and `platforms` (`linux`, `macos`, `windows`). `artifact_url` must be
+  `https://github.com/<repository>/releases/download/<tag>/<file>` of the entry's own
+  repository, for every source. The numbers of `contract` and `requires_python` have at most
+  9 digits, and a text holds no character that cannot be written as UTF-8 (a lone
+  surrogate). Anything else makes the entry `invalid`, with its reasons; the other entries
+  and the page are shown as usual.
+- An entry is `runnable`, `blocked` (contract, Python, platform, host, requirements) or
+  `invalid`, and is always shown, with its source's name and the reason in words.
+- `review install` (or `review upgrade`, for a domain installed at another version) posts
+  only the source and the domain. The library downloads the address of that cached entry,
+  checks the sha256 before the file is opened, compares the wheel's `domain`, `version` and
+  `contract` with the entry, and answers with the existing consent screen. Nothing installs
+  without the operator's accept. The staged wheel is `<state_root>/downloads/<sha256>.whl`,
+  deleted after the install or update or on a refusal; a leftover is removed by the next
+  fetch once it is a day old. Leave `downloads/` alone when you clean the state root.
+- Requests go only over https with verified certificates, at most 5 redirects, within 10 s
+  for a list (1 MiB, 500 entries) and 60 s for an artifact (64 MiB). Each limit is one
+  deadline for the whole request, redirects included, so a server that sends slowly is cut
+  off too. Name resolution is outside that deadline: the system resolver bounds it, the
+  library does not, so a slow resolver can hold a request past its limit. No token, cookie or `Authorization` header is ever sent, and no netrc is read.
+  A list is cached for 5 minutes, a failure for 30 s; `POST <prefix>/list/reload` forgets them.
+- **Proxies are ignored.** No proxy setting or variable (`HTTPS_PROXY`, `ALL_PROXY` and the
+  rest) is read, so a host that can reach GitHub only through a proxy cannot read lists.
+- **`SSL_CERT_FILE` and `SSL_CERT_DIR` change what is trusted.** The default transport uses
+  Python's default certificate context, which honours both variables: whoever sets them for
+  this process can name another trust store. Nothing turns verification off. (Whoever controls
+  this process's environment already controls its import path, so refusing them would protect
+  nothing more.)
+- `PluginManager.available(sources)`, `read_list(source)` with `PluginManager.mark(parsed)`,
+  and `PluginManager.fetch(entry)` are the same steps without the pages. `make_app` also takes
+  `list_transport` and `list_environment`; the default transport is `https_transport()`.
+
+The structure is plain and stays the same within a contract; the colours are the host's.
+The library's own style sets `--pm-bg`, `--pm-fg`, `--pm-muted`, `--pm-border`,
+`--pm-accent`, `--pm-warn` and `--pm-font` (light, and dark under `prefers-color-scheme`),
+and the sheet at `style_url` (a path starting with `/`, or an `https://` address without a user
+part) is linked
+after it and may set any of them on `:root` or `.pm`. The class names:
+
+| class | what |
+|---|---|
+| `pm` | the page's `body`, with the list opted in |
+| `pm-installed` | the installed plug-ins |
+| `pm-available` | the list section |
+| `pm-source`, `pm-source-name` | one source, and its name |
+| `pm-list-missing` | the one line of a source that could not be read |
+| `pm-entry` with `pm-entry-runnable`, `pm-entry-blocked`, `pm-entry-invalid`, `pm-entry-installed` | one entry, and its state |
+| `pm-name`, `pm-source-label`, `pm-state`, `pm-description` | the parts of an entry |
+| `pm-fields`, `pm-field-<field>` | its fields (`pm-field-requires-python` and so on) |
+| `pm-reasons`, `pm-reason`, `pm-reason-<code>` | its reasons |
+| `pm-fetch` | the form of its button |
+
+The codes, in a reason (`pm-reason-<code>`) or in a refusal (`<code>: <what is at fault>`):
+
+| where | codes |
+|---|---|
+| `Reason` of an invalid entry | `missing-field`, `bad-field`, `unknown-field`, `duplicate` |
+| `Reason` of a blocked entry | `contract`, `python`, `platform`, `host`, `requirements`; `bad-field` for a hand-made `Entry` whose `hosts` or `platforms` is not a tuple or list |
+| `TransportError` | `unreachable`, `timeout`, `http-status`, `not-https`, `redirect-limit`, `too-large` |
+| `ListUnreadable` | a `TransportError` code, `not-json`, `bad-shape`, `list-version` |
+| `FetchRefused` | `not-runnable`, `artifact-host`, `sha-mismatch`, `manifest-mismatch`, `not-a-wheel`, or a `TransportError` code |
+| `SourcesRefused` | `bad-sources` |
+
+An `unreachable` that came from an exception says which one, in `cause` on `TransportError`,
+`ListUnreadable` and `FetchRefused`; `str()` is then `<code>: <cause> (<what is at fault>)`, and the
+logger `compose_plugins.plugin_list` writes a warning with the host's name and the cause. The default
+transport gives the class name of the standard library's exception with these fields only: `errno`
+and `strerror` of an `OSError` or a `socket.gaierror`; `library`, `reason` and `verify_message` of an
+`ssl.SSLError` (for example `SSLCertVerificationError: [SSL: CERTIFICATE_VERIFY_FAILED] Hostname
+mismatch ...`). The page's line shows the code, the cause (cut to fit) and the host, which is never
+cut; the log keeps the cause, cut at 200 characters.
+
+No credential or signed query is ever shown or logged by a refusal, because no text of a refusal
+(`str()`, `repr()`, `args`, `part`, `cause`, `reasons`, the page's line, the 409 page, the log) quotes
+free text. It is built only from:
+
+- the code, the library's own words and the numbers it measured;
+- addresses as `plugin_list.safe_url` renders them;
+- the class name of an underlying exception, the standard library's fields above and the HTTP status
+  code (never the reason phrase);
+- the source's configured name, on the page's line and in a `list/fetch` refusal;
+- of a list, an entry or a wheel's manifest, only a value that has the form of its field (an unknown
+  key of a list is named only when it is a plain word).
+
+A custom transport's own message is not shown, only its class name, because the library cannot tell
+what a text it did not build holds; a `TransportError` it raises keeps its code, and its `part`
+becomes the address that was asked for. A refusal is raised `from None`, so a logged traceback holds
+no original exception. A list's own texts (names, descriptions, requirements) are shown on the page as
+its content.
+A reason of an invalid entry names the field at fault, and quotes a duplicated domain or an unknown
+key only when it is a plain word; otherwise it says that it is withheld.
+
+`safe_url` keeps the scheme, host, port and path of an address and replaces its user part, query and
+fragment by markers (`<user removed>`, `?<query removed>`, `#<fragment removed>`). It replaces the
+whole address (`<address removed>`) when it does not render cleanly: it is neither
+`scheme://host[:port][path]` nor a path that starts with one `/`; it holds a space or another
+character RFC 3986 forbids (non-ASCII included); its host is longer than 253 characters; its host and
+port cannot be told from a user part; or its path holds another URL with a user part. One limit:
+`https://u:12/abc@host/x` is, by the rules of URLs, the host `u`, port 12 and a path, and is shown
+as one.
+
+The one thing shown as given is the host's `style_url`, linked on the page, query included, because
+it is the operator's own stylesheet link and the page must use it (one with a user part is refused).
 
 ## The conformance script
 

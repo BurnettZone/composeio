@@ -1,0 +1,102 @@
+{
+ "consent-records": [
+  "200 OK",
+  [
+   [
+    "Content-Type",
+    "text/html; charset=utf-8"
+   ]
+  ],
+  "<!doctype html><html><head><meta charset='utf-8'><title>Consent records</title></head><body><h1 style='white-space:pre-wrap'>Consent records</h1><nav><a href='/'>plug-ins</a> | <a href='/consent'>consent records</a></nav><table><tr><th>plug-in</th><th>version</th><th>decision</th><th>decided by</th><th>decided at</th><th>host</th><th>granted</th><th>EULA sha256</th></tr><tr><td>hello_world</td><td>1.0.0</td><td>granted</td><td>op</td><td>{TIME}</td><td>testhost</td><td>bus.publish:plugins/hello_world/greeting:STATE, bus.publish:plugins/hello_world/pong:EVENT, bus.subscribe:plugins/hello_world/ping:EVENT</td><td></td></tr></table><footer>host testhost, contract 0.6</footer></body></html>"
+ ],
+ "csrf-403": [
+  "403 Forbidden",
+  [
+   [
+    "Content-Type",
+    "text/html; charset=utf-8"
+   ]
+  ],
+  "<!doctype html><html><head><meta charset='utf-8'><title>Refused</title></head><body><h1 style='white-space:pre-wrap'>Refused</h1><nav><a href='/'>plug-ins</a> | <a href='/consent'>consent records</a></nav><p>Refused: the form's CSRF token is missing or does not match. Reload the page and try again.</p><footer>host testhost, contract 0.6</footer></body></html>"
+ ],
+ "detail": [
+  "200 OK",
+  [
+   [
+    "Content-Type",
+    "text/html; charset=utf-8"
+   ]
+  ],
+  "<!doctype html><html><head><meta charset='utf-8'><title>Plug-in hello_world</title></head><body><h1 style='white-space:pre-wrap'>Plug-in hello_world</h1><nav><a href='/'>plug-ins</a> | <a href='/consent'>consent records</a></nav><p>state: installed; status: stopped; runs as: inprocess</p><p class='may-not-embed'>may not embed: false</p><p class='ui'>ui: none declared</p><form method='post' action='/plugin/hello_world/enable'><input type='hidden' name='csrf' value='{CSRF}'><button>enable</button></form><form method='post' action='/plugin/hello_world/disable'><input type='hidden' name='csrf' value='{CSRF}'><button>disable</button></form><form method='post' action='/plugin/hello_world/uninstall/prepare'><input type='hidden' name='csrf' value='{CSRF}'><button>uninstall</button></form><form method='post' action='/plugin/hello_world/configure'><input type='hidden' name='csrf' value='{CSRF}'><textarea name='config'>{}</textarea><button>save config</button></form><form method='post' action='/plugin/hello_world/upgrade/prepare'><input type='hidden' name='csrf' value='{CSRF}'><label>new package <input name='source'></label><button>review upgrade</button></form><footer>host testhost, contract 0.6</footer></body></html>"
+ ],
+ "index": [
+  "200 OK",
+  [
+   [
+    "Content-Type",
+    "text/html; charset=utf-8"
+   ]
+  ],
+  "<!doctype html><html><head><meta charset='utf-8'><title>Plugin Manager</title></head><body><h1 style='white-space:pre-wrap'>Plugin Manager</h1><nav><a href='/'>plug-ins</a> | <a href='/consent'>consent records</a></nav><table><tr><th>plug-in</th><th>version</th><th>state</th><th>status</th><th>upgrades</th></tr><tr><td><a href='/plugin/hello_world'>hello_world</a></td><td>1.0.0</td><td>installed</td><td>stopped</td><td><label class=\"auto-upgrade\"><input type=\"checkbox\" name=\"auto_upgrade\" disabled> auto-upgrade arrives with versioned sources (v0.2)</label></td></tr></table><form method='post' action='/install/prepare'><input type='hidden' name='csrf' value='{CSRF}'><label>package (directory or wheel) <input name='source'></label> <button>review install</button></form><footer>host testhost, contract 0.6</footer></body></html>"
+ ],
+ "index-empty": [
+  "200 OK",
+  [
+   [
+    "Content-Type",
+    "text/html; charset=utf-8"
+   ]
+  ],
+  "<!doctype html><html><head><meta charset='utf-8'><title>Plugin Manager</title></head><body><h1 style='white-space:pre-wrap'>Plugin Manager</h1><nav><a href='/'>plug-ins</a> | <a href='/consent'>consent records</a></nav><table><tr><th>plug-in</th><th>version</th><th>state</th><th>status</th><th>upgrades</th></tr></table><form method='post' action='/install/prepare'><input type='hidden' name='csrf' value='{CSRF}'><label>package (directory or wheel) <input name='source'></label> <button>review install</button></form><footer>host testhost, contract 0.6</footer></body></html>"
+ ],
+ "index-mounted": [
+  "200 OK",
+  [
+   [
+    "Content-Type",
+    "text/html; charset=utf-8"
+   ]
+  ],
+  "<!doctype html><html><head><meta charset='utf-8'><title>Plugin Manager</title></head><body><h1 style='white-space:pre-wrap'>Plugin Manager</h1><nav><a href='/plugin-manager/'>plug-ins</a> | <a href='/plugin-manager/consent'>consent records</a></nav><table><tr><th>plug-in</th><th>version</th><th>state</th><th>status</th><th>upgrades</th></tr><tr><td><a href='/plugin-manager/plugin/hello_world'>hello_world</a></td><td>1.0.0</td><td>installed</td><td>stopped</td><td><label class=\"auto-upgrade\"><input type=\"checkbox\" name=\"auto_upgrade\" disabled> auto-upgrade arrives with versioned sources (v0.2)</label></td></tr></table><form method='post' action='/plugin-manager/install/prepare'><input type='hidden' name='csrf' value='{CSRF}'><label>package (directory or wheel) <input name='source'></label> <button>review install</button></form><footer>host testhost, contract 0.6</footer></body></html>"
+ ],
+ "install-refused-409": [
+  "409 Conflict",
+  [
+   [
+    "Content-Type",
+    "text/html; charset=utf-8"
+   ]
+  ],
+  "<!doctype html><html><head><meta charset='utf-8'><title>Refused</title></head><body><h1 style='white-space:pre-wrap'>Refused</h1><nav><a href='/'>plug-ins</a> | <a href='/consent'>consent records</a></nav><pre class='refusal'>install REFUSED for &#x27;hello_world&#x27;: it is &#x27;installed&#x27;; install is allowed only from [&#x27;available&#x27;, &#x27;uninstalled&#x27;]</pre><p><a href='/'>back</a></p><footer>host testhost, contract 0.6</footer></body></html>"
+ ],
+ "list-route-404": [
+  "404 Not Found",
+  [
+   [
+    "Content-Type",
+    "text/html; charset=utf-8"
+   ]
+  ],
+  "<!doctype html><html><head><meta charset='utf-8'><title>Not found</title></head><body><h1 style='white-space:pre-wrap'>Not found</h1><nav><a href='/'>plug-ins</a> | <a href='/consent'>consent records</a></nav><footer>host testhost, contract 0.6</footer></body></html>"
+ ],
+ "not-found-404": [
+  "404 Not Found",
+  [
+   [
+    "Content-Type",
+    "text/html; charset=utf-8"
+   ]
+  ],
+  "<!doctype html><html><head><meta charset='utf-8'><title>Not found</title></head><body><h1 style='white-space:pre-wrap'>Not found</h1><nav><a href='/plugin-manager/'>plug-ins</a> | <a href='/plugin-manager/consent'>consent records</a></nav><footer>host testhost, contract 0.6</footer></body></html>"
+ ],
+ "upgrade-consent-screen": [
+  "200 OK",
+  [
+   [
+    "Content-Type",
+    "text/html; charset=utf-8"
+   ]
+  ],
+  "<!doctype html><html><head><meta charset='utf-8'><title>Hello World 2.0.0  Manifest: Declared by its Developer</title></head><body><h1 style='white-space:pre-wrap'>Hello World 2.0.0  Manifest: Declared by its Developer</h1><nav><a href='/plugin-manager/'>plug-ins</a> | <a href='/plugin-manager/consent'>consent records</a></nav><p>upgrade hello_world 2.0.0</p><p class='widens'>This upgrade WIDENS what the plug-in may do; the ADDED items need your consent.</p><ul><li class=''>name: Hello World</li><li class=''>version: 2.0.0</li><li class=''>description: The conformance fixture: greets on the bus and answers each ping with a pong.</li><li class=''>code owners: @740Dave (as declared by the package; not a verified publisher identity)</li><li class=''>documentation: https://example.invalid/compose-plugins/hello_world</li><li class=''>run form: python</li><li class=''>runs as: inprocess</li><li class=''>code this installs: (none)</li><li class=''>publishes: plugins/hello_world/greeting STATE</li><li class=''>publishes: plugins/hello_world/pong EVENT</li><li class=''>subscribes: plugins/hello_world/ping EVENT</li><li class='added'><strong>ADDED</strong> subscribes: plugins/hello_world/name EVENT</li><li class=''>testhost permissions: (none)</li></ul><p>manifest_sha256 23dfc6e3978664f36172d259f39c55ca7160e59f38db02d5545de9fb4d432b8d</p><form method='post' action='/plugin-manager/plugin/hello_world/upgrade/decide'><input type='hidden' name='csrf' value='{CSRF}'><input type='hidden' name='source' value='{TMP}/pkg-v2'><input type='hidden' name='sha256' value='23dfc6e3978664f36172d259f39c55ca7160e59f38db02d5545de9fb4d432b8d'><input type='hidden' name='decision' value='accept'><button>Accept</button></form><form method='post' action='/plugin-manager/plugin/hello_world/upgrade/decide'><input type='hidden' name='csrf' value='{CSRF}'><input type='hidden' name='source' value='{TMP}/pkg-v2'><input type='hidden' name='sha256' value='23dfc6e3978664f36172d259f39c55ca7160e59f38db02d5545de9fb4d432b8d'><input type='hidden' name='decision' value='refuse'><button>Refuse</button></form><footer>host testhost, contract 0.6</footer></body></html>"
+ ]
+}

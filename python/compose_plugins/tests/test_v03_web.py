@@ -179,9 +179,11 @@ STATE_CHANGING = [
     ("POST", f"/plugin/{D}/upgrade/prepare"), ("POST", f"/plugin/{D}/upgrade/decide"),
     ("POST", f"/plugin/{D}/uninstall"), ("POST", f"/plugin/{D}/uninstall/prepare"),
     ("POST", f"/plugin/{D}/uninstall/decide"),
+    # (spec 102) the list routes: a fetch stages a download and shows the consent screen
+    ("POST", "/list/fetch"), ("POST", "/list/reload"),
 ]
 READ_ONLY = [("GET", "/"), ("GET", f"/plugin/{D}"), ("GET", "/consent")]
-BLOCKED = re.compile(r"^/(install/|plugin/[^/]+/(enable|disable|configure|upgrade/|uninstall))")
+BLOCKED = re.compile(r"^/(install/|list/|plugin/[^/]+/(enable|disable|configure|upgrade/|uninstall))")
 
 
 class StubHostRouter:
@@ -234,12 +236,18 @@ def test_CXC_PC_V03_T_HOST_AGENT_BLOCK_the_block_list_covers_the_library_route_t
     stub router blocks, and a read-only GET is the only other thing it serves."""
     import inspect
     from compose_plugins import web
-    src = inspect.getsource(web.PluginManagerApp._route)
-    ops = set(re.findall(r'op == "([a-z/]+)"', src)) | set(
-        re.findall(r'op in \("([a-z/]+)", "([a-z/]+)"\)', src) and
-        [x for t in re.findall(r'op in \("([a-z/]+)", "([a-z/]+)"\)', src) for x in t])
-    posts = set(re.findall(r'parts == \["([a-z]+)", "([a-z]+)"\] and method == "POST"', src))
-    assert posts == {("install", "prepare"), ("install", "decide")}
+    app = web.PluginManagerApp
+    # (spec 102) the route table is _route and its three steps: the GETs, plugin/<domain>/<op>
+    # and the list routes; every route that is not a GET is a POST (_admit refuses the rest)
+    src, plugin_src, list_src, get_src = (inspect.getsource(f) for f in (
+        app._route, app._plugin_post, app._list_post, app._get))
+    assert 'if method == "GET":' in src and "return self._get(" in src
+    ops = set(re.findall(r'op == "([a-z/]+)"', plugin_src)) | {
+        x for t in re.findall(r'op in \("([a-z/]+)", "([a-z/]+)"\)', plugin_src) for x in t}
+    posts = set(re.findall(r'parts == \["([a-z]+)", "([a-z]+)"\]:', src))
+    posts |= {("list", op) for op in re.findall(r'op [!=]= "([a-z]+)"', list_src)}
+    assert posts == {("install", "prepare"), ("install", "decide"), ("list", "reload"),
+                     ("list", "fetch")}, posts
     assert ops == {"enable", "disable", "uninstall", "uninstall/prepare", "uninstall/decide",
                    "configure", "upgrade/prepare", "upgrade/decide"}, ops
     covered = {p for _, p in STATE_CHANGING}
@@ -247,7 +255,7 @@ def test_CXC_PC_V03_T_HOST_AGENT_BLOCK_the_block_list_covers_the_library_route_t
         assert f"/{a}/{b}" in covered
     for op in ops:
         assert f"/plugin/{D}/{op}" in covered, op
-    reads = re.findall(r'method == "GET"', src)
+    reads = re.findall(r"return self\._", get_src)
     assert len(reads) >= 3                                   # index, consent, panel, detail
     assert all(BLOCKED.match(p) for _, p in STATE_CHANGING)
     assert not any(BLOCKED.match(p) for _, p in READ_ONLY)

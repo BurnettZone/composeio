@@ -73,6 +73,7 @@ from .consent import (
     declarations_change, granted_set, make_record, render_consent, ui_changes, upgrade_widens,
     without_waking,
 )
+from . import plugin_list
 from .derive import DriftRefused, check_drift, drift_from, resolve_entry
 from .errors import (
     ConfigRefused, ConsentDenied, EulaShaMismatch, InstallLogRefused, ManifestRefused, OperatorDeclined,
@@ -498,14 +499,49 @@ class PluginManager:
     @contextmanager
     def _operation(self, source):
         """One install or update: it holds its domain's lock, and gives back at its end the
-        kinds it reserved (by then they are in the install record, or free again)."""
+        kinds it reserved (by then they are in the install record, or free again). (spec 102)
+        A source that is a staged wheel of the list is deleted at its end, on a success or a
+        refusal, but not when an accept lacked a warning's tick (the screen is shown again)."""
         domain = self._peek_domain(source)
         with self._lock(domain):
             try:
                 yield
+            except WarningAckRefused:
+                raise           # (spec 102) the consent screen is shown again: its staged wheel stays
+            except BaseException:
+                plugin_list.discard_staged(self.host.state_root, source)
+                raise
+            else:               # (spec 102) a staged wheel goes after the install or the update
+                plugin_list.discard_staged(self.host.state_root, source)
             finally:
                 with self._kinds_guard:
                     self._reserved.pop(domain, None)
+
+    # ---- the plug-in list ([SPEC:CXC-PLIST], spec 102) --------------------- #
+    def _installed_version(self, domain: str) -> "str | None":
+        rec = self.installs.get(domain)
+        if rec and rec.get("state") in ("installed", "enabled", "disabled"):
+            return rec.get("version")
+        return None
+
+    def mark(self, parsed: "plugin_list.ParsedList", *,
+             environment: "plugin_list.HostEnvironment | None" = None) -> tuple:
+        """One ``Availability`` per item of a ``read_list`` result, in file order."""
+        return plugin_list.mark_items(parsed, environment, self.host.name, self._installed_version)
+
+    def available(self, sources: tuple, *, environment: "plugin_list.HostEnvironment | None" = None,
+                  transport=None) -> tuple:
+        """One ``SourceResult`` per source, in the order given. Reads each list once and
+        writes nothing; raises ``SourcesRefused`` (``bad-sources``) only for the set itself."""
+        return plugin_list.available(sources, environment=environment, transport=transport,
+                                     host_name=self.host.name, installed_of=self._installed_version)
+
+    def fetch(self, entry, *, environment: "plugin_list.HostEnvironment | None" = None,
+              transport=None) -> Path:
+        """The Path of a staged, verified wheel (``<state_root>/downloads/<sha256>.whl``),
+        or ``FetchRefused``. Installs nothing and records no consent."""
+        return plugin_list.fetch_entry(entry, self.host.state_root, self.host.name,
+                                       environment, transport)
 
     # ---- 0.2: issued prompts and record_decline ---------------------------- #
     def _lock(self, domain) -> "threading.RLock":
@@ -681,11 +717,13 @@ class PluginManager:
                     f"now declared (shown {shown[key]}, given {digest})", key=key)
         return tuple(sorted(shown.items()))
 
-    def _check_operator(self, operator: object) -> None:
+    def _check_operator(self, operator: object, source: object = None) -> None:
         """[CXC-PC-V03-LIFECYCLE-RECORD] boundary-case: a blank, multi-line or
         over-long operator is never written: the operation raises the existing
-        :class:`InstallLogRefused` before any side effect."""
+        :class:`InstallLogRefused` before any side effect. (spec 102) A ``source``
+        that is a staged wheel of the list is deleted with that refusal."""
         if operator_problem(operator) is not None:
+            plugin_list.discard_staged(self.host.state_root, source)
             raise InstallLogRefused(self.install_log.path, "ValueError")
 
     @staticmethod
@@ -820,7 +858,7 @@ class PluginManager:
     def install(self, source, *, consented_sha256: str, operator: "str | None",
                 accepted: bool, consented_eula_sha256: "str | None" = None,
                 acknowledged_warnings: "dict[str, str] | None" = None) -> dict:
-        self._check_operator(operator)
+        self._check_operator(operator, source)
         with self._operation(source):
             prompt = self._fresh("install", source, consented_sha256)
             if accepted:      # rulings r27 A2: a refuse checks neither the EULA sha nor acks
@@ -1224,7 +1262,7 @@ class PluginManager:
     def upgrade(self, source, *, consented_sha256: str, operator: "str | None",
                 accepted: bool, consented_eula_sha256: "str | None" = None,
                 acknowledged_warnings: "dict[str, str] | None" = None) -> dict:
-        self._check_operator(operator)
+        self._check_operator(operator, source)
         with self._operation(source):
             prompt = self._fresh("upgrade", source, consented_sha256)
             if accepted:      # rulings r27 A2
