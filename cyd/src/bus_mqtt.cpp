@@ -149,11 +149,30 @@ static bool publish_fits(const char* ns, int n_payload, size_t payload_cap, int 
     if (bus_mqtt_send_ok(s_send_refused, esp_timer_get_time(), n_payload, payload_cap, n_topic, topic_cap, &needed,
                          &room, &say))
         return true;
-    if (say)
+    if (!say) return false;
+    if (needed == kBusJsonInvalidText)
+        ESP_LOGW(TAG, "%.60s: a text or a name to publish is not well-formed UTF-8 - not sent (%lu refused in total; one "
+                 "line every 10 s at most)", ns, (unsigned long)s_send_refused.total);
+    else if (needed == kBusJsonNotFinite)
+        ESP_LOGW(TAG, "%.60s: a number to publish is not finite (JSON has no nan or inf) - not sent (%lu refused in "
+                 "total; one line every 10 s at most)", ns, (unsigned long)s_send_refused.total);
+    else if (needed == kBusTopicWildcard)
+        ESP_LOGW(TAG, "%.60s: a name with + or # cannot be published to (MQTT topics may not hold a wildcard) - not sent "
+                 "(%lu refused in total; one line every 10 s at most)", ns, (unsigned long)s_send_refused.total);
+    else
         ESP_LOGW(TAG, "%.60s: a part of the message to publish needs %d bytes and this board builds at most %u - not "
                  "sent (%lu refused in total; one line every 10 s at most)",
                  ns, needed, (unsigned)room, (unsigned long)s_send_refused.total);
     return false;
+}
+
+/* A text that arrived with an escape this board cannot take, or bytes that are not UTF-8, is dropped whole and counted
+ * with the others, said by the same rule. */
+static void note_text_unreadable(const char* ns, BusJsonRead why) {
+    if (!s_refused.note(esp_timer_get_time())) return;
+    ESP_LOGW(TAG, "%.60s: text with %s - dropped, the last value stays (%lu refused in total; one line every 10 s at "
+             "most)", ns, why == BusJsonRead::BadEscape ? "an escape that is not JSON, or one this board cannot hold (\\u0000, a lone surrogate)" : "bytes that are not UTF-8",
+             (unsigned long)s_refused.total);
 }
 
 static void note_text_refused(const char* ns, size_t room) {
@@ -411,9 +430,10 @@ static void handle_data(const char* topic, int topic_len,
     const char* val = json_value(payload, "val");
     if (!val) return;
     if (*val == '"') {
-        bool too_long = false;
-        if (!json_string(val, ev.str, sizeof(ev.str), &too_long)) {
-            if (too_long) note_text_refused(ev.ns, sizeof(ev.str) - 1);
+        const BusJsonRead got = bus_json_read(val, ev.str, sizeof(ev.str));
+        if (got != BusJsonRead::Ok) {
+            if (got == BusJsonRead::TooLong) note_text_refused(ev.ns, sizeof(ev.str) - 1);
+            else if (got == BusJsonRead::BadEscape || got == BusJsonRead::BadText) note_text_unreadable(ev.ns, got);
             return;
         }
         ev.kind = BusEvent::Kind::String;
