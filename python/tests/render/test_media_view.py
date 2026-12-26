@@ -19,6 +19,7 @@ import json
 import os
 import select
 import socket
+import struct
 import sys
 import threading
 import time
@@ -1158,6 +1159,156 @@ def test_the_pause_starts_over_after_a_connection_that_gave_a_picture(feeds, mon
     feeds.widget(f, **LONG)
     assert wait_for(lambda: len(waits) >= 6), waits
     assert [pause for pause, _ in waits] == [0.05, 0.1, 0.2, 0.05, 0.1, 0.2]       # starts over after the picture
+
+
+def _reset(h) -> None:
+    """End the connection with a real TCP reset (a close with a linger time of 0), not a clean end."""
+    h.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    h.connection.close()
+
+
+def test_the_pause_starts_over_after_a_connection_that_gave_pictures_and_was_reset(feeds, monkeypatch):
+    monkeypatch.setattr(mv, "BACKOFF_FIRST", 0.05)
+    monkeypatch.setattr(mv, "BACKOFF_MAX", 1.0)
+    waits = _record_pauses(monkeypatch, stop_after=6)
+    seen = {}
+
+    def behave(h, srv, idx):
+        head(h)
+        part(h, jpeg())
+        wait_for(lambda: "widget" in seen and seen["widget"]._slot.view().seq > idx)       # reset only after the feed has taken the picture
+        _reset(h)
+
+    f = feeds(behave)
+    w = feeds.widget(f, **LONG)
+    seen["widget"] = w
+    assert wait_for(lambda: len(waits) >= 6), waits
+    assert [pause for pause, _ in waits] == [0.05] * 6, waits                     # no pause grew: each connection gave a picture
+    assert all(kind == "ConnectionResetError" for _, kind in waits), waits       # and each ended in a real reset
+    assert w._box.feed.errors >= 6                                               # the reset is still counted as an error
+
+
+def test_the_pause_grows_after_a_reset_before_any_picture(feeds, monkeypatch):
+    monkeypatch.setattr(mv, "BACKOFF_FIRST", 0.04)
+    monkeypatch.setattr(mv, "BACKOFF_MAX", 1.0)
+    waits = _record_pauses(monkeypatch, stop_after=6)
+
+    def behave(h, srv, idx):
+        head(h)
+        hold(h, srv, 0.05)                                  # the feed is waiting for a part when the reset comes
+        _reset(h)
+
+    f = feeds(behave)
+    w = feeds.widget(f, **LONG)
+    assert wait_for(lambda: len(waits) >= 6, 20.0), waits
+    assert [pause for pause, _ in waits] == [0.04, 0.08, 0.16, 0.32, 0.64, 1.0]
+    assert all(kind == "ConnectionResetError" for _, kind in waits), waits
+
+
+# Every way a connection can end after it gave a picture: the pause still starts over, and the way it ended is
+# still recorded.  Each connection gives one picture and then ends in the way named.
+
+def _ends_clean(h, srv):
+    pass                                                     # the server closes: end of file
+
+
+def _ends_bad_length(h, srv):
+    h.wfile.write(b"--frame\r\nContent-Length: 262145\r\n\r\n")
+    h.wfile.flush()
+
+
+def _ends_bad_delimiter(h, srv):
+    h.wfile.write(b"not a delimiter\r\n")
+    h.wfile.flush()
+
+
+def _ends_stalled(h, srv):
+    hold(h, srv)                                             # nothing more comes: the read runs out of time
+
+
+def _incomplete_read(monkeypatch):
+    """What http.client raises when a body ends short.  Its reads inside the feed's cannot do that (a chunked
+    answer is refused first), so this one is put in by hand, in the place where a part is read."""
+    real = mv._Feed._one_part
+
+    def one_part(self, reader, boundary):
+        reader.parts = getattr(reader, "parts", 0) + 1
+        if reader.parts > 1:
+            raise mv.http.client.IncompleteRead(b"")
+        return real(self, reader, boundary)
+
+    monkeypatch.setattr(mv._Feed, "_one_part", one_part)
+
+
+def _cleanup_fails(monkeypatch):
+    real = mv.http.client.HTTPConnection.close
+
+    def close(self):
+        real(self)
+        self.closes = getattr(self, "closes", 0) + 1
+        if self.closes > 1:                                  # the first close is http.client's own, in getresponse
+            raise OSError("clean-up failed")
+
+    monkeypatch.setattr(mv.http.client.HTTPConnection, "close", close)
+
+
+@pytest.mark.parametrize("ending, prepare, error", [
+    (lambda h, srv: _reset(h), None, "ConnectionResetError"),          # the real reset
+    (_ends_clean, None, "cut: end"),                         # end of file
+    (_ends_bad_length, None, "cut: length"),                 # a part that breaks a limit
+    (_ends_bad_delimiter, None, "cut: delimiter"),
+    (_ends_stalled, lambda m: _short_limits(m), "cut: time"),             # read timeout
+    (lambda h, srv: hold(h, srv), _incomplete_read, "IncompleteRead"),      # an http.client error
+    (_ends_clean, _cleanup_fails, "OSError"),               # an error in the clean-up of the session
+], ids=["reset", "end-of-file", "part-length", "delimiter", "read-timeout", "http-client-error", "cleanup-error"])
+def test_the_pause_starts_over_however_a_connection_ends_after_a_picture(feeds, monkeypatch, ending, prepare, error):
+    monkeypatch.setattr(mv, "BACKOFF_FIRST", 0.05)
+    monkeypatch.setattr(mv, "BACKOFF_MAX", 1.0)
+    if prepare is not None:
+        prepare(monkeypatch)
+    waits = _record_pauses(monkeypatch, stop_after=5)
+    seen = {}
+
+    def behave(h, srv, idx):
+        head(h)
+        part(h, jpeg())
+        wait_for(lambda: "widget" in seen and seen["widget"]._slot.view().seq > idx)
+        ending(h, srv)
+
+    w = feeds.widget(feeds(behave), **LONG)
+    seen["widget"] = w
+    assert wait_for(lambda: len(waits) >= 5), waits
+    assert [pause for pause, _ in waits] == [0.05] * 5, waits
+    assert all(kind == error for _, kind in waits), waits
+    assert w._slot.view().seq >= 5
+
+
+@pytest.mark.parametrize("ending, error", [
+    (lambda h, srv: None, "cut: end"),                       # the server closes: end of file
+    (lambda h, srv: _reset(h), "ConnectionResetError"),      # the real reset
+], ids=["close", "reset"])
+def test_the_pause_starts_over_when_a_rejected_part_follows_a_picture(feeds, monkeypatch, ending, error):
+    """A part that is no picture, after a picture on the same connection, does not take the picture back: the
+    connection still gave an accepted picture, so the pause after it is the first pause again."""
+    monkeypatch.setattr(mv, "BACKOFF_FIRST", 0.05)
+    monkeypatch.setattr(mv, "BACKOFF_MAX", 1.0)
+    waits = _record_pauses(monkeypatch, stop_after=5)
+    seen = {}
+
+    def behave(h, srv, idx):
+        head(h)
+        part(h, jpeg())
+        wait_for(lambda: "widget" in seen and seen["widget"]._slot.view().seq > idx)       # the feed has taken the picture
+        part(h, b"not a picture")
+        wait_for(lambda: "widget" in seen and seen["widget"]._box.feed.rejected > idx)     # and has turned the next part away
+        ending(h, srv)
+
+    w = feeds.widget(feeds(behave), **LONG)
+    seen["widget"] = w
+    assert wait_for(lambda: len(waits) >= 5), waits
+    assert [pause for pause, _ in waits] == [0.05] * 5, waits                     # no pause grew
+    assert all(kind == error for _, kind in waits), waits
+    assert w._slot.view().seq >= 5 and w._box.feed.rejected >= 5                 # each connection gave both parts
 
 
 # One failed attempt after another must wait longer each time, whatever the attempt failed on: a kind of failure

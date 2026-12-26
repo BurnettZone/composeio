@@ -48,9 +48,9 @@ What the widget accepts from the bus, and what it does with it:
   runs to its own limit (``CONNECT_SECONDS``, 3 s) before the feed's thread ends.  A name that is still
   resolving does not hold the feed's thread: that thread ends at once, and the resolver's own thread (the
   system call cannot be interrupted) ends when the call returns.
-* The description's ``live`` must be true or false (the media lane's description, which is not in this
-  branch, asks the same: a missing or other value makes the whole description 'bad', and the widget keeps
-  what it had).  With ``live`` false
+* The description's ``live`` must be true or false (the description of the media lane is not part of this
+  repository yet; this widget asks it of any description: a missing or other value makes the whole
+  description 'bad', and the widget keeps what it had).  With ``live`` false
   the producer says the stream is not running: no connection is made, and the lane is 'no_signal' (black).
   When it turns true the widget connects; when it turns false the running feed ends and its picture is
   forgotten.
@@ -241,8 +241,8 @@ def _best_variant(variants: List[Dict[str, Any]], cap: int) -> Optional[Dict[str
 def choose_variant(description: Any, max_frame_bytes: int = 0) -> Tuple[str, Optional[Dict[str, Any]]]:
     """('ok', variant) | ('stopped', variant) | ('unsupported', None) | ('gone', None) | ('bad', None).
 
-    This chooser is the widget's own for now: once the media library's shared chooser (which is not in this
-    branch) is on main, this one goes in favour of it.
+    This chooser is the widget's own for now: the media library's shared chooser is not part of this
+    repository yet, and once it is, this one is to give way to it.
 
     'stopped' is a description whose ``live`` is false (the producer says the stream is not running) with a
     variant this tier can play.  ``live`` must be true or false: a missing or other value is 'bad'.
@@ -550,6 +550,7 @@ class _Feed(threading.Thread):
         self.errors = 0
         self.rejected = 0                  # pictures dropped: not a JPEG, or a size not allowed
         self.last_error = ""
+        self._pictures = 0                 # pictures the running connection has given, however it ends
 
     def stop(self) -> None:
         self._halt.set()
@@ -562,15 +563,15 @@ class _Feed(threading.Thread):
     def run(self) -> None:
         delay = BACKOFF_FIRST
         while not self._halt.is_set():
-            got = 0
+            self._pictures = 0
             try:
-                got = self._session()
+                self._session()
             except _Cut as cut:
                 self.last_error = f"cut: {cut}"
             except Exception as exc:           # one bad connection never ends the thread
                 self.errors += 1
                 self.last_error = type(exc).__name__
-            pause = BACKOFF_FIRST if got else delay
+            pause = BACKOFF_FIRST if self._pictures else delay
             delay = min(pause * 2, BACKOFF_MAX)
             if self._halt.wait(pause):
                 return
@@ -609,8 +610,9 @@ class _Feed(threading.Thread):
             raise _Cut("resolve failed")
         return lookup.answers
 
-    def _session(self) -> int:
-        """One connection.  Returns how many pictures it gave."""
+    def _session(self) -> None:
+        """One connection.  Each picture it gives is counted in ``_pictures`` as it comes, so the count
+        stands whatever ends the connection (a cut, a reset, a timeout, an error in the clean-up)."""
         t = self._target
         ip = self._address()
         sock = _open_socket(ip, t.port, CONNECT_SECONDS)
@@ -622,15 +624,15 @@ class _Feed(threading.Thread):
                 raise _Cut("peer")
             self.connections += 1
             if not self._adopt(sock):        # getresponse hands the socket to the response: keep our own handle
-                return 0
+                return
             sock.settimeout(READ_SECONDS)
             resp = self._ask(conn, sock)
             boundary = _boundary_of(resp)
             if resp.status != 200 or boundary is None:      # a redirect is a refusal, never followed
-                return 0
+                return
             if _is_chunked(resp):       # its framing would be read inside one read, with no total limit
                 raise _Cut("chunked")
-            return self._read_parts(_Reader(resp, sock, self._halt), boundary)
+            self._read_parts(_Reader(resp, sock, self._halt), boundary)
         finally:
             self._adopt(None)
             _hang_up(sock)
@@ -653,21 +655,19 @@ class _Feed(threading.Thread):
                 raise _Cut("head time")
             return resp
 
-    def _read_parts(self, reader: _Reader, boundary: bytes) -> int:
-        got = 0
+    def _read_parts(self, reader: _Reader, boundary: bytes) -> None:
         try:
             while not self._halt.is_set():
-                got += self._offer(self._one_part(reader, boundary))
+                self._offer(self._one_part(reader, boundary))
         except _Cut as cut:
             self.last_error = f"cut: {cut}"
-        return got
 
-    def _offer(self, body: bytes) -> int:
+    def _offer(self, body: bytes) -> None:
         if acceptable_picture(body):
             self._slot.put(body)
-            return 1
-        self.rejected += 1
-        return 0
+            self._pictures += 1
+        else:
+            self.rejected += 1
 
     def _delimiter(self, reader: _Reader, boundary: bytes) -> float:
         """Skip blank lines up to the part delimiter; the time by which the part must be complete."""
