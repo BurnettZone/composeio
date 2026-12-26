@@ -33,6 +33,9 @@
 #include "bus_mailbox.h"
 #include "bus_value_span.h"
 #include "bus_route.h"
+#include "bus_name.h"
+#include "bus_head.h"
+#include "bus_mqtt_read.h"
 #include "bus_text_refusal.h"
 #include "bus_mqtt_json.h"
 
@@ -49,7 +52,7 @@ static const char* TAG = "bus_mqtt";
 static constexpr int kMaxSubs = 16;
 /* A name is kept in 96 bytes (95 and the terminator) and a subscription topic is `<prefix>/+/<name>` in 128: the longest
  * name that is kept must fit, or a subscription would be to a cut name. */
-static constexpr size_t kMaxNsBytes = 96;
+static constexpr size_t kMaxNsBytes = kBusNameBytes;
 
 static esp_mqtt_client_handle_t s_client = nullptr;
 /* esp_timer stamp of the arrival that made the mailbox non-empty (0 when
@@ -99,44 +102,6 @@ static BusMailbox<kMailboxSlots, BUS_MAILBOX_STR_MQTT, BUS_MAILBOX_BIG_SLOTS_MQT
  * inversion behind the mqtt task. */
 static SemaphoreHandle_t s_lock = nullptr;
 
-/* ------------------------------------------------------------------ */
-/* Minimal flat-JSON field extraction (BusMessage payloads)            */
-/* ------------------------------------------------------------------ */
-
-/* Find `"key"` at object top level and return a pointer to its value
- * (first non-space char after the colon), or nullptr.  Flat scan — good
- * for the flat BusMessage dict; a nested dict as a VALUE cannot spoof a
- * key because we require the quote-key-quote-colon shape. */
-static const char* json_value(const char* s, const char* key) {
-    size_t klen = strlen(key);
-    const char* p = s;
-    while ((p = strchr(p, '"')) != nullptr) {
-        const char* k = p + 1;
-        if (strncmp(k, key, klen) == 0 && k[klen] == '"') {
-            const char* q = k + klen + 1;
-            while (*q == ' ' || *q == '\t') q++;
-            if (*q == ':') {
-                q++;
-                while (*q == ' ' || *q == '\t') q++;
-                return q;
-            }
-        }
-        /* skip this string literal (escape-aware) */
-        p++;
-        while (*p && *p != '"') {
-            if (*p == '\\' && p[1]) p++;
-            p++;
-        }
-        if (*p) p++;
-    }
-    return nullptr;
-}
-
-/* Copy a JSON string literal into buf (bus_text_refusal.h); too_long: it did not fit, and is refused, never cut. */
-static bool json_string(const char* p, char* buf, size_t cap, bool* too_long = nullptr) {
-    return bus_json_string(p, buf, cap, too_long);
-}
-
 /* A text longer than the room of an event is dropped whole (the board keeps its last value).  It is counted and said:
  * the first time and then at most once every 10 seconds, with the total, so a sender cannot fill the log. */
 static BusTextRefusals s_refused;
@@ -149,37 +114,81 @@ static bool publish_fits(const char* ns, int n_payload, size_t payload_cap, int 
     if (bus_mqtt_send_ok(s_send_refused, esp_timer_get_time(), n_payload, payload_cap, n_topic, topic_cap, &needed,
                          &room, &say))
         return true;
-    if (say)
+    if (!say) return false;
+    if (needed == kBusJsonInvalidText)
+        ESP_LOGW(TAG, "%.60s: a text or a name to publish is not well-formed UTF-8 - not sent (%lu refused in total; one "
+                 "line every 10 s at most)", ns, (unsigned long)s_send_refused.total);
+    else if (needed == kBusJsonNotFinite)
+        ESP_LOGW(TAG, "%.60s: a number to publish is not finite (JSON has no nan or inf) - not sent (%lu refused in "
+                 "total; one line every 10 s at most)", ns, (unsigned long)s_send_refused.total);
+    else if (needed == kBusTopicWildcard)
+        ESP_LOGW(TAG, "%.60s: a name with + or # cannot be published to (MQTT topics may not hold a wildcard) - not sent "
+                 "(%lu refused in total; one line every 10 s at most)", ns, (unsigned long)s_send_refused.total);
+    else
         ESP_LOGW(TAG, "%.60s: a part of the message to publish needs %d bytes and this board builds at most %u - not "
                  "sent (%lu refused in total; one line every 10 s at most)",
                  ns, needed, (unsigned)room, (unsigned long)s_send_refused.total);
     return false;
 }
 
-static void note_text_refused(const char* ns, size_t room) {
+/* The lines for a refusal of the incoming message.  bus_mqtt_read (bus_mqtt_read.h) has dropped the message and counted
+ * it once, and says when its line is due; nothing below counts.  Only a subscription (further down) counts here. */
+
+/* A text that arrived with an escape this board cannot take, with bytes that are not UTF-8, or that does not end. */
+static void say_text_unreadable(const char* ns, BusJsonRead why) {
+    ESP_LOGW(TAG, "%.60s: text %s - dropped, the last value stays (%lu refused in total; one line every 10 s at most)",
+             ns, why == BusJsonRead::BadEscape ? "with an escape that is not JSON, or one this board cannot hold (\\u0000, a lone surrogate)"
+                 : why == BusJsonRead::Unterminated ? "that does not end" : "with bytes that are not UTF-8",
+             (unsigned long)s_refused.total);
+}
+
+/* A message whose name is over the room, or cannot be read.  Its name is not known, so the line gives the topic it came on. */
+static void say_name_refused(const char* topic, int topic_len, BusNsFrom why) {
+    char shown[64];
+    bus_topic_for_log(topic, topic_len, shown, sizeof(shown));
+    ESP_LOGW(TAG, "message on topic %s: its name %s - dropped (%lu refused in total; one line every 10 s at most)", shown,
+             why == BusNsFrom::TooLong ? "has more than the 95 bytes this board keeps"
+                                       : "has an escape, bytes or an end this board cannot read",
+             (unsigned long)s_refused.total);
+}
+
+/* A message whose head (bus_head.h) held a refused text.  Its name is not read yet, so the line gives the field and the topic. */
+static void say_head_refused(const char* topic, int topic_len, BusHeadField f, BusJsonRead w) {
+    char shown[64];
+    bus_topic_for_log(topic, topic_len, shown, sizeof(shown));
+    const char* field = f == BusHeadField::Src ? "src" : f == BusHeadField::Type ? "type" : "scope";
+    const char* why = w == BusJsonRead::TooLong ? "is longer than this board holds"
+                    : w == BusJsonRead::Unterminated ? "does not end"
+                    : w == BusJsonRead::BadEscape ? "has an escape that is not JSON, or one this board cannot hold"
+                                                      : "has bytes that are not UTF-8";
+    ESP_LOGW(TAG, "message on topic %s: its %s field %s - dropped (%lu refused in total; one line every 10 s at most)",
+             shown, field, why, (unsigned long)s_refused.total);
+}
+
+/* A subscription for a name over the room is not made: counted and said by the same rule (it is asked for when a scene
+ * is set up, not on traffic, so the rule is a formality here). */
+static void note_subscription_refused(size_t name_len) {
     if (!s_refused.note(esp_timer_get_time())) return;
+    ESP_LOGW(TAG, "subscription: a name of %u bytes does not fit the %u this board keeps - not subscribed (%lu refused in "
+             "total; one line every 10 s at most)", (unsigned)name_len, (unsigned)(kBusNameBytes - 1),
+             (unsigned long)s_refused.total);
+}
+
+/* A value text longer than the room of an event's text (a string, or a structured value). */
+static void say_text_refused(const char* ns, size_t room) {
     ESP_LOGW(TAG, "%s: text longer than the %u bytes this board holds - dropped, the last value stays "
              "(%lu refused in total; one line every 10 s at most)",
              ns, (unsigned)room, (unsigned long)s_refused.total);
 }
 
-/* Extract the ComposeBus namespace from a (topic, payload): the payload `ns`
- * field wins, else strip `{prefix}/{scope}/` off the topic (namespaces may
- * contain '/', so only the first two segments strip).  Returns false when no
- * namespace can be recovered.  Shared by the confirm-topic loop-guard exception
- * and the main ns-resolution below so they agree byte-for-byte. */
-static bool extract_ns(const char* payload, const char* topic, int topic_len,
-                       char* out, size_t cap) {
-    if (json_string(json_value(payload, "ns"), out, cap) && out[0]) return true;
-    char tbuf[128];
-    int n = topic_len < (int)sizeof(tbuf) - 1 ? topic_len : (int)sizeof(tbuf) - 1;
-    memcpy(tbuf, topic, n);
-    tbuf[n] = '\0';
-    const char* p = strchr(tbuf, '/');
-    p = p ? strchr(p + 1, '/') : nullptr;
-    if (!p) { out[0] = '\0'; return false; }
-    snprintf(out, cap, "%s", p + 1);
-    return out[0] != '\0';
+/* The line a refusal of bus_mqtt_read is owed, when its answer says it is due.  `ns` is the event's name, which a refused
+ * value has by then. */
+static void say_refused(const char* topic, int topic_len, const char* ns, size_t room, const BusReadResult& r) {
+    if (!r.log_due) return;
+    if (r.field == BusHeadField::Ns) say_name_refused(topic, topic_len, r.ns_why);
+    else if (r.field != BusHeadField::Val) say_head_refused(topic, topic_len, r.field, r.why);
+    else if (r.why == BusJsonRead::TooLong) say_text_refused(ns, room);
+    else say_text_unreadable(ns, r.why);
 }
 
 /* ------------------------------------------------------------------ */
@@ -321,137 +330,35 @@ static void handle_data(const char* topic, int topic_len,
     memcpy(payload, data, data_len);
     payload[data_len] = '\0';
 
-    /* Loop guard: never re-ingest our own publishes off the broker echo —
-     * with ONE scoped exception.  [CXC-REPOINT-CONFIRM]: the commit-confirmed
-     * broker plane REQUIRES the device to receive its OWN confirm publication
-     * fanned back by the broker (that round-trip is the proof of a LIVE,
-     * fanning broker, not just a TCP accept).  That echo carries src ==
-     * s_client_id, so the blanket guard was dropping it before the confirm
-     * handler ran — the confirm plane was structurally unreachable.  The
-     * exception is scoped to the `_device/<id>/bus_confirm` topic ALONE; every
-     * OTHER self-publish is still dropped exactly as before. */
-    char src[48] = "";
-    json_string(json_value(payload, "src"), src, sizeof(src));
-    if (strcmp(src, s_client_id) == 0) {
-        bool self_confirm = false;
-        const char* cns = bus_binding_confirm_namespace();
-        if (cns && cns[0]) {
-            char ns_probe[96] = "";
-            if (extract_ns(payload, topic, topic_len, ns_probe, sizeof(ns_probe)))
-                self_confirm = strcmp(ns_probe, cns) == 0;
-        }
-        if (!self_confirm) return;
-    }
-
-    /* state messages only (events/heartbeats carry no value).  The type
-     * NAME comes from the one table (bus_wire_codes.h), so MQTT and the
-     * framed transports agree on the vocabulary; an unrecognised name is
-     * dropped exactly as a non-state type is — never treated as a state
-     * ([BP-TYPE-CODES]). */
-    char type[24] = "state";
-    json_string(json_value(payload, "type"), type, sizeof(type));
-    BusMessageType mtype;
-    if (!bus_message_type_from_name(type, &mtype)) return;
-    /* ⛔ HEARTBEATS PASS TOO — see the long note at the same filter in
-     * bus_uart.cpp.  Dropping every non-State message here is what made
-     * NODE_SILENT structurally unreachable ([CXC-FRESH-HEARTBEAT-RX]).  They
-     * do NOT flood the scene binding path: the drain's control-plane sieve
-     * consumes them one stage before scene_on_bus_value(), exactly as it
-     * already consumes transport / announce / config_source commands.
+    /* One step (bus_mqtt_read.h) turns the message into the event: it reads the head (bus_head.h: who sent it, what kind
+     * it is and its scope), then the name, then the value, decides what is dropped and counts a refused text once.  This
+     * function copies the payload, writes the line the step says is due, returns on a drop, and hands the event on.
      *
-     * ⚠ ON MQTT THERE IS NO `unknown` REPRESENTATION.  0xFD is a FRAMED-wire
-     * tag; JSON has no member of the value domain that means it, and minting
-     * one (the string "unknown", or null) would collide with a legitimate
-     * value.  So on this substrate WIRE_UNKNOWN cannot arrive and only the
-     * receiver's own expiry produces it.  Named rather than papered over. */
-    if (mtype != BusMessageType::State &&
-        mtype != BusMessageType::Heartbeat) return;
-
+     * Loop guard: our own publishes are never re-ingested off the broker echo, with ONE scoped exception.
+     * [CXC-REPOINT-CONFIRM]: the commit-confirmed broker plane REQUIRES the device to receive its OWN confirm
+     * publication fanned back by the broker (that round-trip is the proof of a LIVE, fanning broker, not just a TCP
+     * accept).  That echo carries src == s_client_id, so the blanket guard was dropping it before the confirm handler
+     * ran.  The exception is for the confirm name ALONE; every OTHER self-publish is still dropped.
+     *
+     * Only states and heartbeats go on (events carry no value); the type NAME comes from the one table
+     * (bus_wire_codes.h), so MQTT and the framed transports agree on the vocabulary; an unrecognised name is dropped,
+     * never treated as a state ([BP-TYPE-CODES]).  Heartbeats pass too: see the long note at the same filter in
+     * bus_uart.cpp (dropping them made NODE_SILENT unreachable, [CXC-FRESH-HEARTBEAT-RX]); the drain's control-plane
+     * sieve consumes them before scene_on_bus_value().  ON MQTT THERE IS NO `unknown` REPRESENTATION: 0xFD is a
+     * FRAMED-wire tag and JSON has no member of the value domain that means it, so only the receiver's own expiry
+     * produces it.
+     *
+     * The topic is `{prefix}/{scope}/{ns}`: segment 2 IS the scope on this substrate (a framed transport carries it
+     * in two bits); a payload `"scope"` is the fallback (transport_mqtt.py builds the topic FROM the scope). */
+    static_assert(sizeof(s_client_id) <= kBusHeadSrcCap, "the board's own id always fits the room of src");
     static MqttEvent ev;              /* mqtt-task-only, like payload */
-    memset(&ev, 0, sizeof(ev));
-    ev.type = mtype;
-    /* The topic is `{prefix}/{scope}/{ns}` — segment 2 IS the scope on
-     * this substrate, and is what a framed transport carries in two bits.
-     * Recorded here so BusEvent stops being MQTT-shaped; a payload
-     * `"scope"` field is the fallback (transport_mqtt.py builds the topic
-     * FROM the scope, so they agree). */
+    BusReadResult r;
     {
-        char tbuf[128];
-        int n = topic_len < (int)sizeof(tbuf) - 1 ? topic_len
-                                                  : (int)sizeof(tbuf) - 1;
-        memcpy(tbuf, topic, n);
-        tbuf[n] = '\0';
-        const char* s = strchr(tbuf, '/');
-        const char* e = s ? strchr(s + 1, '/') : nullptr;
-        if (s && e && e > s + 1) {
-            size_t m = (size_t)(e - (s + 1));
-            if (m > sizeof(ev.scope) - 1) m = sizeof(ev.scope) - 1;
-            memcpy(ev.scope, s + 1, m);
-            ev.scope[m] = '\0';
-        } else {
-            json_string(json_value(payload, "scope"), ev.scope,
-                        sizeof(ev.scope));
-        }
+        const BusHeadIn in = { payload, topic, topic_len, s_client_id, bus_binding_confirm_namespace() };
+        bus_mqtt_read(in, s_refused, esp_timer_get_time(), ev, r);
     }
-    /* namespace: payload ns wins; else strip {prefix}/{scope}/ off the
-     * topic (namespaces may contain '/', so only two segments strip). */
-    if (!json_string(json_value(payload, "ns"), ev.ns, sizeof(ev.ns)) ||
-        !ev.ns[0]) {
-        char tbuf[128];
-        int n = topic_len < (int)sizeof(tbuf) - 1 ? topic_len
-                                                  : (int)sizeof(tbuf) - 1;
-        memcpy(tbuf, topic, n);
-        tbuf[n] = '\0';
-        const char* p = strchr(tbuf, '/');
-        p = p ? strchr(p + 1, '/') : nullptr;
-        if (!p) return;
-        snprintf(ev.ns, sizeof(ev.ns), "%s", p + 1);
-    }
-
-    const char* val = json_value(payload, "val");
-    if (!val) return;
-    if (*val == '"') {
-        bool too_long = false;
-        if (!json_string(val, ev.str, sizeof(ev.str), &too_long)) {
-            if (too_long) note_text_refused(ev.ns, sizeof(ev.str) - 1);
-            return;
-        }
-        ev.kind = BusEvent::Kind::String;
-    } else if (strncmp(val, "true", 4) == 0) {
-        ev.kind = BusEvent::Kind::Bool;
-        ev.b = true;
-    } else if (strncmp(val, "false", 5) == 0) {
-        ev.kind = BusEvent::Kind::Bool;
-        ev.b = false;
-    } else if (strncmp(val, "null", 4) == 0) {
-        /* A null state: the publisher says "nothing set".  A null of any other message type means nothing.  It goes
-         * straight to the mailbox as its own kind of event: the intercepts below (restart, binding, confirm echo)
-         * are commands that ask for a value and must never see one (bus_route.h). */
-        if (!bus_empty_is_null(mtype)) return;
-        ev.kind = BusEvent::Kind::Null;
-    } else if (*val == '[' || *val == '{') {
-        /* Structured JSON value (e.g. the dradis/contacts array,
-         * [contacts-contract]): capture the balanced bracket span
-         * VERBATIM as a String event — the consuming widget parses it.
-         * String-aware depth scan so brackets inside literals can't
-         * truncate the span (bus_value_span.h, host-tested). */
-        size_t n = 0;
-        const BusSpan sp = bus_structured_span(val, sizeof(ev.str), &n);
-        if (sp == BusSpan::Unbalanced) return;  /* unbalanced — not a state */
-        if (sp == BusSpan::Oversize) {
-            note_text_refused(ev.ns, sizeof(ev.str) - 1);
-            return;
-        }
-        memcpy(ev.str, val, n);
-        ev.str[n] = '\0';
-        ev.kind = BusEvent::Kind::String;
-    } else {
-        char* end = nullptr;
-        double d = strtod(val, &end);
-        if (end == val) return;            /* nested structure / garbage */
-        ev.kind = BusEvent::Kind::Number;
-        ev.num = d;
-    }
+    say_refused(topic, topic_len, ev.ns, sizeof(ev.str) - 1, r);
+    if (r.go == BusHeadGo::Drop) return;
 
     if (bus_route(BusStage::Receive, ev.unknown, ev.kind).dest == BusDest::Sieve && rx_intercepted(ev)) return;
 
@@ -485,9 +392,8 @@ static_assert(sizeof(CIO_TOPIC_PREFIX) + 3 + kMaxNsBytes <= 128, "a subscription
 
 static void mqtt_add_subscription(const char* ns) {
     if (!ns || !ns[0]) return;
-    if (!bus_fits((int)strlen(ns), kMaxNsBytes)) {
-        ESP_LOGW(TAG, "persistent subscription: a name of %u bytes does not fit the %u this board keeps - not subscribed",
-                 (unsigned)strlen(ns), (unsigned)(kMaxNsBytes - 1));
+    if (!bus_name_whole(ns)) {
+        note_subscription_refused(strlen(ns));
         return;
     }
     for (int i = 0; i < s_persist_count; i++)
@@ -520,9 +426,8 @@ static void mqtt_set_subscriptions(const char* const* namespaces,
     s_sub_count = 0;
     for (size_t i = 0; i < count && s_sub_count < kMaxSubs; i++) {
         if (!namespaces[i] || !namespaces[i][0]) continue;
-        if (!bus_fits((int)strlen(namespaces[i]), kMaxNsBytes)) {
-            ESP_LOGW(TAG, "subscription: a name of %u bytes does not fit the %u this board keeps - not subscribed",
-                     (unsigned)strlen(namespaces[i]), (unsigned)(kMaxNsBytes - 1));
+        if (!bus_name_whole(namespaces[i])) {
+            note_subscription_refused(strlen(namespaces[i]));
             continue;
         }
         snprintf(s_subs[s_sub_count], sizeof(s_subs[0]), "%s",

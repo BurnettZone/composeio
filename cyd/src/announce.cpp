@@ -24,6 +24,7 @@
 
 #include "announce.h"
 #include "announce_pack.h"
+#include "bus_frame.h"
 #include "bus_transport.h"
 #include "dsl.h"
 #include "ns_announce.h"
@@ -98,16 +99,17 @@ static uint32_t s_last_health = 0;
 /* Publication                                                         */
 /* ------------------------------------------------------------------ */
 
-/* A 32-bit WORD, as 8 lowercase hex digits.
- *
- * ⚠ THE ONE PLACE TO CHANGE WHEN WORKSTREAM F LANDS.  See the ⚠ block in
- * announce_pack.h for why a u32 cannot ride as a NUMBER today: the framed
- * substrates have no int32/float32 discriminator
- * and float32's 24-bit
- * mantissa silently mangles a CRC-32.  A build fingerprint that is silently
- * mangled is worse than no fingerprint at all — it would report a DIFFERENT
- * build, which is exactly the question the reflash campaign asks it. */
+/* A 32-bit WORD, in the exact form the substrate carries (announce_pack.h): 8 lowercase hex digits as a text where
+ * they fit a frame (MQTT, UART), and a tagged int32 where they do not (classic CAN, whose text room is 7 bytes).  A
+ * float is never used: its 24-bit mantissa mangles a CRC-32, and a mangled build fingerprint reports a different
+ * build. */
 static void publish_u32(BusTransport& bus, const char* ns, uint32_t v) {
+    if (ann_word_form(bus.text_room()) == AnnWordForm::Int32) {
+        uint8_t w[kBusValueMaxNumeric];
+        const size_t n = bus_value_encode_i32(ann_word_as_int32(v), w);
+        bus.publish_raw(ns, BusMessageType::State, w, n);
+        return;
+    }
     char hex[9];
     ann_hex32(v, hex);
     bus.publish_state(ns, hex);

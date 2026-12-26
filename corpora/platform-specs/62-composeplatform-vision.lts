@@ -96,14 +96,14 @@ created: 2026-08-13
 - instance-namespace: A 16-bit CRC-16/CCITT namespace hash on the wire rather than a name.
 - instance-build: A u32 CRC-32 build fingerprint rather than a build string. The build system emits a fingerprint->string map, so tooling prints `Aug 12 2026 21:41:02` without the wire ever carrying it — and a reflash campaign becomes machine-checkable: flash, poll, assert the fingerprint CHANGED.
 - instance-announcement: Compact PER-FIELD device announcement — five namespaces, each one frame — rather than one status blob.
-- discipline-this-buys: ONE encoding on every substrate, with NO transport-specific variant. That is exactly the leak [DP-CIO-6] exists to prevent: a message that works on one transport must produce identical behaviour on every other.
+- discipline-this-buys: ONE encoding on every substrate, with NO transport-specific variant. That is exactly the leak [DP-CIO-6] exists to prevent: a message that works on one transport must produce identical behaviour on every other. Update: the 32-bit announcement words `build` and `health` now have two exact forms, chosen by the room a transport has for a text (8 hexadecimal digits of text on MQTT and UART, a tagged int32 on classic CAN); the meaning is the same 32 bits on every substrate, the bytes are not ([CXC-REPOINT-ANNOUNCE-WORD-FORMS]).
 - corollary-and-trap: The registry MUST be DISCOVERABLE, or you have traded a wire problem for a CONFIGURATION problem. That trade is precisely the hand-typed `CAN_BRIDGE_REGISTER` failure, so this pillar is not independent of [CXC-VISION-ANNOUNCE-BIND] — it CREATES the need for it.
 - honest-limit: Compaction does not add bits. A 16-bit hash has a 2.32% collision probability at the 56 namespaces measured on the production bus, 7.28% at 100 and 39.27% at 256 (exact birthday computation, not the exponential approximation).
 - collision-is-not-a-drop: A collision is a receiver CONFIDENTLY DECODING THE WRONG NAMESPACE. There is no checksum on the arbitration id, so nothing catches it — the failure mode is a corrupted control surface, not a missing message.
 - what-adaptivity-buys: An announced / adaptive registry converts collisions from SILENT-AND-WRONG into VISIBLE-AND-REFUSED. That is the difference between a corrupted control surface and an alarm. It buys NO headroom whatsoever.
 - endpoint: Stop hashing and ALLOCATE ids from a registrar over the same announcement channel. Wire ids need only be unique among namespaces crossing THIS segment, so a registrar can assign them and distribute the mapping — collisions impossible BY CONSTRUCTION rather than merely detectable. The trade is a STATEFUL segment: a node that misses the broadcast cannot decode until the next one, bounded by the publication interval. Not now; recorded so no layout decision forecloses it.
 - part-of: [SPEC:CXC-VISION]
-- see-also: [CXC-VISION-ANNOUNCE-BIND], [DP-CIO-6], [CXC-CONFIG-BUS-BUDGET], [CXC-CONFIG-BUS-ASBUILT], [BP-CAN-ID]
+- see-also: [CXC-VISION-ANNOUNCE-BIND], [DP-CIO-6], [CXC-CONFIG-BUS-BUDGET], [CXC-CONFIG-BUS-ASBUILT], [BP-CAN-ID], [CXC-REPOINT-ANNOUNCE-WORD-FORMS]
 
 ---
 

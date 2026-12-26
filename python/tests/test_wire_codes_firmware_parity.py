@@ -40,6 +40,12 @@ CASES = [
     # show a bus-off board as healthy with nothing anywhere reporting an error.
     ("python/scripts/gen_device_announce_header.py",
      "cyd/test/device_announce_generated.h"),
+    # The text the MQTT transport puts in a JSON message and reads out of one: Python's json module is the oracle.
+    ("python/scripts/gen_json_text_corpus_header.py",
+     "cyd/test/json_text_corpus_generated.h"),
+    # The 32-bit build and health words on a classic CAN frame: a tagged int32, read back by device_announce.
+    ("python/scripts/gen_announce_word_header.py",
+     "cyd/test/announce_word_corpus_generated.h"),
 ]
 
 

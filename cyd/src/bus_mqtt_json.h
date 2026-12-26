@@ -6,8 +6,8 @@
  * here returns what snprintf returns, and bus_fits() says whether that is a whole message in `cap` bytes; a message
  * that does not fit is not sent, and the sender counts it and says so (bus_mqtt.cpp, with BusTextRefusals).
  *
- * The text of a value is put in as it is: it is not escaped (a quote or a control character in a value is sent as it
- * is, which is not valid JSON; no value the firmware publishes holds one).  Pure C++ (no ESP-IDF), run by native_mqtt_json.
+ * The texts are escaped as JSON asks and a text that is not UTF-8 is not sent (bus_json_text.h).  Pure C++ (no
+ * ESP-IDF), run by native_mqtt_json.
  */
 #ifndef BUS_MQTT_JSON_H
 #define BUS_MQTT_JSON_H
@@ -15,38 +15,85 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
+#include "bus_json_text.h"
 #include "bus_text_refusal.h"
+
+/* Find `"key"` followed by a colon and return a pointer to its value (first non-space char after the colon), or
+ * nullptr.  Flat scan: the first match in the text wins, at any depth.  It does not track braces, so a key inside a
+ * nested object is found as well: for {"ns":"x/y","val":{"type":"event","src":"cyd-01"}} it finds the nested type and
+ * src.  String literals are skipped escape-aware, so a key written inside a string is not found.  A message that
+ * carries its own src and type before its val is therefore read right. */
+inline const char* bus_json_value(const char* s, const char* key) {
+    size_t klen = strlen(key);
+    const char* p = s;
+    while ((p = strchr(p, '"')) != nullptr) {
+        const char* k = p + 1;
+        if (strncmp(k, key, klen) == 0 && k[klen] == '"') {
+            const char* q = k + klen + 1;
+            while (*q == ' ' || *q == '\t') q++;
+            if (*q == ':') {
+                q++;
+                while (*q == ' ' || *q == '\t') q++;
+                return q;
+            }
+        }
+        /* skip this string literal (escape-aware) */
+        p++;
+        while (*p && *p != '"') {
+            if (*p == '\\' && p[1]) p++;
+            p++;
+        }
+        if (*p) p++;
+    }
+    return nullptr;
+}
 
 /* true when snprintf's result n is a whole string in a buffer of cap bytes (terminator included) */
 inline bool bus_fits(int n, size_t cap) { return n >= 0 && (size_t)n < cap; }
 
-/* {"ns":..,"type":"state","val":"<value>","src":..,"scope":"global","seq":N} */
+/* {"ns":..,"type":"state","val":"<value>","src":..,"scope":"global","seq":N}: the three texts are escaped as JSON
+ * asks (bus_json_text.h).  The result is the length the whole message needs, as snprintf gives it, so bus_fits() says
+ * whether it is whole; a text that is not well-formed UTF-8 gives kBusJsonInvalidText. */
 inline int bus_mqtt_state_text(char* out, size_t cap, const char* ns, const char* value, const char* src,
                                unsigned long seq) {
-    return snprintf(out, cap,
-                    "{\"ns\":\"%s\",\"type\":\"state\",\"val\":\"%s\","
-                    "\"src\":\"%s\",\"scope\":\"global\",\"seq\":%lu}",
-                    ns, value, src, seq);
+    BusJsonText m(out, cap);
+    m.lit("{\"ns\":\""); m.esc(ns);
+    m.lit("\",\"type\":\"state\",\"val\":\""); m.esc(value);
+    m.lit("\",\"src\":\""); m.esc(src);
+    m.lit("\",\"scope\":\"global\",\"seq\":"); m.unsigned_number(seq);
+    m.lit("}");
+    return m.finish();
 }
 
-/* the same with an unquoted number, %.10g: the smallest width that keeps every integer the fleet publishes exact */
+/* the same with an unquoted number, %.10g: the smallest width that keeps every integer the fleet publishes exact.  A
+ * number that is not finite is not JSON: kBusJsonNotFinite. */
 inline int bus_mqtt_state_number(char* out, size_t cap, const char* ns, double value, const char* src,
                                  unsigned long seq) {
-    return snprintf(out, cap,
-                    "{\"ns\":\"%s\",\"type\":\"state\",\"val\":%.10g,"
-                    "\"src\":\"%s\",\"scope\":\"global\",\"seq\":%lu}",
-                    ns, value, src, seq);
+    BusJsonText m(out, cap);
+    m.lit("{\"ns\":\""); m.esc(ns);
+    m.lit("\",\"type\":\"state\",\"val\":"); m.number(value);
+    m.lit(",\"src\":\""); m.esc(src);
+    m.lit("\",\"scope\":\"global\",\"seq\":"); m.unsigned_number(seq);
+    m.lit("}");
+    return m.finish();
 }
 
-/* <prefix>/global/<ns> */
+/* <prefix>/global/<ns>.  A name that is not well-formed UTF-8 gives kBusJsonInvalidText, and one with an MQTT
+ * wildcard (+ or #), which a publish topic may not hold, gives kBusTopicWildcard.  A control character or a quote in
+ * a name is allowed in a topic, and is escaped in the message. */
 inline int bus_mqtt_topic(char* out, size_t cap, const char* prefix, const char* ns) {
+    if (!bus_utf8_valid(ns, strlen(ns))) { if (cap) out[0] = '\0'; return kBusJsonInvalidText; }
+    if (strpbrk(ns, "+#")) { if (cap) out[0] = '\0'; return kBusTopicWildcard; }
     return snprintf(out, cap, "%s/global/%s", prefix, ns);
 }
 
-/* Both the message and its topic must fit.  True when they do.  When one does not (the message is looked at first),
+/* Both the message and its topic must be whole.  True when they are.  When one is not (the message is looked at first),
  * the publish is refused: it is counted in `refused`, *say tells whether the line is to be written now (the first, then
- * one in 10 s), and *needed and *room are the size that part wanted and the room it has, for that line. */
+ * one in 10 s), and *needed and *room are the size that part wanted and the room it has, for that line.  A part that
+ * could not be built at all (a text that is not UTF-8, a number that is not finite, a name with a wildcard) leaves its
+ * negative code in *needed (kBusJsonInvalidText and the others in bus_json_text.h). */
 inline bool bus_mqtt_send_ok(BusTextRefusals& refused, int64_t now_us, int n_payload, size_t payload_cap, int n_topic,
                              size_t topic_cap, int* needed, size_t* room, bool* say) {
     if (say) *say = false;

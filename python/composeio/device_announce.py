@@ -15,7 +15,7 @@ THE NAMESPACES
 --------------
 ==============================  ========================================
 ``_device/<id>/heartbeat``      uptime seconds; PRESENCE is the liveness
-``_device/<id>/build``          32-bit fingerprint (8 hex digits)
+``_device/<id>/build``          32-bit fingerprint (see below)
 ``_device/<id>/transport``      packed u8: substrate + default-or-NVS
 ``_device/<id>/scene``          16-bit scene content hash (4 hex digits)
 ``_device/<id>/health``         packed u32: heap KB | reset | link | flags
@@ -42,22 +42,20 @@ is therefore a FAILING TEST rather than a wrong number in a fleet report:
 ``cyd/test/device_announce_generated.h`` and ``pio run -e native_announce``
 compares the two field-for-field.
 
-WHY 32-BIT WORDS ARRIVE AS HEX STRINGS
---------------------------------------
-The framed substrates (UART, CAN) have no u32 encoding — ``bus_frame.h`` offers
-1-byte, int32, float32 and a length-prefixed string, and int32/float32 are
-INDISTINGUISHABLE on the wire (deliberately unfixed; the fix is a wire bit landing in
-workstream F).  float32's
-24-bit mantissa cannot hold a CRC-32, and MQTT's ``%g`` formatting was reducing
-integers to six significant digits.  So a 32-bit word rides as its 8 lowercase
-hex digits: exact on MQTT and UART, readable in a log, comparable by a machine.
+HOW A 32-BIT WORD ARRIVES: AS HEX TEXT OR AS A NUMBER, BY THE TYPE
+------------------------------------------------------------------
+A 32-bit word never rides as a float (float32's 24-bit mantissa cannot hold a CRC-32, and MQTT's ``%g`` formatting
+used to reduce integers to six significant digits).  It is exact in two forms, and the frame decides which:
 
-The cost, stated plainly: 9 bytes on a framed substrate, so it does NOT fit a
-classic CAN frame, and the CAN transport REFUSES it loudly rather than
-truncating.  A truncated fingerprint would decode cleanly as a DIFFERENT build,
-which is the worst possible failure for the one field a reflash is checked
-against.  ``decode_word`` below therefore accepts BOTH forms, so the day
-workstream F flips the firmware to a real integer, tooling keeps working.
+* as 8 lowercase hex digits of TEXT, where a text of 8 bytes fits: MQTT (a JSON string) and UART (a length-prefixed
+  string).  Readable in a log, comparable by a machine.
+* as a tagged int32, a NUMBER, on a classic CAN frame, whose text room is 7 bytes (the 9-byte text did not fit and was
+  refused, so a CAN board's build and health words never went out).  The word is the 32 bits of the int32: a word with
+  its top bit set is a NEGATIVE integer here (0xDEADBEEF is -559038737).
+
+``decode_word`` below takes both forms and needs no guess to tell them apart: the wire carries the type.  A string is
+hex digits, an integer is the 32 bits of the word, a float is refused.  The CAN bridge keeps the number a number on
+its way to MQTT (a JSON number), so a reader sees an integer from CAN and a string from MQTT and UART.
 """
 
 from __future__ import annotations
@@ -273,10 +271,13 @@ def decode_word(val, *, width: int, allow_float: bool = False) -> int | None:
 
     Accepts BOTH forms on purpose:
 
-      * a hex STRING (``"12813962"``) — what the firmware publishes today, for
-        the reasons in this module's docstring;
-      * a plain INTEGER — what it will publish once workstream F puts a value
-        type tag on the wire and a real u32 fits again.
+      * a hex STRING (``"12813962"``) — what the firmware publishes on MQTT and
+        UART, for the reasons in this module's docstring;
+      * an INTEGER — a tagged int32 from a CAN board.  A word with its top bit
+        set is negative on the wire, and is read as its 32 bits.
+
+    The type tells them apart: ``"12813962"`` is 0x12813962 and ``12813962``
+    is 12813962.
 
     Returns None (never 0, never a guess) for anything else.  A build
     fingerprint that quietly decodes to 0 would make every device look like it

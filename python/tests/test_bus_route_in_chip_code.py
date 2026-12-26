@@ -74,7 +74,7 @@ def test_the_receive_paths_skip_the_intercepts_for_a_null_by_asking_the_route():
         assert "bus_empty_is_null(" in text, name
     text = (SRC / "bus_mqtt.cpp").read_text()
     assert re.search(r"bus_route\(BusStage::Receive[^;]*?\.dest == BusDest::Sieve\s*&&\s*rx_intercepted\(ev\)", text, re.S)
-    assert "bus_empty_is_null(mtype)" in text
+    assert "bus_empty_is_null(ev.type)" in (SRC / "bus_mqtt_read.h").read_text()     # the null of the MQTT step
     intercepts = _function("bus_mqtt.cpp", "static bool rx_intercepted(")
     assert _first(intercepts, ("restart_on_bus_value(",)) < _first(intercepts, ("bus_binding_on_bus_value(",))
 
@@ -121,10 +121,10 @@ def test_every_publish_checks_that_message_and_topic_fit_before_it_sends(fn):
 
 def test_the_publish_check_is_the_one_that_counts():
     body = _function("bus_mqtt.cpp", "static bool publish_fits(")
-    assert "bus_mqtt_send_ok(s_send_refused" in body and "if (say)" in body
+    assert "bus_mqtt_send_ok(s_send_refused" in body and "if (!say) return false;" in body
 
 
 def test_a_name_that_does_not_fit_is_not_subscribed_cut():
     text = (SRC / "bus_mqtt.cpp").read_text()
-    assert len(re.findall(r"bus_fits\(\(int\)strlen\(", text)) == 2
+    assert len(re.findall(r"bus_name_whole\(", text)) == 2
     assert "kMaxNsBytes" in text and "static_assert(sizeof(CIO_TOPIC_PREFIX)" in text

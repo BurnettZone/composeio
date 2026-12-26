@@ -165,11 +165,20 @@ and wrong about the mechanism; this one was.
 - `python/tests/render/smoke_device_announce.py` — positive AND negative control with an
   independent raw-socket subscriber.
 
-**Two things a reader must not over-read.** (1) The 32-bit words ride as 8 hex digits
-because the framed wire has no int32/float32 discriminator today — so they are 9 bytes and
-**do not fit a classic CAN frame**; the CAN transport refuses them loudly. Flip
-`announce.cpp::publish_u32` to a real integer when **F3** lands. (2) Nothing here has run
-on silicon yet: no board on the bench could be flashed without disturbing live hardware.
+**Two things a reader must not over-read.** (1) *As written on 2026-08-13:* the 32-bit
+words rode as 8 hex digits because the framed wire had no int32/float32 discriminator, so
+they were 9 bytes and did not fit a classic CAN frame; the CAN transport refused them.
+*What is true now:* the wire has a value tag (`bus_frame.h`), and `cyd/src/announce_pack.h` chooses
+the form of a word by the room the transport has for a text. Where a text of 8 bytes fits
+(MQTT, UART) the word is still 8 hex digits, unchanged. Where it does not (a classic CAN
+frame, 7 bytes of text) the word goes as a tagged int32 of 5 bytes; a word with its top bit
+set is a negative int32 (`0xDEADBEEF` is `-559038737`), and the reader takes the same 32
+bits back. A float is never used: a float32 has a 24-bit mantissa and cannot hold a
+CRC-32, and a mangled build fingerprint reports a different build. `announce.cpp` is not
+compiled into the two CAN environments on main (`esp32_c3_can_bringup`,
+`esp32_can_relay`), so no shipped board sends the number form yet; it is tested on the
+host through a loopback bus and the CAN bridge. (2) Nothing here has run on silicon yet:
+no board on the bench could be flashed without disturbing live hardware.
 
 **0.2 is the one that makes C tractable.** Once every board announces its build stamp, a
 reflash campaign is checkable: flash, then read the bus and confirm the stamp changed.

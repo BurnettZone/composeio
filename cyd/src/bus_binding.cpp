@@ -386,11 +386,9 @@ void bus_binding_boot_init(const char* device_id, uint32_t confirm_window_s) {
                         binding_revert(&rr, reason);
                         store_record(s_active_tier, &rr);
                         if (s_publish && s_ns_status[0]) {
-                            char msg[128];
-                            snprintf(msg, sizeof(msg),
-                                     "bus REVERTED from %s: %s",
-                                     s_active.name, reason);
-                            s_publish(s_ns_status, msg);
+                            char msg[96];
+                            if (binding_ack_reverted(msg, sizeof(msg), s_active.name, reason))
+                                s_publish(s_ns_status, msg);
                         }
                     }
                     s_reboot();
@@ -438,13 +436,8 @@ static void try_confirm(void) {
         /* Note 2: when the store plane was vacuously satisfied (config:bus /
          * cached) the ack MUST disclose it, so a half-exercised gate never
          * reads as a full two-plane confirm. */
-        if (s_store_required)
-            snprintf(msg, sizeof(msg), "bus=%s confirmed", s_active.name);
-        else
-            snprintf(msg, sizeof(msg),
-                     "bus=%s confirmed (broker only, config_source=%s)",
-                     s_active.name, s_store_note[0] ? s_store_note : "bus");
-        s_publish(s_ns_status, msg);
+        if (binding_ack_confirmed(msg, sizeof(msg), s_active.name, s_store_required, s_store_note))
+            s_publish(s_ns_status, msg);
     }
 }
 
@@ -515,15 +508,8 @@ static void ack(const char* msg) {
     if (s_publish && s_ns_status[0]) s_publish(s_ns_status, msg);
 }
 
-/* Note 3 ([CXC-REPOINT-PAYLOAD]): an ignored unknown key must appear on the
- * WIRE ack, not only in an ESP_LOGW nobody off-device can read.  Appends the
- * marker if there is room; a truncated ack is still correct, just clipped. */
-static void ack_mark_unknown_key(char* buf, size_t cap) {
-    static const char kMark[] = " (UNKNOWN KEY IGNORED)";
-    size_t len = strlen(buf);
-    if (len + sizeof(kMark) <= cap)
-        snprintf(buf + len, cap - len, "%s", kMark);
-}
+/* Note 3 ([CXC-REPOINT-PAYLOAD]): an ignored unknown key must appear on the WIRE ack, not only in an ESP_LOGW nobody
+ * off-device can read: the answers built in bus_binding_core.cpp carry the mark as part of their text. */
 
 bool bus_binding_on_bus_value(const char* ns, int kind, double num, bool b,
                               const char* str) {
@@ -545,8 +531,7 @@ bool bus_binding_on_bus_value(const char* ns, int kind, double num, bool b,
     if (p.status != BindParse::Ok) {
         ESP_LOGE(TAG, "%s REFUSED: %s", ns, p.error);
         char msg[96];
-        snprintf(msg, sizeof(msg), "bus REFUSED: %s", p.error);
-        ack(msg);
+        if (binding_ack_refused(msg, sizeof(msg), p.error)) ack(msg);
         return true;
     }
 
@@ -583,19 +568,17 @@ bool bus_binding_on_bus_value(const char* ns, int kind, double num, bool b,
         r.state = BindState::Confirmed;
         store_record(target, &r);
         char msg[96];
-        snprintf(msg, sizeof(msg), "bus=%s cached (global; per-device pinned)",
-                 newb.name);
-        if (p.unknown_key) ack_mark_unknown_key(msg, sizeof(msg));
-        ack(msg);
-        ESP_LOGI(TAG, "%s", msg);
+        if (binding_ack_cached(msg, sizeof(msg), newb.name, p.unknown_key)) {
+            ack(msg);
+            ESP_LOGI(TAG, "%s", msg);
+        }
         return true;
     }
 
     /* the target IS active — run the commit-confirmed arm decision */
-    char ackbuf[96];
-    BindArm a = binding_arm_trial(&r, &newb, ackbuf, sizeof(ackbuf));
-    if (p.unknown_key) ack_mark_unknown_key(ackbuf, sizeof(ackbuf));
-    ack(ackbuf);
+    char ackbuf[96] = "";
+    BindArm a = binding_arm_trial(&r, &newb, ackbuf, sizeof(ackbuf), p.unknown_key);
+    if (ackbuf[0]) ack(ackbuf);
     switch (a) {
         case BindArm::Armed:
             /* persist the trial and RESTART onto it ([CXC-REPOINT-COMMIT-

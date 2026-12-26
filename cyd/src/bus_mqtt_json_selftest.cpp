@@ -9,7 +9,9 @@
  */
 #include "bus_mqtt_json.h"
 #include "bus_text_refusal.h"
+#include "json_text_corpus_generated.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -23,6 +25,162 @@ static const char* kSrc = "cyd-display";
 static int fixed_part(const char* ns) {
     char b[512];
     return bus_mqtt_state_text(b, sizeof b, ns, "", kSrc, 1);
+}
+
+/* ---- escaping, the other half of the rule: what goes in is valid JSON, and what is valid JSON comes out whole ---- */
+
+static std::string read_back(const std::string& literal_body, BusJsonRead* why = nullptr) {
+    char buf[1100];
+    const std::string lit = "\"" + literal_body + "\"";
+    const BusJsonRead r = bus_json_read(lit.c_str(), buf, sizeof buf);
+    if (why) *why = r;
+    return r == BusJsonRead::Ok ? std::string(buf) : std::string("<not read>");
+}
+
+static void json_text_corpus() {
+    for (int i = 0; i < kJsonTextCaseCount; i++) {
+        const JsonTextCase& c = kJsonTextCases[i];
+        char payload[1100];
+        const int n = bus_mqtt_state_text(payload, sizeof payload, kJsonCorpusNs, c.text, kJsonCorpusSrc, kJsonCorpusSeq);
+        CHECK(n > 0 && (size_t)n == strlen(payload));
+        if (!(n > 0 && std::string(payload) == c.message)) {
+            printf("  case %d: board '%s'\n          Python '%s'\n", i, payload, c.message);
+        }
+        CHECK(n > 0 && std::string(payload) == c.message);          /* byte for byte what json.dumps writes */
+        /* board to board: the value read out of the message is the text that went in */
+        const char* val = strstr(payload, "\"val\":");
+        CHECK(val != nullptr);
+        if (val) {
+            char buf[1100];
+            CHECK(bus_json_read(val + 6, buf, sizeof buf) == BusJsonRead::Ok && std::string(buf) == c.text);
+        }
+        /* Python to board: both spellings Python writes give the text back */
+        CHECK(read_back(c.escaped) == c.text);
+        CHECK(read_back(c.ascii) == c.text);
+        /* the name goes through the same escape */
+        char nsmsg[1100];
+        const int m = bus_mqtt_state_text(nsmsg, sizeof nsmsg, c.text, "x", kJsonCorpusSrc, 1);
+        CHECK(m > 0 && strstr(nsmsg, (std::string("{\"ns\":\"") + c.escaped + "\",").c_str()) == nsmsg);
+        const int k = bus_mqtt_state_text(nsmsg, sizeof nsmsg, "n", "x", c.text, 1);
+        CHECK(k > 0 && strstr(nsmsg, (std::string("\"src\":\"") + c.escaped + "\",").c_str()) != nullptr);
+    }
+}
+
+static void utf8_against_python() {
+    for (int i = 0; i < kJsonRawCaseCount; i++) {
+        const JsonRawCase& c = kJsonRawCases[i];
+        CHECK(bus_utf8_valid(c.bytes, strlen(c.bytes)) == (c.valid != 0));
+        char payload[256];
+        const int n = bus_mqtt_state_text(payload, sizeof payload, "n", c.bytes, "s", 1);
+        if (c.valid) CHECK(n > 0);
+        else CHECK(n == kBusJsonInvalidText && !bus_fits(n, sizeof payload));
+        const int t = bus_mqtt_state_text(payload, sizeof payload, c.bytes, "v", "s", 1);
+        CHECK(c.valid ? t > 0 : t == kBusJsonInvalidText);           /* a name too */
+        char topic[128];
+        const int q = bus_mqtt_topic(topic, sizeof topic, "composeio", c.bytes);
+        CHECK(c.valid ? q > 0 : q == kBusJsonInvalidText);
+        BusJsonRead why;
+        read_back(std::string(c.bytes), &why);                       /* raw bytes in a literal */
+        CHECK(c.valid ? why == BusJsonRead::Ok : why == BusJsonRead::BadText);
+    }
+}
+
+static void room_after_escaping() {
+    const char* ns = "_device/cyd-display/status";
+    const int fixed = fixed_part(ns);
+    const size_t room = 255 - (size_t)fixed;
+    /* every quote takes two bytes: room/2 quotes fit, one more does not; a control character takes six */
+    for (const char* ch : {"\"", "\\", "\n", "\x01"}) {
+        const size_t each = (ch[0] == '\x01') ? 6 : 2;
+        const size_t fits = room / each;
+        for (size_t count : {fits, fits + 1}) {
+            std::string v;
+            for (size_t k = 0; k < count; k++) v += ch;
+            char payload[256];
+            const int n = bus_mqtt_state_text(payload, sizeof payload, ns, v.c_str(), kSrc, 1);
+            CHECK(n == fixed + (int)(count * each));                 /* the size after escaping */
+            CHECK(bus_fits(n, sizeof payload) == (count == fits));
+            if (count == fits) CHECK(payload[n - 1] == '}' && read_back(std::string(payload + strlen("{\"ns\":\"") + strlen(ns) + strlen("\",\"type\":\"state\",\"val\":\""), count * each)) == v);
+        }
+    }
+    /* the same text a valid reader takes back: the escaped form of every byte value that is a control character */
+    for (int c = 1; c < 32; c++) {
+        char one[2] = {(char)c, 0};
+        char payload[256];
+        CHECK(bus_mqtt_state_text(payload, sizeof payload, ns, one, kSrc, 1) > 0);
+        const char* val = strstr(payload, "\"val\":");
+        char buf[8];
+        CHECK(val && bus_json_read(val + 6, buf, sizeof buf) == BusJsonRead::Ok && buf[0] == (char)c && buf[1] == 0);
+    }
+}
+
+static void numbers_and_topics() {
+    char payload[256];
+    CHECK(bus_mqtt_state_number(payload, sizeof payload, "n", NAN, "s", 1) == kBusJsonNotFinite);
+    CHECK(bus_mqtt_state_number(payload, sizeof payload, "n", INFINITY, "s", 1) == kBusJsonNotFinite);
+    CHECK(bus_mqtt_state_number(payload, sizeof payload, "n", -INFINITY, "s", 1) == kBusJsonNotFinite);
+    CHECK(!bus_fits(kBusJsonNotFinite, 256));
+    CHECK(bus_mqtt_state_number(payload, sizeof payload, "n", -0.5, "s", 1) > 0 && strstr(payload, "\"val\":-0.5,"));
+    CHECK(bus_mqtt_state_number(payload, sizeof payload, "n\"q", 3, "s", 1) > 0 && strstr(payload, "{\"ns\":\"n\\\"q\",") == payload);
+    char topic[128];
+    CHECK(bus_mqtt_topic(topic, sizeof topic, "composeio", "a/+/b") == kBusTopicWildcard && topic[0] == 0);
+    CHECK(bus_mqtt_topic(topic, sizeof topic, "composeio", "a#") == kBusTopicWildcard);
+    CHECK(bus_mqtt_topic(topic, sizeof topic, "composeio", "a\"b") > 0 && !strcmp(topic, "composeio/global/a\"b"));
+    CHECK(bus_mqtt_topic(topic, sizeof topic, "composeio", "caf\xc3\xa9") > 0);
+    /* the reason survives to the line: the sender is told which part, and why */
+    int needed = 0; size_t rm = 0; bool say = false;
+    BusTextRefusals r;
+    CHECK(!bus_mqtt_send_ok(r, 1, kBusJsonInvalidText, 256, 10, 128, &needed, &rm, &say) && needed == kBusJsonInvalidText && say && r.total == 1);
+    CHECK(!bus_mqtt_send_ok(r, 2, 10, 256, kBusTopicWildcard, 128, &needed, &rm, &say) && needed == kBusTopicWildcard && !say && r.total == 2);
+}
+
+static void reader_escapes() {
+    struct { const char* body; const char* want; } ok[] = {
+        {"\\u0041", "A"}, {"\\u00e9", "\xc3\xa9"}, {"\\u00E9", "\xc3\xa9"}, {"\\u20ac", "\xe2\x82\xac"},
+        {"\\ud83d\\ude00", "\xf0\x9f\x98\x80"}, {"\\uD83D\\uDE00", "\xf0\x9f\x98\x80"},
+        {"\\b", "\b"}, {"\\f", "\f"}, {"\\r", "\r"}, {"\\n", "\n"}, {"\\t", "\t"}, {"\\/", "/"},
+        {"\\\"", "\""}, {"\\\\", "\\"}, {"\\u0001", "\x01"}, {"\\u001f", "\x1f"}, {"\\u007f", "\x7f"},
+        {"a\\u0062c", "abc"}, {"", ""},
+    };
+    for (auto& c : ok) {
+        BusJsonRead why;
+        const std::string got = read_back(c.body, &why);
+        if (got != c.want) printf("  reader: '%s' gave '%s' (%d)\n", c.body, got.c_str(), (int)why);
+        CHECK(why == BusJsonRead::Ok && got == c.want);
+    }
+    const char* bad[] = {
+        "\\u0000", "\\u00", "\\u00zz", "\\u", "\\ud83d", "\\ud83dx", "\\ud83d\\u0041", "\\ude00", "\\x41", "\\a", "\\0", "\\'",
+        "\\ud83d\\ude0", "\\U0041", "\\ud83dxxdc00", "\\ud83d\\ue000", "\\ud83d\\udc00x\\u00",
+    };
+    for (const char* b : bad) {
+        BusJsonRead why = BusJsonRead::Ok;
+        read_back(b, &why);
+        if (why != BusJsonRead::BadEscape && why != BusJsonRead::Unterminated) printf("  reader accepted '%s' (%d)\n", b, (int)why);
+        CHECK(why == BusJsonRead::BadEscape || why == BusJsonRead::Unterminated);
+    }
+    /* \u0000 in particular: a C string cannot hold it, so it is refused, and never ends the text early */
+    { BusJsonRead why; read_back("ab\\u0000cd", &why); CHECK(why == BusJsonRead::BadEscape); }
+    /* a backslash that ends the input: the literal does not end */
+    { char buf[16]; CHECK(bus_json_read("\"abc\\", buf, sizeof buf) == BusJsonRead::Unterminated); }
+    /* the room is counted in bytes of the result: \u20ac is three */
+    { char buf[3];  CHECK(bus_json_read("\"\\u20ac\"", buf, sizeof buf) == BusJsonRead::TooLong); }
+    { char buf[4];  CHECK(bus_json_read("\"\\u20ac\"", buf, sizeof buf) == BusJsonRead::Ok && !strcmp(buf, "\xe2\x82\xac")); }
+    { char buf[4];  CHECK(bus_json_read("\"\\ud83d\\ude00\"", buf, sizeof buf) == BusJsonRead::TooLong); }
+    { char buf[5];  CHECK(bus_json_read("\"\\ud83d\\ude00\"", buf, sizeof buf) == BusJsonRead::Ok); }
+    { char buf[3];  CHECK(bus_json_read("\"\\u0041\\u0042\"", buf, sizeof buf) == BusJsonRead::Ok && !strcmp(buf, "AB")); }
+    { char buf[3];  CHECK(bus_json_read("\"\\u0041\\u0042C\"", buf, sizeof buf) == BusJsonRead::TooLong); }
+    /* the edge with plain characters: cap - 1 bytes fit, one more does not */
+    for (size_t cap : {2, 3, 8, 64}) {
+        std::string whole(cap - 1, 'a'), over(cap, 'a');
+        char buf[80];
+        CHECK(bus_json_read(("\"" + whole + "\"").c_str(), buf, cap) == BusJsonRead::Ok && std::string(buf) == whole);
+        CHECK(bus_json_read(("\"" + over + "\"").c_str(), buf, cap) == BusJsonRead::TooLong);
+    }
+    /* the wrapper keeps its old contract */
+    { char buf[8]; bool too_long = true; CHECK(bus_json_string("\"\\u0041\"", buf, sizeof buf, &too_long) && !too_long && !strcmp(buf, "A")); }
+    { char buf[2]; bool too_long = false; CHECK(!bus_json_string("\"ab\"", buf, sizeof buf, &too_long) && too_long); }
+    { char buf[8]; bool too_long = true; CHECK(!bus_json_string("\"\\u00zz\"", buf, sizeof buf, &too_long) && !too_long); }
+    { char buf[8]; CHECK(bus_json_read("12", buf, sizeof buf) == BusJsonRead::NotString && bus_json_read(nullptr, buf, sizeof buf) == BusJsonRead::NotString); }
 }
 
 int main() {
@@ -95,6 +253,11 @@ int main() {
         bus_mqtt_send_ok(r, 1000 + kBusRefusalLogIntervalUs, 999, 256, 10, 128, &needed, &rm, &say);
         CHECK(r.total == 51 && say);
     }
+    json_text_corpus();
+    utf8_against_python();
+    room_after_escaping();
+    numbers_and_topics();
+    reader_escapes();
     printf("native_mqtt_json: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

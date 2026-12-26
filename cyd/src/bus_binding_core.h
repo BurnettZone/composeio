@@ -178,7 +178,16 @@ enum class BindArm : uint8_t {
  * every Refused/NoOp the record is UNTOUCHED.  `ack` (<=96) receives the
  * human status line ([CXC-REPOINT-*] ack contract). */
 BindArm binding_arm_trial(BindRecord* r, const BusBinding* newb,
-                          char* ack, size_t ack_cap);
+                          char* ack, size_t ack_cap, bool unknown_key = false);
+
+/* The answers the chip code publishes on the status name, built here so that the host tests run the very text.  Each
+ * is whole and fits the room of an acknowledgement (bus_ack.h), or is the form without the echo (the name's length
+ * instead).  They return the length written; 0 means nothing fits and nothing is to be published. */
+static constexpr char kBindAckUnknownKey[] = " (UNKNOWN KEY IGNORED)";
+size_t binding_ack_reverted(char* out, size_t cap, const char* name, const char* reason);
+size_t binding_ack_confirmed(char* out, size_t cap, const char* name, bool store_required, const char* note);
+size_t binding_ack_cached(char* out, size_t cap, const char* name, bool unknown_key);
+size_t binding_ack_refused(char* out, size_t cap, const char* error);
 
 /* The trial boot confirmed BOTH planes ([CXC-REPOINT-CONFIRM]): state<-
  * confirmed, the consecutive-revert counter resets, `prev` is RETAINED as the

@@ -11,8 +11,9 @@
  * counter (bus_mqtt_drop_oversize below); its log line can say only what is known at that point: the topic it came
  * on and its size.  A message that arrives in parts is counted once, at its first part.
  *
- * bus_json_string is the MQTT string reader, here (and not in bus_mqtt.cpp) so that its edge is tested on the host:
- * `cap` bytes with the terminator hold `cap - 1` text bytes; one more is refused, never cut.
+ * bus_json_string is the MQTT string reader (the reading itself is in bus_json_text.h), here (and not in
+ * bus_mqtt.cpp) so that its edge is tested on the host: `cap` bytes with the terminator hold `cap - 1` text bytes; one
+ * more is refused, never cut.
  * Pure C++ (no ESP-IDF).
  */
 #ifndef BUS_TEXT_REFUSAL_H
@@ -20,6 +21,8 @@
 
 #include <cstddef>
 #include <cstdint>
+
+#include "bus_json_text.h"
 
 static constexpr int64_t kBusRefusalLogIntervalUs = 10 * 1000000LL;
 
@@ -82,30 +85,15 @@ inline void bus_topic_for_log(const char* topic, int topic_len, char* out, size_
     out[n] = '\0';
 }
 
-/* Copy the JSON string literal at *p* into buf (unescaping \" \\ \/; other escapes copied through).  Returns false if
- * it is not a string, does not end, or does not fit `cap - 1` bytes; *too_long (when given) says it was the last: the
- * literal was well formed up to the room and had more text, and buf then holds the head of it, which the caller must
- * not use. */
+/* Copy the JSON string literal at p into buf (every JSON escape is understood: bus_json_text.h).  Returns false if it
+ * is not a string, does not end, has an escape or bytes that cannot be taken, or does not fit `cap - 1` bytes;
+ * *too_long (when given) says it was the last: the literal was well formed up to the room and had more text.  buf is
+ * empty after any refusal of a string literal that was begun, and untouched when there was no string literal at p (see
+ * bus_json_read).  bus_json_read says which of the reasons it was. */
 inline bool bus_json_string(const char* p, char* buf, size_t cap, bool* too_long = nullptr) {
-    if (too_long) *too_long = false;
-    if (!p || *p != '"' || cap == 0) return false;
-    p++;
-    size_t n = 0;
-    while (*p && *p != '"' && n + 1 < cap) {
-        char c = *p;
-        if (c == '\\' && p[1]) {
-            p++;
-            c = *p;
-            if (c == 'n') c = '\n';
-            else if (c == 't') c = '\t';
-        }
-        buf[n++] = c;
-        p++;
-    }
-    buf[n] = '\0';
-    if (*p == '"') return true;
-    if (too_long && *p) *too_long = true;
-    return false;
+    const BusJsonRead r = bus_json_read(p, buf, cap);
+    if (too_long) *too_long = (r == BusJsonRead::TooLong);
+    return r == BusJsonRead::Ok;
 }
 
 #endif /* BUS_TEXT_REFUSAL_H */

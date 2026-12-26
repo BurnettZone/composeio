@@ -10,6 +10,8 @@
 
 #include "bus_binding_core.h"
 
+#include "bus_ack.h"
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -138,12 +140,18 @@ BindParseResult binding_parse(const char* payload) {
             return r;
         }
 
+        /* The same for the label: a name kept cut is a different name, and the answer would echo it as if it were
+         * the one that was sent. */
+        if (strcmp(key, "bus") == 0 && vlen >= kBindNameMax) {
+            snprintf(r.error, sizeof(r.error), "bus= too long (>=%u B) — refused", (unsigned)kBindNameMax);
+            return r;
+        }
+
         char val[kBindUriMax];
         copy_bounded(val, sizeof(val), vstart, vlen);
 
         if (strcmp(key, "bus") == 0) {
-            copy_bounded(r.fields.name, sizeof(r.fields.name), vstart,
-                         vlen < kBindNameMax - 1 ? vlen : kBindNameMax - 1);
+            copy_bounded(r.fields.name, sizeof(r.fields.name), vstart, vlen);
             r.has_name = true;
         } else if (strcmp(key, "mqtt") == 0) {
             if (!uri_valid(val, "mqtt://")) {
@@ -284,8 +292,17 @@ static uint32_t sat_inc_u32(uint32_t v) {
     return v == 0xFFFFFFFFu ? v : v + 1;
 }
 
+/* "bus=<name><tail>[ (UNKNOWN KEY IGNORED)]": the mark is part of the answer, so the name is what gives way when
+ * the whole does not fit (bus_ack.h). */
+static void arm_ack(char* ack, size_t ack_cap, const char* name, const char* tail, bool unknown_key) {
+    if (!ack || !ack_cap) return;
+    char full[112];
+    snprintf(full, sizeof(full), "%s%s", tail, unknown_key ? kBindAckUnknownKey : "");
+    bus_ack_echo(ack, ack_cap, "bus", "=", name, strlen(name), full);
+}
+
 BindArm binding_arm_trial(BindRecord* r, const BusBinding* newb,
-                          char* ack, size_t ack_cap) {
+                          char* ack, size_t ack_cap, bool unknown_key) {
     if (!r || !newb) {
         if (ack && ack_cap) snprintf(ack, ack_cap, "bus REFUSED (null)");
         return BindArm::RefusedTrial;
@@ -297,18 +314,18 @@ BindArm binding_arm_trial(BindRecord* r, const BusBinding* newb,
      * REFUSED, not queued — accepting it would overwrite prev (the last
      * known-good) with the trial binding and make the device strandable. */
     if (r->state == BindState::Trial) {
-        if (ack && ack_cap)
-            snprintf(ack, ack_cap, "bus=%s REFUSED (trial in progress, seq %lu)",
-                     newb->name, (unsigned long)r->seq);
+        char tail[64];
+        snprintf(tail, sizeof(tail), " REFUSED (trial in progress, seq %lu)", (unsigned long)r->seq);
+        arm_ack(ack, ack_cap, newb->name, tail, unknown_key);
         return BindArm::RefusedTrial;
     }
 
     /* [CXC-REPOINT-BOUNCE] a latched-denied target is refused until a
      * DIFFERENT target (or the button) clears the latch. */
     if (r->deny != 0 && r->deny == newfp) {
-        if (ack && ack_cap)
-            snprintf(ack, ack_cap, "bus=%s REFUSED (3 reverts: %s)",
-                     newb->name, r->why[0] ? r->why : "unreachable");
+        char tail[64];
+        snprintf(tail, sizeof(tail), " REFUSED (3 reverts: %s)", r->why[0] ? r->why : "unreachable");
+        arm_ack(ack, ack_cap, newb->name, tail, unknown_key);
         return BindArm::RefusedDeny;
     }
 
@@ -317,8 +334,7 @@ BindArm binding_arm_trial(BindRecord* r, const BusBinding* newb,
      * what makes a RETAINED fact safe to re-deliver on every reconnect. */
     if (r->state == BindState::Confirmed &&
         binding_addresses_equal(&r->cur, newb)) {
-        if (ack && ack_cap)
-            snprintf(ack, ack_cap, "bus=%s unchanged (no-op)", newb->name);
+        arm_ack(ack, ack_cap, newb->name, " unchanged (no-op)", unknown_key);
         return BindArm::NoOp;
     }
 
@@ -329,9 +345,9 @@ BindArm binding_arm_trial(BindRecord* r, const BusBinding* newb,
     r->cur = *newb;
     r->state = BindState::Trial;
     r->seq++;
-    if (ack && ack_cap)
-        snprintf(ack, ack_cap, "bus=%s trial (seq %lu)", newb->name,
-                 (unsigned long)r->seq);
+    char tail[32];
+    snprintf(tail, sizeof(tail), " trial (seq %lu)", (unsigned long)r->seq);
+    arm_ack(ack, ack_cap, newb->name, tail, unknown_key);
     return BindArm::Armed;
 }
 
@@ -400,6 +416,39 @@ bool binding_confirm_ready(const BindConfirmGate* g) {
 /* ------------------------------------------------------------------ */
 /* [CXC-REPOINT-REVERT] the reason a trial reverts                     */
 /* ------------------------------------------------------------------ */
+
+size_t binding_ack_reverted(char* out, size_t cap, const char* name, const char* reason) {
+    /* A reason that does not fit the tail is not shown cut: the answer says how long it was. */
+    const char* why = reason ? reason : "timeout";
+    char tail[40];
+    int n = snprintf(tail, sizeof(tail), ": %s", why);
+    if (n < 0 || (size_t)n >= sizeof(tail)) snprintf(tail, sizeof(tail), ": (reason of %lu bytes)", (unsigned long)strlen(why));
+    return bus_ack_echo(out, cap, "bus REVERTED from", " ", name, name ? strlen(name) : 0, tail);
+}
+
+size_t binding_ack_confirmed(char* out, size_t cap, const char* name, bool store_required, const char* note) {
+    char tail[64];
+    if (store_required) {
+        snprintf(tail, sizeof(tail), " confirmed");
+    } else {
+        /* A note that does not fit the tail is not shown cut: the answer says how long it was. */
+        const char* shown = note && note[0] ? note : "bus";
+        int n = snprintf(tail, sizeof(tail), " confirmed (broker only, config_source=%s)", shown);
+        if (n < 0 || (size_t)n >= sizeof(tail))
+            snprintf(tail, sizeof(tail), " confirmed (broker only, config_source=(note of %lu bytes))", (unsigned long)strlen(shown));
+    }
+    return bus_ack_echo(out, cap, "bus", "=", name, name ? strlen(name) : 0, tail);
+}
+
+size_t binding_ack_cached(char* out, size_t cap, const char* name, bool unknown_key) {
+    char tail[72];
+    snprintf(tail, sizeof(tail), " cached (global; per-device pinned)%s", unknown_key ? kBindAckUnknownKey : "");
+    return bus_ack_echo(out, cap, "bus", "=", name, name ? strlen(name) : 0, tail);
+}
+
+size_t binding_ack_refused(char* out, size_t cap, const char* error) {
+    return bus_ack_echo(out, cap, "bus REFUSED", ": ", error, error ? strlen(error) : 0, "");
+}
 
 const char* binding_default_reason(bool store_required, bool store_ok,
                                    bool echo_ok) {
