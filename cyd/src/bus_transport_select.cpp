@@ -28,6 +28,7 @@
  * requires writing NVS by some other means.
  */
 
+#include "bus_ack.h"
 #include "bus_transport.h"
 #include "bus_can.h"
 #include "bus_mqtt.h"
@@ -282,6 +283,7 @@ bool bus_transport_on_bus_value(const char* ns, int kind, double num,
      * that silently did nothing would leave the operator debugging a link
      * that was never reconfigured. */
     char name[16] = "";
+    size_t name_len = 0;                /* the whole word the operator sent, also when it is longer than `name` */
     int32_t port = -1, tx = -1, rx = -1, baud = -1, bitrate = -1;
     int32_t listen = -1;                /* CAN only; -1 = not mentioned */
     bool bad_key = false;
@@ -289,9 +291,12 @@ bool bus_transport_on_bus_value(const char* ns, int kind, double num,
         const char* p = str;
         while (*p == ' ') p++;
         size_t n = 0;
-        while (p[n] && p[n] != ' ' && n < sizeof(name) - 1) n++;
-        memcpy(name, p, n);
-        name[n] = '\0';
+        while (p[n] && p[n] != ' ') n++;
+        name_len = n;
+        if (n < sizeof(name)) {             /* a longer word is refused below: never kept cut, never echoed cut */
+            memcpy(name, p, n);
+            name[n] = '\0';
+        }
         p += n;
         while (*p) {
             while (*p == ' ') p++;
@@ -327,6 +332,17 @@ bool bus_transport_on_bus_value(const char* ns, int kind, double num,
         }
     }
 
+    if (name_len >= sizeof(name)) {
+        /* A name this long is no transport.  Nothing is applied (the wiring keys of a refused command are not
+         * stored) and the answer says how long the word was instead of echoing a cut one. */
+        ESP_LOGE(TAG, "%s: a transport name of %u bytes is refused (the longest known is %u)", s_ctrl_ns,
+                 (unsigned)name_len, (unsigned)(sizeof(name) - 1));
+        char refused[96];
+        if (bus_ack_selected(refused, sizeof(refused), "transport", nullptr, name_len, false, false) && s_status_ns[0])
+            bus_transport().publish_state(s_status_ns, refused);
+        return true;
+    }
+
     /* Wiring is stored against the transport BEING SELECTED.  `tx`/`rx` mean
      * different pins on a UART and on TWAI, and writing both sets from one
      * command would silently re-pin a link the operator did not mention. */
@@ -349,13 +365,9 @@ bool bus_transport_on_bus_value(const char* ns, int kind, double num,
                      "transport '%s'", s_ctrl_ns, name);
     }
 
-    char ack[64];
-    if (bus_transport_set_selection(name)) {
-        snprintf(ack, sizeof(ack), "transport=%s next boot%s", name,
-                 bad_key ? " (UNKNOWN KEY IGNORED)" : "");
-    } else {
-        snprintf(ack, sizeof(ack), "transport=%s REFUSED", name);
-    }
-    if (s_status_ns[0]) bus_transport().publish_state(s_status_ns, ack);
+    char ack[96];
+    const bool ok = bus_transport_set_selection(name);
+    if (bus_ack_selected(ack, sizeof(ack), "transport", name, name_len, ok, ok && bad_key) && s_status_ns[0])
+        bus_transport().publish_state(s_status_ns, ack);
     return true;
 }

@@ -15,6 +15,7 @@
  * why on every attempt, and it keeps its radio up so it can be repaired.
  */
 
+#include "bus_ack.h"
 #include "config_source.h"
 #include "config_chunk.h"
 #include "config_cache_rule.h"
@@ -216,12 +217,10 @@ bool config_source_on_bus_value(const char* ns, int kind, double num, bool b,
         return true;
     }
 
-    char ack[80];
-    if (config_source_set_selection(str))
-        snprintf(ack, sizeof(ack), "config_source=%s next boot", str);
-    else
-        snprintf(ack, sizeof(ack), "config_source=%s REFUSED", str);
-    if (s_status_ns[0] && s_publish) s_publish(s_status_ns, ack);
+    char ack[96];
+    const bool ok = config_source_set_selection(str);
+    if (bus_ack_selected(ack, sizeof(ack), "config_source", str, strlen(str), ok, false) && s_status_ns[0] && s_publish)
+        s_publish(s_status_ns, ack);
     return true;
 }
 
