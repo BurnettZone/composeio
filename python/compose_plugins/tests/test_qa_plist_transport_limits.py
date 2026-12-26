@@ -324,62 +324,132 @@ def _sink_call(url, ctx, timeout_s, max_bytes=8 << 20):
         return (exc.code, bytes(got))
 
 
+# REQ-PLIST-TRANSPORT: the deadline covers connect, TLS, headers and body, so it runs from
+# the CALL. The tests at the deadline therefore time the server's bytes from the call's start
+# (the client's clock, read in this same process), never from when the server begins to answer:
+# a time counted from the handler leaves out connect, TLS and the request, and a margin left
+# after them measures the machine (with 0.15 s added to each connect, such a test timed out every call).
+# Every connect attempt is also slowed (slow_connect), so setup is a real part of the budget.
+@pytest.fixture
+def slow_connect(monkeypatch):
+    """``slow_connect(s)``: each connect attempt of the transport waits ``s`` first, inside the
+    deadline (a slow runner's connect). Returns ``s``."""
+    real = pl._Deadline.connect
+
+    def slowed(seconds):
+        def connect(self, address, timeout, source_address=None):
+            time.sleep(seconds)
+            return real(self, address, timeout, source_address)
+        monkeypatch.setattr(pl._Deadline, "connect", connect)
+        return seconds
+    return slowed
+
+
+class _Calls:
+    """One record per call, keyed by the request path ``/c<n>``: when the call began, when the
+    server's handler began, and when its last byte was sent, all on time.monotonic()."""
+
+    def __init__(self):
+        self.rec = {}
+
+    def begin(self, n, **plan):
+        self.rec[n] = dict(plan, t0=time.monotonic())
+        return n
+
+    def of(self, path):
+        return self.rec[int(path.strip("/c"))]
+
+    @staticmethod
+    def until(r, offset):
+        """Sleeps until ``offset`` s after the call began."""
+        time.sleep(max(0.0, r["t0"] + offset - time.monotonic()))
+
+
 @pytest.mark.parametrize("framing", ["content-length", "close", "chunked"])
-def test_sweep_around_deadline(pki, ctx, framing):
-    """The server sends a 256 KiB body in two halves: the second at delay d, for d around the deadline (0.5 s).
+def test_sweep_around_deadline(pki, ctx, slow_connect, framing):
+    """The server sends a 256 KiB body in two halves: the second at d s after the call began,
+    for d around the deadline (0.5 s), with each connect taking 0.15 s of it.
     Every outcome must be ('ok', the whole body) or ('timeout', anything); never ok with a short body."""
+    connect_s = slow_connect(0.15)
     body = os.urandom(256 * 1024)
-    cell = {"d": 0.0}
+    calls = _Calls()
 
     def h(sv, s, p):
+        r = calls.of(p)
+        r["handler"] = time.monotonic()
         half = len(body) // 2
         if framing == "content-length":
             send(s, head(200, [("Content-Length", len(body))]) + body[:half])
-            time.sleep(cell["d"])
+            calls.until(r, r["d"])
             send(s, body[half:])
         elif framing == "chunked":
             send(s, head(200, [("Transfer-Encoding", "chunked")]) + f"{half:x}\r\n".encode() + body[:half] + b"\r\n")
-            time.sleep(cell["d"])
+            calls.until(r, r["d"])
             rest = body[half:]
             send(s, f"{len(rest):x}\r\n".encode() + rest + b"\r\n0\r\n\r\n")
         else:
             send(s, head(200) + body[:half])
-            time.sleep(cell["d"])
+            calls.until(r, r["d"])
             send(s, body[half:])
     srv = Srv(pki, h)
     outcomes = {}
     for i in range(0, 41):
-        d = 0.30 + i * 0.01           # 0.30 .. 0.70 against a 0.5 s deadline
-        cell["d"] = d
-        code, got = _sink_call(srv.url(), ctx, 0.5)
+        d = 0.30 + i * 0.01           # 0.30 .. 0.70 s from the call's start, against a 0.5 s deadline
+        n = calls.begin(i, d=d)
+        code, got = _sink_call(srv.url(f"/c{n}"), ctx, 0.5)
         if code == "ok":
             assert got == body, f"short body taken as whole at d={d}: {len(got)}"
         else:
             assert code == "timeout", (d, code)
         outcomes[round(d, 2)] = code
     print(f"\n[sweep {framing}] " + " ".join(f"{d}:{c[0]}" for d, c in outcomes.items()))
+    # the slowed connect was inside what this test counts (the instrument's own control)
+    assert calls.rec[0]["handler"] - calls.rec[0]["t0"] >= connect_s
     # sanity: well before the deadline it is read; well after it is a timeout
     assert outcomes[0.3] == "ok" and outcomes[0.7] == "timeout"
     srv.close()
 
 
-def test_completes_just_before_deadline_never_timeout(pki, ctx):
-    """Body completes at 0.85 s of a 1.0 s deadline (15% margin), 30 runs: always ok and whole."""
+def test_completes_just_before_deadline_never_timeout(pki, ctx, slow_connect):
+    """The last byte of a body is sent 0.85 s after the call began, against a 1.0 s deadline,
+    with every connect taking 0.3 s of it: 30 runs, always ok and whole. The same body with its
+    last byte sent at 1.15 s: 10 runs, always timeout, within the limit plus 1 s. Times count
+    from the call's start, the point the deadline runs from (REQ-PLIST-TRANSPORT)."""
+    connect_s = slow_connect(0.3)
     body = os.urandom(64 * 1024)
+    calls = _Calls()
 
     def h(sv, s, p):
+        r = calls.of(p)
+        r["handler"] = time.monotonic()
         send(s, head(200, [("Content-Length", len(body))]) + body[:-1])
-        time.sleep(0.85)
+        calls.until(r, r["last_at"])
+        r["sent"] = time.monotonic() - r["t0"]
         send(s, body[-1:])
     srv = Srv(pki, h)
-    bad = []
-    for _ in range(30):
-        code, got = _sink_call(srv.url(), ctx, 1.0)
-        if code != "ok" or got != body:
-            bad.append((code, len(got)))
-    print(f"\n[0.85 of 1.0 s, 30 runs] bad={bad}")
-    assert not bad
+    in_time, late = [], []
+    for n in range(40):
+        last_at = 0.85 if n < 30 else 1.15
+        calls.begin(n, last_at=last_at)
+        t = time.monotonic()
+        code, got = _sink_call(srv.url(f"/c{n}"), ctx, 1.0)
+        (in_time if n < 30 else late).append((n, code, len(got), time.monotonic() - t))
     srv.close()
+    # the test's own preconditions: the slowed connect was inside what it counts, and every
+    # in-time last byte really left the server in time (a sleep that overran is not a code fault)
+    setup = [calls.rec[n]["handler"] - calls.rec[n]["t0"] for n, *_ in in_time]
+    assert min(setup) >= connect_s, setup
+    sent = [calls.rec[n].get("sent") for n, *_ in in_time]
+    assert all(x is not None and x < 0.95 for x in sent), sent
+    bad = [(code, size) for _, code, size, _ in in_time if code != "ok" or size != len(body)]
+    print(f"\n[last byte at 0.85 of 1.0 s, 0.3 s connect, 30 runs] setup max={max(setup):.3f} "
+          f"last byte sent max={max(sent):.3f} bad={bad}")
+    assert not bad
+    not_timeout = [(code, size) for _, code, size, _ in late if code != "timeout"]
+    slow = [round(el, 3) for *_, el in late if el >= 2.0]
+    print(f"[last byte at 1.15 of 1.0 s, 10 runs] not timeout={not_timeout} over 2 s={slow}")
+    assert not not_timeout, "a body whose last byte came after the deadline was taken"
+    assert not slow, slow
 
 
 def test_server_sends_exactly_at_deadline_then_closes(pki, ctx):
