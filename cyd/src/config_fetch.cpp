@@ -6,6 +6,7 @@
 #include "wifi_config.h"
 #include "bus_binding.h"   /* [CXC-REPOINT] active-tier store URL, not the #define */
 #include "store_paths.h"   /* [SPEC:CXC-STORE] the one place store paths are built */
+#include "config_fallback.h"   /* config_body_usable */
 
 #include <cstdio>
 #include <cstdlib>
@@ -188,24 +189,33 @@ char* http_fetch(const char* uri, size_t* out_len, size_t max_len) {
 /* Config fetch (per-device, then default)                             */
 /* ------------------------------------------------------------------ */
 
+/* The two files of a board: its own, then the default (see config_fallback.h, section 3, for when the second is asked).  An answer
+ * 200 with an empty body, or only white space, is a failed fetch and does NOT go on to the default file. */
+static char* get_config_file(const char* uri, size_t* out_len) {
+    char* text = http_fetch(uri, out_len, kMaxConfigBytes);
+    if (text && !config_body_usable(text, *out_len))
+        ESP_LOGW(TAG, "GET %s: answered 200 with an empty body: no scene", uri);
+    return text;
+}
+
 char* config_fetch(size_t* out_len) {
-    char uri[128];
-
-    snprintf(uri, sizeof(uri), "bus://assets/displays/%s.compose.yaml",
-             device_id());
+    char own_uri[128];
+    snprintf(own_uri, sizeof(own_uri), "bus://assets/displays/%s.compose.yaml", device_id());
     ESP_LOGI(TAG, "Fetching config for device '%s'...", device_id());
-    char* cfg = http_fetch(uri, out_len, kMaxConfigBytes);
-    if (cfg) return cfg;
-
 #ifdef QUALIA_DISPLAY
     /* A 240x320 CYD default would be wrong on the 720x720 round panel
      * (and vice versa) — the framebuffer tier gets its own fallback. */
-    ESP_LOGW(TAG, "Per-device config missing; trying displays/default-qualia");
-    snprintf(uri, sizeof(uri),
-             "bus://assets/displays/default-qualia.compose.yaml");
+    static const char* const kDefaultName = "default-qualia";
 #else
-    ESP_LOGW(TAG, "Per-device config missing; trying displays/default");
-    snprintf(uri, sizeof(uri), "bus://assets/displays/default.compose.yaml");
+    static const char* const kDefaultName = "default";
 #endif
-    return http_fetch(uri, out_len, kMaxConfigBytes);
+    return config_pick_scene(
+        [&](size_t* n) { return get_config_file(own_uri, n); },
+        [&](size_t* n) {
+            char uri[128];
+            ESP_LOGW(TAG, "Per-device config missing; trying displays/%s", kDefaultName);
+            snprintf(uri, sizeof(uri), "bus://assets/displays/%s.compose.yaml", kDefaultName);
+            return get_config_file(uri, n);
+        },
+        out_len);
 }

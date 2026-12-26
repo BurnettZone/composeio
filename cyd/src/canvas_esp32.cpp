@@ -540,6 +540,7 @@ void ESP32Canvas::create_surface(int width, int height) {
     _state.font_commp = false;
     _state.opacity = 1.0f;
     _state_depth = 0;
+    _save_overflow = 0;
     _band_y = 0;
     _row_lo = 0;
     _row_hi = kBandHeight - 1;
@@ -780,6 +781,7 @@ void ESP32Canvas::reset_draw_state() {
     _state.font_commp = false;
     _state.opacity = 1.0f;
     _state_depth = 0;
+    _save_overflow = 0;
 }
 
 /* -------------------------------------------------------------------
@@ -1889,15 +1891,23 @@ void ESP32Canvas::set_opacity(float a) {
  * Save / Restore
  * ------------------------------------------------------------------- */
 
+/* Save and restore always pair.  The stack holds kMaxStateDepth states.  A save() past that cannot keep the
+ * state, so it is only counted (_save_overflow), and the restore() that matches it pops nothing: the caller's
+ * older levels are not touched, but what the caller changed between such a save() and its restore() stays
+ * changed.  A restore() with nothing to match does nothing.  Every pass starts with both counts at zero. */
 void ESP32Canvas::save() {
     if (_state_depth < kMaxStateDepth) {
         _state_stack[_state_depth] = _state;
         _state_depth++;
+    } else {
+        _save_overflow++;
     }
 }
 
 void ESP32Canvas::restore() {
-    if (_state_depth > 0) {
+    if (_save_overflow > 0) {
+        _save_overflow--;
+    } else if (_state_depth > 0) {
         _state_depth--;
         _state = _state_stack[_state_depth];
     }
@@ -2341,6 +2351,50 @@ void ESP32Canvas::draw_image(ImageHandle handle, float x, float y,
             put_pixel(col, row, r, g, b, a);
         }
     }
+}
+
+bool ESP32Canvas::get_row_window(int& lo, int& hi) {
+    lo = _row_lo;
+    hi = _row_hi;
+    return true;
+}
+
+bool ESP32Canvas::blit_rows(int x, int y, const PixelRows& rows) {
+    const RowsCheck chk = check_blit_rows(x, y, rows);
+    if (chk != RowsCheck::Ok) return chk == RowsCheck::Empty;
+    if (!_band_buf) return true;
+    /* What the row copy cannot say, fill_rect says: a global opacity below 1 blends, a rounded clip cuts corners. */
+    const bool round_clip = _state.has_clip && _state.clip_radius > 0.0f;
+    if (rows.format != PixelFormat::Rgb565Be || _state.opacity < 0.999f || round_clip) {
+        /* The default draws between save() and restore(), which keep nothing once the stack is full: keep the
+         * state here, in a local copy for the time of the call (a plain copy: numbers and flags, no pointer). */
+        const GraphicsState kept = _state;
+        const bool ok = blit_rows_default(x, y, rows);
+        _state = kept;
+        return ok;
+    }
+
+    /* The pixels kept: inside the picture, the surface, the active rows and the clip.  The clip is read the way
+     * put_pixel and fill_hline read it (the edges cut to whole pixels), so that this and the default agree. */
+    int64_t x0 = x, x1 = (int64_t)x + rows.w;                   /* [x0, x1) */
+    int64_t y0 = y, y1 = (int64_t)y + rows.h;                   /* [y0, y1) */
+    if (_state.has_clip) {
+        x0 = std::max<int64_t>(x0, (int)_state.clip_x);
+        x1 = std::min<int64_t>(x1, (int)(_state.clip_x + _state.clip_w));
+        y0 = std::max<int64_t>(y0, (int)_state.clip_y);
+        y1 = std::min<int64_t>(y1, (int)(_state.clip_y + _state.clip_h));
+    }
+    x0 = std::max<int64_t>(x0, 0);
+    x1 = std::min<int64_t>(x1, _width);
+    y0 = std::max<int64_t>(y0, _row_lo);
+    y1 = std::min<int64_t>(y1, (int64_t)_row_hi + 1);
+    if (x0 >= x1 || y0 >= y1) return true;
+    for (int row = (int)y0; row < (int)y1; ++row) {
+        const uint8_t* src = rows.data + ((size_t)(row - y) * (size_t)rows.w + (size_t)(x0 - x)) * 2;
+        uint16_t* dst = _band_buf + (size_t)(row - _band_y) * _width + (size_t)x0;
+        memcpy(dst, src, (size_t)(x1 - x0) * sizeof(uint16_t));
+    }
+    return true;
 }
 
 void ESP32Canvas::free_image(ImageHandle handle) {

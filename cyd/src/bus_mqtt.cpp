@@ -31,6 +31,7 @@
 #include "freertos/semphr.h"
 
 #include "bus_mailbox.h"
+#include "bus_value_span.h"
 
 static const char* TAG = "bus_mqtt";
 
@@ -83,7 +84,8 @@ static uint32_t s_seq = 0;
  * client subscribes, so the retained-flood width-overflow that silently
  * dropped the 17th arrival is structurally impossible. */
 static constexpr int kMailboxSlots = kMaxSubs + kMaxPersist + 4;
-static BusMailbox<kMailboxSlots> s_mailbox;
+typedef BusEventT<BUS_EVENT_STR_CAP_MQTT> MqttEvent;    /* this transport's own cap (bus_transport.h) */
+static BusMailbox<kMailboxSlots, BUS_MAILBOX_STR_MQTT, BUS_MAILBOX_BIG_SLOTS_MQTT, BUS_EVENT_STR_CAP_MQTT> s_mailbox;
 /* The writer (esp-mqtt event task) and the reader (render loop) shared the
  * FIFO's built-in sync; the mailbox has none, so this SHORT mutex guards the
  * slot write and the drain read.  A MUTEX, not a binary semaphore: it carries
@@ -172,10 +174,21 @@ static bool extract_ns(const char* payload, const char* topic, int topic_len,
  * the Qualia tier accepts structured states (contact arrays); the CYD
  * band tier keeps its original budget. */
 #ifdef QUALIA_DISPLAY
+#ifdef CXC_BUS_PAYLOAD_CAP
+#error "CXC_BUS_PAYLOAD_CAP is ignored on qualia_display (its payload buffer is fixed at 2048 bytes): remove the setting"
+#endif
+#ifdef CXC_BUS_MQTT_BUFFER
+#error "CXC_BUS_MQTT_BUFFER is ignored on qualia_display (its client buffer is fixed at 4096 bytes): remove the setting"
+#endif
 #define BUS_PAYLOAD_CAP 2048
+#elif defined(CXC_BUS_PAYLOAD_CAP)
+#define BUS_PAYLOAD_CAP CXC_BUS_PAYLOAD_CAP     /* a build setting: a larger structured state */
 #else
 #define BUS_PAYLOAD_CAP 512
 #endif
+/* The payload holds the whole JSON envelope (ns, type, src, scope, seq, about 250 bytes) around a value of up to
+ * BUS_EVENT_STR_CAP_MQTT bytes: a build that raises one without the other would drop its large values unseen. */
+static_assert(BUS_PAYLOAD_CAP >= BUS_EVENT_STR_CAP_MQTT + 256, "BUS_PAYLOAD_CAP must leave room for the JSON envelope around the largest value");
 
 /* Publish the cumulative genuine-overflow drop count on
  * `_device/<id>/bus_dropped`.  A drop that only reaches ESP_LOGW is invisible
@@ -210,7 +223,7 @@ static void publish_drop_count(uint32_t total) {
  * section — preserve the latency stamp and emit any genuine drop.  The lock
  * holds only a bounded slot scan plus one BusEvent copy; no parse, no publish,
  * no log runs inside it. */
-static void mailbox_post(const BusEvent& ev) {
+static void mailbox_post(const MqttEvent& ev) {
     if (!s_lock) return;
     const int64_t now = esp_timer_get_time();
     xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -287,7 +300,7 @@ static void handle_data(const char* topic, int topic_len,
     if (mtype != BusMessageType::State &&
         mtype != BusMessageType::Heartbeat) return;
 
-    static BusEvent ev;               /* mqtt-task-only, like payload */
+    static MqttEvent ev;              /* mqtt-task-only, like payload */
     memset(&ev, 0, sizeof(ev));
     ev.type = mtype;
     /* The topic is `{prefix}/{scope}/{ns}` — segment 2 IS the scope on
@@ -346,27 +359,11 @@ static void handle_data(const char* topic, int topic_len,
          * [contacts-contract]): capture the balanced bracket span
          * VERBATIM as a String event — the consuming widget parses it.
          * String-aware depth scan so brackets inside literals can't
-         * truncate the span. */
-        const char* p = val;
-        const char* end = nullptr;
-        int depth = 0;
-        bool in_str = false;
-        for (; *p; p++) {
-            char c = *p;
-            if (in_str) {
-                if (c == '\\' && p[1]) p++;
-                else if (c == '"') in_str = false;
-            } else if (c == '"') {
-                in_str = true;
-            } else if (c == '[' || c == '{') {
-                depth++;
-            } else if (c == ']' || c == '}') {
-                if (--depth == 0) { end = p + 1; break; }
-            }
-        }
-        if (!end) return;                       /* unbalanced — not a state */
-        size_t n = (size_t)(end - val);
-        if (n >= sizeof(ev.str)) {
+         * truncate the span (bus_value_span.h, host-tested). */
+        size_t n = 0;
+        const BusSpan sp = bus_structured_span(val, sizeof(ev.str), &n);
+        if (sp == BusSpan::Unbalanced) return;  /* unbalanced — not a state */
+        if (sp == BusSpan::Oversize) {
             ESP_LOGW(TAG, "structured val too large (%u > %u) — %s dropped",
                      (unsigned)n, (unsigned)sizeof(ev.str) - 1, ev.ns);
             return;
@@ -534,7 +531,9 @@ static bool mqtt_init(const char* client_id) {
     cfg.credentials.client_id = s_client_id;
     cfg.session.keepalive = 30;
 #ifdef QUALIA_DISPLAY
-    cfg.buffer.size = 4096;   /* structured states (contact arrays) */
+    cfg.buffer.size = 4096;   /* structured states (contact arrays); a CXC_BUS_MQTT_BUFFER setting is refused at BUS_PAYLOAD_CAP */
+#elif defined(CXC_BUS_MQTT_BUFFER)
+    cfg.buffer.size = CXC_BUS_MQTT_BUFFER;   /* a build setting: a larger structured state */
 #else
     cfg.buffer.size = 1024;
 #endif

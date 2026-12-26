@@ -40,14 +40,22 @@ void CircleWidget::draw(Canvas& canvas, const Rect& rect) {
     float ccy = rect.y + rect.h / 2.0f;
     float r = std::min(rect.w, rect.h) / 2.0f;
 
+    /* A fully transparent fill or stroke draws nothing: skip the pass (the band canvas walks every pixel of the circle for
+     * each band, which is wasted work for an invisible ring). */
+    const bool do_fill = _fill_a != 0;
+    const bool do_stroke = _has_stroke && _stroke_a != 0;
+    if (!do_fill && !do_stroke) return;
+
     canvas.save();
 
     /* Fill */
-    canvas.set_fill_color(_fill_r, _fill_g, _fill_b, _fill_a);
-    canvas.fill_circle(ccx, ccy, r);
+    if (do_fill) {
+        canvas.set_fill_color(_fill_r, _fill_g, _fill_b, _fill_a);
+        canvas.fill_circle(ccx, ccy, r);
+    }
 
     /* Stroke */
-    if (_has_stroke) {
+    if (do_stroke) {
         canvas.set_stroke_color(_stroke_r, _stroke_g, _stroke_b, _stroke_a);
         canvas.set_stroke_width(_stroke_width);
         canvas.stroke_circle(ccx, ccy, r);

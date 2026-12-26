@@ -12,6 +12,7 @@ Angles are in radians. Colors are RGBA 0-255.
 """
 
 import logging
+import numbers
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, List, Optional, Tuple
@@ -267,6 +268,113 @@ def _svd_ops(m: Tuple[float, ...]) -> List[Tuple[str, tuple]]:
     if t2:
         ops.append(("rotate", (t2,)))
     return ops
+
+
+# ---------------------------------------------------------------------------
+# Pixel rows (Canvas.blit_rows)
+# ---------------------------------------------------------------------------
+
+# Pixel formats of Canvas.blit_rows: name -> bytes a pixel.  The names are the C++ PixelFormat's.
+PIXEL_RGB565BE = "rgb565be"
+PIXEL_FORMAT_BYTES = {PIXEL_RGB565BE: 2}
+
+# The largest width or height of a PixelRows (the C++ kMaxPixelRowsSide), and the farthest a picture may be
+# put: x and y within -MAX_PIXEL_ROWS_POS .. MAX_PIXEL_ROWS_POS (the C++ kMaxPixelRowsPos).
+MAX_PIXEL_ROWS_SIDE = 32767
+MAX_PIXEL_ROWS_POS = 32767
+
+ROWS_BAD = "bad"        # draw nothing, answer False
+ROWS_EMPTY = "empty"    # draw nothing, answer True
+ROWS_OK = "ok"
+
+
+@dataclass(frozen=True)
+class PixelRows:
+    """A picture handed to Canvas.blit_rows: rows of pixels, tightly packed
+    (row stride = w * bytes of the format, no padding), opaque.
+
+    A small frozen value, read once by the call; the canvas keeps nothing of
+    it after blit_rows returns.  `data` stays the caller's: it must hold the
+    same bytes until the call returns (a bytearray or a memoryview that
+    changes meanwhile is the caller's doing).
+
+      w, h    ints, 0 .. MAX_PIXEL_ROWS_SIDE.  Zero in either: an empty
+              picture, valid, draws nothing.
+      format  a name of PIXEL_FORMAT_BYTES ("rgb565be").
+      data    any bytes-like object (bytes, bytearray, memoryview) holding at
+              least w * h * bytes-of-the-format bytes (more is allowed, the
+              rest is not read).  May be None only for an empty picture.
+
+    The C++ PixelRows has the same four fields, and a fifth, `size`, since a
+    pointer does not know its length.
+    """
+    w: int
+    h: int
+    format: str
+    data: Any
+
+
+def _is_size(n: Any) -> bool:
+    return isinstance(n, int) and not isinstance(n, bool) and 0 <= n <= MAX_PIXEL_ROWS_SIDE
+
+
+def _rows_bytes(data: Any) -> Optional[memoryview]:
+    try:
+        return memoryview(data).cast("B")
+    except (TypeError, ValueError):
+        return None
+
+
+def _position_int(v: Any, name: str) -> int:
+    if isinstance(v, bool) or not isinstance(v, numbers.Integral):
+        raise TypeError(f"blit_rows: {name} must be an int, not {type(v).__name__}")
+    return int(v)
+
+
+def _blit_position(x: Any, y: Any) -> Optional[Tuple[int, int]]:
+    """(x, y) as ints when both are within -MAX_PIXEL_ROWS_POS ..
+    MAX_PIXEL_ROWS_POS; None when either is outside (bad input).  An x or y
+    that is not an int (None, a str, a float, a bool; numpy integers are ints
+    here) raises TypeError: the caller's error.  Both are typed first, then
+    ranged, before any arithmetic on them."""
+    nx, ny = _position_int(x, "x"), _position_int(y, "y")
+    if abs(nx) > MAX_PIXEL_ROWS_POS or abs(ny) > MAX_PIXEL_ROWS_POS:
+        return None
+    return nx, ny
+
+
+def check_pixel_rows(rows: Any) -> Tuple[str, Optional[memoryview]]:
+    """The one validity rule, the same for every canvas (the C++
+    check_pixel_rows): (ROWS_BAD | ROWS_EMPTY | ROWS_OK, the data as bytes)."""
+    if not isinstance(rows, PixelRows):
+        return ROWS_BAD, None
+    try:
+        bpp = PIXEL_FORMAT_BYTES.get(rows.format)
+    except TypeError:
+        bpp = None
+    if bpp is None or not _is_size(rows.w) or not _is_size(rows.h):
+        return ROWS_BAD, None
+    if rows.w == 0 or rows.h == 0:
+        return ROWS_EMPTY, None
+    view = None if rows.data is None else _rows_bytes(rows.data)
+    if view is None or len(view) < rows.w * rows.h * bpp:
+        return ROWS_BAD, None
+    return ROWS_OK, view
+
+
+def _rgb565be_runs(row: memoryview, w: int):
+    """(column, run length, (r, g, b)) of the runs of equal pixels in one row
+    of rgb565be: the high byte first, each channel spread to 8 bits."""
+    col = 0
+    while col < w:
+        b0, b1 = row[col * 2], row[col * 2 + 1]
+        run = 1
+        while col + run < w and row[(col + run) * 2] == b0 and row[(col + run) * 2 + 1] == b1:
+            run += 1
+        v = (b0 << 8) | b1
+        r, g, b = v >> 8 & 0xF8, v >> 3 & 0xFC, v << 3 & 0xF8
+        yield col, run, (r | r >> 5, g | g >> 6, b | b >> 5)
+        col += run
 
 
 # ---------------------------------------------------------------------------
@@ -737,6 +845,90 @@ class Canvas(ABC):
         Returns None when the bytes are not a decodable image (the widget
         renders its fallback; the screen is never broken).
         """
+
+    # -- Row window and raw row blit ----------------------------------------
+    #
+    # One call hands finished pixel rows to a canvas, and a second says which
+    # rows the current pass keeps.  Both are CONCRETE defaults, so every
+    # backend draws such a picture correctly, only slower; a backend that can
+    # do better overrides.  (The C++ band canvas is the optimized one:
+    # "embedded optimized, desktop by the default implementation".)
+    #
+    #   get_row_window()
+    #       (lo, hi): the inclusive scene rows the current pass keeps; the
+    #       default is the whole surface.  None: this backend cannot say.  It
+    #       tells a caller which rows it need not produce; blit_rows needs no
+    #       window from the caller.
+    #   blit_rows(x, y, rows)
+    #       draws the PixelRows `rows` with its top-left pixel at (x, y), one
+    #       unit square a pixel, under the current clip, transform and
+    #       opacity exactly as fill_rect would draw them.  The picture is
+    #       opaque, with no gradient or shadow of its own; set_opacity
+    #       (global alpha) blends it with what is below.
+    #       x and y are ints (a bool is not one, a float is not one), negative or
+    #       beyond the surface, up to MAX_PIXEL_ROWS_POS (32767) either way:
+    #       what falls outside the surface or the clip is not drawn, and the
+    #       rest is.  A position further out is bad input, like the C++
+    #       canvases (which cannot take more).  A backend whose row window is
+    #       narrower than the surface drops the rows outside it in its own
+    #       fill_rect, which the default draws through.  Bad input draws
+    #       nothing, before any fill_rect and before any arithmetic on x or y;
+    #       an empty picture draws nothing and returns True; anything else
+    #       returns True.
+    #       A wrong-typed position (None, a str, a float, a bool) raises
+    #       TypeError.  Bad picture data (format, size, short buffer, wrong
+    #       sign) and a position out of range never raise and answer False.
+    #       A TypeError is raised before anything is drawn or saved, so the
+    #       canvas is as it was.
+    #       The save stack is as it was afterwards.  The caller's fill colour,
+    #       shadow and gradient are as they were too: the default does that
+    #       through save()/restore(), so it holds only on a backend whose
+    #       save()/restore() cover the paint state (as the contract says); a
+    #       backend whose save() does not cover it (the Skia canvas's own
+    #       save()/restore() cover neither the fill colour, the shadow nor the
+    #       gradient) keeps and puts back the paint itself in its blit_rows,
+    #       as SkiaCanvas does.  A canvas that inherits the default and whose
+    #       save() does not cover the paint does not keep the promise.
+    #       Formats: "rgb565be" -- 16 bits a pixel, red 5 / green 6 / blue 5,
+    #       the high byte FIRST (the panel's byte order); the bytes are the
+    #       bytes, whatever the host's byte order.  Shown with each channel
+    #       spread to 8 bits (r = r5 << 3 | r5 >> 2).
+
+    def get_row_window(self) -> Optional[Tuple[int, int]]:
+        size = self.get_surface_size()
+        if size.height < 1:
+            return None
+        return (0, int(size.height) - 1)
+
+    def blit_rows(self, x: int, y: int, rows: PixelRows) -> bool:
+        return self.blit_rows_default(x, y, rows)
+
+    def blit_rows_default(self, x: int, y: int, rows: PixelRows) -> bool:
+        """The generic implementation: runs of equal pixels drawn with
+        fill_rect() inside save()/restore() (see blit_rows for what that
+        leaves on a backend whose save() does not cover the paint).
+        Callable by an override for a case it does not speed up.  It does not look at the row window: a
+        rectangle outside the pass is the backend's to drop, and a window in
+        scene rows cannot be compared with rows in a transformed space."""
+        pos = _blit_position(x, y)          # before any arithmetic on x or y
+        if pos is None:
+            return False                    # bad input, even for an empty picture
+        x, y = pos
+        status, view = check_pixel_rows(rows)
+        if status != ROWS_OK:
+            return status == ROWS_EMPTY
+        stride = rows.w * PIXEL_FORMAT_BYTES[rows.format]
+        self.save()
+        try:
+            self.clear_shadow()         # a shadow set by the caller is not the picture's
+            for row in range(rows.h):
+                line = view[row * stride:(row + 1) * stride]
+                for col, run, (r, g, b) in _rgb565be_runs(line, rows.w):
+                    self.set_fill_color(r, g, b, 255)
+                    self.fill_rect(x + col, y + row, run, 1)
+        finally:
+            self.restore()
+        return True
 
     # -- Surface ------------------------------------------------------------
 

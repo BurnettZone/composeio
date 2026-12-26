@@ -409,7 +409,7 @@ static void mqttCallback(char* topic, byte* payload, unsigned int length) {
 
 /* --- Connectivity -------------------------------------------------------- */
 static void setupWiFi() {
-    Serial.printf("Connecting to WiFi: %s\n", WIFI_SSID);
+    Serial.println("Connecting to WiFi (login not logged)");
     WiFi.mode(WIFI_STA);
     WiFi.begin(WIFI_SSID, WIFI_PASS);
     int attempts = 0;

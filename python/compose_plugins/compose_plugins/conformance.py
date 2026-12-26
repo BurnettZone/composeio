@@ -42,7 +42,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from .errors import HostNameRefused, ManifestRefused, ManifestShaMismatch, OperatorDeclined
+from .errors import (ConfigRefused, HostNameRefused, ManifestRefused, ManifestShaMismatch,
+                     OperatorDeclined)
 from .fixtures import package_dir
 from .lifecycle import ConsentDenied
 from .manifest import check_host_name
@@ -516,7 +517,16 @@ def nc4(r: Run, t) -> None:
 @_fresh
 def nc5(r: Run, t) -> None:
     r.install(t, r.fixture(t, "v1", "NC5"))
-    t.manager.configure(DOMAIN, {"greeting": 42})
+    try:
+        t.manager.configure(DOMAIN, {"greeting": 42})
+    except ConfigRefused as exc:
+        r.observe("configure refusal", exc)
+        check("config:greeting:" in str(exc), "refusal does not name greeting")
+    else:
+        raise Fail("configure stored an invalid config")
+    check(t.manager.configs.get(DOMAIN) == {}, "the refused config was stored")
+    # a bad value can still be in the store (an upgrade, a hand edit): write it there
+    t.manager.configs.put(DOMAIN, {"greeting": 42})
     before = t.manager.instantiations
     status = t.manager.enable(DOMAIN)
     r.observe("status", status)

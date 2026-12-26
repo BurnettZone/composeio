@@ -234,6 +234,7 @@ void QualiaCanvas::reset_state() {
     _state.opacity = 1.0f;
     _state.m = Mat2D::identity();
     _state_depth = 0;
+    _save_overflow = 0;
 }
 
 void QualiaCanvas::create_surface(int width, int height) {
@@ -1174,18 +1175,34 @@ void QualiaCanvas::set_opacity(float a) {
     _state.opacity = a;
 }
 
+/* Save and restore always pair: a save() past kMaxStateDepth cannot keep the state, so it is only counted, and the
+ * restore() that matches it pops nothing (what the caller changed in between stays changed).  A restore() with
+ * nothing to match does nothing.  Every pass starts with both counts at zero (reset_state). */
 void QualiaCanvas::save() {
     if (_state_depth < kMaxStateDepth) {
         _state_stack[_state_depth] = _state;
         _state_depth++;
+    } else {
+        _save_overflow++;
     }
 }
 
 void QualiaCanvas::restore() {
-    if (_state_depth > 0) {
+    if (_save_overflow > 0) {
+        _save_overflow--;
+    } else if (_state_depth > 0) {
         _state_depth--;
         _state = _state_stack[_state_depth];
     }
+}
+
+/* The generic default draws between save() and restore(), which keep nothing once the stack is full: keep the
+ * state here, in a local copy for the time of the call (a plain copy: numbers and flags, no pointer). */
+bool QualiaCanvas::blit_rows(int x, int y, const PixelRows& rows) {
+    const QualiaState kept = _state;
+    const bool ok = blit_rows_default(x, y, rows);
+    _state = kept;
+    return ok;
 }
 
 /* Transform ops — REAL on this tier ([CXC-ER-C6]). */

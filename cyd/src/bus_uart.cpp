@@ -197,7 +197,8 @@ static int s_sub_count = 0;
 static NsEntry s_persist[kMaxPersist];
 static int s_persist_count = 0;
 
-static BusMailbox<kMailboxSlots> s_mailbox;
+typedef BusEventT<BUS_EVENT_STR_CAP_UART> UartEvent;    /* this transport's own cap (bus_transport.h) */
+static BusMailbox<kMailboxSlots, BUS_MAILBOX_STR_UART, BUS_MAILBOX_BIG_SLOTS_UART, BUS_EVENT_STR_CAP_UART> s_mailbox;
 /* Writer = the uart rx task, reader = the render loop; the FIFO used to be
  * their sync.  Short mutex (priority-inheriting) around the slot write and the
  * drain read, exactly as bus_mqtt.cpp does it. */
@@ -302,7 +303,7 @@ static void uart_publish_drop_count(uint32_t total) {
 /* Hand one arrival to the mailbox under the lock; outside the critical section
  * preserve the latency stamp and emit any genuine drop.  Mirrors
  * bus_mqtt.cpp's mailbox_post. */
-static void uart_mailbox_post(const BusEvent& ev) {
+static void uart_mailbox_post(const UartEvent& ev) {
     if (!s_lock) return;
     const int64_t now = esp_timer_get_time();
     xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -400,7 +401,7 @@ static void deliver(const BusFrame& f) {
         return;
     }
 
-    static BusEvent ev;             /* rx-task-only, like bus_mqtt's */
+    static UartEvent ev;            /* rx-task-only, like bus_mqtt's */
     memset(&ev, 0, sizeof(ev));
     ev.type = f.type;
     snprintf(ev.ns, sizeof(ev.ns), "%s", ns);

@@ -226,6 +226,18 @@ inline uint32_t ann_pack_health(uint32_t free_heap_bytes, uint8_t reset_reason,
            (lh << kAnnHealthLinkShift) | (uint32_t)flags;
 }
 
+/* Has the health changed enough to be announced NOW (outside the 60 s round)?  Any change of the flags, the reset reason or
+ * the link health is; the free heap only when it moved by heap_step_kb or more.  The heap figure counts PSRAM on a board that
+ * has it and moves by a few KB every time a picture is decoded or a packet buffered: announcing every 1 KB made the render
+ * loop publish three states on every pass (each publish waits for the MQTT client).  The exact figure still goes
+ * out with every round of 60 s and with every announcement.  The step is fixed, not scaled to the total heap: on a board with no
+ * PSRAM a drop of less than 64 KB (say 100 KB down to 40 KB) waits for the next round of 60 s. */
+inline bool ann_health_changed(uint32_t last, uint32_t now, uint32_t heap_step_kb = 64u) {
+    if ((last & 0xFFFFu) != (now & 0xFFFFu)) return true;
+    const uint32_t a = (last >> kAnnHealthHeapShift) & 0xFFFFu, b = (now >> kAnnHealthHeapShift) & 0xFFFFu;
+    return (a > b ? a - b : b - a) >= heap_step_kb;
+}
+
 inline uint16_t ann_health_heap_kb(uint32_t h) {
     return (uint16_t)((h >> kAnnHealthHeapShift) & 0xFFFFu);
 }

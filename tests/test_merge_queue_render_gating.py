@@ -123,7 +123,7 @@ HOSTED = {
         "python3 -I tests/leakcheck/negative_control.py --synthetic",
         "python3 -m venv RT/venv", "RT/venv/bin/pip install --quiet ./python/composebus pytest",
         "python/composebus: RT/venv/bin/python -m pytest -q -p no:cacheprovider tests",
-        "RT/venv/bin/python -I -m pip install --quiet pyyaml", f"{ALONE} tests/test_listen_register.py tests/test_merge_queue_render_gating.py",
+        "RT/venv/bin/python -I -m pip install --quiet pyyaml", f"{ALONE} tests/test_listen_register.py tests/test_composeserver_backup.py tests/test_merge_queue_render_gating.py",
         f"{ALONE} tests/test_queue_leakcheck_reread.py"]},
     "composebus-pythons": {"runs-on": "ubuntu-24.04", "env": {"PIP_DISABLE_PIP_VERSION_CHECK": "1"},
                            "logs": {f"composebus-out/python-{v}.txt": passed_log for v in PYTHONS}, "commands": [
@@ -666,7 +666,7 @@ JOB_FAULTS = [
     ("suite", "it tests another commit than the event's", f"          ref: {EVENT_HEAD}\n", f"          ref: {BASE}\n", "job suite checks out"),
     ("suite", "a failing pytest is swallowed", "-p no:cacheprovider tests\n", "-p no:cacheprovider tests || true\n", "green although this failed"),
     ("suite", "the composebus tests are not run", ' && "$RUNNER_TEMP/venv/bin/python" -m pytest -q -p no:cacheprovider tests\n', "\n", "job suite runs"),
-    ("suite", "the tests of this workflow are not run", " \\\n            --import-mode=importlib tests/test_listen_register.py tests/test_merge_queue_render_gating.py\n", " --version\n", "job suite runs"),
+    ("suite", "the tests of this workflow are not run", " \\\n            --import-mode=importlib tests/test_listen_register.py tests/test_composeserver_backup.py tests/test_merge_queue_render_gating.py\n", " --version\n", "job suite runs"),
     ("suite", "the tests of the leak check's re-read are not run", " \\\n            --import-mode=importlib tests/test_queue_leakcheck_reread.py\n", " --version\n", "job suite runs"),
     ("suite", "a failing test of the leak check's re-read is swallowed", " tests/test_queue_leakcheck_reread.py\n", " tests/test_queue_leakcheck_reread.py || true\n", "green although this failed"),
     ("suite", "the register of listeners is not run", " tests/test_listen_register.py", "", "job suite runs"),

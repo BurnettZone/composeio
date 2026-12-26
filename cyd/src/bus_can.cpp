@@ -25,6 +25,10 @@
 #include "freertos/queue.h"
 #include "nvs.h"
 
+#include <type_traits>
+
+typedef BusEventT<BUS_EVENT_STR_CAP_CAN> CanEvent;   /* this transport's own cap (bus_transport.h) */
+
 static const char* TAG = "bus_can";
 
 /* The [BP-CAN-ID] arbitration-id layout lives in bus_can_id.h so it can be
@@ -309,7 +313,7 @@ static void deliver(const twai_message_t& m) {
         return;
     }
 
-    static BusEvent ev;
+    static CanEvent ev;
     memset(&ev, 0, sizeof(ev));
     ev.type = type;
     snprintf(ev.ns, sizeof(ev.ns), "%s", ns);
@@ -565,7 +569,7 @@ static bool can_start(const char* client_id) {
         return false;
     }
 
-    s_queue = xQueueCreate(kQueueDepth, sizeof(BusEvent));
+    s_queue = xQueueCreate(kQueueDepth, sizeof(CanEvent));
     s_started = true;
     xTaskCreate(rx_task, "bus_can_rx", kRxTaskStack, nullptr, 5, &s_rx_task);
 
@@ -684,7 +688,14 @@ public:
 
     bool poll(BusEvent* out) override {
         if (!s_queue || !out) return false;
-        bool got = xQueueReceive(s_queue, out, 0) == pdTRUE;
+        bool got;
+        if constexpr (std::is_same<CanEvent, BusEvent>::value) {
+            got = xQueueReceive(s_queue, out, 0) == pdTRUE;      /* the same type: straight into the consumer's event */
+        } else {
+            static CanEvent tmp;                   /* the queue holds this transport's own (smaller) events */
+            got = xQueueReceive(s_queue, &tmp, 0) == pdTRUE;
+            if (got) bus_event_copy(out, tmp);
+        }
         if (got && uxQueueMessagesWaiting(s_queue) == 0)
             s_pending_since_us = 0;
         return got;

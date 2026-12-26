@@ -37,15 +37,22 @@ class BuildRefused(PluginContractRefusal):
 
 
 class DriftRefused(PluginContractRefusal):
-    """The class and the shipped manifest disagree; the enable is refused.
-    ``diffs`` lists ``(path, manifest_value, class_value)``."""
+    """The class and the shipped manifest disagree, or the entry does not
+    resolve; the operation ``op`` is refused. ``diffs`` lists
+    ``(path, manifest_value, class_value)``. ``unresolved`` is the error that
+    stopped the import; the message then reports that and speaks of no drift."""
 
-    def __init__(self, domain: str, diffs: "list[tuple[str, Any, Any]]"):
+    def __init__(self, domain: str, diffs: "list[tuple[str, Any, Any]]", *,
+                 op: str = "enable", unresolved: "str | None" = None):
         self.domain = domain
         self.diffs = diffs
-        lines = "\n".join(f"  - {p}: manifest has {m!r}, class has {c!r}" for p, m, c in diffs)
-        super().__init__(f"enable REFUSED for {domain!r}: class/manifest drift "
-                         f"({len(diffs)} path(s)):\n{lines}")
+        if unresolved is None:
+            lines = "\n".join(f"  - {p}: manifest has {m!r}, class has {c!r}"
+                              for p, m, c in diffs)
+            why = f"class/manifest drift ({len(diffs)} path(s)):\n{lines}"
+        else:
+            why = f"run.entry {diffs[0][1]!r} does not resolve: {unresolved}"
+        super().__init__(f"{op} REFUSED for {domain!r}: {why}")
 
 
 def resolve_entry(entry: str) -> type:
@@ -159,10 +166,10 @@ def drift(manifest: dict, cls: type) -> "list[tuple[str, Any, Any]]":
     return drift_from(manifest, derive_config_schema(cls), bus, err)
 
 
-def check_drift(manifest: dict, cls: type) -> None:
+def check_drift(manifest: dict, cls: type, op: str = "enable") -> None:
     d = drift(manifest, cls)
     if d:
-        raise DriftRefused(manifest.get("domain", "?"), d)
+        raise DriftRefused(manifest.get("domain", "?"), d, op=op)
 
 
 def build(package_dir: "str | Path") -> Path:
