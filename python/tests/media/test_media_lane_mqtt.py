@@ -735,22 +735,38 @@ def _run_plain_app(py_root, port, cid):
     return json.loads(out.stdout.strip().splitlines()[-1])
 
 
+#: The media lane's modules (CMP-MEDIA-LANE-API, CMP-MEDIA-LANE-MQTT): a bus that opens no lane
+#: imports none of them (REQ-MEDIA-OPTIONAL-LAYER).
+MEDIA_LANE_MODULES = frozenset({"composebus.media", "composeio.media", "composeio.media_lane_mqtt"})
+#: The relay app (CMP-MEDIA-RELAY-APP) is a script, not a package module, so it is judged by its file.
+MEDIA_RELAY_FILE = "compose_projects/media_relay/relay.py"
+
+
 def test_a_device_that_never_opens_a_lane_behaves_as_on_the_pre_lane_tree(media_broker,
                                                                           pre_lane_tree):
-    """REQ-MEDIA-OPTIONAL-LAYER against the pre-lane tree: the same plain app (it never opens a lane) is run on the
-    pre-lane tree (a86dad7) and on this tree against one broker. It imports the same modules,
-    starts the same threads, makes the same subscriptions and the same publishes (QoS, retain,
-    topic), as the broker's log tells them; none is under `_media/`. The control: the probe can
-    see a difference, because this tree's app with a lane opened adds a client and a `_media/`
-    subscription (test_a_bus_without_a_lane_subscribes_to_no_media_topic)."""
+    """REQ-MEDIA-OPTIONAL-LAYER: the same plain app (it never opens a lane) is run on this tree
+    and on the pre-lane tree (a86dad7) against one broker. On this tree it imports none of the
+    media lane's modules (composebus.media, composeio.media, composeio.media_lane_mqtt) nor the
+    relay app's file, and starts no media thread; it makes the same subscriptions and the same
+    publishes (QoS, retain, topic) as on the pre-lane tree, as the broker's log tells them, none
+    under `_media/`, with one client each. The rest of its module list is not compared with the
+    pre-lane tree's: modules main added since a86dad7 are not the lane's. The probe is not blind:
+    it must list the bus, the transport and the app modules it imported, and the control
+    (test_a_bus_without_a_lane_subscribes_to_no_media_topic) shows a lane adds a client and a
+    `_media/` subscription."""
     broker = media_broker()
     head_root = HERE.parents[1]
     base = _run_plain_app(pre_lane_tree, broker.port, "mltest-base")
     head = _run_plain_app(head_root, broker.port, "mltest-head")
-    assert any(m.startswith("composeio") for m in base["modules"])
-    assert head["modules"] == base["modules"]
-    assert head["threads"] == base["threads"]
+    for run in (base, head):
+        assert {"composebus.bus", "composeio.bus", "composeio.transport_mqtt",
+                "composeio.app"} <= set(run["all_modules"]), run["all_modules"]
+        assert any(f.endswith("composeio/transport_mqtt.py")
+                   for f in (Path(f).as_posix() for f in run["files"])), run["files"]
+    assert sorted(MEDIA_LANE_MODULES & set(head["all_modules"])) == []
+    assert [f for f in head["files"] if Path(f).as_posix().endswith(MEDIA_RELAY_FILE)] == []
     assert not any("media" in m for m in head["modules"])
+    assert not any("media" in th for th in head["threads"]), head["threads"]
     subs = {cid: broker.subscriptions(cid) for cid in ("mltest-base", "mltest-head")}
     pubs = {cid: [(q, r, t) for q, r, t, _ in broker.publishes(cid)]
             for cid in ("mltest-base", "mltest-head")}

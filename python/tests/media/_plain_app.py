@@ -3,7 +3,8 @@ optional-layer baseline (REQ-MEDIA-OPTIONAL-LAYER).
 
 usage: python _plain_app.py <port> <client id>
 Subscribes a name and a pattern, publishes two states, then stops. Prints one JSON line: the
-composeio / composebus / compose_plugins / paho modules it imported and its thread names.
+composeio / composebus / compose_plugins / paho modules it imported, every module it imported
+(`all_modules`), the file of every module that has one (`files`) and its thread names.
 """
 from __future__ import annotations
 
@@ -33,9 +34,13 @@ def main() -> int:
     time.sleep(0.5)
     mods = sorted(m for m in sys.modules
                   if m.split(".")[0] in ("composeio", "composebus", "compose_plugins", "paho"))
+    all_mods = sorted(sys.modules)
+    files = sorted({f for m in list(sys.modules.values())
+                    if isinstance(f := getattr(m, "__file__", None), str)})
     threads = sorted(th.name for th in threading.enumerate())
     t.stop()
-    print(json.dumps({"modules": mods, "threads": threads}), flush=True)
+    print(json.dumps({"modules": mods, "all_modules": all_mods, "files": files,
+                      "threads": threads}), flush=True)
     return 0
 
 
