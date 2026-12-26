@@ -782,10 +782,26 @@ def reason(code: str, text: object) -> Reason:
     return Reason(code, one_line(text, 200))
 
 
+def _plain_word(value: object) -> bool:
+    """True iff a page reason may quote ``value``, which is free text of the list: the same
+    rule as for an unknown key at the top level (:func:`_unknown_keys`)."""
+    return type(value) is str and _KEY_RE.fullmatch(value) is not None
+
+
+def _unknown_field(key: object) -> Reason:
+    said = _short(key) if _plain_word(key) else "a key (name withheld)"
+    return reason("unknown-field", f"{said} is not a field of a list entry")
+
+
+def _duplicate(domain: str) -> Reason:
+    if _plain_word(domain):
+        return reason("duplicate", f"{domain} is the domain of more than one entry")
+    return reason("duplicate", "the domain (value withheld) is that of more than one entry")
+
+
 def entry_reasons(item: dict) -> "list[Reason]":
     """Every fault of one entry object against IF-PLIST-ENTRY, in field order."""
-    out = [reason("unknown-field", f"{_short(k)} is not a field of a list entry")
-           for k in item if k not in FIELDS]
+    out = [_unknown_field(k) for k in item if k not in FIELDS]
     for name in FIELDS:
         if name not in item:
             if name in _REQUIRED:
@@ -887,7 +903,7 @@ def _mark_one(ctx: _Marking, n: int, item: object) -> Availability:
     if matches("domain", domain):
         label = domain
     if isinstance(domain, str) and domain in ctx.duplicates:
-        reasons.append(reason("duplicate", f"{domain} is the domain of more than one entry"))
+        reasons.append(_duplicate(domain))
     if reasons:
         return Availability(ctx.source, None, label, "invalid", tuple(reasons))
     entry = entry_of(item)

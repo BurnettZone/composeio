@@ -580,3 +580,56 @@ def test_the_log_cuts_a_custom_transports_class_name_like_the_cause(caplog):
     assert got.cause == name[:200]
     logged = [r.getMessage() for r in caplog.records if r.name == plugin_list.__name__]
     assert logged == [f"plug-in list from h.invalid: unreachable: {name[:200]}"]
+
+
+# --------------------------------------------------------------------------- #
+# A page reason names the field, and quotes a value of the list only when it is a plain word
+# --------------------------------------------------------------------------- #
+_URL = "https://QZXu:QZXp@h.invalid/p.json?sig=QZXq"
+
+
+@pytest.mark.parametrize("value", [_URL, "QZXsecret token", "QZX-token", "Q" + "ZX" * 30],
+                         ids=["credential-url", "spaces", "hyphen", "41-and-more"])
+def test_a_duplicated_value_that_is_no_plain_word_is_withheld(tmp_path, caplog, value):
+    _, pm = make(tmp_path, auth=lambda env: env.get("_ident"))
+    twice = (entry("0" * 64, domain=value), entry("0" * 64, domain=value))
+    marked = pm.mark(plugin_list.ParsedList(source(), twice))
+    app = make_app(pm, list_sources=(source(),),
+                   list_transport=FakeNet({source().address: list_bytes(*twice)}))
+    status, _, page = wsgi(app, "", "/")
+    assert status.startswith("200") and page.count("pm-reason-duplicate") == 2
+    _clean(caplog, page, repr(marked), *[p.read_text(errors="replace")
+                                        for p in tmp_path.rglob("*") if p.is_file()])
+    for row in marked:
+        texts = [r.text for r in row.reasons if r.code == "duplicate"]
+        assert texts == ["the domain (value withheld) is that of more than one entry"]
+
+
+def test_a_duplicated_plain_word_is_still_named(tmp_path):
+    _, pm = make(tmp_path)
+    twice = (entry("0" * 64, domain="spec_review"), entry("0" * 64, domain="spec_review"))
+    marked = pm.mark(plugin_list.ParsedList(source(), twice))
+    assert [[r.text for r in row.reasons] for row in marked] == [
+        ["spec_review is the domain of more than one entry"]] * 2
+
+
+@pytest.mark.parametrize("key", [_URL, "QZXsecret token", "QZX-token", "Q" + "ZX" * 30],
+                         ids=["credential-url", "spaces", "hyphen", "41-and-more"])
+def test_an_unknown_key_of_an_entry_that_is_no_plain_word_is_withheld(tmp_path, caplog, key):
+    _, pm = make(tmp_path, auth=lambda env: env.get("_ident"))
+    item = entry("0" * 64, **{key: 1})
+    marked = pm.mark(plugin_list.ParsedList(source(), (item,)))
+    app = make_app(pm, list_sources=(source(),),
+                   list_transport=FakeNet({source().address: list_bytes(item)}))
+    status, _, page = wsgi(app, "", "/")
+    assert status.startswith("200") and "pm-reason-unknown-field" in page
+    _clean(caplog, page, repr(marked), *[p.read_text(errors="replace")
+                                        for p in tmp_path.rglob("*") if p.is_file()])
+    assert [(r.code, r.text) for r in marked[0].reasons] == [
+        ("unknown-field", "a key (name withheld) is not a field of a list entry")]
+
+
+def test_an_unknown_key_of_an_entry_that_is_a_plain_word_is_still_named(tmp_path):
+    _, pm = make(tmp_path)
+    (row,) = pm.mark(plugin_list.ParsedList(source(), (entry("0" * 64, rating=5),)))
+    assert [r.text for r in row.reasons] == ['"rating" is not a field of a list entry']
