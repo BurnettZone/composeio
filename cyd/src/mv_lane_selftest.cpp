@@ -494,6 +494,50 @@ static void test_switch_with_a_picture_held() {
     }
 }
 
+/* The counters another task reads are copied, whole, under the lock the caller gave: every call that changes them takes it, and
+ * stats(), frames() and snapshot() each take it once and let it go. */
+struct CountLock {
+    int locks = 0, unlocks = 0, depth = 0;
+    static void lk(void* u) { CountLock* c = (CountLock*)u; ++c->locks; ++c->depth; }
+    static void ul(void* u) { CountLock* c = (CountLock*)u; ++c->unlocks; --c->depth; }
+};
+
+static void test_counters_under_the_lock() {
+    CountLock cl;
+    const MvLockOps ops = {CountLock::lk, CountLock::ul, &cl};
+    std::vector<uint8_t> b0(4096), b1(4096), b2(4096);
+    MvSlots slots(b0.data(), b1.data(), b2.data(), 4096);
+    MvIntake in(&slots, nullptr, nullptr);
+    MvDescKeeper keeper(kEnv);
+    FakeHost fh;
+    FakeTransport tr;
+    MvLaneSource src(&keeper, &in, &tr, fh.host(), MvLaneSource::kNoSignalAfterMs, &ops);
+    MvDescriptor d;
+    const std::string text = bus_description(100);
+    CHECK(mv_desc_parse(text.c_str(), text.size(), kEnv, d) == MvDescStatus::Ok);
+    src.attach(d, fh.now);
+    CHECK(cl.locks == 0);                                  /* nothing to publish yet, and nothing is read */
+    const std::vector<uint8_t> m = frame(1, jpeg(100));
+    send(src, m, 40);                                      /* fragments of one message: each call that counts publishes */
+    CHECK(cl.locks > 0 && cl.locks == cl.unlocks && cl.depth == 0);
+    int before = cl.locks;
+    const MvSourceStats s1 = src.stats();
+    CHECK(cl.locks == before + 1 && cl.depth == 0);
+    const MvFrameCounters f1 = src.frames();
+    CHECK(cl.locks == before + 2 && cl.depth == 0);
+    MvSourceStats s2;
+    MvFrameCounters f2;
+    src.snapshot(s2, f2);
+    CHECK(cl.locks == before + 3 && cl.depth == 0 && cl.locks == cl.unlocks);
+    CHECK(f1.accepted == 1 && f2.accepted == 1 && f2.received == 1 && s1.connects == s2.connects);
+    before = cl.locks;
+    src.end_of_connection();
+    CHECK(cl.locks > before && cl.depth == 0);             /* a call that changes the counters publishes under the lock */
+    before = cl.locks;
+    src.tick(fh.now + 100000);                             /* a stall: counted, published */
+    CHECK(cl.locks > before && src.stats().stalls == 1);
+}
+
 int main() {
     test_golden_frames();
     test_rules();
@@ -503,6 +547,7 @@ int main() {
     test_run_loop();
     test_switching();
     test_switch_with_a_picture_held();
+    test_counters_under_the_lock();
     printf(fails ? "mv_lane: %d FAILED\n" : "mv_lane: all passed\n", fails);
     return fails ? 1 : 0;
 }
