@@ -18,6 +18,9 @@ transport sets the delivery marks below, which 0.1.6 ignores (there two overlapp
 - **A connector attached after a pattern subscription is told it.** `attach_connector` (and every connector-list
   change) calls a new external connector's `subscribe_pattern` for each pattern subscription the bus holds: a
   transport that sets `delivered_for` sends a pattern it was never asked for no copy at all.
+- **`BusMessage` has two more fields, `delivered_for` and `for_bus`, placed before `hold`.** The order is now `age_s`,
+  `delivered_for`, `for_bus`, `hold`, and the fields after `hold` follow. Code that builds a `BusMessage`
+  positionally past `age_s` must pass those later fields by keyword, or each lands in the wrong field.
 
 **Added.**
 - `ComposeIOBus.subscribe_receipts(name, callback)`: `callback(message)` with the `BusMessage` of every STATE receipt
@@ -82,7 +85,7 @@ transport sets the delivery marks below, which 0.1.6 ignores (there two overlapp
   otherwise it treats `present_at` as now and counts `present_at_degraded`. Late and age are judged with
   the lane's `clock` (an app passes its bus's `bus_time`), else with the same held wall clock
   (`HeldWallClock`).
-- The kernel `ComposeIOBus` is not changed. A bus that never opens a lane never imports the module.
+- The media lane needs no change to `ComposeIOBus`. A bus that never opens a lane never imports the module.
 
 ## 0.1.6 (December 2026)
 

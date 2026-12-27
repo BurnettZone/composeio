@@ -153,14 +153,16 @@ to every computer that can reach it, and a warning in the log says so. Do that o
   a minute most of that memory is free again, though `ps` may go on showing the higher number. The hub can go on running.
   When the edge connects again it finds the values of that moment. The events that waited are lost.
 
-## What changed since 0.1.5
+## What changed in 0.1.7
 
-- New: `composebus.peer` links programs, and `composebus.tick` runs a function at an interval. Both are above.
-- Two transports of the same kind on one bus each need an id of their own.
-- The numbers of the messages (`BusMessage.sequence`) count on their own for each source and name, no longer for the whole
-  bus.
-- The messages have fields for a bridge between buses, and the bus has a place to register one. The bridge itself comes in a
-  later version.
+- `ComposeIOBus.subscribe_receipts(name, callback)` calls `callback(message)` for every state receipt on the exact name, also
+  when the value equals the last one.
+- A pattern subscriber is called once for each publish meant for it, where the transport says which subscriptions a copy is
+  for, and is given the value it last saw as `old`, so a change reaches it as (new, old), never as (new, new).
+- `subscribe`, `subscribe_receipts` and `subscribe_pattern` return False: a subscriber that joins a name the bus already
+  subscribes is handed no value at the join; read `get_state` for the current one.
+- The kernel half of the media lane is new: `composebus.media` (the frame header, the lane and its in-process form) and
+  a `media_bytes_per_s` field on `LinkDeclaration`.
 
 **Before you upgrade,** read "What can break you" in the
 [changelog](https://github.com/BurnettZone/composeio/blob/main/python/composebus/CHANGELOG.md). Each version has its part
