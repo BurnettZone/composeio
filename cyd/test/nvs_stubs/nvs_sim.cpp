@@ -34,6 +34,17 @@ int g_cut_after = -1;      // power cut: after this many sets every write, erase
 bool g_dead = false;
 bool g_fail_commit = false, g_fail_erase = false;
 NvsSimStats g_stats;
+const char* g_base = nullptr;
+size_t g_depth = 0;
+
+// Built at the top of each nvs_* call that the code under test makes (not in this file's helpers, whose frames the real
+// library does not have): how far below the mark the call's frame is (stacks grow down).
+struct Probe {
+    Probe() {
+        const char* f = (const char*)__builtin_frame_address(0);
+        if (g_base && g_base > f && (size_t)(g_base - f) > g_depth) g_depth = (size_t)(g_base - f);
+    }
+};
 
 size_t span(int type, size_t len) { return (type == 3 || type == 4) ? 1 + (len + 31) / 32 : 1; }
 size_t used() {
@@ -82,6 +93,7 @@ esp_err_t nvs_flash_init(void) { g_init = true; return ESP_OK; }
 esp_err_t nvs_flash_erase(void) { g_vals.clear(); g_ns.clear(); return ESP_OK; }
 
 esp_err_t nvs_open(const char* ns, nvs_open_mode_t mode, nvs_handle_t* h) {
+    Probe probe;
     if (!g_init) return ESP_ERR_NVS_NOT_INITIALIZED;
     if (bad_name(ns) || strlen(ns) > 15) return ESP_ERR_NVS_INVALID_NAME;
     if (!g_ns.count(ns)) {
@@ -95,22 +107,25 @@ esp_err_t nvs_open(const char* ns, nvs_open_mode_t mode, nvs_handle_t* h) {
 }
 void nvs_close(nvs_handle_t h) { if (h && h <= g_h.size()) g_h[h - 1].open = false; }
 esp_err_t nvs_commit(nvs_handle_t h) {
+    Probe probe;
     if (h == 0 || h > g_h.size() || !g_h[h - 1].open) return ESP_ERR_NVS_INVALID_HANDLE;
     if (!g_h[h - 1].rw) return ESP_ERR_NVS_READ_ONLY;
     if (g_fail_commit || g_dead) return ESP_FAIL;
     g_stats.commits++;
     return ESP_OK;
 }
-esp_err_t nvs_set_u8(nvs_handle_t h, const char* k, uint8_t v) { return put(h, k, {1, v, "", span(1, 0)}); }
-esp_err_t nvs_set_u32(nvs_handle_t h, const char* k, uint32_t v) { return put(h, k, {2, v, "", span(2, 0)}); }
+esp_err_t nvs_set_u8(nvs_handle_t h, const char* k, uint8_t v) { Probe probe; return put(h, k, {1, v, "", span(1, 0)}); }
+esp_err_t nvs_set_u32(nvs_handle_t h, const char* k, uint32_t v) { Probe probe; return put(h, k, {2, v, "", span(2, 0)}); }
 esp_err_t nvs_set_str(nvs_handle_t h, const char* k, const char* v) {
+    Probe probe;
     if (!v) return ESP_ERR_NVS_INVALID_NAME;
     if (strlen(v) + 1 > 4000) return ESP_ERR_NVS_VALUE_TOO_LONG;
     return put(h, k, {3, 0, v, span(3, strlen(v) + 1)});
 }
-esp_err_t nvs_get_u8(nvs_handle_t h, const char* k, uint8_t* v) { Val* x; esp_err_t e = get(h, k, 1, &x); if (e == ESP_OK) *v = (uint8_t)x->num; return e; }
-esp_err_t nvs_get_u32(nvs_handle_t h, const char* k, uint32_t* v) { Val* x; esp_err_t e = get(h, k, 2, &x); if (e == ESP_OK) *v = x->num; return e; }
+esp_err_t nvs_get_u8(nvs_handle_t h, const char* k, uint8_t* v) { Probe probe; Val* x; esp_err_t e = get(h, k, 1, &x); if (e == ESP_OK) *v = (uint8_t)x->num; return e; }
+esp_err_t nvs_get_u32(nvs_handle_t h, const char* k, uint32_t* v) { Probe probe; Val* x; esp_err_t e = get(h, k, 2, &x); if (e == ESP_OK) *v = x->num; return e; }
 esp_err_t nvs_get_str(nvs_handle_t h, const char* k, char* out, size_t* len) {
+    Probe probe;
     Val* x; esp_err_t e = get(h, k, 3, &x);
     if (e != ESP_OK) return e;
     size_t need = x->str.size() + 1;
@@ -120,6 +135,7 @@ esp_err_t nvs_get_str(nvs_handle_t h, const char* k, char* out, size_t* len) {
     return ESP_OK;
 }
 esp_err_t nvs_erase_key(nvs_handle_t h, const char* k) {
+    Probe probe;
     Hnd* hd; esp_err_t e = check_set(h, k, &hd);
     if (e != ESP_OK) return e;
     if (g_fail_erase || g_dead) return ESP_FAIL;
@@ -130,7 +146,7 @@ esp_err_t nvs_erase_key(nvs_handle_t h, const char* k) {
 void nvs_sim_reset(int pages) {
     g_vals.clear(); g_ns.clear(); g_h.clear();
     g_pages = pages; g_init = false; g_stats = NvsSimStats();
-    g_fail_after = -1; g_cut_after = -1; g_dead = false; g_fail_commit = false; g_fail_erase = false;
+    g_fail_after = -1; g_cut_after = -1; g_dead = false; g_fail_commit = false; g_fail_erase = false; g_base = nullptr; g_depth = 0;
 }
 void nvs_sim_power_cycle(void) { g_h.clear(); g_init = false; g_dead = false; g_cut_after = -1; }
 bool nvs_sim_fill_blob(const char* ns, const char* key, size_t len) {
@@ -152,4 +168,6 @@ void nvs_sim_fail_after_sets(int n) { g_fail_after = n; }
 void nvs_sim_cut_after_sets(int n) { g_cut_after = n; g_dead = false; }
 void nvs_sim_fail_commit(bool on) { g_fail_commit = on; }
 void nvs_sim_fail_erase(bool on) { g_fail_erase = on; }
+void nvs_sim_depth_mark(const void* base) { g_base = (const char*)base; g_depth = 0; }
+size_t nvs_sim_depth(void) { return g_depth; }
 NvsSimStats nvs_sim_stats(void) { return g_stats; }

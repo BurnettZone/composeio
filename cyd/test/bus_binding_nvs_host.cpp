@@ -2,8 +2,9 @@
 //
 // bus_binding.cpp and bus_binding_core.cpp are compiled unchanged, against a stand-in for the flash store
 // (test/nvs_stubs/nvs_sim.cpp).  The core's decisions are tested by native_bus_binding; this tests what only the
-// command path does: it writes the store, asks for the restart and answers on the bus.  A green run says nothing about
-// the real flash library or a restart on a board.
+// command path does: it writes the store, asks for the restart, answers on the bus, takes the one-at-a-time flag, and
+// how deep it goes on the stack.  A green run says nothing about the real flash library, the real stack of the MQTT
+// task, or a restart on a board.
 //
 //   pio run -e native_bus_binding_nvs && .pio/build/native_bus_binding_nvs/program
 // Must print "0 failed" and exit 0.
@@ -28,14 +29,22 @@ static const char* LINE_ALPHA =
     "bus=alpha mqtt=mqtt://192.0.2.20:1883 store=http://192.0.2.20:8420 docs=http://192.0.2.20:8420 confirm=120";
 static const char* LINE_BETA =
     "bus=beta mqtt=mqtt://192.0.2.30:1883 store=http://192.0.2.30:8420 docs=http://192.0.2.30:8420 confirm=120";
+static const char* LINE_PARTIAL = "bus=gamma store=http://192.0.2.99:8420";
 
 static int g_reboots = 0;
 static std::string g_status[32];
 static int g_nstatus = 0;
+static const char* g_nested_line = nullptr;   // when set, the next answer published starts a second command
+static bool g_nested_handled = false;
 
 static void reboot_rec(void) { g_reboots++; }
 static void publish_rec(const char* ns, const char* v) {
     if (g_nstatus < 32) g_status[g_nstatus++] = std::string(ns) + " = " + v;
+    if (g_nested_line) {
+        const char* line = g_nested_line;
+        g_nested_line = nullptr;
+        g_nested_handled = bus_binding_on_bus_value(NS_DEV, 2, 0, false, line);
+    }
 }
 static bool said(const char* needle) {
     for (int i = 0; i < g_nstatus; i++)
@@ -60,7 +69,7 @@ static void fresh(size_t cache_bytes) {
     nvs_sim_reset(6);
     nvs_flash_init();
     if (cache_bytes) nvs_sim_fill_blob(TIER_NS, "config.text", cache_bytes);
-    g_reboots = 0; g_nstatus = 0;
+    g_reboots = 0; g_nstatus = 0; g_nested_line = nullptr; g_nested_handled = false;
     boot();
 }
 static void clear_answers() { g_nstatus = 0; g_reboots = 0; }
@@ -215,6 +224,74 @@ static void case_cache_branch() {
     check(g_reboots == 0, "no restart");
 }
 
+static void case_busy_flag() {
+    printf("-- one command at a time\n");
+    fresh(0);
+    g_nested_line = LINE_BETA;       // a second command arrives while the first is answering
+    command(NS_DEV, LINE_ALPHA);
+    check(g_nested_handled, "the second command is taken as a binding command");
+    check(said("busy"), "the second command is answered busy");
+    unsigned src; bool trial;
+    restart_and_report(&src, &trial);
+    check(src == 2 && trial && strcmp(bus_binding_active_mqtt(), "mqtt://192.0.2.20:1883") == 0,
+          "the first command completed intact (alpha), not mixed with the second");
+}
+
+// After each way out of a command, the next one is not turned away as busy.
+static void next_is_not_busy(const char* after) {
+    clear_answers();
+    bus_binding_on_bus_value(NS_DEV, 0, 0, false, "");
+    char what[120];
+    snprintf(what, sizeof(what), "a command after %s is not answered busy", after);
+    check(said("non-string") && !said("busy"), what);
+    clear_answers();
+}
+static void case_flag_cleared_on_every_exit() {
+    printf("-- the flag is given back on every way out\n");
+    fresh(0);
+    bus_binding_on_bus_value(NS_DEV, 0, 0, false, "");   next_is_not_busy("a value that is not a string");
+    command(NS_DEV, "mqtt=banana");                       next_is_not_busy("a refused line");
+    command(NS_DEV, "bus=x store=");                      next_is_not_busy("a refused line (empty value)");
+    command(NS_DEV, LINE_ALPHA);                          next_is_not_busy("a trial that was armed");
+    boot();
+    bus_binding_note_store_vacuous("bus");
+    bus_binding_note_echo(bus_binding_trial_seq());
+    clear_answers();
+    command(NS_DEV, LINE_ALPHA);                          next_is_not_busy("the same value again");
+    command(NS_ALL, LINE_BETA);                           next_is_not_busy("a cached binding");
+    nvs_sim_fail_after_sets(2);
+    command(NS_ALL, LINE_PARTIAL);                        next_is_not_busy("a store that failed");
+    command("_device/other/bus", LINE_ALPHA);             // not ours: not taken, flag untouched
+    next_is_not_busy("a name that is not ours");
+}
+
+static void case_scratch_is_cleared() {
+    printf("-- nothing of an earlier command is read by the next\n");
+    fresh(0);
+    confirm_alpha();                                  // the per-device record holds alpha, with its own docs address
+    command(NS_ALL, LINE_PARTIAL);                    // a partial command to the global tier: merged onto the compiled address
+    std::string v;
+    check(nvs_sim_get_str(TIER_NS, "bus.g.mqtt", &v) && v == "mqtt://192.0.2.10:1883",
+          "the global record has the compiled broker address, not alpha's");
+    check(nvs_sim_get_str(TIER_NS, "bus.g.store", &v) && v == "http://192.0.2.99:8420", "and the store address that was sent");
+    check(nvs_sim_get_str(TIER_NS, "bus.g.docs", &v) && v == "http://192.0.2.10:8420", "and the compiled docs address, not alpha's");
+}
+
+__attribute__((noinline)) static size_t deepest_frame() {
+    nvs_sim_depth_mark(__builtin_frame_address(0));
+    command(NS_DEV, LINE_BETA);
+    return nvs_sim_depth();
+}
+static void case_stack_depth() {
+    printf("-- how deep the command goes on the stack, to its deepest store call\n");
+    fresh(0);
+    confirm_alpha();
+    size_t d = deepest_frame();
+    printf("   deepest store call %zu bytes below the caller (limit %d)\n", d, 1536);
+    check(d > 0, "the probe saw the store calls");
+    check(d <= 1536, "the command's frames to its deepest store call fit the limit");
+}
+
 int main() {
     case_adopt_with_room();
     case_store_full();
@@ -226,6 +303,10 @@ int main() {
     case_commit_fails();
     case_change_fails_midway();
     case_cache_branch();
+    case_busy_flag();
+    case_flag_cleared_on_every_exit();
+    case_scratch_is_cleared();
+    case_stack_depth();
     printf("\n%d checks, %d failed\n", g_pass + g_fail, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -32,6 +32,7 @@
 #include "bus_binding_board.h"
 #include "wifi_config.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 
@@ -247,8 +248,10 @@ static void erase_tier(BindTier t) {
     nvs_close(h);
 }
 
-static void load_view(BindTier t, BindTierView* v) {
-    BindRecord r;
+/* `scratch` is where the whole record is read into: a BindRecord is about 700 bytes, and the command path runs on the
+ * 5120-byte MQTT task, so it passes a file-scope one instead of putting one on the stack. */
+static void load_view(BindTier t, BindTierView* v, BindRecord* scratch) {
+    BindRecord& r = *scratch;
     if (load_record(t, &r)) {
         v->state = r.state;
         v->binding = r.cur;
@@ -286,8 +289,9 @@ static void resolve(void) {
     ensure_nvs();
     BusBinding floor = compiled_floor();
     BindTierView pd, gl;
-    load_view(BindTier::PerDevice, &pd);
-    load_view(BindTier::Global, &gl);
+    BindRecord scratch;   /* once, at boot, on the task that starts the program: not the MQTT task */
+    load_view(BindTier::PerDevice, &pd, &scratch);
+    load_view(BindTier::Global, &gl, &scratch);
 
     BindResolution r = binding_resolve(&pd, &gl, &floor, s_button_forced);
     s_active = r.active;
@@ -530,15 +534,23 @@ static void ack(const char* msg) {
 /* Note 3 ([CXC-REPOINT-PAYLOAD]): an ignored unknown key must appear on the WIRE ack, not only in an ESP_LOGW nobody
  * off-device can read: the answers built in bus_binding_core.cpp carry the mark as part of their text. */
 
-bool bus_binding_on_bus_value(const char* ns, int kind, double num, bool b,
-                              const char* str) {
-    (void)num;
-    (void)b;
-    if (!ns) return false;
-    bool is_perdev = s_ns_perdev[0] && strcmp(ns, s_ns_perdev) == 0;
-    bool is_bcast  = s_ns_broadcast[0] && strcmp(ns, s_ns_broadcast) == 0;
-    if (!is_perdev && !is_bcast) return false;   /* not a binding namespace */
+/* The command's big locals (the tier view, the record, two bindings, the parse result: about 2 KB together) are NOT on
+ * the stack.  This runs on the 5120-byte MQTT task, below the MQTT client's own frames and above the NVS library's, and
+ * with them in the frame it measured 2288 bytes (Xtensa), plus 720 more in load_view.  They are one file-scope scratch,
+ * used by one command at a time: s_cmd_busy is taken before it is touched and given back on every way out.  It is
+ * cleared at the start of each command, so nothing a command left in it is read by the next. */
+struct CmdScratch {
+    BindTierView    pd;
+    BindRecord      r;
+    BusBinding      base;
+    BusBinding      newb;
+    BindParseResult p;
+};
+static CmdScratch s_cmd;
+static std::atomic<bool> s_cmd_busy(false);
 
+static bool on_bus_value_locked(const char* ns, bool is_perdev, bool is_bcast, int kind,
+                                const char* str) {
     /* A binding is a NAMED string payload; anything else is reported. */
     if (kind != 2 /* String */ || !str || !str[0]) {
         ESP_LOGE(TAG, "%s: expected a `bus=… mqtt=…` string — ignored", ns);
@@ -546,7 +558,8 @@ bool bus_binding_on_bus_value(const char* ns, int kind, double num, bool b,
         return true;
     }
 
-    BindParseResult p = binding_parse(str);
+    BindParseResult& p = s_cmd.p;
+    p = binding_parse(str);
     if (p.status != BindParse::Ok) {
         ESP_LOGE(TAG, "%s REFUSED: %s", ns, p.error);
         char msg[96];
@@ -560,8 +573,8 @@ bool bus_binding_on_bus_value(const char* ns, int kind, double num, bool b,
      * the (new) active tier; a broadcast publish arms only when the per-device
      * tier is empty, otherwise it is CACHED ([CXC-REPOINT-PRECEDENCE]
      * cross-tier-caching). */
-    BindTierView pd;
-    load_view(BindTier::PerDevice, &pd);
+    BindTierView& pd = s_cmd.pd;
+    load_view(BindTier::PerDevice, &pd, &s_cmd.r);
     bool target_is_active =
         (target == BindTier::PerDevice) ||
         (target == BindTier::Global && pd.state == BindState::Empty);
@@ -572,10 +585,12 @@ bool bus_binding_on_bus_value(const char* ns, int kind, double num, bool b,
      * per-device active binding into a never-set GLOBAL tier (a partial
      * `store=`-only publish would inherit the per-device mqtt/docs), which is a
      * cross-tier leak; a partial must apply per tier independently. */
-    BindRecord r;
+    BindRecord& r = s_cmd.r;
     bool populated = load_record(target, &r);
-    BusBinding base = populated ? r.cur : compiled_floor();
-    BusBinding newb = binding_merge(&base, &p);
+    BusBinding& base = s_cmd.base;
+    BusBinding& newb = s_cmd.newb;
+    base = populated ? r.cur : compiled_floor();
+    newb = binding_merge(&base, &p);
     if (!populated) memset(&r, 0, sizeof(r));
 
     if (p.unknown_key)
@@ -628,6 +643,28 @@ bool bus_binding_on_bus_value(const char* ns, int kind, double num, bool b,
             break;
     }
     return true;
+}
+
+bool bus_binding_on_bus_value(const char* ns, int kind, double num, bool b,
+                              const char* str) {
+    (void)num;
+    (void)b;
+    if (!ns) return false;
+    bool is_perdev = s_ns_perdev[0] && strcmp(ns, s_ns_perdev) == 0;
+    bool is_bcast  = s_ns_broadcast[0] && strcmp(ns, s_ns_broadcast) == 0;
+    if (!is_perdev && !is_bcast) return false;   /* not a binding namespace */
+
+    /* One command at a time: the scratch is shared.  The flag is taken with one atomic step, because this function is
+     * called from the MQTT task and, on the other transports and before the scene is up, from the main loop. */
+    if (s_cmd_busy.exchange(true)) {
+        char msg[96];
+        if (binding_ack_refused(msg, sizeof(msg), "busy")) ack(msg);
+        return true;
+    }
+    memset(&s_cmd, 0, sizeof(s_cmd));
+    bool handled = on_bus_value_locked(ns, is_perdev, is_bcast, kind, str);
+    s_cmd_busy.store(false);
+    return handled;
 }
 
 /* ------------------------------------------------------------------ */
@@ -715,6 +752,7 @@ void bus_binding_reset(void) {
     snprintf(s_pending_reason, sizeof(s_pending_reason), "timeout");
     if (s_revert_timer) { esp_timer_delete(s_revert_timer); s_revert_timer = nullptr; }
     s_reboot = default_reboot;
+    s_cmd_busy.store(false);
     s_next_announce_ms = 0;
     s_next_echo_ms = 0;
 }
