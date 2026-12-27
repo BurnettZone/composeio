@@ -95,7 +95,8 @@ const char* num_end(const char* p, bool* integer) {
     return q;
 }
 
-/* two string literals that spell the same text */
+/* two string literals that spell the same text.  LIMIT: a key of 96 bytes or more (decoded) that is spelled differently in the two
+ * places is compared by its spelling and so not found equal: Python finds it equal (a second difference, see mv_core.h kMvDescMax). */
 bool same_key(const char* a, const char* b) {
     const char* ae = lit_end(a);
     const char* be = lit_end(b);

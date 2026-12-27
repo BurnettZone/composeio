@@ -5,7 +5,7 @@ gen_mv_desc_corpus_header.py -- stream descriptions and addresses, with Python's
 The camera picture logic of a device (cyd/src/mv_core.cpp, net_url.cpp) reads the stream description of ComposeIO spec
 108 and chooses the variant it plays.  Python is the other end: composeio.media parses a description and chooses a
 variant, and the media_view widget decides which addresses it may use (address_allowed, parse_http_url).  So the oracle
-here is that Python code, run over a few hundred descriptions: every rule of the parser broken once, the edges of every
+here is that Python code, run over more than a thousand descriptions: every rule of the parser broken once, the edges of every
 number, other orders of keys, escapes, repeated keys, variants beside each other, addresses, and texts round the 1024
 byte limit.  For each one the header holds the word Python gives (ok, stopped, unsupported, gone, bad) and the variant it
 chooses, and cyd/src/mv_core_corpus_selftest.cpp (env:native_mv_core) must give the same.
@@ -46,8 +46,14 @@ ENVS = [(360, 360, 48000, True, False), (1024, 1024, 0, True, False), (1280, 102
 EXCEPTIONS = [
     "",
     "the text is over 1024 bytes: the board takes at most the room of its bus event, Python up to 4096 bytes",
+    "a repeated key of 96 bytes or more, spelled once with an escape: the board compares a key too long for its 96 byte buffers by its "
+    "spelling, so it does not see the repeat that Python sees (only under a foreign schema, where the board does not read the keys; "
+    "under its own schema an unknown key is refused anyway)",
 ]
 EX_SIZE = 1
+EX_LONG_KEY = 2
+#: The texts of cases_long_keys whose repeat only Python sees; filled by that function.
+LONG_KEY_DIFFERENT: set = set()
 
 
 class Raw(str):
@@ -151,6 +157,9 @@ def expectation(raw: bytes, answer: Answer) -> tuple:
     """(word the firmware must give, exception number)."""
     if len(raw) > MAX_TEXT:
         return "unsupported", EX_SIZE
+    cases_long_keys()
+    if raw in LONG_KEY_DIFFERENT:
+        return "unsupported", EX_LONG_KEY
     return answer.word, 0
 
 
@@ -551,9 +560,28 @@ def cases_sizes() -> list:
     return out
 
 
+def cases_long_keys() -> list:
+    """A key repeated at 95, 96, 97 and 120 characters, spelled alike or with one escape (first or second spelling), and a key that is NOT
+    repeated at the same lengths, all under a foreign schema.  The board compares keys decoded, in a buffer of 96 bytes: a key of 96 or
+    more decoded bytes that is spelled differently the second time is not seen as repeated (reason 2)."""
+    out = []
+    for n in (95, 96, 97, 120):
+        plain = "a" * n
+        esc = "\\u0061" + "a" * (n - 1)               # the same key, its first character written as an escape
+        tail = "\\u0062"                                # a last character that makes it another key
+        for label, k1, k2, repeated in (("plain twice", plain, plain, True), ("escape second", plain, esc, True), ("escape first", esc, plain, True),
+                                        ("escape twice", esc, esc, True), ("other key", plain, plain[:-1] + "b", False),
+                                        ("other key by escape", plain, plain[:-1] + tail, False)):
+            text = '{"schema":"x","%s":1,"%s":2}' % (k1, k2)
+            out.append(case(f"foreign schema, key of {n}, {label}", text))
+            if repeated and n >= 96 and label in ("escape second", "escape first"):
+                LONG_KEY_DIFFERENT.add(text.encode())
+    return out
+
+
 def all_cases() -> list:
     parts = (cases_good, cases_top_keys, cases_numbers, cases_strings, cases_transport, cases_urls, cases_choice, cases_variant_counts,
-             cases_keys_and_order, cases_escapes, cases_json_syntax, cases_gone, cases_skipping, cases_schema, cases_sizes)
+             cases_keys_and_order, cases_escapes, cases_json_syntax, cases_gone, cases_skipping, cases_schema, cases_long_keys, cases_sizes)
     return [c for part in parts for c in part()]
 
 

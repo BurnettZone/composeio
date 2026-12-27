@@ -66,7 +66,12 @@ private:
 /* The description                                                     */
 /* ------------------------------------------------------------------ */
 /* A description is at most this many bytes of text (the room of the bus event that carries it); a larger one is
- * refused as Unsupported.  Python's reader takes up to 4096 bytes of compact JSON: this is the one difference. */
+ * refused as Unsupported.  Python's reader takes up to 4096 bytes of compact JSON: this is the first of two differences.
+ * The second: a repeated key of 96 bytes or more (decoded) that is spelled differently the second time (one escape) is not seen as
+ * repeated, because keys are compared decoded in buffers of 96 bytes and a longer one is compared by its spelling (same_key in
+ * mv_core.cpp); there is no second string reader to step through two literals.  It shows only under a foreign schema, where the keys
+ * are not read (under this schema an unknown key is Bad anyway), so a device that cannot play the description is told Unsupported
+ * where Python says Bad.  Both are listed, with their cases, in python/scripts/gen_mv_desc_corpus_header.py (EXCEPTIONS). */
 static constexpr size_t kMvDescMax = 1024;
 static constexpr size_t kMvIdMax = 33;          /* an id or a lane: 1 to 32 characters, with its terminator */
 static constexpr size_t kMvUrlMax = 513;        /* a url of the description: at most 512 characters, with its terminator */
