@@ -672,6 +672,7 @@ static void test_what_a_stray_fragment_counts() {
     r.src.on_data(m.data(), 40, 0, m.size());                            /* a message begins ... */
     r.src.on_data(m.data() + 50, 20, 50, m.size());                      /* ... and the next fragment is not the next offset */
     CHECK(r.src.stats().out_of_place == 2 && r.src.frames().received == 1 && r.src.frames().dropped_malformed == 1);
+    CHECK(r.slots.stats().aborted == 1 && !r.slots.ready());             /* the picture that was being written is aborted at once, not shown */
     r.src.on_data(m.data(), 40, 0, m.size());                            /* a message begins ... */
     send(r.src, frame(2, jpeg(200, 2)), 64);                             /* ... and is cut short by another, whole one */
     CHECK(r.src.stats().out_of_place == 2 && r.src.frames().received == 3 && r.src.frames().dropped_malformed == 2 && r.src.frames().accepted == 1);

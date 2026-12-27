@@ -781,7 +781,7 @@ MvDescStatus parse_in(const char* text, size_t len, const MvEnvelope& env, MvDes
     if (*end || !schema_at) return MvDescStatus::Bad;               /* something after the value, or no `schema` */
     char schema[24];
     if (bus_json_read(schema_at, schema, sizeof schema) != BusJsonRead::Ok || strcmp(schema, "composeio.media/1") != 0)
-        return MvDescStatus::Unsupported;                           /* SCHEMA FIRST: whatever else the text holds */
+        return MvDescStatus::Unsupported;                           /* SCHEMA FIRST: of a whole text, whatever its other keys hold */
     Reader r(env, url, out);
     if (!read_description(p, r)) { out = kEmpty; return MvDescStatus::Bad; }
     if (!out.supported) { out = kEmpty; return MvDescStatus::Unsupported; }

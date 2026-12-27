@@ -158,7 +158,7 @@ static void test_gone_and_limits() {
 
 static void test_schema_first() {
     const std::string v = hv("a", home_url());
-    /* a schema that is not composeio.media/1 is Unsupported, whatever else the text holds, wherever it stands */
+    /* of a whole text, a schema that is not composeio.media/1 is Unsupported, whatever the other keys hold, wherever it stands */
     CHECK(st(media1(v, "true", "composeio.media/2")) == MvDescStatus::Unsupported);
     CHECK(st("{\"schema\":\"composeio.media/2\"}") == MvDescStatus::Unsupported);
     CHECK(st("{\"schema\":\"composeio.media/2\",\"extra\":[1,2,{\"a\":null}]}") == MvDescStatus::Unsupported);
@@ -192,7 +192,7 @@ static void test_schema_first() {
     CHECK(st("{\"live\":true}") == MvDescStatus::Bad);
     std::string no_schema = "{\"live\":true,\"variants\":[" + v + "],\"updated_at\":1.0}";
     CHECK(st(no_schema) == MvDescStatus::Bad);
-    /* nesting is never refused for being deep: the description's own is 4, a text of 1024 bytes holds at most 500 levels, and all are read */
+    /* nesting is not refused for being deep (within the 1024 bytes): the description's own is 4, a text of 1024 bytes holds at most 500 levels, and all are read */
     for (int depth : {1, 16, 17, 100, 490}) {
         const std::string deep = "{\"schema\":\"x\",\"a\":" + std::string((size_t)depth, '[') + std::string((size_t)depth, ']') + "}";
         CHECK(deep.size() <= kMvDescMax && st(deep) == MvDescStatus::Unsupported);
@@ -412,6 +412,11 @@ static void test_stored_copy() {
     CHECK(k.on_bus(feed().c_str()) == MvDescEvent::Changed && k.take_store(buf, sizeof buf, &got) && !k.take_store(buf, sizeof buf, &got));
     MvDescKeeper start(kHttp360);
     CHECK(start.load_stored(buf, got) && start.present() && start.running() && start.generation() == 1 && !start.bus_has_spoken());
+    {
+        uint8_t again[kMvStoreMax];
+        size_t m = 0;
+        CHECK(!start.take_store(again, sizeof again, &m));            /* what was loaded from the store is not written back */
+    }
     CHECK(start.on_bus(feed("b").c_str()) == MvDescEvent::Changed);
     CHECK(!start.load_stored(buf, got));                                                         /* the bus has spoken */
     /* Gone (or Bad) before load_stored: the bus has spoken, so the stored copy is ignored; nothing is present and nothing is marked to
@@ -544,6 +549,29 @@ static void test_slots() {
 /* The writer's side never frees the picture in use.  A user holds the bytes current() gave it; the source switches
  * streams (MvIntake::drop_all) and writes three pictures; the held bytes do not change, with two and with three buffers.
  * The next call of the user gets nothing or a picture of the new stream, never the old one. */
+/* The user frees the picture in use itself (drop_current) after the writer had asked for it to go: the ask is spent, so the next picture the user
+ * adopts is shown. */
+static void test_drop_current_spends_a_drop_asked() {
+    for (int nbuf = 2; nbuf <= 3; ++nbuf) {
+        std::vector<uint8_t> b0(64), b1(64), b2(64);
+        MvSlots slots(b0.data(), b1.data(), nbuf == 3 ? b2.data() : nullptr, 64);
+        MvIntake in(&slots, nullptr, nullptr);
+        MvFrameInfo info;
+        size_t cap = 0;
+        memset(in.begin(&cap), 0xA1, 64);
+        in.end(info, 64, true);
+        CHECK(slots.adopt() && slots.current(nullptr) != nullptr);
+        in.drop_all();                                   /* asked: the picture in use is to go */
+        slots.drop_current();                            /* the user frees it itself */
+        memset(in.begin(&cap), 0xB1, 64);
+        in.end(info, 64, true);
+        size_t len = 0;
+        CHECK(slots.adopt());
+        const uint8_t* now = slots.current(&len);
+        CHECK(now && len == 64 && now[0] == 0xB1);       /* the new stream's picture is shown, not dropped by the old ask */
+    }
+}
+
 static void test_drop_asked_by_the_writer() {
     for (int nbuf = 2; nbuf <= 3; ++nbuf) {
         for (int how = 0; how < 4; ++how) {          /* the user's next call: current, adopt, adopt_checked, current_info */
@@ -1046,6 +1074,7 @@ int main() {
     test_jpeg_look();
     test_slots();
     test_drop_asked_by_the_writer();
+    test_drop_current_spends_a_drop_asked();
     test_intake();
     test_slots_threads();
     test_watchdog();
