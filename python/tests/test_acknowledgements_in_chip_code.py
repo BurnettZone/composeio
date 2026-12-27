@@ -39,6 +39,17 @@ def test_the_binding_answers_come_from_the_core():
     assert "ack_mark_unknown_key(" not in text.replace("binding_ack_mark_unknown_key", "")
 
 
+def test_a_binding_that_was_not_stored_is_answered_so_before_any_restart():
+    """The command path stores the trial first; only a stored trial is answered "trial" and restarted onto.  The host test
+    native_bus_binding_nvs runs this; the chip file's order is read here."""
+    text = _text("bus_binding.cpp")
+    assert 'binding_ack_refused(msg, sizeof(msg), "not stored (nvs)")' in text
+    stored = text.index("if (a == BindArm::Armed && !store_record(target, &r))")
+    answered = text.index("if (ackbuf[0]) ack(ackbuf);", stored)
+    restarted = text.index("s_reboot();", answered)
+    assert stored < answered < restarted
+
+
 def test_an_answer_that_could_not_be_built_is_not_published():
     """The builders return 0 and write nothing when no form fits: the chip code publishes only a non-empty answer."""
     transport = _text("bus_transport_select.cpp")

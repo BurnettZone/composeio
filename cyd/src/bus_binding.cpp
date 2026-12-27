@@ -127,11 +127,11 @@ static void nvs_get_string(nvs_handle_t h, BindTier t, const char* field,
     if (nvs_get_str(h, k, dst, &len) != ESP_OK) dst[0] = '\0';
 }
 
-static void nvs_set_string(nvs_handle_t h, BindTier t, const char* field,
-                           const char* val) {
+static esp_err_t nvs_set_string(nvs_handle_t h, BindTier t, const char* field,
+                                const char* val) {
     char k[16];
     keyname(k, sizeof(k), t, field);
-    nvs_set_str(h, k, val ? val : "");
+    return nvs_set_str(h, k, val ? val : "");
 }
 
 static uint32_t nvs_get_num(nvs_handle_t h, BindTier t, const char* field) {
@@ -142,11 +142,11 @@ static uint32_t nvs_get_num(nvs_handle_t h, BindTier t, const char* field) {
     return v;
 }
 
-static void nvs_set_num(nvs_handle_t h, BindTier t, const char* field,
-                        uint32_t v) {
+static esp_err_t nvs_set_num(nvs_handle_t h, BindTier t, const char* field,
+                             uint32_t v) {
     char k[16];
     keyname(k, sizeof(k), t, field);
-    nvs_set_u32(h, k, v);
+    return nvs_set_u32(h, k, v);
 }
 
 /* Load one tier's full record.  A tier with no `state` key is Empty. */
@@ -178,6 +178,19 @@ static bool load_record(BindTier t, BindRecord* r) {
     return true;
 }
 
+/* Write one tier's record.  True only when every key was written and committed.
+ *
+ * The flash library writes each key at once, in nvs_set_*(); nvs_commit() cannot take a write back.  So a store that
+ * runs out of room half way would leave a record with holes in it.  Two rules keep that from being read as a binding:
+ *   1. the `state` key is erased FIRST, so a store that stops half way leaves a tier with no `state` key, which
+ *      load_record() reads as "no record" (the board falls to the next tier or the compiled address), never a mix of
+ *      the old record and the new one;
+ *   2. the `state` key is written LAST, so the tier only becomes a record again when everything else is in.
+ * The price: a CHANGE of a stored binding that fails half way drops that tier (the old binding is gone too).  A power
+ * cut between the first and last step does the same.  Every result is kept, the first failure wins; after a failure
+ * the `state` key is erased again (best effort), so a store that reported "not stored" has left no record.
+ * The same function stores the confirm and the revert of a trial: a failure there drops the tier in the same way, so a
+ * revert that could not be stored lands on the next tier or the compiled address, not on the trial again. */
 static bool store_record(BindTier t, const BindRecord* r) {
     ensure_nvs();
     nvs_handle_t h;
@@ -187,24 +200,30 @@ static bool store_record(BindTier t, const BindRecord* r) {
     }
     char k[16];
     keyname(k, sizeof(k), t, "state");
-    nvs_set_u8(h, k, (uint8_t)r->state);
-    nvs_set_string(h, t, "name",  r->cur.name);
-    nvs_set_string(h, t, "mqtt",  r->cur.mqtt);
-    nvs_set_string(h, t, "store", r->cur.store);
-    nvs_set_string(h, t, "docs",  r->cur.docs);
-    nvs_set_string(h, t, "pname",  r->prev.name);
-    nvs_set_string(h, t, "pmqtt",  r->prev.mqtt);
-    nvs_set_string(h, t, "pstore", r->prev.store);
-    nvs_set_string(h, t, "pdocs",  r->prev.docs);
-    nvs_set_num(h, t, "seq",     r->seq);
-    nvs_set_num(h, t, "reverts", r->reverts);
-    nvs_set_num(h, t, "deny",    r->deny);
-    nvs_set_num(h, t, "tfp",     r->tfp);
-    nvs_set_string(h, t, "why", r->why);
-    esp_err_t e = nvs_commit(h);
+    esp_err_t e = nvs_erase_key(h, k);
+    if (e == ESP_ERR_NVS_NOT_FOUND) e = ESP_OK;   /* no record yet: nothing to mark */
+    /* the first failure stops the writing: nothing more is written after it */
+#define STORE_STEP(call) do { if (e == ESP_OK) e = (call); } while (0)
+    STORE_STEP(nvs_set_string(h, t, "name",  r->cur.name));
+    STORE_STEP(nvs_set_string(h, t, "mqtt",  r->cur.mqtt));
+    STORE_STEP(nvs_set_string(h, t, "store", r->cur.store));
+    STORE_STEP(nvs_set_string(h, t, "docs",  r->cur.docs));
+    STORE_STEP(nvs_set_string(h, t, "pname",  r->prev.name));
+    STORE_STEP(nvs_set_string(h, t, "pmqtt",  r->prev.mqtt));
+    STORE_STEP(nvs_set_string(h, t, "pstore", r->prev.store));
+    STORE_STEP(nvs_set_string(h, t, "pdocs",  r->prev.docs));
+    STORE_STEP(nvs_set_num(h, t, "seq",     r->seq));
+    STORE_STEP(nvs_set_num(h, t, "reverts", r->reverts));
+    STORE_STEP(nvs_set_num(h, t, "deny",    r->deny));
+    STORE_STEP(nvs_set_num(h, t, "tfp",     r->tfp));
+    STORE_STEP(nvs_set_string(h, t, "why", r->why));
+    STORE_STEP(nvs_set_u8(h, k, (uint8_t)r->state));
+    STORE_STEP(nvs_commit(h));
+#undef STORE_STEP
+    if (e != ESP_OK) nvs_erase_key(h, k);   /* a failed store leaves no record behind (best effort) */
     nvs_close(h);
     if (e != ESP_OK) {
-        ESP_LOGE(TAG, "nvs_commit failed (%s) — binding NOT stored",
+        ESP_LOGE(TAG, "nvs write failed (%s) — binding NOT stored",
                  esp_err_to_name(e));
         return false;
     }
@@ -566,8 +585,13 @@ bool bus_binding_on_bus_value(const char* ns, int kind, double num, bool b,
         /* cross-tier cache: validate + write as CONFIRMED, no trial, no reboot */
         r.cur = newb;
         r.state = BindState::Confirmed;
-        store_record(target, &r);
         char msg[96];
+        if (!store_record(target, &r)) {
+            /* nothing was written: do not say "cached" */
+            ESP_LOGE(TAG, "%s: cache write failed — nothing kept", ns);
+            if (binding_ack_refused(msg, sizeof(msg), "not stored (nvs)")) ack(msg);
+            return true;
+        }
         if (binding_ack_cached(msg, sizeof(msg), newb.name, p.unknown_key)) {
             ack(msg);
             ESP_LOGI(TAG, "%s", msg);
@@ -578,13 +602,20 @@ bool bus_binding_on_bus_value(const char* ns, int kind, double num, bool b,
     /* the target IS active — run the commit-confirmed arm decision */
     char ackbuf[96] = "";
     BindArm a = binding_arm_trial(&r, &newb, ackbuf, sizeof(ackbuf), p.unknown_key);
+    if (a == BindArm::Armed && !store_record(target, &r)) {
+        /* The trial could not be stored.  Restarting now would boot onto a trial that is not there, and the answer
+         * would have said "trial".  Neither: say it was not stored and stay up. */
+        char msg[96];
+        ESP_LOGE(TAG, "%s: trial could not be stored — NOT restarting", ns);
+        if (binding_ack_refused(msg, sizeof(msg), "not stored (nvs)")) ack(msg);
+        return true;
+    }
     if (ackbuf[0]) ack(ackbuf);
     switch (a) {
         case BindArm::Armed:
-            /* persist the trial and RESTART onto it ([CXC-REPOINT-COMMIT-
-             * CONFIRMED] state-machine).  The trial boot arms the revert
-             * timer in bus_binding_boot_init before wifi. */
-            store_record(target, &r);
+            /* The trial is stored (above): RESTART onto it ([CXC-REPOINT-
+             * COMMIT-CONFIRMED] state-machine).  The trial boot arms the
+             * revert timer in bus_binding_boot_init before wifi. */
             ESP_LOGW(TAG, "%s: %s — restarting onto trial", ns, ackbuf);
             s_reboot();
             break;

@@ -1,0 +1,155 @@
+// nvs_sim.cpp: HOST STAND-IN for the chip's NVS, as far as the binding code can tell.  NOT the real library.
+//
+// Modelled (from the ESP-IDF documentation and nvs.h):
+//  - namespaces: a read-only open of a namespace that does not exist -> ESP_ERR_NVS_NOT_FOUND; a read-write open makes it.
+//  - open mode: a set, erase or commit on a read-only handle -> ESP_ERR_NVS_READ_ONLY.
+//  - names: key and namespace at most 15 characters and not empty.
+//  - types: a get of the wrong type -> ESP_ERR_NVS_TYPE_MISMATCH; get_str into a too small buffer -> INVALID_LENGTH.
+//  - strings at most 4000 bytes with the NUL.
+//  - writes go to flash at once, in nvs_set_*(), not in nvs_commit(): that is what the library does, and it is why a
+//    store that runs out of room half way leaves the keys it did write.  nvs_commit() only counts.
+//  - capacity: `pages` pages of 126 entries; one page is kept free for garbage collection.  A number takes 1 entry, a
+//    string or blob 1 + ceil(len/32), a namespace 1.  A new value needs room while the old one is still there.
+//    Out of room -> ESP_ERR_NVS_NOT_ENOUGH_SPACE.
+// Not modelled: page fragmentation (a string cannot straddle pages, so the real library can refuse with entries still
+// free), wear, blob chunking, flash errors other than the ones the test injects, CRC, and the stack the real library
+// and the flash driver use.
+#include "nvs.h"
+#include "nvs_flash.h"
+#include "nvs_sim.h"
+#include <cstring>
+#include <map>
+#include <vector>
+
+namespace {
+struct Val { int type; uint32_t num; std::string str; size_t entries; };   // type 1=u8 2=u32 3=str 4=blob
+struct Hnd { std::string ns; bool rw; bool open; };
+std::map<std::string, Val> g_vals;          // key "namespace\x01key"
+std::map<std::string, int> g_ns;
+std::vector<Hnd> g_h;
+int g_pages = 6;
+bool g_init = false;
+int g_fail_after = -1;
+int g_cut_after = -1;      // power cut: after this many sets every write, erase and commit fails until the next power cycle
+bool g_dead = false;
+bool g_fail_commit = false, g_fail_erase = false;
+NvsSimStats g_stats;
+
+size_t span(int type, size_t len) { return (type == 3 || type == 4) ? 1 + (len + 31) / 32 : 1; }
+size_t used() {
+    size_t u = g_ns.size();
+    for (auto& kv : g_vals) u += kv.second.entries;
+    return u;
+}
+size_t capacity() { return (size_t)(g_pages - 1) * 126; }
+std::string mk(const std::string& ns, const char* key) { return ns + "\x01" + key; }
+bool bad_name(const char* s) { return !s || !s[0]; }
+esp_err_t check_set(nvs_handle_t h, const char* key, Hnd** out) {
+    if (h == 0 || h > g_h.size() || !g_h[h - 1].open) return ESP_ERR_NVS_INVALID_HANDLE;
+    *out = &g_h[h - 1];
+    if (!(*out)->rw) return ESP_ERR_NVS_READ_ONLY;
+    if (bad_name(key)) return ESP_ERR_NVS_INVALID_NAME;
+    if (strlen(key) > 15) return ESP_ERR_NVS_KEY_TOO_LONG;
+    return ESP_OK;
+}
+esp_err_t put(nvs_handle_t h, const char* key, Val v) {
+    Hnd* hd;
+    esp_err_t e = check_set(h, key, &hd);
+    if (e != ESP_OK) { g_stats.failed_sets++; return e; }
+    if (g_dead) { g_stats.failed_sets++; return ESP_FAIL; }
+    if (g_cut_after == 0) { g_dead = true; g_stats.failed_sets++; return ESP_FAIL; }
+    if (g_cut_after > 0) g_cut_after--;
+    if (g_fail_after == 0) { g_stats.failed_sets++; return ESP_ERR_NVS_NOT_ENOUGH_SPACE; }
+    if (g_fail_after > 0) g_fail_after--;
+    if (used() + v.entries > capacity()) { g_stats.failed_sets++; return ESP_ERR_NVS_NOT_ENOUGH_SPACE; }
+    g_vals[mk(hd->ns, key)] = v;
+    g_stats.sets++;
+    return ESP_OK;
+}
+esp_err_t get(nvs_handle_t h, const char* key, int type, Val** out) {
+    if (h == 0 || h > g_h.size() || !g_h[h - 1].open) return ESP_ERR_NVS_INVALID_HANDLE;
+    if (bad_name(key)) return ESP_ERR_NVS_INVALID_NAME;
+    if (strlen(key) > 15) return ESP_ERR_NVS_KEY_TOO_LONG;
+    auto it = g_vals.find(mk(g_h[h - 1].ns, key));
+    if (it == g_vals.end()) return ESP_ERR_NVS_NOT_FOUND;
+    if (it->second.type != type) return ESP_ERR_NVS_TYPE_MISMATCH;
+    *out = &it->second;
+    return ESP_OK;
+}
+}  // namespace
+
+esp_err_t nvs_flash_init(void) { g_init = true; return ESP_OK; }
+esp_err_t nvs_flash_erase(void) { g_vals.clear(); g_ns.clear(); return ESP_OK; }
+
+esp_err_t nvs_open(const char* ns, nvs_open_mode_t mode, nvs_handle_t* h) {
+    if (!g_init) return ESP_ERR_NVS_NOT_INITIALIZED;
+    if (bad_name(ns) || strlen(ns) > 15) return ESP_ERR_NVS_INVALID_NAME;
+    if (!g_ns.count(ns)) {
+        if (mode == NVS_READONLY) return ESP_ERR_NVS_NOT_FOUND;
+        if (used() + 1 > capacity()) return ESP_ERR_NVS_NOT_ENOUGH_SPACE;
+        g_ns[ns] = 1;
+    }
+    g_h.push_back({ns, mode == NVS_READWRITE, true});
+    *h = (nvs_handle_t)g_h.size();
+    return ESP_OK;
+}
+void nvs_close(nvs_handle_t h) { if (h && h <= g_h.size()) g_h[h - 1].open = false; }
+esp_err_t nvs_commit(nvs_handle_t h) {
+    if (h == 0 || h > g_h.size() || !g_h[h - 1].open) return ESP_ERR_NVS_INVALID_HANDLE;
+    if (!g_h[h - 1].rw) return ESP_ERR_NVS_READ_ONLY;
+    if (g_fail_commit || g_dead) return ESP_FAIL;
+    g_stats.commits++;
+    return ESP_OK;
+}
+esp_err_t nvs_set_u8(nvs_handle_t h, const char* k, uint8_t v) { return put(h, k, {1, v, "", span(1, 0)}); }
+esp_err_t nvs_set_u32(nvs_handle_t h, const char* k, uint32_t v) { return put(h, k, {2, v, "", span(2, 0)}); }
+esp_err_t nvs_set_str(nvs_handle_t h, const char* k, const char* v) {
+    if (!v) return ESP_ERR_NVS_INVALID_NAME;
+    if (strlen(v) + 1 > 4000) return ESP_ERR_NVS_VALUE_TOO_LONG;
+    return put(h, k, {3, 0, v, span(3, strlen(v) + 1)});
+}
+esp_err_t nvs_get_u8(nvs_handle_t h, const char* k, uint8_t* v) { Val* x; esp_err_t e = get(h, k, 1, &x); if (e == ESP_OK) *v = (uint8_t)x->num; return e; }
+esp_err_t nvs_get_u32(nvs_handle_t h, const char* k, uint32_t* v) { Val* x; esp_err_t e = get(h, k, 2, &x); if (e == ESP_OK) *v = x->num; return e; }
+esp_err_t nvs_get_str(nvs_handle_t h, const char* k, char* out, size_t* len) {
+    Val* x; esp_err_t e = get(h, k, 3, &x);
+    if (e != ESP_OK) return e;
+    size_t need = x->str.size() + 1;
+    if (!out) { *len = need; return ESP_OK; }
+    if (*len < need) { *len = need; return ESP_ERR_NVS_INVALID_LENGTH; }
+    memcpy(out, x->str.c_str(), need); *len = need;
+    return ESP_OK;
+}
+esp_err_t nvs_erase_key(nvs_handle_t h, const char* k) {
+    Hnd* hd; esp_err_t e = check_set(h, k, &hd);
+    if (e != ESP_OK) return e;
+    if (g_fail_erase || g_dead) return ESP_FAIL;
+    return g_vals.erase(mk(hd->ns, k)) ? ESP_OK : ESP_ERR_NVS_NOT_FOUND;
+}
+
+// ---- test control ----
+void nvs_sim_reset(int pages) {
+    g_vals.clear(); g_ns.clear(); g_h.clear();
+    g_pages = pages; g_init = false; g_stats = NvsSimStats();
+    g_fail_after = -1; g_cut_after = -1; g_dead = false; g_fail_commit = false; g_fail_erase = false;
+}
+void nvs_sim_power_cycle(void) { g_h.clear(); g_init = false; g_dead = false; g_cut_after = -1; }
+bool nvs_sim_fill_blob(const char* ns, const char* key, size_t len) {
+    g_ns[ns] = 1;
+    Val v{4, 0, "", span(4, len)};
+    if (used() + v.entries > capacity()) return false;
+    g_vals[mk(ns, key)] = v;
+    return true;
+}
+size_t nvs_sim_free_entries(void) { return capacity() - used(); }
+bool nvs_sim_has(const char* ns, const char* key) { return g_vals.count(mk(ns, key)) != 0; }
+bool nvs_sim_get_str(const char* ns, const char* key, std::string* out) {
+    auto it = g_vals.find(mk(ns, key));
+    if (it == g_vals.end() || it->second.type != 3) return false;
+    *out = it->second.str;
+    return true;
+}
+void nvs_sim_fail_after_sets(int n) { g_fail_after = n; }
+void nvs_sim_cut_after_sets(int n) { g_cut_after = n; g_dead = false; }
+void nvs_sim_fail_commit(bool on) { g_fail_commit = on; }
+void nvs_sim_fail_erase(bool on) { g_fail_erase = on; }
+NvsSimStats nvs_sim_stats(void) { return g_stats; }
