@@ -63,6 +63,13 @@ def test_the_long_key_rule_explains_a_key_of_96_bytes_spelled_two_ways_and_only_
     assert classify(LONG_TWO_WAYS, "gone") == "unexplained"
 
 
+def test_a_long_key_spelled_three_ways_is_one_difference_by_the_rule() -> None:
+    three = '{"schema":"x","%s":1,"\\u0061%s":2,"a\\u0061%s":3}' % (LONG, LONG[1:], LONG[2:])
+    assert _word(three) == "bad" and classify(three, "unsupported") == "long-key"
+    alike_too = '{"schema":"x","%s":1,"\\u0061%s":2,"%s":3}' % (LONG, LONG[1:], LONG)    # the third is spelled as the first: the board sees it
+    assert classify(alike_too, "bad") == "agree" and classify(alike_too, "unsupported") == "unexplained"
+
+
 def test_a_key_of_95_bytes_and_a_key_with_a_NUL_are_not_explained() -> None:
     short_two_ways = '{"schema":"x","%s":1,"\\u0061%s":2}' % ("a" * 95, "a" * 94)
     assert _word(short_two_ways) == "bad" and classify(short_two_ways, "unsupported") == "unexplained"

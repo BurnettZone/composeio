@@ -200,16 +200,17 @@ def _json_tokens(s: str):
         i += 1
 
 
-def _is_long_repeat(keys: dict, value: str, spelled: str) -> bool:
-    """Does this key, of LONG_KEY_BYTES or more, repeat one that the object has under another spelling?  Otherwise remember it."""
-    if len(value.encode("utf-8", "surrogatepass")) >= LONG_KEY_BYTES and keys.get(value, spelled) != spelled:
-        return True
-    keys.setdefault(value, spelled)
-    return False
+def _is_unseen_repeat(keys: dict, value: str, spelled: str) -> bool:
+    """Is this key one that the board does not see as a repeat?  It is when the key is of LONG_KEY_BYTES or more, an earlier key of the object
+    decodes to the same text, and none of them is spelled as this one is (the board compares such a key by its spelling).  Remembers the spelling."""
+    seen = keys.setdefault(value, set())
+    unseen = len(value.encode("utf-8", "surrogatepass")) >= LONG_KEY_BYTES and bool(seen) and spelled not in seen
+    seen.add(spelled)
+    return unseen
 
 
 def _long_key_step(stack: list, token: tuple, s: str):
-    """One token of the text; (start, end) of a long key repeated by another spelling, or None.  An open object is [keys, expecting a key]."""
+    """One token of the text; (start, end) of a long key that the board does not see as a repeat, or None.  An open object is [keys, expecting a key]."""
     c, start, end, value = token
     top = stack[-1] if stack else None
     if c == "{":
@@ -220,33 +221,36 @@ def _long_key_step(stack: list, token: tuple, s: str):
         stack.pop()
     elif c in ",:" and top is not None:
         top[1] = c == ","
-    elif c == '"' and top is not None and top[1] and _is_long_repeat(top[0], value, s[start:end]):
+    elif c == '"' and top is not None and top[1] and _is_unseen_repeat(top[0], value, s[start:end]):
         return start, end
     return None
 
 
-def _long_key_repeat(raw: bytes):
-    """The place (start, end) of the second spelling of a key of LONG_KEY_BYTES or more that an object repeats under another spelling, or None."""
+def _long_key_repeats(raw: bytes) -> list:
+    """The places (start, end) of every key of LONG_KEY_BYTES or more that an object repeats and the board does not see as a repeat."""
     try:
         s = raw.decode("utf-8")
     except UnicodeDecodeError:
-        return None
+        return []
     stack: list = []
+    found = []
     for token in _json_tokens(s):
-        found = _long_key_step(stack, token, s)
-        if found:
-            return found
-    return None
+        place = _long_key_step(stack, token, s)
+        if place:
+            found.append(place)
+    return found
 
 
 def _without_long_key_repeat(raw: bytes):
-    """What the board says about a text whose only repeat is a long key spelled another way: Python's answer to the text with that second key
-    made another key (it is not compared, so it is not seen as repeated).  None when the text has no such repeat."""
-    found = _long_key_repeat(raw)
-    if found is None:
+    """What the board says about a text whose repeats include long keys it does not see: Python's answer to the text with each of those keys made
+    another key (they are not compared, so they are not seen as repeated).  None when the text has no such key."""
+    found = _long_key_repeats(raw)
+    if not found:
         return None
     s = raw.decode("utf-8")
-    return python_answer((s[:found[1] - 1] + "Z" + s[found[1] - 1:]).encode("utf-8"), ENVS[0])
+    for n, (_, end) in reversed(list(enumerate(found))):
+        s = s[:end - 1] + "Z%d" % n + s[end - 1:]
+    return python_answer(s.encode("utf-8"), ENVS[0])
 
 
 # ---------------------------------------------------------------- the cases
@@ -659,6 +663,9 @@ def cases_long_keys() -> list:
                                         ("escape twice", esc, esc, True), ("other key", plain, plain[:-1] + "b", False),
                                         ("other key by escape", plain, plain[:-1] + tail, False)):
             out.append(case(f"foreign schema, key of {n}, {label}", '{"schema":"x","%s":1,"%s":2}' % (k1, k2)))
+        three = "\\u0061\\u0061" + plain[2:]
+        out.append(case(f"foreign schema, key of {n}, three spellings", '{"schema":"x","%s":1,"%s":2,"%s":3}' % (plain, esc, three)))
+        out.append(case(f"foreign schema, key of {n}, the third spelled as the first", '{"schema":"x","%s":1,"%s":2,"%s":3}' % (plain, esc, plain)))
     return out
 
 
