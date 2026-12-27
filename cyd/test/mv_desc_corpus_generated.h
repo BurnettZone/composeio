@@ -2307,6 +2307,182 @@ static const MvCorpusCase kMvCorpusCases[] = {
     {"{\"schema\":\"x\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab\":2}", 264, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
     /* foreign schema, key of 120, other key by escape */
     {"{\"schema\":\"x\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0062\":2}", 269, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key, alike */
+    {"{\"schema\":\"x\",\"a\\u0000\":1,\"a\\u0000\":2}", 38, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested NUL key, alike */
+    {"{\"schema\":\"x\",\"o\":{\"a\\u0000\":1,\"a\\u0000\":2}}", 44, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key in an array of objects, alike */
+    {"{\"schema\":\"x\",\"o\":[{\"a\\u0000\":1,\"a\\u0000\":2}]}", 46, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* own schema, NUL key, alike */
+    {"{\"schema\":\"composeio.media/1\",\"live\":true,\"variants\":[{\"id\":\"a\",\"codec\":\"jpeg\",\"width\":360,\"height\":360,\"max_fps\":12,\"max_frame_bytes\":40000,\"transport\":{\"kind\":\"http-mjpeg\",\"url\":\"http://192" MVD_DOT "168" MVD_DOT "7" MVD_DOT "20:8090/f.mjpg\"}}],\"updated_at\":1798148400.0,\"a\\u0000\":1,\"a\\u0000\":2}", 267, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key, two ways */
+    {"{\"schema\":\"x\",\"a\\u0000\":1,\"\\u0061\\u0000\":2}", 43, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested NUL key, two ways */
+    {"{\"schema\":\"x\",\"o\":{\"a\\u0000\":1,\"\\u0061\\u0000\":2}}", 49, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key in an array of objects, two ways */
+    {"{\"schema\":\"x\",\"o\":[{\"a\\u0000\":1,\"\\u0061\\u0000\":2}]}", 51, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* own schema, NUL key, two ways */
+    {"{\"schema\":\"composeio.media/1\",\"live\":true,\"variants\":[{\"id\":\"a\",\"codec\":\"jpeg\",\"width\":360,\"height\":360,\"max_fps\":12,\"max_frame_bytes\":40000,\"transport\":{\"kind\":\"http-mjpeg\",\"url\":\"http://192" MVD_DOT "168" MVD_DOT "7" MVD_DOT "20:8090/f.mjpg\"}}],\"updated_at\":1798148400.0,\"a\\u0000\":1,\"\\u0061\\u0000\":2}", 272, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key, two ways, newline */
+    {"{\"schema\":\"x\",\"\\n\\u0000\":1,\"\\u000a\\u0000\":2}", 44, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested NUL key, two ways, newline */
+    {"{\"schema\":\"x\",\"o\":{\"\\n\\u0000\":1,\"\\u000a\\u0000\":2}}", 50, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key in an array of objects, two ways, newline */
+    {"{\"schema\":\"x\",\"o\":[{\"\\n\\u0000\":1,\"\\u000a\\u0000\":2}]}", 52, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* own schema, NUL key, two ways, newline */
+    {"{\"schema\":\"composeio.media/1\",\"live\":true,\"variants\":[{\"id\":\"a\",\"codec\":\"jpeg\",\"width\":360,\"height\":360,\"max_fps\":12,\"max_frame_bytes\":40000,\"transport\":{\"kind\":\"http-mjpeg\",\"url\":\"http://192" MVD_DOT "168" MVD_DOT "7" MVD_DOT "20:8090/f.mjpg\"}}],\"updated_at\":1798148400.0,\"\\n\\u0000\":1,\"\\u000a\\u0000\":2}", 273, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key, two ways, hex case */
+    {"{\"schema\":\"x\",\"\\u000a\\u0000\":1,\"\\u000A\\u0000\":2}", 48, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested NUL key, two ways, hex case */
+    {"{\"schema\":\"x\",\"o\":{\"\\u000a\\u0000\":1,\"\\u000A\\u0000\":2}}", 54, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key in an array of objects, two ways, hex case */
+    {"{\"schema\":\"x\",\"o\":[{\"\\u000a\\u0000\":1,\"\\u000A\\u0000\":2}]}", 56, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* own schema, NUL key, two ways, hex case */
+    {"{\"schema\":\"composeio.media/1\",\"live\":true,\"variants\":[{\"id\":\"a\",\"codec\":\"jpeg\",\"width\":360,\"height\":360,\"max_fps\":12,\"max_frame_bytes\":40000,\"transport\":{\"kind\":\"http-mjpeg\",\"url\":\"http://192" MVD_DOT "168" MVD_DOT "7" MVD_DOT "20:8090/f.mjpg\"}}],\"updated_at\":1798148400.0,\"\\u000a\\u0000\":1,\"\\u000A\\u0000\":2}", 277, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key, two ways, slash */
+    {"{\"schema\":\"x\",\"\\/\\u0000\":1,\"/\\u0000\":2}", 39, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested NUL key, two ways, slash */
+    {"{\"schema\":\"x\",\"o\":{\"\\/\\u0000\":1,\"/\\u0000\":2}}", 45, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key in an array of objects, two ways, slash */
+    {"{\"schema\":\"x\",\"o\":[{\"\\/\\u0000\":1,\"/\\u0000\":2}]}", 47, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* own schema, NUL key, two ways, slash */
+    {"{\"schema\":\"composeio.media/1\",\"live\":true,\"variants\":[{\"id\":\"a\",\"codec\":\"jpeg\",\"width\":360,\"height\":360,\"max_fps\":12,\"max_frame_bytes\":40000,\"transport\":{\"kind\":\"http-mjpeg\",\"url\":\"http://192" MVD_DOT "168" MVD_DOT "7" MVD_DOT "20:8090/f.mjpg\"}}],\"updated_at\":1798148400.0,\"\\/\\u0000\":1,\"/\\u0000\":2}", 268, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key, NUL only */
+    {"{\"schema\":\"x\",\"\\u0000\":1,\"\\u0000\":2}", 36, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested NUL key, NUL only */
+    {"{\"schema\":\"x\",\"o\":{\"\\u0000\":1,\"\\u0000\":2}}", 42, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key in an array of objects, NUL only */
+    {"{\"schema\":\"x\",\"o\":[{\"\\u0000\":1,\"\\u0000\":2}]}", 44, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* own schema, NUL key, NUL only */
+    {"{\"schema\":\"composeio.media/1\",\"live\":true,\"variants\":[{\"id\":\"a\",\"codec\":\"jpeg\",\"width\":360,\"height\":360,\"max_fps\":12,\"max_frame_bytes\":40000,\"transport\":{\"kind\":\"http-mjpeg\",\"url\":\"http://192" MVD_DOT "168" MVD_DOT "7" MVD_DOT "20:8090/f.mjpg\"}}],\"updated_at\":1798148400.0,\"\\u0000\":1,\"\\u0000\":2}", 265, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key, tail after the NUL, other */
+    {"{\"schema\":\"x\",\"a\\u0000b\":1,\"a\\u0000c\":2}", 40, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested NUL key, tail after the NUL, other */
+    {"{\"schema\":\"x\",\"o\":{\"a\\u0000b\":1,\"a\\u0000c\":2}}", 46, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key in an array of objects, tail after the NUL, other */
+    {"{\"schema\":\"x\",\"o\":[{\"a\\u0000b\":1,\"a\\u0000c\":2}]}", 48, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* own schema, NUL key, tail after the NUL, other */
+    {"{\"schema\":\"composeio.media/1\",\"live\":true,\"variants\":[{\"id\":\"a\",\"codec\":\"jpeg\",\"width\":360,\"height\":360,\"max_fps\":12,\"max_frame_bytes\":40000,\"transport\":{\"kind\":\"http-mjpeg\",\"url\":\"http://192" MVD_DOT "168" MVD_DOT "7" MVD_DOT "20:8090/f.mjpg\"}}],\"updated_at\":1798148400.0,\"a\\u0000b\":1,\"a\\u0000c\":2}", 269, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key, tail after the NUL, same */
+    {"{\"schema\":\"x\",\"a\\u0000b\":1,\"a\\u0000b\":2}", 40, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested NUL key, tail after the NUL, same */
+    {"{\"schema\":\"x\",\"o\":{\"a\\u0000b\":1,\"a\\u0000b\":2}}", 46, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key in an array of objects, tail after the NUL, same */
+    {"{\"schema\":\"x\",\"o\":[{\"a\\u0000b\":1,\"a\\u0000b\":2}]}", 48, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* own schema, NUL key, tail after the NUL, same */
+    {"{\"schema\":\"composeio.media/1\",\"live\":true,\"variants\":[{\"id\":\"a\",\"codec\":\"jpeg\",\"width\":360,\"height\":360,\"max_fps\":12,\"max_frame_bytes\":40000,\"transport\":{\"kind\":\"http-mjpeg\",\"url\":\"http://192" MVD_DOT "168" MVD_DOT "7" MVD_DOT "20:8090/f.mjpg\"}}],\"updated_at\":1798148400.0,\"a\\u0000b\":1,\"a\\u0000b\":2}", 269, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key, tail after the NUL, escaped */
+    {"{\"schema\":\"x\",\"a\\u0000b\":1,\"a\\u0000\\u0062\":2}", 45, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested NUL key, tail after the NUL, escaped */
+    {"{\"schema\":\"x\",\"o\":{\"a\\u0000b\":1,\"a\\u0000\\u0062\":2}}", 51, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key in an array of objects, tail after the NUL, escaped */
+    {"{\"schema\":\"x\",\"o\":[{\"a\\u0000b\":1,\"a\\u0000\\u0062\":2}]}", 53, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* own schema, NUL key, tail after the NUL, escaped */
+    {"{\"schema\":\"composeio.media/1\",\"live\":true,\"variants\":[{\"id\":\"a\",\"codec\":\"jpeg\",\"width\":360,\"height\":360,\"max_fps\":12,\"max_frame_bytes\":40000,\"transport\":{\"kind\":\"http-mjpeg\",\"url\":\"http://192" MVD_DOT "168" MVD_DOT "7" MVD_DOT "20:8090/f.mjpg\"}}],\"updated_at\":1798148400.0,\"a\\u0000b\":1,\"a\\u0000\\u0062\":2}", 274, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key, prefix before a NUL */
+    {"{\"schema\":\"x\",\"a\":1,\"a\\u0000\":2}", 32, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested NUL key, prefix before a NUL */
+    {"{\"schema\":\"x\",\"o\":{\"a\":1,\"a\\u0000\":2}}", 38, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key in an array of objects, prefix before a NUL */
+    {"{\"schema\":\"x\",\"o\":[{\"a\":1,\"a\\u0000\":2}]}", 40, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* own schema, NUL key, prefix before a NUL */
+    {"{\"schema\":\"composeio.media/1\",\"live\":true,\"variants\":[{\"id\":\"a\",\"codec\":\"jpeg\",\"width\":360,\"height\":360,\"max_fps\":12,\"max_frame_bytes\":40000,\"transport\":{\"kind\":\"http-mjpeg\",\"url\":\"http://192" MVD_DOT "168" MVD_DOT "7" MVD_DOT "20:8090/f.mjpg\"}}],\"updated_at\":1798148400.0,\"a\":1,\"a\\u0000\":2}", 261, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key, NUL then a tail */
+    {"{\"schema\":\"x\",\"a\\u0000\":1,\"a\\u0000b\":2}", 39, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested NUL key, NUL then a tail */
+    {"{\"schema\":\"x\",\"o\":{\"a\\u0000\":1,\"a\\u0000b\":2}}", 45, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key in an array of objects, NUL then a tail */
+    {"{\"schema\":\"x\",\"o\":[{\"a\\u0000\":1,\"a\\u0000b\":2}]}", 47, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* own schema, NUL key, NUL then a tail */
+    {"{\"schema\":\"composeio.media/1\",\"live\":true,\"variants\":[{\"id\":\"a\",\"codec\":\"jpeg\",\"width\":360,\"height\":360,\"max_fps\":12,\"max_frame_bytes\":40000,\"transport\":{\"kind\":\"http-mjpeg\",\"url\":\"http://192" MVD_DOT "168" MVD_DOT "7" MVD_DOT "20:8090/f.mjpg\"}}],\"updated_at\":1798148400.0,\"a\\u0000\":1,\"a\\u0000b\":2}", 268, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key, tail first */
+    {"{\"schema\":\"x\",\"a\\u0000b\":1,\"a\":2}", 33, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested NUL key, tail first */
+    {"{\"schema\":\"x\",\"o\":{\"a\\u0000b\":1,\"a\":2}}", 39, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key in an array of objects, tail first */
+    {"{\"schema\":\"x\",\"o\":[{\"a\\u0000b\":1,\"a\":2}]}", 41, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* own schema, NUL key, tail first */
+    {"{\"schema\":\"composeio.media/1\",\"live\":true,\"variants\":[{\"id\":\"a\",\"codec\":\"jpeg\",\"width\":360,\"height\":360,\"max_fps\":12,\"max_frame_bytes\":40000,\"transport\":{\"kind\":\"http-mjpeg\",\"url\":\"http://192" MVD_DOT "168" MVD_DOT "7" MVD_DOT "20:8090/f.mjpg\"}}],\"updated_at\":1798148400.0,\"a\\u0000b\":1,\"a\":2}", 262, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key, two NULs and one */
+    {"{\"schema\":\"x\",\"a\\u0000\\u0000\":1,\"a\\u0000\":2}", 44, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested NUL key, two NULs and one */
+    {"{\"schema\":\"x\",\"o\":{\"a\\u0000\\u0000\":1,\"a\\u0000\":2}}", 50, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key in an array of objects, two NULs and one */
+    {"{\"schema\":\"x\",\"o\":[{\"a\\u0000\\u0000\":1,\"a\\u0000\":2}]}", 52, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* own schema, NUL key, two NULs and one */
+    {"{\"schema\":\"composeio.media/1\",\"live\":true,\"variants\":[{\"id\":\"a\",\"codec\":\"jpeg\",\"width\":360,\"height\":360,\"max_fps\":12,\"max_frame_bytes\":40000,\"transport\":{\"kind\":\"http-mjpeg\",\"url\":\"http://192" MVD_DOT "168" MVD_DOT "7" MVD_DOT "20:8090/f.mjpg\"}}],\"updated_at\":1798148400.0,\"a\\u0000\\u0000\":1,\"a\\u0000\":2}", 273, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key, NUL in front */
+    {"{\"schema\":\"x\",\"\\u0000a\":1,\"a\":2}", 32, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested NUL key, NUL in front */
+    {"{\"schema\":\"x\",\"o\":{\"\\u0000a\":1,\"a\":2}}", 38, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, NUL key in an array of objects, NUL in front */
+    {"{\"schema\":\"x\",\"o\":[{\"\\u0000a\":1,\"a\":2}]}", 40, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* own schema, NUL key, NUL in front */
+    {"{\"schema\":\"composeio.media/1\",\"live\":true,\"variants\":[{\"id\":\"a\",\"codec\":\"jpeg\",\"width\":360,\"height\":360,\"max_fps\":12,\"max_frame_bytes\":40000,\"transport\":{\"kind\":\"http-mjpeg\",\"url\":\"http://192" MVD_DOT "168" MVD_DOT "7" MVD_DOT "20:8090/f.mjpg\"}}],\"updated_at\":1798148400.0,\"\\u0000a\":1,\"a\":2}", 261, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, long NUL key of 94, alike */
+    {"{\"schema\":\"x\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":2}", 222, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested long NUL key of 94, alike */
+    {"{\"schema\":\"x\",\"o\":{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":2}}", 228, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, long NUL key of 94, two ways */
+    {"{\"schema\":\"x\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"\\u0061aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":2}", 227, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested long NUL key of 94, two ways */
+    {"{\"schema\":\"x\",\"o\":{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"\\u0061aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":2}}", 233, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, long NUL key of 94, other tail */
+    {"{\"schema\":\"x\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab\":2}", 222, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested long NUL key of 94, other tail */
+    {"{\"schema\":\"x\",\"o\":{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab\":2}}", 228, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, long NUL key of 94, other tail by escape */
+    {"{\"schema\":\"x\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0062\":2}", 227, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested long NUL key of 94, other tail by escape */
+    {"{\"schema\":\"x\",\"o\":{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0062\":2}}", 233, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, long NUL key of 95, alike */
+    {"{\"schema\":\"x\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":2}", 224, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested long NUL key of 95, alike */
+    {"{\"schema\":\"x\",\"o\":{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":2}}", 230, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, long NUL key of 95, two ways */
+    {"{\"schema\":\"x\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"\\u0061aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":2}", 229, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested long NUL key of 95, two ways */
+    {"{\"schema\":\"x\",\"o\":{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"\\u0061aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":2}}", 235, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, long NUL key of 95, other tail */
+    {"{\"schema\":\"x\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab\":2}", 224, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested long NUL key of 95, other tail */
+    {"{\"schema\":\"x\",\"o\":{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab\":2}}", 230, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, long NUL key of 95, other tail by escape */
+    {"{\"schema\":\"x\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0062\":2}", 229, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested long NUL key of 95, other tail by escape */
+    {"{\"schema\":\"x\",\"o\":{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0062\":2}}", 235, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, long NUL key of 96, alike */
+    {"{\"schema\":\"x\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":2}", 226, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested long NUL key of 96, alike */
+    {"{\"schema\":\"x\",\"o\":{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":2}}", 232, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, long NUL key of 96, two ways */
+    {"{\"schema\":\"x\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"\\u0061aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":2}", 231, 0, "unsupported", "bad", 2, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested long NUL key of 96, two ways */
+    {"{\"schema\":\"x\",\"o\":{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"\\u0061aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":2}}", 237, 0, "unsupported", "bad", 2, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, long NUL key of 96, other tail */
+    {"{\"schema\":\"x\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab\":2}", 226, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested long NUL key of 96, other tail */
+    {"{\"schema\":\"x\",\"o\":{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab\":2}}", 232, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, long NUL key of 96, other tail by escape */
+    {"{\"schema\":\"x\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0062\":2}", 231, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested long NUL key of 96, other tail by escape */
+    {"{\"schema\":\"x\",\"o\":{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0062\":2}}", 237, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, long NUL key of 97, alike */
+    {"{\"schema\":\"x\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":2}", 228, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested long NUL key of 97, alike */
+    {"{\"schema\":\"x\",\"o\":{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":2}}", 234, 0, "bad", "bad", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, long NUL key of 97, two ways */
+    {"{\"schema\":\"x\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"\\u0061aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":2}", 233, 0, "unsupported", "bad", 2, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested long NUL key of 97, two ways */
+    {"{\"schema\":\"x\",\"o\":{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"\\u0061aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":2}}", 239, 0, "unsupported", "bad", 2, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, long NUL key of 97, other tail */
+    {"{\"schema\":\"x\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab\":2}", 228, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested long NUL key of 97, other tail */
+    {"{\"schema\":\"x\",\"o\":{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab\":2}}", 234, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, long NUL key of 97, other tail by escape */
+    {"{\"schema\":\"x\",\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0062\":2}", 233, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
+    /* foreign schema, nested long NUL key of 97, other tail by escape */
+    {"{\"schema\":\"x\",\"o\":{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1,\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\u0062\":2}}", 239, 0, "unsupported", "unsupported", 0, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
     /* padded to 1020 inside */
     {"{                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         \"schema\":\"composeio.media/1\",\"live\":true,\"variants\":[{\"id\":\"a\",\"codec\":\"jpeg\",\"width\":360,\"height\":360,\"max_fps\":12,\"max_frame_bytes\":40000,\"transport\":{\"kind\":\"http-mjpeg\",\"url\":\"http://192" MVD_DOT "168" MVD_DOT "7" MVD_DOT "20:8090/f.mjpg\"}}],\"updated_at\":1798148400.0}", 1020, 1, "ok", "ok", 0, "a", 1, "", "192" MVD_DOT "168" MVD_DOT "7" MVD_DOT "20", 8090, "/f.mjpg", 360, 360, 40000, 12.0},
     /* padded to 1020 after */
@@ -2396,7 +2572,7 @@ static const MvCorpusCase kMvCorpusCases[] = {
     /* 1025 of x */
     {"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 1025, 1, "unsupported", "bad", 1, "", 0, "", "", 0, "", 0, 0, 0, 0.0},
 };
-static const int kMvCorpusCaseCount = 1181;
+static const int kMvCorpusCaseCount = 1269;
 static const MvCorpusEnv kMvCorpusEnvs[] = {
     {360, 360, 48000, 1, 0},
     {1024, 1024, 0, 1, 0},
@@ -2406,7 +2582,7 @@ static const MvCorpusEnv kMvCorpusEnvs[] = {
 static const char* const kMvCorpusExceptions[] = {
     "",
     "the text is over 1024 bytes: the board takes at most the room of its bus event, Python up to 4096 bytes",
-    "a repeated key of 96 bytes or more, spelled once with an escape: the board compares a key too long for its 96 byte buffers by its spelling, so it does not see the repeat that Python sees (only under a foreign schema, where the board does not read the keys; under its own schema an unknown key is refused anyway)",
+    "a repeated key the reader cannot hold whole (more than 95 bytes decoded) is compared by its spelling, so under a foreign schema a repeat spelled two ways is not seen (the board does not read the keys there; under its own schema an unknown key is refused anyway)",
 };
 static const MvCorpusAddr kMvCorpusAddrs[] = {
     {"127" MVD_DOT "0" MVD_DOT "0" MVD_DOT "1", 1},

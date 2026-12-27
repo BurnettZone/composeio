@@ -46,13 +46,12 @@ ENVS = [(360, 360, 48000, True, False), (1024, 1024, 0, True, False), (1280, 102
 EXCEPTIONS = [
     "",
     "the text is over 1024 bytes: the board takes at most the room of its bus event, Python up to 4096 bytes",
-    "a repeated key of 96 bytes or more, spelled once with an escape: the board compares a key too long for its 96 byte buffers by its "
-    "spelling, so it does not see the repeat that Python sees (only under a foreign schema, where the board does not read the keys; "
-    "under its own schema an unknown key is refused anyway)",
+    "a repeated key the reader cannot hold whole (more than 95 bytes decoded) is compared by its spelling, so under a foreign schema a "
+    "repeat spelled two ways is not seen (the board does not read the keys there; under its own schema an unknown key is refused anyway)",
 ]
 EX_SIZE = 1
 EX_LONG_KEY = 2
-LONG_KEY_BYTES = 96   # a key of this many decoded bytes or more does not fit the board's buffers (96 bytes with the terminator)
+LONG_KEY_BYTES = 96   # a key of this many decoded bytes or more (more than 95) does not fit the board's buffers (96 bytes with the terminator)
 
 
 class Raw(str):
@@ -160,6 +159,20 @@ def expectation(raw: bytes, answer: Answer) -> tuple:
     if other is not None and other.word != answer.word:
         return other.word, EX_LONG_KEY
     return answer.word, 0
+
+
+def classify(raw: bytes, answer: Answer, board_word: str) -> str:
+    """How the board's word differs from Python's, decided by the INPUT alone (not by a list of cases): "agree"; "size" (the text is over
+    1024 bytes and the board says unsupported); "long-key" (the text repeats a key of more than 95 decoded bytes spelled another way, and
+    the board says what Python says of the text with that second key made another key); anything else is "unexplained" and a failure."""
+    if board_word == answer.word:
+        return "agree"
+    expected, reason = expectation(raw, answer)
+    if board_word == expected and reason == EX_SIZE:
+        return "size"
+    if board_word == expected and reason == EX_LONG_KEY:
+        return "long-key"
+    return "unexplained"
 
 
 _JSON_WHITE = " \t\r\n"
@@ -649,9 +662,33 @@ def cases_long_keys() -> list:
     return out
 
 
+def cases_nul_keys() -> list:
+    """A key that holds an escaped NUL is compared by length and bytes like any other: spelled alike, spelled two ways, a prefix with another
+    tail after the NUL, at the top and nested, under a foreign schema and under the board's own, and in long keys."""
+    out = []
+    pairs = [("alike", 'a\\u0000', 'a\\u0000'), ("two ways", 'a\\u0000', '\\u0061\\u0000'), ("two ways, newline", '\\n\\u0000', '\\u000a\\u0000'),
+             ("two ways, hex case", '\\u000a\\u0000', '\\u000A\\u0000'), ("two ways, slash", '\\/\\u0000', '/\\u0000'), ("NUL only", '\\u0000', '\\u0000'),
+             ("tail after the NUL, other", 'a\\u0000b', 'a\\u0000c'), ("tail after the NUL, same", 'a\\u0000b', 'a\\u0000b'),
+             ("tail after the NUL, escaped", 'a\\u0000b', 'a\\u0000\\u0062'), ("prefix before a NUL", 'a', 'a\\u0000'), ("NUL then a tail", 'a\\u0000', 'a\\u0000b'),
+             ("tail first", 'a\\u0000b', 'a'), ("two NULs and one", 'a\\u0000\\u0000', 'a\\u0000'), ("NUL in front", '\\u0000a', 'a')]
+    for label, k1, k2 in pairs:
+        out.append(case(f"foreign schema, NUL key, {label}", '{"schema":"x","%s":1,"%s":2}' % (k1, k2)))
+        out.append(case(f"foreign schema, nested NUL key, {label}", '{"schema":"x","o":{"%s":1,"%s":2}}' % (k1, k2)))
+        out.append(case(f"foreign schema, NUL key in an array of objects, {label}", '{"schema":"x","o":[{"%s":1,"%s":2}]}' % (k1, k2)))
+        out.append(case(f"own schema, NUL key, {label}", dump(desc())[:-1] + ',"%s":1,"%s":2}' % (k1, k2)))
+    for n in (94, 95, 96, 97):                      # a long key with a NUL inside: held whole up to 95 bytes decoded
+        mid, tail = "a" * (n // 2) + "\\u0000", "a" * (n - n // 2 - 1)
+        alike, other = mid + tail, mid + tail[:-1] + "b"
+        spelled = "\\u0061" + mid[1:] + tail
+        for label, k1, k2 in (("alike", alike, alike), ("two ways", alike, spelled), ("other tail", alike, other), ("other tail by escape", alike, mid + tail[:-1] + "\\u0062")):
+            out.append(case(f"foreign schema, long NUL key of {n}, {label}", '{"schema":"x","%s":1,"%s":2}' % (k1, k2)))
+            out.append(case(f"foreign schema, nested long NUL key of {n}, {label}", '{"schema":"x","o":{"%s":1,"%s":2}}' % (k1, k2)))
+    return out
+
+
 def all_cases() -> list:
     parts = (cases_good, cases_top_keys, cases_numbers, cases_strings, cases_transport, cases_urls, cases_choice, cases_variant_counts,
-             cases_keys_and_order, cases_escapes, cases_json_syntax, cases_gone, cases_skipping, cases_schema, cases_long_keys, cases_sizes)
+             cases_keys_and_order, cases_escapes, cases_json_syntax, cases_gone, cases_skipping, cases_schema, cases_long_keys, cases_nul_keys, cases_sizes)
     return [c for part in parts for c in part()]
 
 
