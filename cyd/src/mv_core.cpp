@@ -912,6 +912,10 @@ bool MvDescKeeper::snapshot(MvDescriptor& d, uint32_t& gen) const {
     return true;
 }
 
+uint32_t MvDescKeeper::bad_count() const { MvGuard g(_lock); return _bad; }
+uint32_t MvDescKeeper::changes() const { MvGuard g(_lock); return _changes; }
+bool MvDescKeeper::bus_has_spoken() const { MvGuard g(_lock); return _bus_spoke; }
+
 bool MvDescKeeper::take_store(uint8_t* buf, size_t cap, size_t* n) {
     MvGuard g(_lock);
     if (!_store_dirty) return false;
@@ -928,6 +932,14 @@ bool MvDescKeeper::take_store(uint8_t* buf, size_t cap, size_t* n) {
 MvSlots::MvSlots(uint8_t* b0, uint8_t* b1, uint8_t* b2, size_t cap, const MvLockOps* lock)
     : _n(b2 ? 3 : 2), _cap(cap), _lock(lock) {
     _b[0] = b0; _b[1] = b1; _b[2] = b2;
+}
+
+/* The user's side, lock held: a drop that the writer's side asked for is carried out here, where the user has
+ * said it is done with the bytes it was given. */
+void MvSlots::carry_out_drop() {
+    if (!_drop_asked) return;
+    _cur = -1;
+    _drop_asked = false;
 }
 
 uint8_t* MvSlots::begin_write() {
@@ -961,8 +973,15 @@ void MvSlots::end_write(size_t len, bool ok, const MvFrameInfo* info) {
     _writing = -1;
 }
 
+void MvSlots::ask_drop() {
+    MvGuard g(_lock);
+    if (_ready >= 0) { _ready = -1; ++_s.replaced; }
+    if (_cur >= 0) _drop_asked = true;               /* the user may be reading it: not ours to free */
+}
+
 bool MvSlots::adopt() {
     MvGuard g(_lock);
+    carry_out_drop();
     if (_ready < 0) return false;
     _cur = _ready;
     _ready = -1;
@@ -970,8 +989,9 @@ bool MvSlots::adopt() {
     return true;
 }
 
-const uint8_t* MvSlots::current(size_t* len) const {
+const uint8_t* MvSlots::current(size_t* len) {
     MvGuard g(_lock);
+    carry_out_drop();
     if (_cur < 0) return nullptr;
     if (len) *len = _len[_cur];
     return _b[_cur];
@@ -979,13 +999,14 @@ const uint8_t* MvSlots::current(size_t* len) const {
 
 bool MvSlots::current_info(MvFrameInfo* out) const {
     MvGuard g(_lock);
-    if (_cur < 0) return false;
+    if (_cur < 0 || _drop_asked) return false;
     if (out) *out = _info[_cur];
     return true;
 }
 
 bool MvSlots::adopt_checked(CheckFn check, void* user) {
     MvGuard g(_lock);
+    carry_out_drop();
     if (_ready < 0) return false;
     if (check && !check(user, _b[_ready], _len[_ready])) {
         _ready = -1;
@@ -999,7 +1020,7 @@ bool MvSlots::adopt_checked(CheckFn check, void* user) {
 }
 
 bool MvSlots::ready() const { MvGuard g(_lock); return _ready >= 0; }
-void MvSlots::drop_current() { MvGuard g(_lock); _cur = -1; }
+void MvSlots::drop_current() { MvGuard g(_lock); _cur = -1; _drop_asked = false; }
 void MvSlots::drop_ready() {
     MvGuard g(_lock);
     if (_ready >= 0) { _ready = -1; ++_s.replaced; }

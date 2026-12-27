@@ -446,6 +446,52 @@ static void test_switching() {
     CHECK(r.tr.opens == opens2 + 1 && r.slots.ready() && r.identity());
 }
 
+/* A picture is held by the draw loop while the source switches to another stream and writes three pictures of it: the
+ * held bytes do not change (two buffers and three), and the draw loop's next call gets nothing or a picture of the new
+ * stream, never the old one.  The source's task does the dropping here, the test's own thread stands for the draw loop. */
+static void test_switch_with_a_picture_held() {
+    for (int three = 0; three < 2; ++three) {
+        for (int how = 0; how < 2; ++how) {          /* the next call: current() alone, or adopt() and then current() */
+            Rig r(4096, three != 0);
+            const std::vector<uint8_t> old_pic = jpeg(400, 1), n1 = jpeg(410, 2), n2 = jpeg(420, 3), n3 = jpeg(430, 4);
+            CHECK(r.keeper.on_bus(bus_description(5000, "camera", "v320").c_str()) == MvDescEvent::Changed);
+            const uint8_t* held = nullptr;
+            size_t held_len = 0;
+            std::vector<uint8_t> copy;
+            auto unchanged = [&] { return held && !memcmp(held, copy.data(), copy.size()); };
+            r.tr.steps = {
+                [&](MvLaneSource& s) { send(s, frame(1, old_pic), 64); return true; },
+                [&](MvLaneSource&) {                                                   /* the draw loop adopts it and holds the bytes */
+                    CHECK(r.slots.adopt());
+                    held = r.slots.current(&held_len);
+                    copy.assign(held, held + held_len);
+                    CHECK(copy.size() == old_pic.size() + 0 && !memcmp(copy.data(), old_pic.data(), copy.size()));
+                    r.keeper.on_bus(bus_description(5000, "camera", "v640").c_str());   /* the stream changes */
+                    return true;
+                },
+                [&](MvLaneSource& s) { send(s, frame(1, n1), 64); CHECK(unchanged()); return true; },   /* the new connection: three pictures */
+                [&](MvLaneSource& s) { send(s, frame(2, n2), 64); CHECK(unchanged()); return true; },
+                [&](MvLaneSource& s) { send(s, frame(3, n3), 64); CHECK(unchanged()); return true; },
+                [&](MvLaneSource&) {
+                    CHECK(unchanged());
+                    size_t len = 0;
+                    if (how == 0) {
+                        CHECK(r.slots.current(&len) == nullptr);                       /* nothing, not the old picture */
+                    } else {
+                        CHECK(r.slots.adopt());
+                        const uint8_t* now = r.slots.current(&len);
+                        CHECK(now && len == n3.size() && !memcmp(now, n3.data(), len));    /* the newest of the new stream */
+                    }
+                    return true;
+                },
+            };
+            run_for(r, 40);
+            CHECK(r.tr.opens == 2 && r.src.stats().switches >= 1 && r.identity());
+            CHECK(r.tr.variants.size() >= 2 && r.tr.variants[0] == "v320" && r.tr.variants[1] == "v640");
+        }
+    }
+}
+
 int main() {
     test_golden_frames();
     test_rules();
@@ -454,6 +500,7 @@ int main() {
     test_time_and_age();
     test_run_loop();
     test_switching();
+    test_switch_with_a_picture_held();
     printf(fails ? "mv_lane: %d FAILED\n" : "mv_lane: all passed\n", fails);
     return fails ? 1 : 0;
 }

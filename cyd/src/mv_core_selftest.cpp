@@ -524,6 +524,91 @@ static void test_slots() {
     CHECK(!three.current_info(&info));
 }
 
+/* The writer's side never frees the picture in use.  A user holds the bytes current() gave it; the source switches
+ * streams (MvIntake::drop_all) and writes three pictures; the held bytes do not change, with two and with three buffers.
+ * The next call of the user gets nothing or a picture of the new stream, never the old one. */
+static void test_drop_asked_by_the_writer() {
+    for (int nbuf = 2; nbuf <= 3; ++nbuf) {
+        for (int how = 0; how < 4; ++how) {          /* the user's next call: current, adopt, adopt_checked, current_info */
+            std::vector<uint8_t> b0(64), b1(64), b2(64);
+            MvSlots slots(b0.data(), b1.data(), nbuf == 3 ? b2.data() : nullptr, 64);
+            MvIntake in(&slots, nullptr, nullptr);
+            MvFrameInfo info;
+            size_t cap = 0;
+            uint8_t* w = in.begin(&cap);
+            memset(w, 0xA1, 64);
+            in.end(info, 64, true);
+            CHECK(slots.adopt());
+            size_t len = 0;
+            const uint8_t* held = slots.current(&len);
+            CHECK(held && len == 64 && held[0] == 0xA1);
+            /* one more of the old stream waits; the switch drops it at once and asks for the one in use to go */
+            w = in.begin(&cap);
+            memset(w, 0xA2, 64);
+            in.end(info, 64, true);
+            CHECK(slots.ready());
+            const uint32_t replaced = slots.stats().replaced;
+            in.drop_all();
+            CHECK(!slots.ready() && slots.stats().replaced == replaced + 1);
+            bool held_ok = true, never_held = true;
+            for (int k = 1; k <= 3; ++k) {               /* three pictures of the new stream */
+                w = in.begin(&cap);
+                never_held = never_held && w != held;
+                memset(w, 0xB0 + k, 64);
+                in.end(info, 64, true);
+                for (size_t i = 0; i < 64; ++i) held_ok = held_ok && held[i] == 0xA1;
+            }
+            CHECK(held_ok && never_held);
+            CHECK(!slots.current_info(nullptr));          /* nothing of the old stream is shown from the moment of the drop */
+            if (how == 0) {
+                CHECK(slots.current(nullptr) == nullptr);                          /* nothing, though a new picture waits */
+                CHECK(slots.ready() && slots.adopt() && slots.current(nullptr)[0] == 0xB3);
+            } else if (how == 1) {
+                CHECK(slots.adopt() && slots.current(&len)[0] == 0xB3 && len == 64);   /* the newest of the new stream */
+            } else if (how == 2) {
+                struct R { static bool yes(void*, const uint8_t*, size_t) { return true; } };
+                CHECK(slots.adopt_checked(R::yes, nullptr) && slots.current(nullptr)[0] == 0xB3);
+            } else {
+                CHECK(slots.current(nullptr) == nullptr && !slots.current_info(nullptr));      /* no adopt: nothing is shown */
+            }
+            CHECK(slots.stats().written == 5 && slots.stats().adopted == (how == 3 ? 1u : 2u));
+            /* once the user has made its next call the old buffer is free again: it can be written */
+            const uint8_t* now = slots.current(nullptr);
+            bool reused = false;
+            for (int k = 0; k < 4 && !reused; ++k) {
+                uint8_t* x = in.begin(&cap);
+                reused = x == held;
+                CHECK(x != now);
+                in.end(info, 64, true);
+            }
+            CHECK(reused);
+        }
+    }
+    /* nothing in use: a drop leaves nothing behind, and the next picture is shown as usual */
+    std::vector<uint8_t> b0(64), b1(64);
+    MvSlots slots(b0.data(), b1.data(), nullptr, 64);
+    MvIntake in(&slots, nullptr, nullptr);
+    MvFrameInfo info;
+    size_t cap = 0;
+    in.drop_all();
+    memset(in.begin(&cap), 0xC1, 64);
+    in.end(info, 64, true);
+    CHECK(slots.adopt() && slots.current(nullptr)[0] == 0xC1 && slots.current_info(nullptr));
+    /* the user's own drop_current frees at once, and a drop that was asked meanwhile is not carried out on a later picture */
+    in.drop_all();
+    slots.drop_current();
+    memset(in.begin(&cap), 0xC2, 64);
+    in.end(info, 64, true);
+    CHECK(slots.adopt() && slots.current(nullptr)[0] == 0xC2 && slots.current_info(nullptr));
+    /* a drop asked, then a new picture adopted before anything else: the new one stays (the old one is gone with the adopt) */
+    memset(in.begin(&cap), 0xC3, 64);
+    in.end(info, 64, true);
+    in.drop_all();
+    memset(in.begin(&cap), 0xC4, 64);
+    in.end(info, 64, true);
+    CHECK(slots.adopt() && slots.current(nullptr)[0] == 0xC4 && slots.current_info(nullptr));
+}
+
 static int g_wakes = 0;
 static void wake(void*) { ++g_wakes; }
 
@@ -916,6 +1001,7 @@ int main() {
     test_keeper_threads();
     test_jpeg_look();
     test_slots();
+    test_drop_asked_by_the_writer();
     test_intake();
     test_slots_threads();
     test_watchdog();

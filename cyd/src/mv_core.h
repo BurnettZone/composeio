@@ -150,6 +150,9 @@ enum class MvDescEvent : uint8_t {
     Resumed,       /* `live` true again for the stream that was stopped: the source starts again */
 };
 
+/* Which task calls what: on_bus from the task that receives the bus value, load_stored once at start (before the bus has
+ * spoken), take_store from the task that writes the scene's copy; every other method from any task.  Every method takes
+ * the lock, so any task may call any of them; each reads or writes a whole description, never half of one. */
 class MvDescKeeper {
 public:
     explicit MvDescKeeper(const MvEnvelope& env, const MvLockOps* lock = nullptr) : _lock(lock), _env(env) {}
@@ -170,9 +173,9 @@ public:
     /* The record to persist, once per change.  false if nothing to write. */
     bool take_store(uint8_t* buf, size_t cap, size_t* n);
 
-    uint32_t bad_count() const { return _bad; }
-    uint32_t changes() const { return _changes; }
-    bool bus_has_spoken() const { return _bus_spoke; }
+    uint32_t bad_count() const;
+    uint32_t changes() const;
+    bool bus_has_spoken() const;
 
 private:
     const MvLockOps* _lock;
@@ -199,7 +202,24 @@ struct MvFrameInfo {
 /* Two or three buffers of equal size.  The writer (the source's task) takes one that is neither the picture in use nor a
  * finished one it can spare; a finished picture that the user did not take before the next one is finished is REPLACED
  * (counted as lost), never queued.  With two buffers the writer overwrites the finished one the moment a new picture
- * begins. */
+ * begins.
+ *
+ * TWO SIDES, AND WHICH MAY CALL WHAT.  One task writes (the source's), one task uses (the draw loop); each method says
+ * which.  The rule that holds it together: THE WRITER'S SIDE NEVER FREES THE PICTURE IN USE.  The user decodes the bytes
+ * that current() gave it after the lock is let go, so the buffer behind them must stay out of the writer's hands until
+ * the user itself says it is done: its next call of current(), adopt() or adopt_checked() (or its own drop_current()).
+ * Whatever the writer's side wants gone (ask_drop) is therefore REMEMBERED, and the user's side carries it out at that
+ * next call; until then begin_write() does not give the buffer out.  After such a drop nothing of the old stream is
+ * shown: current() answers nullptr (and current_info() false) from the moment it was asked, and the next picture the user
+ * adopts is one written after it.
+ *
+ *   writer side only : begin_write, end_write, ask_drop
+ *   user side only   : adopt, adopt_checked, current, current_info, drop_current
+ *   either side      : ready, drop_ready, stats, capacity, count (each under the lock)
+ *
+ * The pointer current() returns is good until the user's next call of current, adopt, adopt_checked or drop_current,
+ * and the bytes behind it do not change meanwhile.  One writer and one user at a time: two writers, or two users, are
+ * not supported. */
 struct MvSlotStats { uint32_t written = 0, replaced = 0, adopted = 0, aborted = 0, rejected = 0; };
 
 class MvSlots {
@@ -210,30 +230,38 @@ public:
     size_t capacity() const { return _cap; }
     int count() const { return _n; }
 
-    /* writer */
-    uint8_t* begin_write();                      /* never the picture in use */
+    /* ---- the writer's side (the source's task) ---- */
+    uint8_t* begin_write();                      /* never the picture in use, whatever has been asked to drop */
     void end_write(size_t len, bool ok, const MvFrameInfo* info = nullptr);   /* info: the picture's times, kept with it */
-    /* user */
-    bool adopt();                                /* a finished picture becomes the one in use */
+    /* The stream ended or changed.  The finished picture that waits goes now (counted as replaced).  The picture in use
+     * is NOT freed: the drop is remembered and the user's side carries it out at its next call; until then the buffer
+     * is not given to the writer.  A picture half written is the writer's own to abort first (end_write(0, false)). */
+    void ask_drop();
+
+    /* ---- the user's side (the draw task) ---- */
+    bool adopt();                                /* a finished picture becomes the one in use (a remembered drop is carried out first) */
     /* adopt only if check() accepts the finished picture (run under the lock, so the writer cannot touch it
      * meanwhile); a picture that fails is dropped and counted as rejected */
     typedef bool (*CheckFn)(void* user, const uint8_t* data, size_t len);
     bool adopt_checked(CheckFn check, void* user);
-    const uint8_t* current(size_t* len) const;   /* nullptr until the first adopt */
-    bool current_info(MvFrameInfo* out) const;   /* the times of the picture in use; false if none */
-    bool ready() const;                          /* a finished picture waits to be adopted */
-    void drop_current();                         /* forget the one in use (nothing shown from it any more) */
-    void drop_ready();                           /* forget a finished picture that waits (counted as replaced) */
+    const uint8_t* current(size_t* len);         /* nullptr until the first adopt, and after a drop; carries out a remembered drop */
+    bool current_info(MvFrameInfo* out) const;   /* the times of the picture in use; false if none or if a drop was asked */
+    void drop_current();                         /* forget the one in use now (the user is done with its bytes) */
 
+    /* ---- either side ---- */
+    bool ready() const;                          /* a finished picture waits to be adopted */
+    void drop_ready();                           /* forget a finished picture that waits (counted as replaced) */
     MvSlotStats stats() const;
 
 private:
+    void carry_out_drop();           /* lock held */
     uint8_t* _b[3];
     int _n;
     size_t _cap;
     size_t _len[3] = {0, 0, 0};
     MvFrameInfo _info[3];
     int _cur = -1, _ready = -1, _writing = -1;
+    bool _drop_asked = false;        /* ask_drop() while a picture was in use: the user's side frees it at its next call */
     const MvLockOps* _lock;
     MvSlotStats _s;
 };
@@ -251,6 +279,9 @@ bool mv_jpeg_check(const uint8_t* data, size_t len, int w, int h);
 /* the size from the first SOF; false for progressive (SOF2) or no SOF found */
 bool mv_jpeg_size(const uint8_t* data, size_t len, int* w, int* h, bool* progressive);
 
+/* The source's side of the buffers.  EVERY method of MvIntake is the writer's side, to be called from the source's task and
+ * from no other (the counters received() and refused() may be read from any task).  None of them frees the picture in
+ * use: drop_all() asks, and the draw task's next call of MvSlots::current, adopt or adopt_checked carries it out. */
 class MvIntake {
 public:
     MvIntake(MvSlots* slots, void (*wake)(void*), void* wake_user)
@@ -262,13 +293,15 @@ public:
     bool deliver(const uint8_t* jpeg, size_t len, const MvFrameInfo& info);
     /* the source's connection ended with a picture half written */
     void abort() { _slots->end_write(0, false); }
-    /* the source was stopped or changed: no picture of it is shown or kept (the one in use and the one that waits) */
-    void drop_all() { _slots->drop_ready(); _slots->drop_current(); }
+    /* the source was stopped or changed: no picture of it is shown or kept.  The one that waits goes now; the one in use
+     * is asked to go (MvSlots::ask_drop): the user's side frees it at its next call, and until then it is not written. */
+    void drop_all() { _slots->ask_drop(); }
     size_t capacity() const { return _slots->capacity(); }
 
     uint32_t received() const { return _received.load(); }
     uint32_t refused() const { return _refused.load(); }
-    /* Informational, for logs: written by the source's task.  A 64-bit field is not read atomically on a 32-bit chip. */
+    /* Informational, for logs: written by the source's task and to be read by that task only.  A 64-bit field is not read
+     * atomically on a 32-bit chip, and none of these three is under the lock. */
     int64_t last_sequence() const { return _last_seq; }
     uint32_t last_arrival_ms() const { return _last_arrival; }
     double last_capture_time() const { return _last_capture; }
