@@ -156,7 +156,8 @@ to every computer that can reach it, and a warning in the log says so. Do that o
 ## What changed in 0.1.7
 
 - `ComposeIOBus.subscribe_receipts(name, callback)` calls `callback(message)` for every state receipt on the exact name, also
-  when the value equals the last one.
+  when the value equals the last one. One exception: a state handed to `ComposeIOBus.forward()` does not reach receipt
+  subscribers in 0.1.7.
 - A pattern subscriber is called once for each publish meant for it, where the transport says which subscriptions a copy is
   for, and is given the value it last saw as `old`, so a change reaches it as (new, old), never as (new, new).
 - `subscribe`, `subscribe_receipts` and `subscribe_pattern` return False: a subscriber that joins a name the bus already
