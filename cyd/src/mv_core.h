@@ -262,6 +262,9 @@ public:
     bool deliver(const uint8_t* jpeg, size_t len, const MvFrameInfo& info);
     /* the source's connection ended with a picture half written */
     void abort() { _slots->end_write(0, false); }
+    /* the source was stopped or changed: no picture of it is shown or kept (the one in use and the one that waits) */
+    void drop_all() { _slots->drop_ready(); _slots->drop_current(); }
+    size_t capacity() const { return _slots->capacity(); }
 
     uint32_t received() const { return _received.load(); }
     uint32_t refused() const { return _refused.load(); }
