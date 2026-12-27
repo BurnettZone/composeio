@@ -45,7 +45,7 @@ transport sets the delivery marks below, which 0.1.6 ignores (there two overlapp
   Neither is serialised. A transport that sets neither delivers to everyone, as before.
 - `composebus.transport.reset_delivery_marks(msg)`. The marks mean something only on the bus whose transport set
   them, so every re-send path resets them on its copy: `send_message` (and every publish through it), `forward` and
-  `with_gateway`. A message one bus received and relays or forwards reaches every subscriber of the next bus.
+  `with_gateway`. A message one bus received and relays or forwards carries no delivery marks to the next bus.
 - `ComposeIOBus.subscribe`, `subscribe_receipts` and `subscribe_pattern` return False: the bus hands the new
   subscriber no value at the join (above).
 
