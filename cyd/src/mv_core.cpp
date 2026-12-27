@@ -1062,3 +1062,137 @@ bool MvIntake::deliver(const uint8_t* jpeg, size_t len, const MvFrameInfo& info)
     end(info, len, true);
     return true;
 }
+
+/* ------------------------------------------------------------------ */
+/* Lane                                                                */
+/* ------------------------------------------------------------------ */
+void MvLane::set_link(bool up, uint32_t now) {
+    if (up == _link) return;
+    _link = up;
+    _link_since = now;
+    if (up) _epoch = now;                       /* "no picture" counts from the moment the link is back */
+}
+
+void MvLane::set_descriptor(bool present, bool supported, uint32_t now) {
+    if (present == _present && supported == _supported) return;
+    _present = present;
+    _supported = supported;
+    _epoch = now;
+}
+
+void MvLane::set_live(bool live, uint32_t now) {
+    if (live == _live) return;
+    _live = live;
+    _live_since = now;
+    if (live) _epoch = now;                     /* the wait for a first picture starts again */
+}
+
+void MvLane::new_feed(uint32_t now) { _epoch = now; }
+
+void MvLane::picture_good(uint32_t now) {
+    _last_good = now;
+    _ever_good = true;
+}
+
+void MvLane::picture_adopted(uint32_t now) { _last_adopt = now; _adopt_valid = true; }
+void MvLane::picture_bad(uint32_t now) { _last_bad = now; _bad_valid = true; }
+
+void MvLane::set_bus_ok(bool ok, uint32_t now) {
+    if (!ok && _bus_ok) _bus_bad_since = now;
+    _bus_ok = ok;
+}
+
+MvLaneView MvLane::view(uint32_t now) const {
+    MvLaneView v;
+    if (!_link) {
+        v.kind = MvLaneKind::NoWifi; v.black = true; v.secs = (now - _link_since) / 1000u;
+        return v;
+    }
+    if (!_present) { v.kind = MvLaneKind::NoBus; v.black = true; return v; }
+    if (!_supported) { v.kind = MvLaneKind::Unsupported; v.black = true; return v; }
+    if (!_live) {                                   /* the producer says the stream is not running: no source runs */
+        v.kind = MvLaneKind::NoSignal; v.black = true; v.secs = (now - _live_since) / 1000u;
+        return v;
+    }
+    const bool good_since_epoch = _ever_good && (int32_t)(_last_good - _epoch) >= 0;
+    const uint32_t ref = good_since_epoch ? _last_good : _epoch;
+    const uint32_t elapsed = now - ref;
+    /* A picture was taken a moment ago, since the last good one, and has not failed: it is being decoded
+     * and drawn now.  This is what lets the screen come back from NO SIGNAL; a source that only delivers
+     * pictures that cannot be decoded gets no such credit (picture_bad ends it). */
+    const bool recovering = _adopt_valid && (int32_t)(_last_adopt - _epoch) >= 0 &&
+                            (int32_t)(_last_adopt - ref) > 0 && (now - _last_adopt) < _after &&
+                            !(_bad_valid && (int32_t)(_last_bad - _last_adopt) >= 0);
+    if (elapsed >= _after && !recovering) {
+        v.kind = MvLaneKind::NoSignal; v.black = true; v.secs = elapsed / 1000u;
+        return v;
+    }
+    if (!good_since_epoch && !recovering) { v.kind = MvLaneKind::Starting; v.black = true; return v; }
+    if (!good_since_epoch) { v.kind = MvLaneKind::Starting; v.black = false; return v; }
+    v.kind = MvLaneKind::Live;
+    v.black = false;
+    v.bus_note = !_bus_ok && (now - _bus_bad_since) >= _grace;
+    return v;
+}
+
+void MvLane::words(const MvLaneView& v, char* out, size_t cap) {
+    if (!cap) return;
+    out[0] = '\0';
+    switch (v.kind) {
+    case MvLaneKind::NoWifi: snprintf(out, cap, "NO WI-FI %us", (unsigned)v.secs); break;
+    case MvLaneKind::NoBus: snprintf(out, cap, "NO BUS"); break;
+    case MvLaneKind::NoSignal: snprintf(out, cap, "NO SIGNAL %us", (unsigned)v.secs); break;
+    case MvLaneKind::Unsupported: snprintf(out, cap, "UNSUPPORTED"); break;
+    case MvLaneKind::Live: if (v.bus_note) snprintf(out, cap, "NO BUS"); break;
+    case MvLaneKind::Starting: break;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Age                                                                 */
+/* ------------------------------------------------------------------ */
+void MvAge::on_glass(const MvFrameInfo& info, uint32_t glass_ms, double wall_now_s) {
+    ++_s.pictures; ++_s.win_pictures;
+    if (_have_last) {
+        const uint32_t gap = glass_ms - _last_glass_ms;
+        if (gap > _s.gap_max_ms) _s.gap_max_ms = gap;
+        if (gap > _s.win_gap_max_ms) _s.win_gap_max_ms = gap;
+    }
+    _have_last = true; _last_glass_ms = glass_ms;
+    const uint32_t lag = glass_ms - info.arrived_ms;
+    bin(_lag_hist, lag);
+    _s.lag_last_ms = lag; _s.lag_sum_ms += lag;
+    if (lag > _s.lag_max_ms) _s.lag_max_ms = lag;
+    if (lag < 80) ++_s.lag_under80;
+    _s.last_known = false;
+    if (wall_now_s < 0) { ++_s.no_clock; return; }
+    if (info.capture_time < 0) { ++_s.no_capture; return; }
+    const double age = wall_now_s - info.capture_time;
+    if (age < -kSkewNegativeS || age > kSkewOverS) { ++_s.clock_skew; return; }
+    const uint32_t ms = age <= 0 ? 0 : (uint32_t)(age * 1000.0 + 0.5);
+    ++_s.known;
+    _s.last_known = true; _s.last_ms = ms; _s.sum_ms += ms;
+    if (ms > _s.max_ms) _s.max_ms = ms;
+    if (ms < 80) ++_s.under80; else if (ms < 160) ++_s.under160; else if (ms < 320) ++_s.under320; else ++_s.over;
+    bin(_age_hist, ms);
+}
+
+uint32_t MvAge::percentile(const uint32_t* h, uint32_t total, double p) {
+    if (!total) return 0;
+    uint32_t need = (uint32_t)(p * total + 0.999999);
+    if (need < 1) need = 1;
+    if (need > total) need = total;
+    uint32_t seen = 0;
+    for (uint32_t b = 0; b < kBins; ++b) { seen += h[b]; if (seen >= need) return (b + 1) * kBinMs; }
+    return kBins * kBinMs;
+}
+
+/* ------------------------------------------------------------------ */
+/* Backoff                                                             */
+/* ------------------------------------------------------------------ */
+uint32_t MvBackoff::next_ms() {
+    uint32_t d = 250u << (_step < 5 ? _step : 5);
+    if (d > kMaxMs) d = kMaxMs;
+    if (_step < 1000) ++_step;
+    return d;
+}

@@ -592,6 +592,315 @@ static void test_slots_threads() {
     const MvSlotStats s = slots.stats();
     CHECK(s.written == 3000 && s.written == s.adopted + s.replaced + (slots.ready() ? 1u : 0u));
 }
+static void test_watchdog() {
+    MvWatchdog w;
+    CHECK(MvWatchdog::kStallMs == 10000 && w.stall_ms() == 10000);
+    CHECK(w.check(1000000) == MvWdVerdict::Ok); /* disarmed: never a verdict */
+    w.arm(1000);
+    CHECK(w.check(1000) == MvWdVerdict::Ok && w.check(10999) == MvWdVerdict::Ok); /* inside 10 s */
+    CHECK(w.check(11000) == MvWdVerdict::DrawStalled); /* 10 s without a draw beat */
+    w.beat_draw(11000);
+    CHECK(w.check(11500) == MvWdVerdict::PictureStalled); /* the draw loop is alive, the picture task has not beaten for 10.5 s */
+    w.beat_picture(11500);
+    CHECK(w.check(12000) == MvWdVerdict::Ok);
+    /* a stalled FEED is no hang: the picture task keeps beating while no picture comes, however long */
+    for (uint32_t t = 12000; t < 12000 + 60000; t += 50) { w.beat_draw(t); w.beat_picture(t); CHECK(w.check(t) == MvWdVerdict::Ok); }
+    /* each is the stall of its own task; the draw loop is reported first when both have stopped */
+    w.arm(0);
+    CHECK(w.check(10000) == MvWdVerdict::DrawStalled);
+    w.beat_draw(9000);
+    CHECK(w.check(10000) == MvWdVerdict::PictureStalled);
+    /* a known long step of the draw loop is allowed its time, once: beating again clears it */
+    w.arm(100000);
+    w.expect_busy(100000, 15000);
+    w.beat_picture(112000);
+    CHECK(w.check(112000) == MvWdVerdict::Ok && (w.beat_picture(124000), w.check(124999)) == MvWdVerdict::Ok); /* busy step inside its allowance */
+    w.beat_picture(125000);
+    CHECK(w.check(125000) == MvWdVerdict::DrawStalled); /* past stall + allowance */
+    w.expect_busy(125000, 15000);
+    w.beat_draw(126000);                                         /* the step ended: the next stall is a plain 10 s */
+    w.beat_picture(136000);
+    CHECK(w.check(135999) == MvWdVerdict::Ok && w.check(136000) == MvWdVerdict::DrawStalled);
+    /* the 32-bit clock wraps */
+    w.arm(0xFFFFFF00u);
+    CHECK(w.check(0xFFFFFF00u + 9999u) == MvWdVerdict::Ok);
+    CHECK(w.check(0xFFFFFF00u + 10000u) == MvWdVerdict::DrawStalled && w.check(0x00001000u) == MvWdVerdict::Ok);   /* 4.3 s after the arm, across the wrap */
+    w.beat_draw(0x00000100u); w.beat_picture(0x00000100u);
+    CHECK(w.check(0x00000100u + 10000u) == MvWdVerdict::DrawStalled && w.check(0x00000100u + 9999u) == MvWdVerdict::Ok);
+    w.disarm();
+    CHECK(w.check(0x80000000u) == MvWdVerdict::Ok && !w.armed());
+    CHECK(!strcmp(MvWatchdog::reason(MvWdVerdict::DrawStalled), "draw loop stalled") && !strcmp(MvWatchdog::reason(MvWdVerdict::PictureStalled), "picture task stalled"));
+    /* a shorter stall time is the same logic (the host run of the widget uses 1.5 s) */
+    MvWatchdog q(1500);
+    q.arm(0);
+    CHECK(q.check(1499) == MvWdVerdict::Ok && q.check(1500) == MvWdVerdict::DrawStalled);
+}
+
+static void test_age() {
+    MvAge a;
+    MvFrameInfo f;
+    f.capture_time = 1000.000; f.arrived_ms = 5000;
+    a.on_glass(f, 5030, 1000.120);                                   /* 120 ms, lag 30 ms */
+    CHECK(a.stats().pictures == 1 && a.stats().known == 1 && a.stats().last_known && a.stats().last_ms == 120 && a.stats().lag_last_ms == 30);
+    CHECK(a.stats().under160 == 1 && a.stats().max_ms == 120 && a.stats().lag_under80 == 1);
+    /* no clock (SNTP has not answered): the age is NULL, not a figure; the lag is still known */
+    f.capture_time = 1000.5; f.arrived_ms = 6000;
+    a.on_glass(f, 6200, -1.0);
+    CHECK(!a.stats().last_known && a.stats().no_clock == 1 && a.stats().known == 1 && a.stats().lag_last_ms == 200 && a.stats().lag_max_ms == 200);
+    /* the source gave no capture time */
+    f.capture_time = -1.0;
+    a.on_glass(f, 6300, 2000.0);
+    CHECK(!a.stats().last_known && a.stats().no_capture == 1);
+    /* the clocks disagree: the server ahead by more than the noise, or an age over a minute: not an age */
+    f.capture_time = 3000.0;
+    a.on_glass(f, 6400, 2999.0);                                       /* -1 s... capture is in the future */
+    CHECK(!a.stats().last_known && a.stats().clock_skew == 1);
+    f.capture_time = 100.0;
+    a.on_glass(f, 6500, 2000.0);                                       /* 1900 s old */
+    CHECK(!a.stats().last_known && a.stats().clock_skew == 2);
+    /* sync noise just below zero reads as 0, not as a skew */
+    f.capture_time = 4000.020;
+    a.on_glass(f, 6600, 4000.000);
+    CHECK(a.stats().last_known && a.stats().last_ms == 0 && a.stats().clock_skew == 2);
+    /* buckets and sums */
+    MvAge b;
+    for (int ms : {10, 79, 80, 159, 160, 319, 320, 5000}) { f.capture_time = 10.0; b.on_glass(f, 1, 10.0 + ms / 1000.0); }
+    CHECK(b.stats().known == 8 && b.stats().under80 == 2 && b.stats().under160 == 2 && b.stats().under320 == 2 && b.stats().over == 2 && b.stats().max_ms == 5000);
+    CHECK(b.stats().sum_ms == 10 + 79 + 80 + 159 + 160 + 319 + 320 + 5000);
+    /* gaps between pictures on the glass, percentiles and the log window */
+    {
+        MvAge g; MvFrameInfo h; h.capture_time = 100.0; h.arrived_ms = 0;
+        uint32_t t = 1000;
+        for (int k = 0; k < 99; ++k) { h.arrived_ms = t - 20; g.on_glass(h, t, 100.0 + 0.050); t += 90; }   /* 99 pictures: age 50 ms, lag 20 ms, gap 90 ms */
+        CHECK(g.stats().gap_max_ms == 90 && g.stats().win_gap_max_ms == 90 && g.stats().win_pictures == 99);
+        h.arrived_ms = t - 25; g.on_glass(h, t + 400, 100.0 + 0.520);                                          /* one late one: gap 490, age 520 */
+        CHECK(g.stats().gap_max_ms == 490 && g.stats().pictures == 100);
+        CHECK(g.age_percentile_ms(0.50) == 60 && g.age_percentile_ms(0.99) == 60 && g.age_percentile_ms(1.0) == 530);
+        CHECK(g.lag_percentile_ms(0.50) == 30 && g.lag_percentile_ms(0.99) == 30 && g.lag_percentile_ms(1.0) == 430);
+        g.take_window();
+        CHECK(g.stats().win_pictures == 0 && g.stats().win_gap_max_ms == 0 && g.stats().gap_max_ms == 490 && g.stats().pictures == 100);
+        h.arrived_ms = t + 500; g.on_glass(h, t + 500, 100.0 + 0.030);
+        CHECK(g.stats().win_pictures == 1 && g.stats().win_gap_max_ms == 100);
+        MvAge e; CHECK(e.age_percentile_ms(0.99) == 0 && e.lag_percentile_ms(0.99) == 0);                  /* nothing: 0, not a figure */
+        MvAge o; MvFrameInfo q; q.capture_time = 1.0; q.arrived_ms = 0; o.on_glass(q, 1, 1.0 + 7.0);          /* 7 s: the last bin */
+        CHECK(o.stats().clock_skew == 0 && o.age_percentile_ms(1.0) == 1010);
+    }
+    /* 32-bit receiver clock wrap in the lag */
+    MvAge c;
+    f.capture_time = 1.0; f.arrived_ms = 0xFFFFFFF0u;
+    c.on_glass(f, 0x00000010u, 1.05);
+    CHECK(c.stats().lag_last_ms == 32);
+}
+
+/* the times of a picture stay with it through the buffers: newest wins, and what is in use keeps its own */
+
+static void test_slot_times() {
+    std::vector<uint8_t> b0(256), b1(256), b2(256);
+    MvSlots sl(b0.data(), b1.data(), b2.data(), 256);
+    MvIntake in(&sl, nullptr, nullptr);
+    auto put = [&](int64_t seq, double cap, uint32_t arr) {
+        size_t c = 0;
+        uint8_t* b = in.begin(&c);
+        b[0] = 0xFF; b[1] = 0xD8; b[2] = 0xFF; b[3] = 0xD9;
+        MvFrameInfo f; f.sequence = seq; f.capture_time = cap; f.arrived_ms = arr;
+        in.end(f, 4, true);
+    };
+    MvFrameInfo out;
+    CHECK(!sl.current_info(&out)); /* none before the first adopt */
+    put(1, 10.0, 100);
+    CHECK(sl.adopt() && sl.current_info(&out) && out.sequence == 1 && out.capture_time == 10.0 && out.arrived_ms == 100);
+    put(2, 11.0, 200);
+    put(3, 12.0, 300);                                               /* replaces 2 */
+    CHECK(sl.current_info(&out) && out.sequence == 1); /* the one in use keeps its own times */
+    CHECK(sl.adopt() && sl.current_info(&out) && out.sequence == 3 && out.capture_time == 12.0 && out.arrived_ms == 300); /* newest wins with its times */
+    sl.drop_current();
+    CHECK(!sl.current_info(&out));
+}
+
+
+static void test_lane() {
+    char w[40];
+    MvLane lane(2000, 3000);
+    uint32_t t = 0xFFFFFF00u;                                         /* the clock wraps during the test */
+    auto V = [&](uint32_t ms) { return lane.view(t + ms); };
+    auto W = [&](const MvLaneView& v) { MvLane::words(v, w, sizeof w); return std::string(w); };
+
+    /* power on: link down first, black, counts */
+    lane.start(t);
+    lane.set_link(false, t);
+    MvLaneView v = V(0);
+    CHECK(v.kind == MvLaneKind::NoWifi && v.black && W(v) == "NO WI-FI 0s");
+    CHECK(W(V(5400)) == "NO WI-FI 5s");
+    /* link up, no descriptor, stored or on the bus: black NO BUS, no count */
+    lane.set_link(true, t + 6000);
+    v = V(6000);
+    CHECK(v.kind == MvLaneKind::NoBus && v.black && W(v) == "NO BUS");
+    /* a descriptor (stored or bus): waiting for the first picture, black, no words */
+    lane.set_descriptor(true, true, t + 6500);
+    v = V(6500);
+    CHECK(v.kind == MvLaneKind::Starting && v.black && W(v) == "");
+    /* ... and if none comes within no_signal_after_ms: NO SIGNAL, with the time */
+    v = V(6500 + 1999);
+    CHECK(v.kind == MvLaneKind::Starting);
+    v = V(6500 + 2000);
+    CHECK(v.kind == MvLaneKind::NoSignal && v.black && W(v) == "NO SIGNAL 2s");
+    CHECK(W(V(6500 + 12500)) == "NO SIGNAL 12s");
+    /* a good picture: live, the picture is shown */
+    lane.picture_good(t + 20000);
+    v = V(20000);
+    CHECK(v.kind == MvLaneKind::Live && !v.black && !v.bus_note && W(v) == "");
+    CHECK(V(20000 + 1999).kind == MvLaneKind::Live);
+    /* the feed stops: after no_signal_after_ms black, never the old picture as if live */
+    v = V(22000);
+    CHECK(v.kind == MvLaneKind::NoSignal && v.black && W(v) == "NO SIGNAL 2s");
+    /* pictures again */
+    lane.picture_good(t + 30000);
+    CHECK(V(30001).kind == MvLaneKind::Live);
+
+    /* bus: stays live over the picture, "NO BUS" note after the grace, ring grey is the scene's (freshness) */
+    lane.set_bus_ok(false, t + 31000);
+    CHECK(!V(31000).bus_note && !V(33999).bus_note);
+    lane.picture_good(t + 33990);
+    v = V(34000);
+    CHECK(v.kind == MvLaneKind::Live && v.bus_note && !v.black && W(v) == "NO BUS");
+    lane.set_bus_ok(true, t + 34500);
+    CHECK(!V(34500).bus_note && W(V(34500)) == "");
+    /* a blip shorter than the grace never shows */
+    lane.set_bus_ok(false, t + 35000);
+    lane.set_bus_ok(true, t + 37000);
+    lane.picture_good(t + 37000);
+    CHECK(!V(37100).bus_note);
+
+    /* the feed address changes: the old picture must not stand in for the new feed */
+    lane.new_feed(t + 40000);
+    v = V(40000);
+    CHECK(v.kind == MvLaneKind::Starting && v.black);
+    lane.picture_good(t + 40300);
+    CHECK(V(40300).kind == MvLaneKind::Live);
+
+    /* the link goes while pictures were fresh: Wi-Fi first (first match wins), black, counting */
+    lane.set_link(false, t + 41000);
+    v = V(41500);
+    CHECK(v.kind == MvLaneKind::NoWifi && v.black);
+    CHECK(W(V(44000)) == "NO WI-FI 3s");
+    /* link back: no picture is believed until a new one comes; "no picture" counts from the link's return */
+    lane.set_link(true, t + 45000);
+    CHECK(V(45000).kind == MvLaneKind::Starting && V(45000).black);
+    CHECK(V(46999).kind == MvLaneKind::Starting && V(47000).kind == MvLaneKind::NoSignal);
+    lane.picture_good(t + 45500);
+    CHECK(V(45600).kind == MvLaneKind::Live);
+
+    /* descriptor withdrawn: NO BUS, black */
+    lane.set_descriptor(false, false, t + 50000);
+    CHECK(V(50000).kind == MvLaneKind::NoBus && V(50000).black);
+    /* an unsupported format */
+    lane.set_descriptor(true, false, t + 51000);
+    v = V(51000);
+    CHECK(v.kind == MvLaneKind::Unsupported && v.black && W(v) == "UNSUPPORTED");
+    /* the descriptor comes back supported */
+    lane.set_descriptor(true, true, t + 52000);
+    CHECK(V(52000).kind == MvLaneKind::Starting);
+
+    /* a custom no_signal_after_ms */
+    MvLane l2(500, 1000);
+    l2.set_link(true, 0); l2.set_descriptor(true, true, 0); l2.picture_good(10);
+    CHECK(l2.view(509).kind == MvLaneKind::Live && l2.view(510).kind == MvLaneKind::NoSignal);
+    l2.set_no_signal_after(5000);
+    CHECK(l2.view(510).kind == MvLaneKind::Live);
+    /* bus not believable from the start (a start without the broker): note after the grace only */
+    MvLane l3(2000, 3000);
+    l3.set_link(true, 0); l3.set_descriptor(true, true, 0);
+    l3.set_bus_ok(false, 0);
+    l3.picture_good(100);
+    CHECK(!l3.view(2500).bus_note);
+    l3.picture_good(2900);
+    CHECK(l3.view(3000).bus_note && l3.view(3000).kind == MvLaneKind::Live);
+}
+
+static void test_backoff() {
+    MvBackoff b;
+    const uint32_t want[] = {250, 500, 1000, 2000, 4000, 5000, 5000};
+    bool ok = true;
+    for (uint32_t x : want) ok = ok && b.next_ms() == x;
+    CHECK(ok);
+    bool cap = true;
+    for (int i = 0; i < 100000; ++i) cap = cap && b.next_ms() <= 5000;
+    CHECK(cap);
+    b.reset();
+    CHECK(b.next_ms() == 250);
+}
+
+
+static void test_lane_recovery() {
+    MvLane l(2000, 3000);
+    l.start(0); l.set_link(true, 0); l.set_descriptor(true, true, 0);
+    l.picture_good(100);
+    CHECK(l.view(500).kind == MvLaneKind::Live);
+    CHECK(l.view(2200).kind == MvLaneKind::NoSignal);
+    /* the feed returns: a picture is taken, not yet known good: shown (Starting, not black), then Live */
+    l.picture_adopted(5000);
+    MvLaneView v = l.view(5001);
+    CHECK(v.kind == MvLaneKind::Live && !v.black);       /* had a good one before: Live over the new picture */
+    l.picture_good(5030);
+    CHECK(l.view(5031).kind == MvLaneKind::Live);
+    /* a source that only delivers pictures that cannot be decoded never gets credit for longer than one picture */
+    MvLane m(2000, 3000);
+    m.start(0); m.set_link(true, 0); m.set_descriptor(true, true, 0);
+    m.picture_adopted(100);
+    CHECK(m.view(101).kind == MvLaneKind::Starting && !m.view(101).black);
+    m.picture_bad(120);
+    CHECK(m.view(121).black);
+    m.picture_adopted(1000); m.picture_bad(1010);
+    m.picture_adopted(1900); m.picture_bad(1910);
+    CHECK(m.view(1950).black);
+    CHECK(m.view(2000).kind == MvLaneKind::NoSignal && m.view(2000).black);
+    /* never a stale picture after the link was away */
+    MvLane n(2000, 3000);
+    n.start(0); n.set_link(true, 0); n.set_descriptor(true, true, 0); n.picture_good(10); n.picture_adopted(10);
+    n.set_link(false, 100); n.set_link(true, 200);
+    CHECK(n.view(201).black);
+}
+
+/* live false: the screen says NO SIGNAL from that moment, a picture on show is not shown as live, true starts the wait again */
+static void test_lane_live() {
+    char w[40];
+    auto words = [&](const MvLane& l, uint32_t now) { MvLane::words(l.view(now), w, sizeof w); return std::string(w); };
+    MvLane l(2000, 3000);
+    l.start(0);
+    l.set_link(true, 0);
+    l.set_descriptor(true, true, 0);
+    l.picture_good(100);
+    CHECK(l.view(500).kind == MvLaneKind::Live && !l.view(500).black);
+    l.set_live(false, 600);
+    CHECK(l.view(600).kind == MvLaneKind::NoSignal && l.view(600).black && words(l, 600) == "NO SIGNAL 0s");
+    CHECK(words(l, 5700) == "NO SIGNAL 5s");
+    l.picture_good(6000);                                                                  /* a late picture does not make it live */
+    l.picture_adopted(6000);
+    CHECK(l.view(6001).kind == MvLaneKind::NoSignal && l.view(6001).black);
+    l.set_live(false, 7000);                                                               /* the same again: the count goes on */
+    CHECK(words(l, 8100) == "NO SIGNAL 7s");
+    l.set_live(true, 9000);
+    CHECK(l.view(9000).kind == MvLaneKind::Starting && l.view(9000).black);                /* the old picture is not believed */
+    CHECK(l.view(10999).kind == MvLaneKind::Starting && l.view(11000).kind == MvLaneKind::NoSignal);
+    l.picture_good(9500);
+    CHECK(l.view(9600).kind == MvLaneKind::Live);
+    /* no link, no description, a description nothing can play: these come before it */
+    l.set_live(false, 12000);
+    l.set_link(false, 12100);
+    CHECK(l.view(12200).kind == MvLaneKind::NoWifi);
+    l.set_link(true, 12300);
+    l.set_descriptor(true, false, 12400);
+    CHECK(l.view(12500).kind == MvLaneKind::Unsupported);
+    l.set_descriptor(false, false, 12600);
+    CHECK(l.view(12700).kind == MvLaneKind::NoBus);
+}
+
+static void test_sizes() {
+    printf("sizes: MvDescriptor %zu, MvDescKeeper %zu, MvSlots %zu, MvIntake %zu, MvLane %zu, MvWatchdog %zu, MvAge %zu (MvAgeStats %zu), "
+           "MvBackoff %zu\n", sizeof(MvDescriptor), sizeof(MvDescKeeper), sizeof(MvSlots), sizeof(MvIntake), sizeof(MvLane),
+           sizeof(MvWatchdog), sizeof(MvAge), sizeof(MvAgeStats), sizeof(MvBackoff));
+    CHECK(sizeof(MvAge) >= 2 * MvAge::kBins * sizeof(uint32_t));
+}
 
 int mv_core_corpus_selftest();
 
@@ -609,8 +918,15 @@ int main() {
     test_slots();
     test_intake();
     test_slots_threads();
+    test_watchdog();
+    test_age();
+    test_slot_times();
+    test_lane();
+    test_lane_live();
+    test_lane_recovery();
+    test_backoff();
+    test_sizes();
     fails += mv_core_corpus_selftest();
-    printf("sizeof(MvDescriptor) = %zu\n", sizeof(MvDescriptor));
     printf(fails ? "mv_core: %d FAILED\n" : "mv_core: all passed\n", fails);
     return fails ? 1 : 0;
 }

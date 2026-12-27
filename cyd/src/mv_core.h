@@ -13,6 +13,9 @@
  *   MvDescKeeper                    good / bad / changed / stopped / gone, and the stored copy.
  *   MvSlots / MvIntake              the picture buffers: newest wins, nothing queued; the one cut between a source of
  *                                   pictures and the widget.
+ *   MvLane                          what the screen says (NO WI-FI, NO BUS, NO SIGNAL, UNSUPPORTED), from the widget's own
+ *                                   look at its pictures and the platform's freshness; first match wins.
+ *   MvWatchdog, MvAge, MvBackoff    the stall check of the two tasks, the age of a picture on the glass, the reconnect delays.
  *
  * Text is read with bus_json_text.h (escapes, UTF-8, whole or refused); there is no second string reader here.
  * Recursion: the one recursive function (skipping a value the description does not use) stops at kMvJsonDepth.
@@ -275,6 +278,177 @@ private:
     int64_t _last_seq = -1;
     uint32_t _last_arrival = 0;
     double _last_capture = -1.0;
+};
+
+/* ------------------------------------------------------------------ */
+/* What the screen says                                                */
+/* ------------------------------------------------------------------ */
+enum class MvLaneKind : uint8_t {
+    Starting,      /* link and description are there, no picture yet, within no_signal_after_ms */
+    Live,          /* a good picture inside no_signal_after_ms */
+    NoWifi,        /* black, "NO WI-FI <s>s" */
+    NoBus,         /* black, "NO BUS": no description, stored or on the bus */
+    NoSignal,      /* black, "NO SIGNAL <s>s": the source or its server is gone, nothing decodable, or the stream is not live */
+    Unsupported,   /* black, "UNSUPPORTED" */
+};
+
+struct MvLaneView {
+    MvLaneKind kind = MvLaneKind::Starting;
+    bool black = true;       /* the picture is not shown (and not decoded) */
+    bool bus_note = false;   /* picture stays, "NO BUS" over it: bus down or its state stale */
+    uint32_t secs = 0;       /* how long: NoWifi since the link went, NoSignal since the last good picture (or since the stream stopped) */
+};
+
+/* The first of these that holds is what the screen says: no link, no description, a description nothing here can play,
+ * a stream that is not live, no picture within no_signal_after_ms, a picture.  An old picture is never shown as live. */
+class MvLane {
+public:
+    /* no_signal_after_ms: the default is 2000.  bus_grace_ms: a bus that is not believable for less than this is not yet
+     * reported (a start waits for the first retained state). */
+    explicit MvLane(uint32_t no_signal_after_ms = 2000, uint32_t bus_grace_ms = 3000)
+        : _after(no_signal_after_ms), _grace(bus_grace_ms) {}
+
+    void set_no_signal_after(uint32_t ms) { _after = ms; }
+    /* The widget's clock starts here: the link is down until set_link says otherwise. */
+    void start(uint32_t now) { _link_since = _epoch = _bus_bad_since = _live_since = now; }
+
+    void set_link(bool up, uint32_t now);
+    void set_descriptor(bool present, bool supported, uint32_t now);   /* call when it changes */
+    /* `live` of the description: false says NO SIGNAL from `now` on (no source runs, nothing is shown); true starts the
+     * wait for a first picture again. */
+    void set_live(bool live, uint32_t now);
+    void new_feed(uint32_t now);                      /* the feed to play changed: the clock for "no picture" restarts */
+    void picture_good(uint32_t now);                  /* a picture was decoded to its last row */
+    void picture_adopted(uint32_t now);               /* a new picture is taken for drawing (not yet known good) */
+    void picture_bad(uint32_t now);                   /* the picture taken last could not be decoded */
+    void set_bus_ok(bool ok, uint32_t now);
+
+    MvLaneView view(uint32_t now) const;
+    /* The words for the scene's label ("" when there are none). */
+    static void words(const MvLaneView& v, char* out, size_t cap);
+
+    uint32_t last_good_ms() const { return _last_good; }
+    bool ever_good() const { return _ever_good; }
+
+private:
+    uint32_t _after, _grace;
+    bool _link = false;
+    uint32_t _link_since = 0;
+    bool _present = false, _supported = false;
+    bool _live = true;
+    uint32_t _live_since = 0;
+    uint32_t _epoch = 0;            /* when "no picture" started counting */
+    uint32_t _last_good = 0;
+    bool _ever_good = false;
+    uint32_t _last_adopt = 0, _last_bad = 0;
+    bool _adopt_valid = false, _bad_valid = false;
+    bool _bus_ok = true;
+    uint32_t _bus_bad_since = 0;
+};
+
+/* ------------------------------------------------------------------ */
+/* The watchdog                                                        */
+/* ------------------------------------------------------------------ */
+/* The watchdog restarts the widget when the draw loop or the picture task stalls for 10 s (a stalled feed is no hang).
+ * Two heartbeats, written by the two tasks, read by a third that decides.  A heartbeat is the TASK'S OWN LOOP going
+ * round (the picture task beats at every pass of its loop, in every wait and every bounded socket step), never "a
+ * picture arrived": a feed that has stopped sending is a NO SIGNAL, not a hang.  A known long step of the draw loop
+ * (a blocking configuration fetch with its own time-out) announces itself with expect_busy().  Disarmed until the
+ * widget exists and has run; times are a 32-bit millisecond clock that may wrap. */
+enum class MvWdVerdict : uint8_t { Ok, DrawStalled, PictureStalled };
+
+class MvWatchdog {
+public:
+    static constexpr uint32_t kStallMs = 10000;
+    explicit MvWatchdog(uint32_t stall_ms = kStallMs) : _stall(stall_ms) {}
+
+    void arm(uint32_t now) { _draw = now; _pic = now; _draw_extra = 0; _armed = true; }
+    void disarm() { _armed = false; }
+    void beat_draw(uint32_t now) { _draw = now; _draw_extra = 0; }
+    void beat_picture(uint32_t now) { _pic = now; }
+    /* the draw loop is about to block for up to `ms` (a step with its own time-out): not a stall until then */
+    void expect_busy(uint32_t now, uint32_t ms) { _draw = now; _draw_extra = ms; }
+
+    MvWdVerdict check(uint32_t now) const {
+        if (!_armed) return MvWdVerdict::Ok;
+        if ((int32_t)(now - _draw.load()) >= (int32_t)(_stall + _draw_extra.load())) return MvWdVerdict::DrawStalled;
+        if ((int32_t)(now - _pic.load()) >= (int32_t)_stall) return MvWdVerdict::PictureStalled;
+        return MvWdVerdict::Ok;
+    }
+    bool armed() const { return _armed; }
+    uint32_t stall_ms() const { return _stall; }
+    static const char* reason(MvWdVerdict v) {
+        return v == MvWdVerdict::DrawStalled ? "draw loop stalled" : v == MvWdVerdict::PictureStalled ? "picture task stalled" : "ok";
+    }
+
+private:
+    uint32_t _stall;
+    std::atomic<bool> _armed{false};
+    std::atomic<uint32_t> _draw{0}, _pic{0}, _draw_extra{0};
+};
+
+/* ------------------------------------------------------------------ */
+/* Age of a picture on the glass                                       */
+/* ------------------------------------------------------------------ */
+/* Age = the wall clock when the picture is on the glass minus the source's capture time.  The wall clock is SNTP on the
+ * chip: with no clock there is NO age (not a wrong figure): the counters say how many pictures had none.  A negative age
+ * beyond clock-sync noise, or one beyond a minute, means the two clocks disagree, which is not an age either.  Lag = the
+ * receiver's own clock from the picture's last byte to the glass (no wall clock needed).
+ * Size: MvAge holds two histograms of kBins counters of 4 bytes (808 bytes) beside MvAgeStats; the test prints sizeof. */
+struct MvAgeStats {
+    uint32_t pictures = 0;         /* pictures put on the glass */
+    uint32_t known = 0;            /* of them with an age */
+    uint32_t no_clock = 0;         /* no wall clock yet (SNTP): age null */
+    uint32_t no_capture = 0;       /* the source gave no capture time: age null */
+    uint32_t clock_skew = 0;       /* the clocks disagree (negative or over a minute): age null */
+    bool last_known = false;
+    uint32_t last_ms = 0;          /* meaningful only when last_known */
+    uint32_t max_ms = 0;
+    uint64_t sum_ms = 0;
+    uint32_t under80 = 0, under160 = 0, under320 = 0, over = 0;   /* known ages by bucket */
+    uint32_t lag_last_ms = 0, lag_max_ms = 0, lag_under80 = 0;
+    uint64_t lag_sum_ms = 0;
+    uint32_t gap_max_ms = 0;       /* longest time between two pictures on the glass, since the start */
+    uint32_t win_pictures = 0;     /* pictures on the glass since take_window() */
+    uint32_t win_gap_max_ms = 0;   /* longest gap since take_window() */
+};
+
+class MvAge {
+public:
+    static constexpr double kSkewNegativeS = 0.050;     /* sync noise allowed below zero */
+    static constexpr double kSkewOverS = 60.0;
+    static constexpr uint32_t kBinMs = 10;             /* percentile bins: 10 ms wide, the last one is "1000 ms or more" */
+    static constexpr uint32_t kBins = 101;
+    /* wall_now_s < 0: no clock. */
+    void on_glass(const MvFrameInfo& info, uint32_t glass_ms, double wall_now_s);
+    const MvAgeStats& stats() const { return _s; }
+    /* the figure under which p (0..1) of the known ages / of the lags fell: the UPPER edge of the 10 ms bin; 0 with none */
+    uint32_t age_percentile_ms(double p) const { return percentile(_age_hist, _s.known, p); }
+    uint32_t lag_percentile_ms(double p) const { return percentile(_lag_hist, _s.pictures, p); }
+    /* a window for a log line: pictures and longest gap since the last call (the overall figures go on) */
+    void take_window() { _s.win_pictures = 0; _s.win_gap_max_ms = 0; }
+private:
+    static void bin(uint32_t* h, uint32_t ms) { const uint32_t b = ms / kBinMs; ++h[b >= kBins ? kBins - 1 : b]; }
+    static uint32_t percentile(const uint32_t* h, uint32_t total, double p);
+    MvAgeStats _s;
+    bool _have_last = false;
+    uint32_t _last_glass_ms = 0;
+    uint32_t _age_hist[kBins] = {0};
+    uint32_t _lag_hist[kBins] = {0};
+};
+
+/* ------------------------------------------------------------------ */
+/* Reconnect                                                           */
+/* ------------------------------------------------------------------ */
+/* 250, 500, 1000, 2000, 4000, 5000, 5000 ...: retries for ever, never more than 5 s apart. */
+class MvBackoff {
+public:
+    static constexpr uint32_t kMaxMs = 5000;
+    uint32_t next_ms();
+    void reset() { _step = 0; }
+    uint32_t attempts() const { return _step; }
+private:
+    uint32_t _step = 0;
 };
 
 #endif /* MV_CORE_H */
