@@ -9,6 +9,10 @@
  *   MvDescriptor / mv_desc_parse    the description read from the bus: strict and whole, never a partly valid
  *                                   object.  Of the variants that fit the caller's MvEnvelope the one with the largest
  *                                   area wins, then the highest max_fps, then the earliest.
+ *   mv_desc_pack / mv_desc_unpack   the copy "stored beside the scene": a start without the bus uses it.
+ *   MvDescKeeper                    good / bad / changed / stopped / gone, and the stored copy.
+ *   MvSlots / MvIntake              the picture buffers: newest wins, nothing queued; the one cut between a source of
+ *                                   pictures and the widget.
  *
  * Text is read with bus_json_text.h (escapes, UTF-8, whole or refused); there is no second string reader here.
  * Recursion: the one recursive function (skipping a value the description does not use) stops at kMvJsonDepth.
@@ -177,6 +181,100 @@ private:
     uint32_t _gen = 0;
     uint32_t _bad = 0;
     uint32_t _changes = 0;
+};
+
+/* ------------------------------------------------------------------ */
+/* The picture buffers: newest wins, nothing queued                    */
+/* ------------------------------------------------------------------ */
+/* What a source knows about one picture (see MvIntake). */
+struct MvFrameInfo {
+    int64_t sequence = -1;         /* the source's own count, -1 if none: wide enough for a 32-bit sequence that wraps */
+    double capture_time = -1.0;    /* seconds since 1970 on the source's clock, -1 if none */
+    uint32_t arrived_ms = 0;       /* the receiver's clock at the last byte */
+};
+
+/* Two or three buffers of equal size.  The writer (the source's task) takes one that is neither the picture in use nor a
+ * finished one it can spare; a finished picture that the user did not take before the next one is finished is REPLACED
+ * (counted as lost), never queued.  With two buffers the writer overwrites the finished one the moment a new picture
+ * begins. */
+struct MvSlotStats { uint32_t written = 0, replaced = 0, adopted = 0, aborted = 0, rejected = 0; };
+
+class MvSlots {
+public:
+    MvSlots(uint8_t* b0, uint8_t* b1, uint8_t* b2 /* nullptr: two buffers */, size_t cap,
+            const MvLockOps* lock = nullptr);
+
+    size_t capacity() const { return _cap; }
+    int count() const { return _n; }
+
+    /* writer */
+    uint8_t* begin_write();                      /* never the picture in use */
+    void end_write(size_t len, bool ok, const MvFrameInfo* info = nullptr);   /* info: the picture's times, kept with it */
+    /* user */
+    bool adopt();                                /* a finished picture becomes the one in use */
+    /* adopt only if check() accepts the finished picture (run under the lock, so the writer cannot touch it
+     * meanwhile); a picture that fails is dropped and counted as rejected */
+    typedef bool (*CheckFn)(void* user, const uint8_t* data, size_t len);
+    bool adopt_checked(CheckFn check, void* user);
+    const uint8_t* current(size_t* len) const;   /* nullptr until the first adopt */
+    bool current_info(MvFrameInfo* out) const;   /* the times of the picture in use; false if none */
+    bool ready() const;                          /* a finished picture waits to be adopted */
+    void drop_current();                         /* forget the one in use (nothing shown from it any more) */
+    void drop_ready();                           /* forget a finished picture that waits (counted as replaced) */
+
+    MvSlotStats stats() const;
+
+private:
+    uint8_t* _b[3];
+    int _n;
+    size_t _cap;
+    size_t _len[3] = {0, 0, 0};
+    MvFrameInfo _info[3];
+    int _cur = -1, _ready = -1, _writing = -1;
+    const MvLockOps* _lock;
+    MvSlotStats _s;
+};
+
+/* ------------------------------------------------------------------ */
+/* The cut between a transport and the widget                          */
+/* ------------------------------------------------------------------ */
+/* Whatever carries pictures (an MJPEG stream over HTTP, or a bus lane with its own connection and binary frames) hands
+ * over COMPLETE JPEGs through this one narrow interface: the picture, its size and its times.  Behind it are the buffers
+ * (newest wins) and the band decoder; in front of it nothing of the widget is known.  A source either asks for a buffer
+ * and writes into it (begin/end: no copy) or hands over a picture it already holds (deliver). */
+
+/* true if data[0..len) is a baseline/extended JPEG of exactly w x h (SOI .. EOI, a SOF0/SOF1 seen) */
+bool mv_jpeg_check(const uint8_t* data, size_t len, int w, int h);
+/* the size from the first SOF; false for progressive (SOF2) or no SOF found */
+bool mv_jpeg_size(const uint8_t* data, size_t len, int* w, int* h, bool* progressive);
+
+class MvIntake {
+public:
+    MvIntake(MvSlots* slots, void (*wake)(void*), void* wake_user)
+        : _slots(slots), _wake(wake), _wake_user(wake_user) {}
+
+    uint8_t* begin(size_t* cap) { *cap = _slots->capacity(); return _slots->begin_write(); }
+    void end(const MvFrameInfo& info, size_t len, bool ok);
+    /* a complete picture the source holds: copied in if it fits and starts/ends as a JPEG */
+    bool deliver(const uint8_t* jpeg, size_t len, const MvFrameInfo& info);
+    /* the source's connection ended with a picture half written */
+    void abort() { _slots->end_write(0, false); }
+
+    uint32_t received() const { return _received.load(); }
+    uint32_t refused() const { return _refused.load(); }
+    /* Informational, for logs: written by the source's task.  A 64-bit field is not read atomically on a 32-bit chip. */
+    int64_t last_sequence() const { return _last_seq; }
+    uint32_t last_arrival_ms() const { return _last_arrival; }
+    double last_capture_time() const { return _last_capture; }
+
+private:
+    MvSlots* _slots;
+    void (*_wake)(void*);
+    void* _wake_user;
+    std::atomic<uint32_t> _received{0}, _refused{0};
+    int64_t _last_seq = -1;
+    uint32_t _last_arrival = 0;
+    double _last_capture = -1.0;
 };
 
 #endif /* MV_CORE_H */

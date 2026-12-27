@@ -921,3 +921,144 @@ bool MvDescKeeper::take_store(uint8_t* buf, size_t cap, size_t* n) {
     if (n) *n = k;
     return true;
 }
+
+/* ------------------------------------------------------------------ */
+/* Slots                                                               */
+/* ------------------------------------------------------------------ */
+MvSlots::MvSlots(uint8_t* b0, uint8_t* b1, uint8_t* b2, size_t cap, const MvLockOps* lock)
+    : _n(b2 ? 3 : 2), _cap(cap), _lock(lock) {
+    _b[0] = b0; _b[1] = b1; _b[2] = b2;
+}
+
+uint8_t* MvSlots::begin_write() {
+    MvGuard g(_lock);
+    if (_writing >= 0) { ++_s.aborted; _writing = -1; }
+    int pick = -1;
+    for (int i = 0; i < _n; ++i)
+        if (i != _cur && i != _ready) { pick = i; break; }
+    if (pick < 0) {                                  /* only the one in use and a finished one: the finished one goes */
+        for (int i = 0; i < _n; ++i)
+            if (i != _cur) { pick = i; break; }
+        _ready = -1;
+        ++_s.replaced;
+    }
+    _writing = pick;
+    return _b[pick];
+}
+
+void MvSlots::end_write(size_t len, bool ok, const MvFrameInfo* info) {
+    MvGuard g(_lock);
+    if (_writing < 0) return;
+    if (ok) {
+        if (_ready >= 0) ++_s.replaced;
+        _ready = _writing;
+        _len[_ready] = len;
+        _info[_ready] = info ? *info : MvFrameInfo();
+        ++_s.written;
+    } else {
+        ++_s.aborted;
+    }
+    _writing = -1;
+}
+
+bool MvSlots::adopt() {
+    MvGuard g(_lock);
+    if (_ready < 0) return false;
+    _cur = _ready;
+    _ready = -1;
+    ++_s.adopted;
+    return true;
+}
+
+const uint8_t* MvSlots::current(size_t* len) const {
+    MvGuard g(_lock);
+    if (_cur < 0) return nullptr;
+    if (len) *len = _len[_cur];
+    return _b[_cur];
+}
+
+bool MvSlots::current_info(MvFrameInfo* out) const {
+    MvGuard g(_lock);
+    if (_cur < 0) return false;
+    if (out) *out = _info[_cur];
+    return true;
+}
+
+bool MvSlots::adopt_checked(CheckFn check, void* user) {
+    MvGuard g(_lock);
+    if (_ready < 0) return false;
+    if (check && !check(user, _b[_ready], _len[_ready])) {
+        _ready = -1;
+        ++_s.rejected;
+        return false;
+    }
+    _cur = _ready;
+    _ready = -1;
+    ++_s.adopted;
+    return true;
+}
+
+bool MvSlots::ready() const { MvGuard g(_lock); return _ready >= 0; }
+void MvSlots::drop_current() { MvGuard g(_lock); _cur = -1; }
+void MvSlots::drop_ready() {
+    MvGuard g(_lock);
+    if (_ready >= 0) { _ready = -1; ++_s.replaced; }
+}
+MvSlotStats MvSlots::stats() const { MvGuard g(_lock); return _s; }
+
+/* ------------------------------------------------------------------ */
+/* JPEG header look and the intake                                     */
+/* ------------------------------------------------------------------ */
+bool mv_jpeg_size(const uint8_t* d, size_t n, int* w, int* h, bool* progressive) {
+    if (progressive) *progressive = false;
+    if (!d || n < 4 || d[0] != 0xFF || d[1] != 0xD8) return false;
+    size_t i = 2;
+    while (i + 4 <= n) {
+        if (d[i] != 0xFF) return false;
+        const uint8_t m = d[i + 1];
+        if (m == 0xFF) { ++i; continue; }                              /* fill byte */
+        if (m == 0xD8 || (m >= 0xD0 && m <= 0xD7) || m == 0x01) { i += 2; continue; }
+        const size_t seg = ((size_t)d[i + 2] << 8) | d[i + 3];
+        if (seg < 2 || i + 2 + seg > n) return false;
+        if (m == 0xC0 || m == 0xC1 || m == 0xC2) {
+            if (seg < 8) return false;
+            if (w) *w = (d[i + 7] << 8) | d[i + 8];
+            if (h) *h = (d[i + 5] << 8) | d[i + 6];
+            if (progressive) *progressive = (m == 0xC2);
+            return m != 0xC2;
+        }
+        if (m == 0xDA) return false;                                   /* scan before a frame header */
+        i += 2 + seg;
+    }
+    return false;
+}
+
+bool mv_jpeg_check(const uint8_t* d, size_t n, int w, int h) {
+    int pw = 0, ph = 0;
+    if (!d || n < 4 || d[n - 2] != 0xFF || d[n - 1] != 0xD9) return false;
+    if (!mv_jpeg_size(d, n, &pw, &ph, nullptr)) return false;
+    return pw == w && ph == h;
+}
+
+void MvIntake::end(const MvFrameInfo& info, size_t len, bool ok) {
+    _slots->end_write(len, ok, &info);
+    if (!ok) { ++_refused; return; }
+    ++_received;
+    _last_seq = info.sequence;
+    _last_arrival = info.arrived_ms;
+    _last_capture = info.capture_time;
+    if (_wake) _wake(_wake_user);
+}
+
+bool MvIntake::deliver(const uint8_t* jpeg, size_t len, const MvFrameInfo& info) {
+    if (!jpeg || len < 4 || len > _slots->capacity() || jpeg[0] != 0xFF || jpeg[1] != 0xD8 ||
+        jpeg[len - 2] != 0xFF || jpeg[len - 1] != 0xD9) {
+        ++_refused;
+        return false;
+    }
+    size_t cap = 0;
+    uint8_t* b = begin(&cap);
+    memcpy(b, jpeg, len);
+    end(info, len, true);
+    return true;
+}

@@ -438,6 +438,161 @@ static void test_keeper_threads() {
     CHECK(!torn);
 }
 
+/* ---- the buffers and the intake ---- */
+/* a JPEG of w x h: SOI, a SOF0 segment, a filler of n bytes (made from `seed`), EOI */
+static std::vector<uint8_t> jpeg(int w, int h, size_t n, unsigned seed = 1) {
+    std::vector<uint8_t> v = {0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08, (uint8_t)(h >> 8), (uint8_t)h, (uint8_t)(w >> 8), (uint8_t)w, 0x01, 0x01, 0x11, 0x00};
+    for (size_t i = 0; i < n; ++i) v.push_back((uint8_t)((i * 7 + seed * 31) & 0x7F));
+    v.push_back(0xFF);
+    v.push_back(0xD9);
+    return v;
+}
+
+static void test_jpeg_look() {
+    int w = 0, h = 0;
+    bool prog = true;
+    std::vector<uint8_t> j = jpeg(360, 240, 100);
+    CHECK(mv_jpeg_size(j.data(), j.size(), &w, &h, &prog) && w == 360 && h == 240 && !prog);
+    CHECK(mv_jpeg_check(j.data(), j.size(), 360, 240) && !mv_jpeg_check(j.data(), j.size(), 240, 360));
+    CHECK(!mv_jpeg_check(j.data(), j.size() - 1, 360, 240));                       /* cut: no EOI */
+    CHECK(!mv_jpeg_check(nullptr, 100, 360, 240) && !mv_jpeg_check(j.data(), 3, 360, 240));
+    j[3] = 0xC2;                                                                   /* progressive */
+    CHECK(!mv_jpeg_size(j.data(), j.size(), &w, &h, &prog) && prog);
+    j[3] = 0xC0;
+    j[0] = 0;
+    CHECK(!mv_jpeg_size(j.data(), j.size(), &w, &h, &prog));
+    j = jpeg(8, 8, 10);
+    j[5] = 0x04;                                                                   /* a frame header too short to hold a size */
+    CHECK(!mv_jpeg_size(j.data(), j.size(), &w, &h, nullptr));
+    /* segments before the frame header are skipped; a scan before one is not a picture we can size */
+    std::vector<uint8_t> k = {0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x04, 0x11, 0x22, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x30, 0x00, 0x40, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9};
+    CHECK(mv_jpeg_size(k.data(), k.size(), &w, &h, nullptr) && w == 64 && h == 48 && mv_jpeg_check(k.data(), k.size(), 64, 48));
+    std::vector<uint8_t> sos = {0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x04, 0x01, 0x00, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x30, 0x00, 0x40, 0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9};
+    CHECK(!mv_jpeg_size(sos.data(), sos.size(), &w, &h, nullptr));
+    std::vector<uint8_t> trail = {0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x04, 0x11, 0x22};
+    CHECK(!mv_jpeg_size(trail.data(), trail.size(), &w, &h, nullptr));
+}
+
+static void test_slots() {
+    std::vector<uint8_t> b0(64), b1(64), b2(64);
+    MvSlots two(b0.data(), b1.data(), nullptr, 64);
+    CHECK(two.count() == 2 && two.capacity() == 64 && !two.ready() && two.current(nullptr) == nullptr);
+    uint8_t* w = two.begin_write();
+    w[0] = 1;
+    two.end_write(10, true);
+    CHECK(two.ready() && two.stats().written == 1);
+    CHECK(two.adopt() && !two.ready());
+    size_t len = 0;
+    CHECK(two.current(&len)[0] == 1 && len == 10);
+    /* a picture in use is never written: two finished pictures while it is held, newest wins */
+    for (uint8_t v = 2; v <= 4; ++v) { uint8_t* x = two.begin_write(); CHECK(x != two.current(nullptr)); x[0] = v; two.end_write(v, true); }
+    CHECK(two.stats().replaced == 2 && two.stats().written == 4 && two.current(nullptr)[0] == 1);
+    CHECK(two.adopt() && two.current(&len)[0] == 4 && len == 4);
+    /* a write that is begun and not finished does not tear the one in use, and the next begin starts over */
+    uint8_t* half = two.begin_write();
+    half[0] = 9;
+    CHECK(two.current(nullptr)[0] == 4 && !two.ready());
+    two.end_write(0, false);
+    CHECK(two.stats().aborted == 1 && !two.ready() && two.current(nullptr)[0] == 4);
+    two.begin_write();
+    two.begin_write();                                                             /* begun twice: the first is aborted */
+    CHECK(two.stats().aborted == 2);
+    two.end_write(1, false);
+    /* three buffers: a finished picture waits while the next is written */
+    MvSlots three(b0.data(), b1.data(), b2.data(), 64);
+    three.begin_write()[0] = 1; three.end_write(1, true);
+    three.begin_write()[0] = 2;
+    CHECK(three.ready() && three.stats().replaced == 0);                           /* the finished one is kept until the new one is done */
+    three.end_write(2, true);
+    CHECK(three.stats().replaced == 1 && three.adopt() && three.current(nullptr)[0] == 2);
+    /* adopt_checked: a picture that fails is dropped and counted; the one in use stays */
+    struct Rule { static bool no(void*, const uint8_t*, size_t) { return false; } static bool yes(void*, const uint8_t*, size_t) { return true; } };
+    three.begin_write()[0] = 3; three.end_write(3, true);
+    CHECK(!three.adopt_checked(Rule::no, nullptr) && three.stats().rejected == 1 && three.current(nullptr)[0] == 2 && !three.ready());
+    three.begin_write()[0] = 4; three.end_write(4, true);
+    CHECK(three.adopt_checked(Rule::yes, nullptr) && three.current(nullptr)[0] == 4);
+    CHECK(!three.adopt_checked(Rule::yes, nullptr));
+    /* drop_current and drop_ready: nothing shown any more, a waiting picture counted as replaced */
+    three.begin_write()[0] = 5; three.end_write(5, true);
+    three.drop_ready();
+    CHECK(!three.ready() && three.stats().replaced == 2);
+    three.drop_ready();
+    CHECK(three.stats().replaced == 2);
+    three.drop_current();
+    CHECK(three.current(nullptr) == nullptr);
+    MvFrameInfo info;
+    CHECK(!three.current_info(&info));
+}
+
+static int g_wakes = 0;
+static void wake(void*) { ++g_wakes; }
+
+static void test_intake() {
+    std::vector<uint8_t> b0(128), b1(128), b2(128);
+    MvSlots slots(b0.data(), b1.data(), b2.data(), 128);
+    MvIntake in(&slots, wake, nullptr);
+    const std::vector<uint8_t> j = jpeg(64, 48, 60);
+    MvFrameInfo info;
+    info.sequence = 4294967295LL;                                                  /* a 32-bit counter's last value is not "none" */
+    info.capture_time = 1798148400.04;
+    info.arrived_ms = 777;
+    CHECK(in.deliver(j.data(), j.size(), info) && g_wakes == 1 && in.received() == 1 && slots.ready());
+    CHECK(in.last_sequence() == 4294967295LL && in.last_sequence() > 0 && in.last_arrival_ms() == 777 && in.last_capture_time() == 1798148400.04);
+    CHECK(slots.adopt());
+    MvFrameInfo got;
+    CHECK(slots.current_info(&got) && got.sequence == 4294967295LL && got.capture_time == 1798148400.04 && got.arrived_ms == 777);
+    size_t len = 0;
+    CHECK(!memcmp(slots.current(&len), j.data(), j.size()) && len == j.size());
+    /* refused: too big for the buffer, not a JPEG, cut */
+    CHECK(!in.deliver(jpeg(64, 48, 200).data(), 204 + 15, info));
+    std::vector<uint8_t> bad = j;
+    bad[0] = 0;
+    CHECK(!in.deliver(bad.data(), bad.size(), info));
+    CHECK(!in.deliver(j.data(), j.size() - 1, info));
+    CHECK(!in.deliver(nullptr, 10, info) && !in.deliver(j.data(), 3, info));
+    CHECK(in.refused() == 5 && in.received() == 1);
+    /* begin / end: a source that writes into the buffer itself; a broken picture is refused and the old one stays */
+    size_t cap = 0;
+    uint8_t* b = in.begin(&cap);
+    CHECK(cap == 128);
+    memcpy(b, j.data(), j.size());
+    in.end(info, j.size(), true);
+    CHECK(in.received() == 2 && slots.ready());
+    in.begin(&cap);
+    in.abort();
+    CHECK(in.refused() == 5 && slots.stats().aborted == 1);
+    in.begin(&cap);
+    in.end(info, 0, false);
+    CHECK(in.refused() == 6);
+}
+
+static void test_slots_threads() {
+    g_ops = {lk, ul, nullptr};
+    std::vector<uint8_t> b0(256), b1(256), b2(256);
+    MvSlots slots(b0.data(), b1.data(), b2.data(), 256, &g_ops);
+    bool torn = false;
+    std::thread writer([&] {
+        for (unsigned r = 1; r <= 3000; ++r) {
+            uint8_t* b = slots.begin_write();
+            for (size_t i = 0; i < 256; ++i) b[i] = (uint8_t)r;
+            slots.end_write(256, true);
+        }
+    });
+    std::thread reader([&] {
+        for (int r = 0; r < 3000; ++r) {
+            slots.adopt();
+            size_t len = 0;
+            const uint8_t* c = slots.current(&len);
+            if (c) for (size_t i = 1; i < 256; ++i) if (c[i] != c[0]) torn = true;
+        }
+    });
+    writer.join();
+    reader.join();
+    CHECK(!torn);
+    const MvSlotStats s = slots.stats();
+    CHECK(s.written == 3000 && s.written == s.adopted + s.replaced + (slots.ready() ? 1u : 0u));
+}
+
 int mv_core_corpus_selftest();
 
 int main() {
@@ -450,6 +605,10 @@ int main() {
     test_keeper();
     test_stored_copy();
     test_keeper_threads();
+    test_jpeg_look();
+    test_slots();
+    test_intake();
+    test_slots_threads();
     fails += mv_core_corpus_selftest();
     printf("sizeof(MvDescriptor) = %zu\n", sizeof(MvDescriptor));
     printf(fails ? "mv_core: %d FAILED\n" : "mv_core: all passed\n", fails);
