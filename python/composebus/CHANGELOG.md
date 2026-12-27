@@ -1,6 +1,6 @@
 # composebus changelog
 
-## 0.1.7 (not yet released)
+## 0.1.7 (December 2026)
 
 Instruction receipts and one delivery per subscription ([SPEC:CXC-INTENT-DELIVERY]). composeio and
 compose-plugins pin `composebus==0.1.7`: both call `subscribe_receipts`, which 0.1.6 lacks, and composeio's MQTT
@@ -35,10 +35,7 @@ transport sets the delivery marks below, which 0.1.6 ignores (there two overlapp
 - `ComposeIOBus.subscribe`, `subscribe_receipts` and `subscribe_pattern` return False: the bus hands the new
   subscriber no value at the join (above).
 
-## Unreleased
-
-For 0.1.7: the kernel half of the ComposeBus media lane ([SPEC:BUS-MEDIA-LANE], spec 108). The version in
-`pyproject.toml` is not moved here; 0.1.7 is cut later with the rest of its contents.
+**Also in this release: the kernel half of the ComposeBus media lane** ([SPEC:BUS-MEDIA-LANE], spec 108).
 
 - **`LinkDeclaration` has an 18th field, `media_bytes_per_s`** (None, unknown, by default; finite and
   not negative when set; 0 means the link carries no media bytes). It is checked like the other rate
