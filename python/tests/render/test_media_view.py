@@ -19,6 +19,7 @@ import json
 import os
 import select
 import socket
+import socketserver
 import struct
 import sys
 import threading
@@ -147,6 +148,15 @@ def hold(h, srv, secs=DEADLINE) -> bool:
     return False
 
 
+class QuietServer(ThreadingHTTPServer):
+    """The test feed's server.  HTTPServer.server_bind asks socket.getfqdn(host) for the server's name, which is a
+    reverse name lookup; nothing here needs the name, so the bind is TCPServer's alone."""
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[0], self.server_address[1]
+
+
 class Feed:
     """A listener on 127.0.0.1.  `behave(handler, feed, index)` decides what each connection gets."""
 
@@ -181,7 +191,7 @@ class Feed:
                 finally:
                     outer.closed[idx].set()
 
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.httpd = QuietServer(("127.0.0.1", 0), H)
         self.httpd.daemon_threads = True
         self.port = self.httpd.server_address[1]
         threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
@@ -310,10 +320,8 @@ class _NetworkGuard:
     def by_name(self, host, *args, **kwargs):
         self.refuse_name(host)
 
-    def by_address(self, host):
-        if host != "127.0.0.1":
-            self.refuse_name(host)
-        return self.real_addr(host)
+    def by_address(self, host, *args, **kwargs):
+        self.refuse_name(host)                   # a reverse lookup, 127.0.0.1 too: socket.getfqdn makes one
 
     def install(self, monkeypatch) -> None:
         for name in ("bind", "connect", "connect_ex"):
@@ -2508,3 +2516,78 @@ def test_the_chunked_rule_is_one_function_of_the_head_alone():
                                  (True, None, True), (False, "chunked", True), (False, "gzip, chunked", True),
                                  (False, "Chunked;a=b, gzip", True), (False, "gzip ,\tCHUNKED", True)]:
         assert mv._is_chunked(Resp(chunked, value)) is want, (chunked, value)
+
+
+# ---- gaps closed: the delimiter, the lane after a stop, a connect that times out, the bind of the test servers ----
+
+def _delimited_by(delimiter: bytes, boundary: str):
+    data = jpeg()
+
+    def behave(h, srv, idx):
+        head(h, ctype=f"multipart/x-mixed-replace; boundary={boundary}")
+        h.wfile.write(delimiter + b"\r\nContent-Length: %d\r\n\r\n" % len(data) + data + b"\r\n")
+        h.wfile.flush()
+        hold(h, srv)
+    return behave
+
+
+def test_a_boundary_that_starts_with_two_dashes_has_its_delimiter_with_four(feeds):
+    """The boundary --x is delimited by ----x (the two dashes the protocol adds), and a feed that sends just --x
+    is understood too (the test above)."""
+    f = feeds(_delimited_by(b"----x", "--x"))
+    w = feeds.widget(f, **LONG)
+    assert live(w)
+
+
+@pytest.mark.parametrize("delimiter", [b"---x", b"--y", b"----y", b"-----x", b"x"])
+def test_a_delimiter_that_is_neither_form_is_cut(feeds, monkeypatch, delimiter):
+    monkeypatch.setattr(mv, "BACKOFF_FIRST", 0.05)
+    f = feeds(_delimited_by(delimiter, "--x"))
+    w = feeds.widget(f, **LONG)
+    assert f.wait_connections(1) and f.closed[0].wait(DEADLINE)
+    assert f.wait_connections(2)
+    assert w.lane == "starting" and w._slot.view().seq == 0
+    assert wait_for(lambda: w._box.feed.last_error == "cut: delimiter")
+
+
+def test_the_lane_after_stop_with_no_picture_reads_starting(feeds):
+    f = feeds(lambda h, srv, i: (head(h), hold(h, srv)))        # a feed that never sends a picture
+    w = feeds.widget(f, **LONG)
+    assert w.lane == "starting"
+    assert f.wait_connections(1)
+    assert w.stop(DEADLINE) is True
+    assert w._box.feed is None and w.lane == "starting"          # stopped, not gone: the description is still held
+
+
+def test_a_connect_that_times_out_is_one_error_with_its_name(monkeypatch):
+    calls = []
+
+    def times_out(ip, port, seconds):
+        calls.append((ip, port, seconds))
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(mv, "_open_socket", times_out)
+    monkeypatch.setattr(mv, "BACKOFF_FIRST", 60.0)               # one attempt only: the pause after it is long
+    w = MediaViewWidget("view", json.dumps(good()), MediaViewOptions(**LONG))
+    try:
+        thread = w._box.feed
+        assert wait_for(lambda: thread.errors == 1)
+        assert thread.last_error == "TimeoutError"
+        assert len(calls) == 1 and calls[0][:2] == (LAN, 80)
+        assert thread.errors == 1 and thread.connections == 0 and w.lane == "starting"
+    finally:
+        w.stop(2.0)
+
+
+def test_the_test_feed_servers_make_no_reverse_name_lookup_when_they_bind(feeds, no_outside_network):
+    f = feeds(still(jpeg()))                                      # the guard fails this test at its end on a lookup
+    assert f.httpd.server_name == "127.0.0.1" and f.httpd.server_port == f.port
+    assert no_outside_network == []
+
+
+def test_the_guard_notes_the_reverse_lookup_of_a_plain_http_server(no_outside_network):
+    noted = no_outside_network
+    server = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)     # HTTPServer.server_bind: getfqdn
+    server.server_close()
+    assert noted and all(kind == "lookup" for kind, _ in noted)
+    noted.clear()                                                # this refusal was the point of this test
