@@ -20,8 +20,8 @@
  * and then run(); a stop() that was meant for the next run() must not be sent before the rearm.  The counters are kept
  * across a rearm.
  *
- * THE PICTURES OF THE STREAM.  The source asks (MvIntake::drop_all, never frees by the writer's side) for the pictures of its
- * stream to go, the waiting one at once and the one in use at the draw task's next call, when the stream it was reading ends
+ * THE PICTURES OF THE STREAM.  The source asks (MvIntake::drop_all: the writer's side only asks, it never frees the picture in use) for the pictures
+ * of its stream to go, the waiting one at once and the one in use at the draw task's next call, when the stream it was reading ends
  * for a reason other than its own end, and at no other time:
  *   - the description changes (another lane, variant or description), `live` becomes false, the description is withdrawn or
  *     the link is lost, whether a connection is open or the source is waiting to reconnect after a connection that ended by
@@ -29,9 +29,10 @@
  *   - run() returns (stop()): nothing of the stream is left behind;
  * and not when a connection ends by itself and the description is the same: the last picture stays while the source
  * reconnects.  A picture of an old stream is therefore never taken for the new feed's.  This holds from the moment the source
- * task notices the change (within one step of 50 ms in a wait or a connection, 20 ms when it has nothing to do); a picture
- * of the old stream that the draw task adopts in that moment is still dropped at the draw task's next call.  A source that
- * is not running a stream (the description is not a bus one, or never was) holds no pictures and drops nothing.
+ * task notices the change: it sleeps in slices of at most 50 ms (20 ms when it has nothing to do) and asks the transport to
+ * wait at most 50 ms in a pump, which the transport is to keep; a picture of the old stream that the draw task adopts before
+ * the source task has noticed is still dropped at the draw task's next call.
+ * A source that is not running a stream (the description is not a bus one, or never was) holds no pictures and drops nothing.
  *
  * Which task may call what (MvLaneSource):
  *   source task (the one that calls run(); the transport's pump and on_data run inside it, on the same task):
