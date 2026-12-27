@@ -42,7 +42,8 @@ private:
 /* The description                                                     */
 /* ------------------------------------------------------------------ */
 /* A description is at most this many bytes of text (the room of the bus event that carries it); a larger one is
- * refused as Unsupported.  Python's reader takes up to 4096 bytes of compact JSON: this is the one difference. */
+ * refused as Unsupported.  Python's reader takes up to 4096 bytes of compact JSON.  (The other place where the two
+ * differ is the depth of nesting, step 4 below.) */
 static constexpr size_t kMvDescMax = 1024;
 static constexpr size_t kMvIdMax = 33;          /* an id or a lane: 1 to 32 characters, with its terminator */
 static constexpr size_t kMvUrlMax = 513;        /* a url of the description: at most 512 characters, with its terminator */
@@ -92,10 +93,12 @@ enum class MvDescStatus : uint8_t {
 /* Reads the description text[0 .. len), which is followed by a NUL (as every bus text is).  Order of the checks:
  *   1  more than kMvDescMax bytes: Unsupported.
  *   2  a NUL inside the text, or text that is not well-formed UTF-8: Bad.
- *   3  empty, only white space, "null", or an empty object: Gone.
+ *   3  empty, "null" or an empty object, with white space (space, tab, carriage return, line feed: no other character)
+ *      round it and inside the braces: Gone.
  *   4  the whole text is read as JSON (RFC 8259 and, as Python's json module does, the tokens NaN, Infinity and
- *      -Infinity); a duplicate key at any depth, nesting beyond kMvJsonDepth, or anything after the value: Bad.
- *      The top level must be an object.
+ *      -Infinity); a duplicate key at any depth, a surrogate escape on its own in any string, nesting beyond
+ *      kMvJsonDepth (Python reads deeper: under a foreign schema it says Unsupported where this says Bad), or
+ *      anything after the value: Bad.  The top level must be an object.
  *   5  SCHEMA FIRST: a `schema` that is not the text composeio.media/1 is Unsupported, whatever the other keys are,
  *      or are missing, and wherever `schema` stands in the text.  No `schema` at all is Bad.
  *   6  exactly the four keys, each of its type and range; 1 to 8 variants of exactly the seven keys, unique ids, a

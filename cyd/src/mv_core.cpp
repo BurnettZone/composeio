@@ -19,9 +19,21 @@ void ws(const char*& p) { while (*p == ' ' || *p == '\t' || *p == '\r' || *p == 
 
 bool starts(const char* p, const char* word) { return !strncmp(p, word, strlen(word)); }
 
+/* The value of the four hex digits at p, or -1. */
+int hex4(const char* p) {
+    int v = 0;
+    for (int i = 0; i < 4; ++i) {
+        const int d = bus_hex_digit(p[i]);
+        if (d < 0) return -1;
+        v = v * 16 + d;
+    }
+    return v;
+}
+
 /* The end of the string literal that begins at p (a quote): the character after its closing quote.  Checks the
- * grammar only (no raw control character, every escape one JSON has); the text is read by bus_json_read.  nullptr if
- * it does not end or is not well formed. */
+ * grammar only (no raw control character, every escape one JSON has, no surrogate escape on its own: Python cannot
+ * write such a string out, so it refuses the description); the text is read by bus_json_read.  nullptr if it does not
+ * end or is not well formed. */
 const char* lit_end(const char* p) {
     if (*p != '"') return nullptr;
     ++p;
@@ -34,8 +46,16 @@ const char* lit_end(const char* p) {
         const char e = *p;
         if (e == 'u') {
             ++p;
-            for (int i = 0; i < 4; ++i, ++p)
-                if (bus_hex_digit(*p) < 0) return nullptr;
+            int unit = hex4(p);
+            if (unit < 0) return nullptr;
+            p += 4;
+            if (unit >= 0xDC00 && unit <= 0xDFFF) return nullptr;      /* a low surrogate on its own */
+            if (unit >= 0xD800 && unit <= 0xDBFF) {                   /* a high one must be followed by a low one */
+                if (p[0] != '\\' || p[1] != 'u') return nullptr;
+                unit = hex4(p + 2);
+                if (unit < 0xDC00 || unit > 0xDFFF) return nullptr;
+                p += 6;
+            }
         } else if (e && strchr("\"\\/bfnrt", e)) {
             ++p;
         } else {

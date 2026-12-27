@@ -112,6 +112,15 @@ static void test_gone_and_limits() {
     CHECK(st(" null\n") == MvDescStatus::Gone);
     CHECK(st("{}") == MvDescStatus::Gone);
     CHECK(st(" { \n } ") == MvDescStatus::Gone);
+    /* white space is the four JSON characters and no other: not a vertical tab, a form feed or a no-break space */
+    CHECK(st("\x0b" "null") == MvDescStatus::Bad);
+    CHECK(st("null\x0c") == MvDescStatus::Bad);
+    CHECK(st("{\x0b}") == MvDescStatus::Bad);
+    CHECK(st("\x0c") == MvDescStatus::Bad);
+    CHECK(st("\xc2\xa0") == MvDescStatus::Bad);
+    CHECK(st("{\xc2\xa0}") == MvDescStatus::Bad);
+    CHECK(st("\xe2\x80\xa8null") == MvDescStatus::Bad);
+    CHECK(st("\xef\xbb\xbf{}") == MvDescStatus::Bad);
     CHECK(st("nullx") == MvDescStatus::Bad);
     CHECK(st("null null") == MvDescStatus::Bad);
     CHECK(st("{} x") == MvDescStatus::Bad);
@@ -158,6 +167,13 @@ static void test_schema_first() {
     CHECK(st("{\"schema\":\"composeio.media/1x\"}") == MvDescStatus::Bad == false);
     CHECK(st("{\"schema\":\"Composeio.media/1\",\"live\":0}") == MvDescStatus::Unsupported);
     CHECK(st("{\"s\\u0063hema\":\"x\"}") == MvDescStatus::Unsupported);                                             /* an escaped key is the key */
+    /* a surrogate escape on its own cannot be written out by Python, so it refuses the text, in a value and in a key */
+    CHECK(st("{\"schema\":\"\\ud800\"}") == MvDescStatus::Bad);
+    CHECK(st("{\"schema\":\"x\",\"a\":\"\\udc00\"}") == MvDescStatus::Bad);
+    CHECK(st("{\"schema\":\"x\",\"a\":\"\\ud800x\"}") == MvDescStatus::Bad);
+    CHECK(st("{\"schema\":\"x\",\"a\":\"\\ud800\\u0041\"}") == MvDescStatus::Bad);
+    CHECK(st("{\"schema\":\"x\",\"\\ud800\":1}") == MvDescStatus::Bad);
+    CHECK(st("{\"schema\":\"x\",\"a\":\"\\ud83d\\ude00\"}") == MvDescStatus::Unsupported);              /* a pair is one character */
     /* the text must still be whole JSON, with no repeated key */
     CHECK(st("{\"schema\":\"x\"") == MvDescStatus::Bad);
     CHECK(st("{\"schema\":\"x\",}") == MvDescStatus::Bad);
@@ -291,6 +307,8 @@ static void test_strict_description() {
     CHECK(st(media1(hv("a", "http://cam.local/x\\n"))) == MvDescStatus::Bad);
 }
 
+int mv_core_corpus_selftest();
+
 int main() {
     test_golden_and_choice();
     test_choice_rules();
@@ -298,6 +316,7 @@ int main() {
     test_gone_and_limits();
     test_schema_first();
     test_strict_description();
+    fails += mv_core_corpus_selftest();
     printf("sizeof(MvDescriptor) = %zu\n", sizeof(MvDescriptor));
     printf(fails ? "mv_core: %d FAILED\n" : "mv_core: all passed\n", fails);
     return fails ? 1 : 0;
