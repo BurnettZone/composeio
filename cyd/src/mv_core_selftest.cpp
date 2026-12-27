@@ -414,6 +414,16 @@ static void test_stored_copy() {
     CHECK(start.load_stored(buf, got) && start.present() && start.running() && start.generation() == 1 && !start.bus_has_spoken());
     CHECK(start.on_bus(feed("b").c_str()) == MvDescEvent::Changed);
     CHECK(!start.load_stored(buf, got));                                                         /* the bus has spoken */
+    /* Gone (or Bad) before load_stored: the bus has spoken, so the stored copy is ignored; nothing is present and nothing is marked to
+     * be written, so the copy that is in the store stays as it was (the documented order is load_stored first). */
+    for (const char* text : {"{}", "not json"}) {
+        MvDescKeeper early(kHttp360);
+        CHECK(early.on_bus(text) == (text[0] == '{' ? MvDescEvent::Same : MvDescEvent::Bad) && early.bus_has_spoken());
+        CHECK(!early.load_stored(buf, got) && !early.present() && !early.running());
+        uint8_t out[kMvStoreMax];
+        size_t m = 0;
+        CHECK(!early.take_store(out, sizeof out, &m));
+    }
     MvDescKeeper damaged(kHttp360);
     buf[3] ^= 1;
     CHECK(!damaged.load_stored(buf, got) && !damaged.present());

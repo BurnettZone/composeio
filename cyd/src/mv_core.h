@@ -25,12 +25,16 @@
  * and that is the caller's: an MvParseWork handed in.  The deepest chain of calls, as static frames from the compiler
  * (-fstack-usage and -fcallgraph-info=su with the flags PlatformIO gave the cyd and waveshare_c6 builds, -Og; the library
  * functions it calls are not in the figures: strtod, at a shallower place, has a frame of 176 bytes on the Xtensa chip and
- * 208 on the RISC-V one):
+ * 208 on the RISC-V one).  What the figures leave out: those library calls (strtod, and strlen, memcmp, memchr, strcmp and strcspn,
+ * and libgcc's soft-float routines), and the frames of net_url.cpp, which was compiled apart from mv_core.cpp: its functions have
+ * frames of at most 64 bytes, and they are called from read_variant at the place where read_transport's chain, which is deeper,
+ * also starts.  Nothing here was measured on a chip:
  *                                              Xtensa (cyd)    RISC-V (waveshare_c6)
  *   mv_desc_parse(..., work)                       1,440 bytes     1,264 bytes
  *   MvDescKeeper::on_bus                           1,488           1,296
  *   MvDescKeeper::load_stored (mv_desc_unpack)     1,536           1,328
  *   mv_desc_parse without a work area              2,480           2,304      (the url, 1 KB, is on the stack then)
+ *   mv_desc_parse(const char*, env, out)           2,512           2,320      (the C string form: the form without a work area, and its own frame)
  *   mv_desc_unpack without a work area             4,176           3,984      (both buffers on the stack: for host tests)
  * The keeper holds its own work area (MvParseWork, 2.6 KB of the 3.3 KB of an MvDescKeeper), so on_bus and load_stored need
  * the figures of the first three rows on the task that calls them, beside what that task uses itself.  A call of on_bus does
@@ -66,12 +70,15 @@ private:
 /* The description                                                     */
 /* ------------------------------------------------------------------ */
 /* A description is at most this many bytes of text (the room of the bus event that carries it); a larger one is
- * refused as Unsupported.  Python's reader takes up to 4096 bytes of compact JSON: this is the first of two differences.
- * The second: a repeated key of 96 bytes or more (decoded) that is spelled differently the second time (one escape) is not seen as
- * repeated, because keys are compared decoded in buffers of 96 bytes and a longer one is compared by its spelling (same_key in
- * mv_core.cpp); there is no second string reader to step through two literals.  It shows only under a foreign schema, where the keys
- * are not read (under this schema an unknown key is Bad anyway), so a device that cannot play the description is told Unsupported
- * where Python says Bad.  Both are listed, with their cases, in python/scripts/gen_mv_desc_corpus_header.py (EXCEPTIONS). */
+ * refused as Unsupported.  Python's reader takes up to 4096 bytes of compact JSON: this is the first of two differences,
+ * the 1024-byte rule.
+ * The second, the LONG-KEY RULE: a repeated key the reader cannot hold whole (more than 95 bytes decoded) is compared by its
+ * spelling, so under a foreign schema a repeat spelled two ways is not seen.  (Keys are compared decoded, by length and bytes,
+ * in two buffers of 96 bytes, an escaped NUL being a byte like any other; a longer key is compared by its spelling because there
+ * is no second string reader to step through two literals.)  It shows only under a foreign schema, where the keys are not read
+ * (under this schema an unknown key is Bad anyway), so a device that cannot play the description is told Unsupported where Python
+ * says Bad.  The two rules are the only ones: python/scripts/gen_mv_desc_corpus_header.py names each as a function of the text
+ * (EXCEPTIONS), and a difference to Python that neither explains fails the check. */
 static constexpr size_t kMvDescMax = 1024;
 static constexpr size_t kMvIdMax = 33;          /* an id or a lane: 1 to 32 characters, with its terminator */
 static constexpr size_t kMvUrlMax = 513;        /* a url of the description: at most 512 characters, with its terminator */
@@ -135,8 +142,9 @@ struct MvParseWork {
  *   4  the whole text is read as JSON (RFC 8259 and, as Python's json module does, the tokens NaN, Infinity and
  *      -Infinity); a duplicate key at any depth, a surrogate escape on its own in any string, or anything after the
  *      value: Bad.  The top level must be an object.  Nesting is not limited (the text is: step 1).
- *   5  SCHEMA FIRST: a `schema` that is not the text composeio.media/1 is Unsupported, whatever the other keys are,
- *      or are missing, and wherever `schema` stands in the text.  No `schema` at all is Bad.
+ *   5  SCHEMA FIRST: of a text that step 4 found whole, a `schema` that is not the text composeio.media/1 is Unsupported,
+ *      whatever the other keys hold or lack and wherever `schema` stands in the text.  A text that step 4 refused is Bad
+ *      under any schema, and one over 1024 bytes was Unsupported at step 1 for its size.  No `schema` at all is Bad.
  *   6  exactly the four keys, each of its type and range; 1 to 8 variants of exactly the seven keys, unique ids, a
  *      transport of its kind, a url that passes the checks of spec 108: any failure is Bad and nothing is returned
  *      (the caller keeps what it had).
@@ -148,7 +156,8 @@ struct MvParseWork {
 MvDescStatus mv_desc_parse(const char* text, size_t len, const MvEnvelope& env, MvDescriptor& out);
 /* The same with the work area given: the stack use is the small figure of "Stack" below. */
 MvDescStatus mv_desc_parse(const char* text, size_t len, const MvEnvelope& env, MvDescriptor& out, MvParseWork& work);
-/* The same for a C string.  nullptr: Gone. */
+/* The same for a C string (its length is found with strnlen, so a text over kMvDescMax bytes is Unsupported).  nullptr: Gone.
+ * This form puts a work area on the stack: see the figure in "STACK" above. */
 MvDescStatus mv_desc_parse(const char* text, const MvEnvelope& env, MvDescriptor& out);
 /* The host of a descriptor of kind Http, terminated; false if it does not fit `cap`. */
 bool mv_desc_host(const MvDescriptor& d, char* out, size_t cap);
@@ -193,7 +202,9 @@ public:
      * from the bus) and counts. */
     MvDescEvent on_bus(const char* text);
     /* At start: the copy stored beside the scene.  Ignored (and false) if the bus has already spoken or the record is
-     * not valid. */
+     * not valid.  The bus has spoken with ANY value it sent, a withdrawal included: if the bus says Gone (or Bad) before this
+     * is called, the stored copy is ignored, and a stored copy that holds a description stays as it was in the store, since
+     * a Gone with nothing present marks nothing to write.  Call this first, at start, before the bus task runs. */
     bool load_stored(const uint8_t* buf, size_t n);
 
     bool present() const;

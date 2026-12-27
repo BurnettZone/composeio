@@ -23,6 +23,9 @@
  * and a result that is not well-formed UTF-8.  (Before, \u0041 was read as the five characters "u0041" and every
  * other escape lost its backslash.)  The room is counted in bytes of the result.
  * A literal that was begun and is refused leaves its buffer empty; where there is no literal at all, the buffer is not touched.
+ * bus_json_read_counted is the same reader for a caller that compares texts by length and bytes: it takes \u0000 as the
+ * byte 0 and gives the length of the result.  Everything else it answers as bus_json_read does, and the two share one body
+ * (bus_json_read_body), so there is no second string reader.  The answers of bus_json_read and bus_json_read_into do not change.
  *
  * Pure C++ (no ESP-IDF), run by native_mqtt_json and native_mailbox.
  */
@@ -154,8 +157,10 @@ inline int32_t bus_hex4(const char* p) {
     return v;
 }
 
-/* The reading itself.  It may leave part of a refused text in buf, unterminated: bus_json_read below clears it. */
-inline BusJsonRead bus_json_read_into(const char* p, char* buf, size_t cap) {
+/* The reading itself, for both readers below.  allow_nul: \u0000 is the byte 0 (the result is then a length, not a C string).
+ * It may leave part of a refused text in buf, unterminated: the callers clear it.  *len (if not null): the bytes of the result. */
+inline BusJsonRead bus_json_read_body(const char* p, char* buf, size_t cap, bool allow_nul, size_t* len_out) {
+    if (len_out) *len_out = 0;
     if (!p || *p != '"' || !buf || cap == 0) return BusJsonRead::NotString;
     p++;
     size_t n = 0;
@@ -187,7 +192,7 @@ inline BusJsonRead bus_json_read_into(const char* p, char* buf, size_t cap) {
                         adv = 12;
                     } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
                         return BusJsonRead::BadEscape;
-                    } else if (cp == 0) {
+                    } else if (cp == 0 && !allow_nul) {
                         return BusJsonRead::BadEscape;
                     }
                     if (cp < 0x80) { piece[0] = (char)cp; len = 1; }
@@ -215,7 +220,13 @@ inline BusJsonRead bus_json_read_into(const char* p, char* buf, size_t cap) {
     if (*p != '"') return BusJsonRead::Unterminated;
     buf[n] = '\0';
     if (!bus_utf8_valid(buf, n)) return BusJsonRead::BadText;
+    if (len_out) *len_out = n;
     return BusJsonRead::Ok;
+}
+
+/* The reading as before: \u0000 is refused, the buffer may be left part written (bus_json_read clears it). */
+inline BusJsonRead bus_json_read_into(const char* p, char* buf, size_t cap) {
+    return bus_json_read_body(p, buf, cap, false, nullptr);
 }
 
 /* Read the string literal at p into buf (cap bytes, terminator included).
@@ -227,6 +238,15 @@ inline BusJsonRead bus_json_read_into(const char* p, char* buf, size_t cap) {
  *               default the caller put there stays. */
 inline BusJsonRead bus_json_read(const char* p, char* buf, size_t cap) {
     const BusJsonRead r = bus_json_read_into(p, buf, cap);
+    if (r != BusJsonRead::Ok && r != BusJsonRead::NotString) buf[0] = '\0';
+    return r;
+}
+
+/* As bus_json_read, but \u0000 is read as the byte 0 and the length of the result is given: *len is the number of bytes in buf
+ * (a result may hold zero bytes, so strlen is not its length), 0 when the answer is not Ok.  Compare two results by length
+ * and bytes (memcmp), never with strcmp.  The same refusals as bus_json_read otherwise, and the same buffer rules. */
+inline BusJsonRead bus_json_read_counted(const char* p, char* buf, size_t cap, size_t* len) {
+    const BusJsonRead r = bus_json_read_body(p, buf, cap, true, len);
     if (r != BusJsonRead::Ok && r != BusJsonRead::NotString) buf[0] = '\0';
     return r;
 }

@@ -95,8 +95,9 @@ const char* num_end(const char* p, bool* integer) {
     return q;
 }
 
-/* two string literals that spell the same text.  LIMIT: a key of 96 bytes or more (decoded) that is spelled differently in the two
- * places is compared by its spelling and so not found equal: Python finds it equal (a second difference, see mv_core.h kMvDescMax). */
+/* two string literals that spell the same text, by length and bytes: an escaped NUL (\u0000) is a byte like any other.
+ * LIMIT: a key that decodes to more than 95 bytes does not fit the two buffers of 96 bytes here and is compared by its
+ * spelling, so a repeat of such a key spelled two ways is not seen (Python sees it): see mv_core.h kMvDescMax. */
 bool same_key(const char* a, const char* b) {
     const char* ae = lit_end(a);
     const char* be = lit_end(b);
@@ -104,7 +105,9 @@ bool same_key(const char* a, const char* b) {
     const bool plain = !memchr(a, '\\', (size_t)(ae - a)) && !memchr(b, '\\', (size_t)(be - b));
     if (plain) return ae - a == be - b && !memcmp(a, b, (size_t)(ae - a));
     char x[96], y[96];
-    if (bus_json_read(a, x, sizeof x) == BusJsonRead::Ok && bus_json_read(b, y, sizeof y) == BusJsonRead::Ok) return !strcmp(x, y);
+    size_t xn = 0, yn = 0;
+    if (bus_json_read_counted(a, x, sizeof x, &xn) == BusJsonRead::Ok && bus_json_read_counted(b, y, sizeof y, &yn) == BusJsonRead::Ok)
+        return xn == yn && !memcmp(x, y, xn);
     return ae - a == be - b && !memcmp(a, b, (size_t)(ae - a));    /* a key too long to compare decoded: by its spelling */
 }
 
