@@ -23,12 +23,20 @@ transport sets the delivery marks below, which 0.1.6 ignores (there two overlapp
   positionally past `age_s` must pass those later fields by keyword, or each lands in the wrong field.
 
 **Added.**
-- `ComposeIOBus.subscribe_receipts(name, callback)`: `callback(message)` with the `BusMessage` of every STATE receipt
-  on the exact name, also when the value equals the last. It hears a STATE published with `ComposeIOBus.publish_state` or
-  `publish_entry` (so also what `Module.publish_state` and the bundled plugins publish), or delivered by a transport; it
-  runs after the retained-command drop. A STATE set any other way, for example with `ComposeIOBus.forward()` (the bus
-  bridge that calls it comes in a later version) or the `composebus.peer` module's `CriticalAckOrigin.publish_critical`
-  (and its retries), is not heard by a receipt subscriber in 0.1.7. `unsubscribe_receipts(name, callback)` removes one.
+- `ComposeIOBus.subscribe_receipts(name, callback)`: `callback(message)` with the `BusMessage` of a STATE receipt on the
+  exact name, also when the value equals the last; it runs after the retained-command drop. `unsubscribe_receipts(name,
+  callback)` removes one. `subscribe_receipts` hears a STATE in these cases, each covered by a test:
+  - a local `ComposeIOBus.publish_state` (`tests/test_subscribe_receipts.py::test_every_receipt_local_and_delivered_and_subscribe_stays_on_change`);
+  - a transport delivery that carries no `delivered_for` mark, to a connector attached before the subscription (the same test, and
+    `tests/test_delivered_for.py::test_a_copy_with_no_marks_goes_to_everyone_as_before`);
+  - a transport delivery for the exact name from a transport that marks its copies, to a connector attached before the
+    subscription (`tests/test_delivered_for.py::test_one_copy_per_subscription_reaches_each_subscriber_once`).
+
+  It is known not to hear: `ComposeIOBus.forward()` (the bus bridge that calls it comes in a later version); the
+  `composebus.peer` module's `CriticalAckOrigin.publish_critical` and its retries; a copy that a marking transport sends for
+  a pattern when the connector was attached after the subscription; a STATE for a name whose change subscriber raises.
+
+  Other paths are not specified in 0.1.7; a later release delivers receipts from one place (D26).
 - The delivery marks `BusMessage.delivered_for` (the subscriptions of the receiving bus a copy is for, a frozenset of
   exact names and patterns, or None for all) and `BusMessage.for_bus` (False on a copy that serves only those). A
   transport that receives one copy of a publish per matching subscription (composeio's MQTT transport routes each copy

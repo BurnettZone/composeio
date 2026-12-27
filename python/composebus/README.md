@@ -155,11 +155,19 @@ to every computer that can reach it, and a warning in the log says so. Do that o
 
 ## What changed in 0.1.7
 
-- `ComposeIOBus.subscribe_receipts(name, callback)` calls `callback(message)` for every state receipt on the exact name, also
-  when the value equals the last one. A receipt subscriber hears a STATE published with `ComposeIOBus.publish_state` or
-  `publish_entry` (so also what `Module.publish_state` and the bundled plugins publish), or delivered by a transport. A STATE
-  set any other way, for example with `ComposeIOBus.forward()` or the `composebus.peer` module's
-  `CriticalAckOrigin.publish_critical`, is not heard by a receipt subscriber in 0.1.7.
+- `ComposeIOBus.subscribe_receipts(name, callback)` calls `callback(message)` for a state receipt on the exact name, also
+  when the value equals the last one. `subscribe_receipts` hears a STATE in these cases, each covered by a test:
+  - a local `ComposeIOBus.publish_state` (`tests/test_subscribe_receipts.py::test_every_receipt_local_and_delivered_and_subscribe_stays_on_change`);
+  - a transport delivery that carries no `delivered_for` mark, to a connector attached before the subscription (the same test, and
+    `tests/test_delivered_for.py::test_a_copy_with_no_marks_goes_to_everyone_as_before`);
+  - a transport delivery for the exact name from a transport that marks its copies, to a connector attached before the
+    subscription (`tests/test_delivered_for.py::test_one_copy_per_subscription_reaches_each_subscriber_once`).
+
+  It is known not to hear: `ComposeIOBus.forward()`; the `composebus.peer` module's `CriticalAckOrigin.publish_critical`
+  and its retries; a copy that a marking transport sends for a pattern when the connector was attached after the
+  subscription; a STATE for a name whose change subscriber raises.
+
+  Other paths are not specified in 0.1.7; a later release delivers receipts from one place (D26).
 - A pattern subscriber is called once for each publish meant for it, where the transport says which subscriptions a copy is
   for, and is given the value it last saw as `old`, so a change reaches it as (new, old), never as (new, new).
 - `subscribe`, `subscribe_receipts` and `subscribe_pattern` return False: a subscriber that joins a name the bus already
