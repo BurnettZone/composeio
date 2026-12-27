@@ -227,12 +227,51 @@ static void lane(unsigned frames) {
     CHECK(s.connects >= 1 && (s.connects == s.ended || s.connects == s.ended + 1));
 }
 
+/* stop() from another task that lands before the source's task enters run() is kept: run() returns, whichever of the two goes first.
+ * (A run() that cleared the flag at its start would loop until a second stop().)  Each round is a new source; the two tasks start
+ * together.  A source that does not return within 2 seconds is stopped by the test, and the round fails. */
+static void stop_before_run(unsigned rounds) {
+    const MvEnvelope env = {1280, 720, 0, true, true};
+    unsigned late = 0;
+    for (unsigned round = 0; round < rounds; ++round) {
+        std::vector<uint8_t> b0(256), b1(256);
+        MvLockOps ops = {lk, ul, nullptr};
+        MvSlots slots(b0.data(), b1.data(), nullptr, 256, &ops);
+        MvIntake in(&slots, nullptr, nullptr);
+        MvDescKeeper keeper(env, &ops);                  /* no description: run() has nothing to do but wait for a stop */
+        LaneRig rig;
+        MvSourceHost host = {LaneRig::now_ms, LaneRig::link_up, LaneRig::sleep_ms, nullptr, &rig};
+        MvLaneSource src(&keeper, &in, &rig, host);
+        std::atomic<bool> go{false}, done{false};
+        const bool stop_first = round % 2 == 0;          /* half the rounds: the stopping task has had a head start */
+        std::thread stopper([&] {
+            while (!go.load()) std::this_thread::yield();
+            src.stop();
+        });
+        std::thread source([&] {
+            while (!go.load()) std::this_thread::yield();
+            if (stop_first) std::this_thread::sleep_for(std::chrono::microseconds(200));
+            src.run();
+            done.store(true);
+        });
+        go.store(true);
+        stopper.join();
+        const auto start = std::chrono::steady_clock::now();
+        while (!done.load() && std::chrono::steady_clock::now() - start < std::chrono::seconds(2)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (!done.load()) { ++late; src.stop(); }
+        source.join();
+    }
+    CHECK(late == 0);
+    printf("stop before run: %u rounds, %u sources that kept running after a stop() sent before run()\n", rounds, late);
+}
+
 int main(int argc, char** argv) {
     const unsigned streams = argc > 1 ? (unsigned)atoi(argv[1]) : 20000;
     pictures(2, streams);
     pictures(3, streams);
     keeper();
     lane(streams);
+    stop_before_run(100);
     printf(g_fails.load() ? "mv_tsan: %d FAILED\n" : "mv_tsan: all passed\n", g_fails.load());
     return g_fails.load() ? 1 : 0;
 }

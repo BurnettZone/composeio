@@ -38,6 +38,16 @@ void MvLaneSource::attach(const MvDescriptor& d, uint32_t now) {
     _last_accept = now;
     _stalled = false;
     _frame_since_connect = false;
+    _holds = true;                                           /* from now on a picture of this stream may be on its way */
+}
+
+/* the stream is over (changed, withdrawn, link lost, or the task is leaving): the waiting picture goes, the one in use is
+ * asked to go; the draw task's next call carries it out.  Nothing is done for a source that holds nothing, because the
+ * buffers may be in use by the other source. */
+void MvLaneSource::drop_stream() {
+    if (!_holds) return;
+    _holds = false;
+    _in->drop_all();
 }
 
 /* ---- one message ---- */
@@ -163,21 +173,23 @@ bool MvLaneSource::wait(uint32_t ms, uint32_t gen) {
 }
 
 void MvLaneSource::run() {
-    _stop = false;
     while (!_stop) {
         beat();
         MvDescriptor d;
         uint32_t gen = 0;
         if (!_keeper->snapshot(d, gen) || !_keeper->running() || d.kind != MvKind::Bus || !_h.link_up(_h.user)) {
+            drop_stream();                                   /* no stream of ours any more (a no-op if we never held one) */
             _h.sleep_ms(_h.user, 20);                        /* nothing for this source to do */
             continue;
         }
+        if (_holds && gen != _hold_gen) drop_stream();       /* the description changed since the last stream: not ours to show */
         attach(d, _h.now_ms(_h.user));
+        _hold_gen = gen;
         if (!_t->open(d.lane, d.variant)) {
             ++_s.connect_fail;
             _s.last_delay_ms = _backoff.next_ms();
             publish();
-            wait(_s.last_delay_ms, gen);
+            if (!wait(_s.last_delay_ms, gen)) drop_stream(); /* a change during the wait: the old stream's pictures go */
             continue;
         }
         ++_s.connects;
@@ -195,11 +207,12 @@ void MvLaneSource::run() {
             ++_s.ended;
             _s.last_delay_ms = _backoff.next_ms();
             publish();
-            wait(_s.last_delay_ms, gen);
+            if (!wait(_s.last_delay_ms, gen)) drop_stream(); /* a change during the wait: the old stream's pictures go */
         } else if (!_stop) {
             ++_s.switches;                                   /* the description or the link changed: nothing of this stream stays */
             publish();
-            _in->drop_all();
+            drop_stream();
         }
     }
+    drop_stream();                                           /* stop(): nothing of the stream is left behind */
 }

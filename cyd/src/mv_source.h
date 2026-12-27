@@ -14,6 +14,25 @@
  *
  * No ESP-IDF, no allocation, no thread of its own: the caller owns the task and run() returns when stop() is called.
  *
+ * STOP AND START AGAIN.  stop() is a request that is kept: a stop() that comes before run() starts, or while run() is going,
+ * makes run() return (at once, if it had not yet looked).  run() never clears it.  A stopped source stays stopped: every later
+ * run() returns at once, until rearm() is called.  To start a source again, once run() has returned, call rearm() (from any task)
+ * and then run(); a stop() that was meant for the next run() must not be sent before the rearm.  The counters are kept
+ * across a rearm.
+ *
+ * THE PICTURES OF THE STREAM.  The source asks (MvIntake::drop_all, never frees by the writer's side) for the pictures of its
+ * stream to go, the waiting one at once and the one in use at the draw task's next call, when the stream it was reading ends
+ * for a reason other than its own end, and at no other time:
+ *   - the description changes (another lane, variant or description), `live` becomes false, the description is withdrawn or
+ *     the link is lost, whether a connection is open or the source is waiting to reconnect after a connection that ended by
+ *     itself or an open that failed;
+ *   - run() returns (stop()): nothing of the stream is left behind;
+ * and not when a connection ends by itself and the description is the same: the last picture stays while the source
+ * reconnects.  A picture of an old stream is therefore never taken for the new feed's.  This holds from the moment the source
+ * task notices the change (within one step of 50 ms in a wait or a connection, 20 ms when it has nothing to do); a picture
+ * of the old stream that the draw task adopts in that moment is still dropped at the draw task's next call.  A source that
+ * is not running a stream (the description is not a bus one, or never was) holds no pictures and drops nothing.
+ *
  * Which task may call what (MvLaneSource):
  *   source task (the one that calls run(); the transport's pump and on_data run inside it, on the same task):
  *                run, attach, on_data, end_of_connection, tick
@@ -82,15 +101,19 @@ public:
     /* The task: while the description is a running bus stream and the link is up, keep a connection to its lane and
      * variant; reconnect at most 5 s apart; close it at once when the description or the link changes. */
     void run() override;
-    void stop() override { _stop.store(true); }          /* any task */
+    void stop() override { _stop.store(true); }          /* any task: kept until rearm(); run() never clears it */
+    /* Allow run() again after stop(): only when run() has returned, and before any stop() meant for the next run(). */
+    void rearm() { _stop.store(false); }                 /* any task */
     MvSourceStats stats() const override;                /* any task: a whole copy, as of the source task's last call */
     MvFrameCounters frames() const;                      /* any task: a whole copy, as of the source task's last call */
     void snapshot(MvSourceStats& s, MvFrameCounters& f) const;   /* any task: both, of the same moment */
 
     /* Called by the transport: one fragment of a message of `total` bytes, `offset` bytes in.  The message is read head
      * first (rules 1 to 3 of the frame header against its total length), then the codec bytes are written straight into a
-     * buffer from MvIntake::begin(): no second copy.  A message that is cut, or a fragment out of place, aborts the
-     * picture and counts a malformed frame. */
+     * buffer from MvIntake::begin(): no second copy.  A message that is cut short (a new message begins, or the connection
+     * ends, or all of it arrived and no picture came out of it) aborts the picture and counts a malformed frame.  A fragment
+     * out of place (no message in progress, or not the next offset, or another total) counts `out_of_place`, and also one
+     * malformed frame if a message was in progress, which it abandons; with none in progress it counts nothing else. */
     void on_data(const uint8_t* chunk, size_t len, size_t offset, size_t total);
     /* The connection ended: a message in progress is abandoned, and the next frame is always newer. */
     void end_of_connection();
@@ -107,6 +130,7 @@ private:
     void finish_frame();
     void abandon();
     bool wait(uint32_t ms, uint32_t gen);
+    void drop_stream();                                  /* source task: the pictures of the stream go (asked), once */
     void beat() { if (_h.beat) _h.beat(_h.user); }
     void publish();                                      /* source task: copy the working counters, whole, under the lock */
 
@@ -134,6 +158,8 @@ private:
     uint32_t _last_accept = 0;
     bool _stalled = false;
     bool _frame_since_connect = false;
+    bool _holds = false;                                 /* source task: pictures of a stream of this source may exist */
+    uint32_t _hold_gen = 0;                              /* the keeper's generation of that stream */
 };
 
 #endif /* MV_SOURCE_H */
