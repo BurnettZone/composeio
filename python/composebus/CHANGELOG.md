@@ -24,9 +24,11 @@ transport sets the delivery marks below, which 0.1.6 ignores (there two overlapp
 
 **Added.**
 - `ComposeIOBus.subscribe_receipts(name, callback)`: `callback(message)` with the `BusMessage` of every STATE receipt
-  on the exact name, also when the value equals the last, for a local publish and for a transport delivery; it runs
-  after the retained-command drop. A state handed to `ComposeIOBus.forward()` does not reach receipt subscribers in
-  0.1.7 (the bus bridge that calls it comes in a later version). `unsubscribe_receipts(name, callback)` removes one.
+  on the exact name, also when the value equals the last. It hears a STATE published with `ComposeIOBus.publish_state` or
+  `publish_entry` (so also what `Module.publish_state` and the bundled plugins publish), or delivered by a transport; it
+  runs after the retained-command drop. A STATE set any other way, for example with `ComposeIOBus.forward()` (the bus
+  bridge that calls it comes in a later version) or the `composebus.peer` module's `CriticalAckOrigin.publish_critical`
+  (and its retries), is not heard by a receipt subscriber in 0.1.7. `unsubscribe_receipts(name, callback)` removes one.
 - The delivery marks `BusMessage.delivered_for` (the subscriptions of the receiving bus a copy is for, a frozenset of
   exact names and patterns, or None for all) and `BusMessage.for_bus` (False on a copy that serves only those). A
   transport that receives one copy of a publish per matching subscription (composeio's MQTT transport routes each copy
