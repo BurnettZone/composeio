@@ -731,3 +731,193 @@ bool mv_desc_same_feed(const MvDescriptor& a, const MvDescriptor& b) {
     return a.kind == b.kind && !strcmp(a.variant, b.variant) && a.width == b.width && a.height == b.height &&
            a.max_frame_bytes == b.max_frame_bytes && !strcmp(a.url, b.url) && !strcmp(a.lane, b.lane);
 }
+
+/* ------------------------------------------------------------------ */
+/* The stored copy                                                     */
+/* ------------------------------------------------------------------ */
+namespace {
+
+uint32_t crc32_update(uint32_t crc, const uint8_t* p, size_t n) {
+    crc = ~crc;
+    for (size_t i = 0; i < n; ++i) {
+        crc ^= p[i];
+        for (int k = 0; k < 8; ++k) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    return ~crc;
+}
+
+void put_text(uint8_t* tmp, size_t& n, const char* s) {
+    const size_t l = strlen(s);
+    memcpy(tmp + n, s, l);
+    n += l;
+    tmp[n++] = 0;
+}
+
+}  // namespace
+
+size_t mv_desc_pack(const MvDescriptor* d, uint8_t* buf, size_t cap) {
+    uint8_t tmp[kMvStoreMax];
+    size_t n = 0;
+    tmp[n++] = 'M'; tmp[n++] = 'V'; tmp[n++] = 'D'; tmp[n++] = '3';
+    tmp[n++] = !d ? 0 : (d->supported ? 1 : 2);                      /* 0 none, 1 a stream, 2 present and UNSUPPORTED */
+    if (d && d->supported) {
+        tmp[n++] = d->kind == MvKind::Bus ? 2 : 1;
+        tmp[n++] = d->live ? 1 : 0;
+        put_text(tmp, n, d->variant);
+        put_text(tmp, n, d->kind == MvKind::Bus ? d->lane : d->url);
+        tmp[n++] = (uint8_t)(d->width & 0xFF); tmp[n++] = (uint8_t)(d->width >> 8);
+        tmp[n++] = (uint8_t)(d->height & 0xFF); tmp[n++] = (uint8_t)(d->height >> 8);
+        int r = (int)(d->rate * 100.0f + 0.5f);
+        if (r < 1) r = 1;
+        if (r > 24000) r = 24000;
+        tmp[n++] = (uint8_t)(r & 0xFF); tmp[n++] = (uint8_t)(r >> 8);
+        const uint32_t mb = d->max_frame_bytes ? d->max_frame_bytes : 1;
+        tmp[n++] = (uint8_t)mb; tmp[n++] = (uint8_t)(mb >> 8); tmp[n++] = (uint8_t)(mb >> 16); tmp[n++] = (uint8_t)(mb >> 24);
+    }
+    const uint32_t c = crc32_update(0, tmp, n);
+    tmp[n++] = (uint8_t)c; tmp[n++] = (uint8_t)(c >> 8); tmp[n++] = (uint8_t)(c >> 16); tmp[n++] = (uint8_t)(c >> 24);
+    if (cap < n) return 0;
+    memcpy(buf, tmp, n);
+    return n;
+}
+
+namespace {
+
+bool stored_text(const uint8_t* b, size_t end, size_t* i, char* dst, size_t cap) {
+    size_t l = 0;
+    while (*i + l < end && b[*i + l] != 0) ++l;
+    if (*i + l >= end || l + 1 > cap) return false;
+    memcpy(dst, b + *i, l);
+    dst[l] = '\0';
+    *i += l + 1;
+    return true;
+}
+
+/* The stored fields of a stream, written as the description a bus would have carried, so that they go through the same
+ * checks.  false if the record is cut or does not fit `cap`. */
+bool rebuilt_description(const uint8_t* b, size_t end, char* json, size_t cap) {
+    size_t i = 7;
+    char id[kMvIdMax], where[kMvUrlMax];
+    if ((b[5] != 1 && b[5] != 2) || !stored_text(b, end, &i, id, sizeof id) || !stored_text(b, end, &i, where, sizeof where)) return false;
+    if (i + 10 != end) return false;
+    const unsigned w = (unsigned)b[i] | ((unsigned)b[i + 1] << 8), h = (unsigned)b[i + 2] | ((unsigned)b[i + 3] << 8);
+    const unsigned r = (unsigned)b[i + 4] | ((unsigned)b[i + 5] << 8);
+    const unsigned long mb = (unsigned long)b[i + 6] | ((unsigned long)b[i + 7] << 8) | ((unsigned long)b[i + 8] << 16) | ((unsigned long)b[i + 9] << 24);
+    char num[128];
+    BusJsonText t(json, cap);
+    t.lit(b[6] ? "{\"schema\":\"composeio.media/1\",\"live\":true,\"variants\":[{\"id\":\""
+               : "{\"schema\":\"composeio.media/1\",\"live\":false,\"variants\":[{\"id\":\"");
+    t.esc(id);
+    snprintf(num, sizeof num, "\",\"codec\":\"jpeg\",\"width\":%u,\"height\":%u,\"max_fps\":%u.%02u,\"max_frame_bytes\":%lu,\"transport\":",
+             w, h, r / 100, r % 100, mb);
+    t.lit(num);
+    t.lit(b[5] == 2 ? "{\"kind\":\"bus\",\"lane\":\"" : "{\"kind\":\"http-mjpeg\",\"url\":\"");
+    t.esc(where);
+    t.lit("\"}}],\"updated_at\":0}");
+    const int len = t.finish();
+    return len > 0 && (size_t)len < cap;
+}
+
+}  // namespace
+
+bool mv_desc_unpack(const uint8_t* b, size_t n, const MvEnvelope& env, MvDescriptor& out, bool* present) {
+    out = MvDescriptor();
+    if (present) *present = false;
+    if (!b || n < 9 || memcmp(b, "MVD3", 4) != 0) return false;
+    const uint32_t want = crc32_update(0, b, n - 4);
+    const uint32_t got = (uint32_t)b[n - 4] | ((uint32_t)b[n - 3] << 8) | ((uint32_t)b[n - 2] << 16) | ((uint32_t)b[n - 1] << 24);
+    if (want != got) return false;
+    if (b[4] == 0) return n == 9;
+    if (b[4] == 2) {
+        if (n != 9) return false;
+        if (present) *present = true;
+        return true;
+    }
+    if (b[4] != 1 || n < 9 + 8) return false;
+    char json[kMvDescMax + 1];
+    if (!rebuilt_description(b, n - 4, json, sizeof json)) return false;
+    if (mv_desc_parse(json, env, out) != MvDescStatus::Ok) { out = MvDescriptor(); return false; }
+    if (present) *present = true;
+    return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* The keeper                                                          */
+/* ------------------------------------------------------------------ */
+MvDescEvent MvDescKeeper::on_bus(const char* text) {
+    MvDescriptor n;
+    const MvDescStatus st = mv_desc_parse(text, _env, n);
+    MvGuard g(_lock);
+    _bus_spoke = true;
+    switch (st) {
+    case MvDescStatus::Bad:
+        ++_bad;
+        return MvDescEvent::Bad;
+    case MvDescStatus::Gone:
+        if (!_present) return MvDescEvent::Same;
+        _present = false;
+        _d = MvDescriptor();
+        ++_gen; ++_changes;
+        _store_dirty = true;
+        return MvDescEvent::Gone;
+    case MvDescStatus::Unsupported:
+        if (_present && !_d.supported) return MvDescEvent::Same;
+        _d = n;
+        _present = true;
+        ++_gen; ++_changes;
+        _store_dirty = true;
+        return MvDescEvent::Unsupported;
+    case MvDescStatus::Ok:
+        break;
+    }
+    bool flipped = false;                                              /* the same stream, `live` changed */
+    if (_present && _d.supported && mv_desc_same_feed(_d, n)) {
+        _d.rate = n.rate;                                              /* information only: nothing restarts */
+        if (_d.live == n.live) return MvDescEvent::Same;
+        _d.live = n.live;
+        flipped = true;
+    } else {
+        _d = n;
+    }
+    _present = true;
+    ++_gen; ++_changes;
+    _store_dirty = true;
+    if (!n.live) return MvDescEvent::Stopped;
+    return flipped ? MvDescEvent::Resumed : MvDescEvent::Changed;
+}
+
+bool MvDescKeeper::load_stored(const uint8_t* buf, size_t n) {
+    MvDescriptor d;
+    bool present = false;
+    if (!mv_desc_unpack(buf, n, _env, d, &present)) return false;
+    MvGuard g(_lock);
+    if (_bus_spoke) return false;
+    if (present) {
+        _d = d;
+        _present = true;
+        ++_gen;
+    }
+    return true;
+}
+
+bool MvDescKeeper::present() const { MvGuard g(_lock); return _present; }
+bool MvDescKeeper::supported() const { MvGuard g(_lock); return _present && _d.supported; }
+bool MvDescKeeper::running() const { MvGuard g(_lock); return _present && _d.supported && _d.live; }
+uint32_t MvDescKeeper::generation() const { MvGuard g(_lock); return _gen; }
+bool MvDescKeeper::snapshot(MvDescriptor& d, uint32_t& gen) const {
+    MvGuard g(_lock);
+    gen = _gen;
+    if (!_present) return false;
+    d = _d;
+    return true;
+}
+
+bool MvDescKeeper::take_store(uint8_t* buf, size_t cap, size_t* n) {
+    MvGuard g(_lock);
+    if (!_store_dirty) return false;
+    const size_t k = mv_desc_pack(_present ? &_d : nullptr, buf, cap);
+    if (!k) return false;
+    _store_dirty = false;
+    if (n) *n = k;
+    return true;
+}

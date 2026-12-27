@@ -4,7 +4,10 @@
 
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
@@ -307,6 +310,134 @@ static void test_strict_description() {
     CHECK(st(media1(hv("a", "http://cam.local/x\\n"))) == MvDescStatus::Bad);
 }
 
+
+/* ---- the keeper and the stored copy ---- */
+static std::string feed(const char* id = "a", const char* tail = "/feeds/round.mjpeg", const char* live = "true", const char* updated = "1798148400.0") {
+    std::string t = media1(hv(id, home_url(tail)), live);
+    const size_t at = t.find("1798148400.0");
+    return t.replace(at, 12, updated);
+}
+static MvLockOps g_ops;
+static std::mutex g_mu;
+static void lk(void*) { g_mu.lock(); }
+static void ul(void*) { g_mu.unlock(); }
+
+static void test_keeper() {
+    MvDescKeeper k(kHttp360);
+    MvDescriptor d;
+    uint32_t gen = 0;
+    CHECK(!k.present() && !k.supported() && !k.running() && !k.snapshot(d, gen));
+    CHECK(k.on_bus(feed().c_str()) == MvDescEvent::Changed);
+    CHECK(k.present() && k.supported() && k.running() && k.snapshot(d, gen) && gen == 1 && !strcmp(d.variant, "a"));
+    /* a new updated_at alone changes nothing; a new max_fps is kept without a restart */
+    CHECK(k.on_bus(feed("a", "/feeds/round.mjpeg", "true", "1798148405.5").c_str()) == MvDescEvent::Same);
+    CHECK(k.generation() == 1 && k.changes() == 1);
+    std::string fast = feed();
+    fast.replace(fast.find("\"max_fps\":12"), 12, "\"max_fps\":15");
+    CHECK(k.on_bus(fast.c_str()) == MvDescEvent::Same && k.snapshot(d, gen) && d.rate == 15.0f && gen == 1);
+    /* a new address, a new variant: a new stream */
+    CHECK(k.on_bus(feed("a", "/other.mjpeg").c_str()) == MvDescEvent::Changed && k.generation() == 2);
+    CHECK(k.on_bus(feed("b", "/other.mjpeg").c_str()) == MvDescEvent::Changed && k.generation() == 3);
+    /* refused: what was there stays, and the refusals are counted */
+    CHECK(k.on_bus("{\"schema\":\"composeio.media/1\"}") == MvDescEvent::Bad && k.bad_count() == 1);
+    CHECK(k.on_bus(feed("b", "/other.mjpeg", "1").c_str()) == MvDescEvent::Bad && k.bad_count() == 2);
+    CHECK(k.snapshot(d, gen) && !strcmp(d.variant, "b") && gen == 3 && k.running());
+    /* live false is an event of its own: nothing is to run; true starts it again */
+    CHECK(k.on_bus(feed("b", "/other.mjpeg", "false").c_str()) == MvDescEvent::Stopped);
+    CHECK(k.present() && k.supported() && !k.running() && k.generation() == 4);
+    CHECK(k.on_bus(feed("b", "/other.mjpeg", "false", "5.0").c_str()) == MvDescEvent::Same && k.generation() == 4);
+    CHECK(k.on_bus(feed("b", "/other.mjpeg", "true").c_str()) == MvDescEvent::Resumed && k.running() && k.generation() == 5);
+    CHECK(k.on_bus(feed("c", "/other.mjpeg", "false").c_str()) == MvDescEvent::Stopped && !k.running());     /* a new stream, stopped */
+    CHECK(k.on_bus(feed("d", "/other.mjpeg", "true").c_str()) == MvDescEvent::Changed && k.running());
+    /* not playable: UNSUPPORTED, once */
+    CHECK(k.on_bus(media1(hv("a", "http://" + ip(8, 8, 8, 8) + "/f")).c_str()) == MvDescEvent::Unsupported);
+    CHECK(k.present() && !k.supported() && !k.running());
+    const uint32_t g = k.generation();
+    CHECK(k.on_bus("{\"schema\":\"composeio.media/2\"}") == MvDescEvent::Same && k.generation() == g);
+    /* withdrawn */
+    CHECK(k.on_bus("") == MvDescEvent::Gone && !k.present() && k.generation() == g + 1);
+    CHECK(k.on_bus("null") == MvDescEvent::Same && k.on_bus("{}") == MvDescEvent::Same && k.generation() == g + 1);
+    CHECK(k.on_bus(nullptr) == MvDescEvent::Same);
+}
+
+static void test_stored_copy() {
+    uint8_t buf[kMvStoreMax];
+    MvDescriptor d, back;
+    bool present = false;
+    CHECK(mv_desc_parse(feed().c_str(), kHttp360, d) == MvDescStatus::Ok);
+    size_t n = mv_desc_pack(&d, buf, sizeof buf);
+    CHECK(n > 9 && n <= kMvStoreMax && mv_desc_pack(&d, buf, n - 1) == 0);
+    CHECK(mv_desc_unpack(buf, n, kHttp360, back, &present) && present && mv_desc_same_feed(d, back) && back.live && back.rate == d.rate);
+    CHECK(back.port == d.port && back.host_len == d.host_len && back.path_off == d.path_off && back.numeric == d.numeric);
+    /* a bus stream, a stopped one, none, and one nothing can play */
+    CHECK(mv_desc_parse(media1(var("b", "jpeg", 360, 360, "12.5", 1000, bus("cam")), "false").c_str(), kBoth, d) == MvDescStatus::Ok);
+    n = mv_desc_pack(&d, buf, sizeof buf);
+    CHECK(mv_desc_unpack(buf, n, kBoth, back, &present) && present && back.kind == MvKind::Bus && !strcmp(back.lane, "cam") && !back.live && back.rate == 12.5f);
+    CHECK(!mv_desc_unpack(buf, n, kHttp360, back, &present) && !present);                      /* this build cannot play a bus stream */
+    n = mv_desc_pack(nullptr, buf, sizeof buf);
+    CHECK(n == 9 && mv_desc_unpack(buf, n, kHttp360, back, &present) && !present);
+    MvDescriptor unsupported;
+    n = mv_desc_pack(&unsupported, buf, sizeof buf);
+    CHECK(n == 9 && mv_desc_unpack(buf, n, kHttp360, back, &present) && present && !back.supported);
+    /* a url with a quote in it is written and read back */
+    CHECK(mv_desc_parse(media1(hv("a", "http://cam.local/a\\\"b")).c_str(), kHttp360, d) == MvDescStatus::Ok && strchr(d.url, '"'));
+    n = mv_desc_pack(&d, buf, sizeof buf);
+    CHECK(mv_desc_unpack(buf, n, kHttp360, back, &present) && !strcmp(back.url, d.url));
+    /* damage: every byte changed, every cut, a larger envelope than the build's */
+    CHECK(mv_desc_parse(feed().c_str(), kHttp360, d) == MvDescStatus::Ok);
+    n = mv_desc_pack(&d, buf, sizeof buf);
+    bool all = true;
+    for (size_t i = 0; i < n; ++i) {
+        uint8_t c[kMvStoreMax];
+        memcpy(c, buf, n);
+        c[i] ^= 0x5A;
+        if (mv_desc_unpack(c, n, kHttp360, back, &present)) all = false;
+        if (mv_desc_unpack(buf, i, kHttp360, back, &present)) all = false;
+    }
+    CHECK(all);
+    CHECK(!mv_desc_unpack(buf, n, {200, 200, 48000, true, false}, back, &present));            /* 360 x 360 no longer fits */
+    CHECK(!mv_desc_unpack(buf, n, {360, 360, 48000, false, true}, back, &present));
+    CHECK(!mv_desc_unpack(nullptr, 0, kHttp360, back, &present));
+    /* the keeper: take_store once per change; a start uses the copy until the bus speaks */
+    MvDescKeeper k(kHttp360);
+    size_t got = 0;
+    CHECK(!k.take_store(buf, sizeof buf, &got));
+    CHECK(k.on_bus(feed().c_str()) == MvDescEvent::Changed && k.take_store(buf, sizeof buf, &got) && !k.take_store(buf, sizeof buf, &got));
+    MvDescKeeper start(kHttp360);
+    CHECK(start.load_stored(buf, got) && start.present() && start.running() && start.generation() == 1 && !start.bus_has_spoken());
+    CHECK(start.on_bus(feed("b").c_str()) == MvDescEvent::Changed);
+    CHECK(!start.load_stored(buf, got));                                                         /* the bus has spoken */
+    MvDescKeeper damaged(kHttp360);
+    buf[3] ^= 1;
+    CHECK(!damaged.load_stored(buf, got) && !damaged.present());
+}
+
+static void test_keeper_threads() {
+    g_ops = {lk, ul, nullptr};
+    MvDescKeeper k(kHttp360, &g_ops);
+    std::vector<std::string> texts;
+    for (int i = 0; i < 6; ++i) {
+        char tail[32];
+        snprintf(tail, sizeof tail, "/f%d.mjpeg", i);
+        texts.push_back(feed(i % 2 ? "b" : "a", tail));
+    }
+    bool torn = false;
+    std::thread writer([&] { for (int r = 0; r < 4000; ++r) k.on_bus(texts[r % texts.size()].c_str()); });
+    std::thread reader([&] {
+        for (int r = 0; r < 4000; ++r) {
+            MvDescriptor d;
+            uint32_t gen;
+            if (k.snapshot(d, gen)) {
+                const char* tail = d.url + d.path_off;
+                if (strncmp(tail, "/f", 2) != 0 || (d.variant[0] == 'a') != ((tail[2] - '0') % 2 == 0)) torn = true;
+            }
+        }
+    });
+    writer.join();
+    reader.join();
+    CHECK(!torn);
+}
+
 int mv_core_corpus_selftest();
 
 int main() {
@@ -316,6 +447,9 @@ int main() {
     test_gone_and_limits();
     test_schema_first();
     test_strict_description();
+    test_keeper();
+    test_stored_copy();
+    test_keeper_threads();
     fails += mv_core_corpus_selftest();
     printf("sizeof(MvDescriptor) = %zu\n", sizeof(MvDescriptor));
     printf(fails ? "mv_core: %d FAILED\n" : "mv_core: all passed\n", fails);

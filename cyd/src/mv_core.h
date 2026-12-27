@@ -118,4 +118,65 @@ bool mv_desc_host(const MvDescriptor& d, char* out, size_t cap);
  * part of it, so a new updated_at alone changes nothing. */
 bool mv_desc_same_feed(const MvDescriptor& a, const MvDescriptor& b);
 
+/* ------------------------------------------------------------------ */
+/* The stored copy, and the keeper of the description                  */
+/* ------------------------------------------------------------------ */
+/* The copy "stored beside the scene": a start without the bus uses it.  Magic, state (none, a stream, or a description
+ * that nothing here can play), the fields of the chosen variant, CRC-32.  Returns the byte count, 0 if cap is too small.
+ * `d` nullptr is the stored "no description". */
+static constexpr size_t kMvStoreMax = 4 + 1 + 1 + 1 + kMvIdMax + kMvUrlMax + 2 + 2 + 2 + 4 + 4;
+size_t mv_desc_pack(const MvDescriptor* d, uint8_t* buf, size_t cap);
+/* true when buf holds a valid record: CRC good, and its fields read again as a description that `env` can play (so a
+ * record that this build could not have chosen is not used).  *present tells whether it holds a description.  A record
+ * that fails any check is ignored: the caller starts as if nothing were stored. */
+bool mv_desc_unpack(const uint8_t* buf, size_t n, const MvEnvelope& env, MvDescriptor& out, bool* present);
+
+enum class MvDescEvent : uint8_t {
+    Same,          /* nothing that the feed is built from changed (a new updated_at alone, or a new max_fps) */
+    Changed,       /* a new stream to play */
+    Unsupported,   /* a description that nothing here can play: UNSUPPORTED */
+    Gone,          /* withdrawn */
+    Bad,           /* refused: what was there stays */
+    Loaded,        /* not returned by on_bus */
+    Ignored,       /* not returned by on_bus */
+    Stopped,       /* `live` false: no source is to run, the screen says NO SIGNAL, a held picture is dropped */
+    Resumed,       /* `live` true again for the stream that was stopped: the source starts again */
+};
+
+class MvDescKeeper {
+public:
+    explicit MvDescKeeper(const MvEnvelope& env, const MvLockOps* lock = nullptr) : _lock(lock), _env(env) {}
+
+    /* A bus value arrived for the description name (NUL-terminated).  Bad keeps the last good description (stored or
+     * from the bus) and counts. */
+    MvDescEvent on_bus(const char* text);
+    /* At start: the copy stored beside the scene.  Ignored (and false) if the bus has already spoken or the record is
+     * not valid. */
+    bool load_stored(const uint8_t* buf, size_t n);
+
+    bool present() const;
+    bool supported() const;                  /* present and playable */
+    bool running() const;                    /* present, playable and `live`: a source is to run */
+    uint32_t generation() const;             /* +1 whenever the feed to use, or whether it runs, changes */
+    bool snapshot(MvDescriptor& d, uint32_t& gen) const;   /* false if none */
+
+    /* The record to persist, once per change.  false if nothing to write. */
+    bool take_store(uint8_t* buf, size_t cap, size_t* n);
+
+    uint32_t bad_count() const { return _bad; }
+    uint32_t changes() const { return _changes; }
+    bool bus_has_spoken() const { return _bus_spoke; }
+
+private:
+    const MvLockOps* _lock;
+    MvEnvelope _env;
+    MvDescriptor _d;
+    bool _present = false;
+    bool _bus_spoke = false;
+    bool _store_dirty = false;
+    uint32_t _gen = 0;
+    uint32_t _bad = 0;
+    uint32_t _changes = 0;
+};
+
 #endif /* MV_CORE_H */
