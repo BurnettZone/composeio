@@ -319,9 +319,9 @@ def _check_description_size(obj: dict) -> None:
 
 
 def _check_top(obj: dict) -> None:
-    """``schema`` first, then the top-level keys, then ``live``. A schema other than
-    SCHEMA is refused before any key is looked at: a later version may add or drop keys, and
-    must still be named as the version it is. A missing schema is a missing key."""
+    """``schema`` first, then the top-level keys, then ``live``. The text as a whole is judged before
+    this (size, JSON, duplicate keys); then a schema other than SCHEMA is refused before any key is
+    looked at, so a later version with new keys is named so. A missing schema is a missing key."""
     if "schema" in obj and obj["schema"] != SCHEMA:
         raise MediaDescriptorError(f"schema must be exactly {SCHEMA!r}, got "
                                    f"{_short(obj['schema'])}; the stream is unsupported",

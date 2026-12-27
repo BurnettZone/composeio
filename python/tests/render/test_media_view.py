@@ -570,8 +570,9 @@ def test_the_widget_reads_a_description_as_the_library_does():
     assert choose_variant(json.dumps(good()).replace('"live": true', '"live": false'))[0] == "stopped"
 
 
-def test_a_foreign_schema_is_unsupported_whatever_else_is_wrong_with_it():
-    """The schema is looked at before the keys: a later version may add or drop keys."""
+def test_a_foreign_schema_is_unsupported_before_its_keys_are_looked_at():
+    """The schema is looked at before the keys (a later version may add or drop keys), but after the text as a
+    whole: a later version that is too big, not JSON or has a duplicate key is bad, not unsupported."""
     other = good()
     other["schema"] = "composeio.media/2"
     assert choose_variant(other)[0] == "unsupported"
@@ -580,6 +581,10 @@ def test_a_foreign_schema_is_unsupported_whatever_else_is_wrong_with_it():
     del without_stamp["updated_at"]
     assert choose_variant(without_stamp)[0] == "unsupported"
     assert choose_variant(json.dumps(without_stamp).encode())[0] == "unsupported"
+    too_big = dict(other, note="x" * 5000)
+    assert choose_variant(too_big)[0] == "bad" and choose_variant(json.dumps(too_big))[0] == "bad"
+    twice = '{"schema": "composeio.media/2", "schema": "composeio.media/2", "live": true}'
+    assert choose_variant(twice)[0] == "bad" and choose_variant(twice.encode())[0] == "bad"
     missing = good()
     del missing["schema"]
     assert choose_variant(missing)[0] == "bad"                # no schema at all is a broken description
@@ -615,6 +620,16 @@ def test_text_that_only_looks_empty_is_bad_not_gone():
                  "{\u00a0}", "{ \"a\": 1 }", "nul l", "{ } ,", "NULL", "{" + " " * 100000 + "x}"):
         for value in (text, text.encode("utf-8")):
             assert choose_variant(value)[0] == "bad", repr(text[:20])
+
+
+def test_white_space_that_is_not_json_white_space_outside_an_empty_object_or_null_is_bad_not_gone():
+    """A vertical tab, a form feed, a no-break space and the like are white space to ``str.strip`` but not to JSON:
+    round ``{}`` or ``null`` they make the text bad (the widget keeps its feed), as text and as UTF-8 bytes."""
+    for char in ("\x0b", "\x0c", "\x1c", "\x85", "\xa0", "\u2028", "\u3000"):
+        for core in ("{}", "null"):
+            for text in (char + core, core + char, char + core + char):
+                for value in (text, text.encode("utf-8"), bytearray(text.encode("utf-8"))):
+                    assert choose_variant(value) == ("bad", None), repr(text)
 
 
 def test_a_running_feed_ends_when_the_description_becomes_an_empty_object_with_a_space(feeds):

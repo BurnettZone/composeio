@@ -15,7 +15,7 @@ What the widget accepts from the bus, and what it does with it:
 
 * The description is read by ``composeio.media.MediaDescriptor.parse`` (the media lane's own parser), so
   every rule of that parser holds here: a description it refuses is "bad" and the widget keeps what it had;
-  only a ``schema`` other than ``composeio.media/1`` is "unsupported".  The variant is chosen by
+  only a ``schema`` other than ``composeio.media/1`` is "unsupported", and only once the text is read whole.  The variant is chosen by
   ``composeio.media.choose_variant``, after the variants whose address this widget forbids are dropped.
 * Address: ``http://`` only, with a numeric IPv4 address (four decimal parts, no leading zeros) or a
   ``.local`` name.  A variant with any other scheme, name or form (one number, hex, octal, short forms, IPv6)
@@ -224,7 +224,7 @@ def choose_variant(description: Any, max_frame_bytes: int = 0) -> Tuple[str, Opt
       second at most, a frame limit within ``max_frame_bytes`` (the library's largest, 16777216, when that is
       0), and an address this widget accepts: variants whose address it forbids are dropped BEFORE the
       choice, so a public address can never win over a private one.
-    * 'bad': any other refusal of the description by the library.
+    * 'bad': any other refusal by the library (a later version that is too big, not JSON or has a duplicate key too).
     * 'ok', or 'stopped' when ``live`` is false (the producer says the stream is not running).
 
     Of the variants that fit, the largest area wins, then the highest ``max_fps``, then the earliest."""
