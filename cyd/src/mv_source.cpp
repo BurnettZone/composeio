@@ -4,8 +4,30 @@
 #include <cstring>
 
 MvLaneSource::MvLaneSource(MvDescKeeper* keeper, MvIntake* intake, MvLaneTransport* transport, const MvSourceHost& host,
-                           uint32_t no_signal_after_ms)
-    : _keeper(keeper), _in(intake), _t(transport), _h(host), _after(no_signal_after_ms) {}
+                           uint32_t no_signal_after_ms, const MvLockOps* lock)
+    : _keeper(keeper), _in(intake), _t(transport), _h(host), _after(no_signal_after_ms), _lock(lock) {}
+
+void MvLaneSource::publish() {
+    MvGuard g(_lock);
+    _pub_s = _s;
+    _pub_f = _rx.counters();
+}
+
+MvSourceStats MvLaneSource::stats() const {
+    MvGuard g(_lock);
+    return _pub_s;
+}
+
+MvFrameCounters MvLaneSource::frames() const {
+    MvGuard g(_lock);
+    return _pub_f;
+}
+
+void MvLaneSource::snapshot(MvSourceStats& s, MvFrameCounters& f) const {
+    MvGuard g(_lock);
+    s = _pub_s;
+    f = _pub_f;
+}
 
 void MvLaneSource::attach(const MvDescriptor& d, uint32_t now) {
     size_t limit = d.max_frame_bytes;
@@ -104,15 +126,18 @@ void MvLaneSource::on_data(const uint8_t* chunk, size_t len, size_t offset, size
     } else if (_st == State::Idle || offset != _got || total != _total) {
         ++_s.out_of_place;                                   /* a fragment of a message we lost, or in the wrong place */
         abandon();
+        publish();
         return;
     }
     feed(chunk, len);
     if (_got >= _total && _st != State::Idle) abandon();     /* all of it arrived and no frame came out of it: cut short */
+    publish();
 }
 
 void MvLaneSource::end_of_connection() {
     abandon();
     _rx.reset_order();
+    publish();
 }
 
 void MvLaneSource::tick(uint32_t now) {
@@ -120,6 +145,7 @@ void MvLaneSource::tick(uint32_t now) {
     _rx.reset_order();                                       /* a silence is not an end: the first frame after it is newer */
     _stalled = true;
     ++_s.stalls;
+    publish();
 }
 
 /* ---- the task ---- */
@@ -150,10 +176,12 @@ void MvLaneSource::run() {
         if (!_t->open(d.lane, d.variant)) {
             ++_s.connect_fail;
             _s.last_delay_ms = _backoff.next_ms();
+            publish();
             wait(_s.last_delay_ms, gen);
             continue;
         }
         ++_s.connects;
+        publish();
         bool ended = false;
         while (!_stop && _keeper->generation() == gen && _h.link_up(_h.user)) {
             beat();
@@ -166,9 +194,11 @@ void MvLaneSource::run() {
         if (ended && !_stop && _keeper->generation() == gen && _h.link_up(_h.user)) {
             ++_s.ended;
             _s.last_delay_ms = _backoff.next_ms();
+            publish();
             wait(_s.last_delay_ms, gen);
         } else if (!_stop) {
             ++_s.switches;                                   /* the description or the link changed: nothing of this stream stays */
+            publish();
             _in->drop_all();
         }
     }

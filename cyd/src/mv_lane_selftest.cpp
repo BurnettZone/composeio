@@ -138,6 +138,8 @@ static void test_golden_frames() {
             send(r.src, m, frag);
             CHECK(r.identity() && r.src.frames().accepted == 1 && r.src.frames().received == 1 && r.slots.ready());
             CHECK(r.src.frames().present_at_degraded == (g == 1 ? 1u : 0u));
+            { MvSourceStats ss; MvFrameCounters ff; r.src.snapshot(ss, ff);   /* the published copy is the whole, as of the call's end */
+              CHECK(ff.accepted == 1 && ff.received == 1 && ss.out_of_place == 0 && r.src.stats().connects == ss.connects); }
             CHECK(r.slots.adopt());
             size_t len = 0;
             const uint8_t* got = r.slots.current(&len);

@@ -13,6 +13,17 @@
  * cannot expire a retained demand record; that needs its own answer before the lane can run on a board.
  *
  * No ESP-IDF, no allocation, no thread of its own: the caller owns the task and run() returns when stop() is called.
+ *
+ * Which task may call what (MvLaneSource):
+ *   source task (the one that calls run(); the transport's pump and on_data run inside it, on the same task):
+ *                run, attach, on_data, end_of_connection, tick
+ *   any task   : stop (an atomic flag), stats, frames, snapshot
+ * The counters are written only by the source task, in working copies that no other task reads.  At the end of every call
+ * that changes them, the source task copies them whole, under the lock the caller gave (MvLockOps), into a published copy;
+ * stats(), frames() and snapshot() return that copy, taken under the same lock, so another task never sees a counter torn
+ * or two counters of different moments.  The published copy is up to date as of the end of the source task's last call.
+ * LIMIT: with no lock given (the default, for a caller that has one task) the same copy is made and read without it, and
+ * a second task may then read a count torn on a 32 bit chip; give a lock when another task reads the counters.
  */
 #ifndef MV_SOURCE_H
 #define MV_SOURCE_H
@@ -66,14 +77,15 @@ public:
     static constexpr uint32_t kNoSignalAfterMs = 2000;   /* a silence this long is a stall: the next frame is always newer */
 
     MvLaneSource(MvDescKeeper* keeper, MvIntake* intake, MvLaneTransport* transport, const MvSourceHost& host,
-                 uint32_t no_signal_after_ms = kNoSignalAfterMs);
+                 uint32_t no_signal_after_ms = kNoSignalAfterMs, const MvLockOps* lock = nullptr);
 
     /* The task: while the description is a running bus stream and the link is up, keep a connection to its lane and
      * variant; reconnect at most 5 s apart; close it at once when the description or the link changes. */
     void run() override;
-    void stop() override { _stop = true; }
-    MvSourceStats stats() const override { return _s; }
-    const MvFrameCounters& frames() const { return _rx.counters(); }
+    void stop() override { _stop.store(true); }          /* any task */
+    MvSourceStats stats() const override;                /* any task: a whole copy, as of the source task's last call */
+    MvFrameCounters frames() const;                      /* any task: a whole copy, as of the source task's last call */
+    void snapshot(MvSourceStats& s, MvFrameCounters& f) const;   /* any task: both, of the same moment */
 
     /* Called by the transport: one fragment of a message of `total` bytes, `offset` bytes in.  The message is read head
      * first (rules 1 to 3 of the frame header against its total length), then the codec bytes are written straight into a
@@ -96,6 +108,7 @@ private:
     void abandon();
     bool wait(uint32_t ms, uint32_t gen);
     void beat() { if (_h.beat) _h.beat(_h.user); }
+    void publish();                                      /* source task: copy the working counters, whole, under the lock */
 
     MvDescKeeper* _keeper;
     MvIntake* _in;
@@ -104,8 +117,11 @@ private:
     uint32_t _after;
     MvFrameReceiver _rx{0};
     MvBackoff _backoff;
-    volatile bool _stop = false;
-    MvSourceStats _s;
+    std::atomic<bool> _stop{false};
+    const MvLockOps* _lock;
+    MvSourceStats _s;                                    /* working copy: the source task only */
+    MvSourceStats _pub_s;                                /* published copy: under _lock */
+    MvFrameCounters _pub_f;                              /* published copy: under _lock */
 
     State _st = State::Idle;
     size_t _total = 0, _got = 0;

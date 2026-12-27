@@ -3,9 +3,11 @@
  * that current() gave it and reads them again and again.  What must hold:
  *   - the bytes a user holds never change (the sanitizer reports a write to them as a data race, the test as a changed byte);
  *   - after a switch, the user's next call gets nothing or a picture of a later stream, never one of the old streams;
- *   - the description keeper and its counters are read from another task while the bus task writes them.
+ *   - the description keeper and its counters are read from another task while the bus task writes them;
+ *   - the lane source's counters (stats, frames) and its stop flag are used by other tasks while the source's task runs.
  * Exit 0 = all pass; the sanitizer itself stops the program with exit 66 on a race. */
 #include "mv_core.h"
+#include "mv_source.h"
 
 #include <atomic>
 #include <cstdio>
@@ -136,11 +138,93 @@ static void keeper() {
     printf("keeper: %u bad texts, %u changes\n", k.bad_count(), k.changes());
 }
 
+/* ---- the lane source: its task runs run(); another task stops it and reads its counters ---- */
+static std::vector<uint8_t> lane_frame(uint32_t seq, bool broken) {
+    std::vector<uint8_t> v(28 + 100, 0x55);
+    memcpy(v.data(), broken ? "XMED" : "CMED", 4);
+    v[4] = 1;
+    v[5] = 28;
+    for (int i = 0; i < 4; ++i) v[6 + i] = (uint8_t)(seq >> (8 * i));
+    const uint64_t ms = 1798148400000ULL + seq;
+    for (int i = 0; i < 8; ++i) { v[10 + i] = (uint8_t)(ms >> (8 * i)); v[18 + i] = 0; }
+    v[28] = 0xFF; v[29] = 0xD8; v[126] = 0xFF; v[127] = 0xD9;
+    return v;
+}
+
+struct LaneRig : MvLaneTransport {
+    std::atomic<unsigned> sent{0};
+    std::atomic<unsigned> goal{0};
+    uint32_t clock = 1000;                                 /* the source's task only */
+    bool open(const char*, const char*) override { return true; }
+    bool pump(MvLaneSource& sink, uint32_t) override {
+        const unsigned n = ++sent;
+        const std::vector<uint8_t> m = lane_frame(n, n % 5 == 0);
+        const size_t cut = 40 + n % 50;                   /* two fragments */
+        sink.on_data(m.data(), cut, 0, m.size());
+        sink.on_data(m.data() + cut, m.size() - cut, cut, m.size());
+        std::this_thread::yield();
+        return n % 50 != 0;                               /* now and then the connection ends: the source reconnects */
+    }
+    void close() override {}
+    static uint32_t now_ms(void* u) { return ((LaneRig*)u)->clock += 3; }
+    static bool link_up(void*) { return true; }
+    static void sleep_ms(void*, uint32_t) { std::this_thread::yield(); }
+};
+
+static std::mutex g_lane_mu;                           /* the lane source's own lock: nothing else orders it with the other task */
+static void lane_lk(void*) { g_lane_mu.lock(); }
+static void lane_ul(void*) { g_lane_mu.unlock(); }
+
+static void lane(unsigned frames) {
+    MvLockOps ops = {lk, ul, nullptr};
+    MvLockOps lane_ops = {lane_lk, lane_ul, nullptr};
+    const MvEnvelope env = {1280, 720, 0, true, true};
+    std::vector<uint8_t> b0(4096), b1(4096), b2(4096);
+    MvSlots slots(b0.data(), b1.data(), b2.data(), 4096, &ops);
+    MvIntake in(&slots, nullptr, nullptr);
+    MvDescKeeper keeper(env, &ops);
+    keeper.on_bus("{\"schema\":\"composeio.media/1\",\"live\":true,\"variants\":[{\"id\":\"v640\",\"codec\":\"jpeg\",\"width\":640,"
+                  "\"height\":480,\"max_fps\":30,\"max_frame_bytes\":4000,\"transport\":{\"kind\":\"bus\",\"lane\":\"camera\"}}],"
+                  "\"updated_at\":1798148400.0}");
+    LaneRig rig;
+    rig.goal = frames;
+    MvSourceHost host = {LaneRig::now_ms, LaneRig::link_up, LaneRig::sleep_ms, nullptr, &rig};
+    MvLaneSource src(&keeper, &in, &rig, host, MvLaneSource::kNoSignalAfterMs, &lane_ops);
+    std::atomic<bool> done{false};
+    std::atomic<unsigned long> reads{0};
+    std::thread source([&] { src.run(); done.store(true); });
+    std::thread other([&] {
+        uint32_t last_received = 0, last_connects = 0;
+        while (!done.load()) {
+            MvSourceStats s;
+            MvFrameCounters f;
+            MvFrameCounters g;
+            MvSourceStats t;
+            for (int again = 0; again < 16; ++again) { g = src.frames(); t = src.stats(); }   /* back to back: nothing of ours between them */
+            src.snapshot(s, f);
+            CHECK(f.received == f.accepted + f.dropped_malformed + f.dropped_oversize + f.dropped_out_of_order);
+            CHECK(f.received >= last_received && s.connects >= last_connects && f.received >= g.received && s.connects >= t.connects);
+            last_received = f.received; last_connects = s.connects;
+            ++reads;
+            if (f.received >= rig.goal.load()) src.stop();     /* another task stops it, while the source's task reads the flag */
+        }
+    });
+    source.join();
+    other.join();
+    const MvFrameCounters f = src.frames();
+    printf("lane source: %u frames sent, received %u accepted %u malformed %u; other task read the counters %lu times\n", rig.sent.load(),
+           f.received, f.accepted, f.dropped_malformed, reads.load());
+    CHECK(f.received == rig.sent.load() && f.accepted + f.dropped_malformed == f.received && f.accepted > 0 && f.dropped_malformed > 0);
+    const MvSourceStats s = src.stats();
+    CHECK(s.connects >= 1 && (s.connects == s.ended || s.connects == s.ended + 1));
+}
+
 int main(int argc, char** argv) {
     const unsigned streams = argc > 1 ? (unsigned)atoi(argv[1]) : 20000;
     pictures(2, streams);
     pictures(3, streams);
     keeper();
+    lane(streams);
     printf(g_fails.load() ? "mv_tsan: %d FAILED\n" : "mv_tsan: all passed\n", g_fails.load());
     return g_fails.load() ? 1 : 0;
 }
