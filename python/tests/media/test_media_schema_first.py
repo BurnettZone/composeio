@@ -1,9 +1,13 @@
-"""The description's schema is checked before its keys.
+"""The description's schema is checked before its keys, and after the text as a whole.
 
-A description of another version may add keys or drop them. It is refused for what it is, a
-version this code does not read (rule ``schema``), and never for a key it has or lacks.
+A description of another version may add keys or drop them. Once the text is read (UTF-8, size, JSON,
+no duplicate key, an object, compact JSON within the limit), it is refused for what it is, a version
+this code does not read (rule ``schema``), and not for a key it has or lacks. A text that fails one of
+those checks is refused for that, whatever its schema says.
 """
 from __future__ import annotations
+
+import json
 
 import pytest
 
@@ -40,6 +44,19 @@ def test_a_schema_that_is_not_text_is_refused_for_its_schema():
     d["schema"] = ["composeio.media/1"]
     d["codec_hint"] = "x"
     assert (_refusal(d).field, _refusal(d).rule) == ("schema", "schema")
+
+
+def test_another_version_that_is_too_big_or_has_a_duplicate_key_is_refused_for_that():
+    d = golden()
+    d["schema"] = "composeio.media/2"
+    d["note"] = "x" * 5000
+    assert (_refusal(d).field, _refusal(d).rule) == ("description", "size")
+    assert (_refusal(json.dumps(d)).field, _refusal(json.dumps(d)).rule) == ("description", "size")
+    twice = '{"schema": "composeio.media/2", "schema": "composeio.media/2", "live": true}'
+    assert _refusal(twice).rule == "duplicate-key"
+    assert _refusal(b'{"schema": "composeio.media/2", "x": "\xff"}').rule == "utf-8"
+    assert _refusal('{"schema": "composeio.media/2",').rule == "json"
+    assert _refusal(json.dumps(golden() | {"schema": "composeio.media/2"})).rule == "schema"   # the control
 
 
 def test_a_missing_schema_is_still_a_missing_key():
