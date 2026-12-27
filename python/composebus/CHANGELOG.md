@@ -36,7 +36,7 @@ transport sets the delivery marks below, which 0.1.6 ignores (there two overlapp
   `composebus.peer` module's `CriticalAckOrigin.publish_critical` and its retries; a copy that a marking transport sends for
   a pattern when the connector was attached after the subscription; a STATE for a name whose change subscriber raises.
 
-  Other paths are not specified in 0.1.7; a later release delivers receipts from one place (D26).
+  Other paths are not specified in 0.1.7; a later release delivers receipts from one place.
 - The delivery marks `BusMessage.delivered_for` (the subscriptions of the receiving bus a copy is for, a frozenset of
   exact names and patterns, or None for all) and `BusMessage.for_bus` (False on a copy that serves only those). A
   transport that receives one copy of a publish per matching subscription (composeio's MQTT transport routes each copy

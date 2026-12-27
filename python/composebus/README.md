@@ -167,7 +167,7 @@ to every computer that can reach it, and a warning in the log says so. Do that o
   and its retries; a copy that a marking transport sends for a pattern when the connector was attached after the
   subscription; a STATE for a name whose change subscriber raises.
 
-  Other paths are not specified in 0.1.7; a later release delivers receipts from one place (D26).
+  Other paths are not specified in 0.1.7; a later release delivers receipts from one place.
 - A pattern subscriber is called once for each publish meant for it, where the transport says which subscriptions a copy is
   for, and is given the value it last saw as `old`, so a change reaches it as (new, old), never as (new, new).
 - `subscribe`, `subscribe_receipts` and `subscribe_pattern` return False: a subscriber that joins a name the bus already
