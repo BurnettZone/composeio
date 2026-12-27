@@ -52,8 +52,7 @@ EXCEPTIONS = [
 ]
 EX_SIZE = 1
 EX_LONG_KEY = 2
-#: The texts of cases_long_keys whose repeat only Python sees; filled by that function.
-LONG_KEY_DIFFERENT: set = set()
+LONG_KEY_BYTES = 96   # a key of this many decoded bytes or more does not fit the board's buffers (96 bytes with the terminator)
 
 
 class Raw(str):
@@ -157,10 +156,84 @@ def expectation(raw: bytes, answer: Answer) -> tuple:
     """(word the firmware must give, exception number)."""
     if len(raw) > MAX_TEXT:
         return "unsupported", EX_SIZE
-    cases_long_keys()
-    if raw in LONG_KEY_DIFFERENT:
-        return "unsupported", EX_LONG_KEY
+    other = _without_long_key_repeat(raw)
+    if other is not None and other.word != answer.word:
+        return other.word, EX_LONG_KEY
     return answer.word, 0
+
+
+_JSON_WHITE = " \t\r\n"
+
+
+def _json_tokens(s: str):
+    """(character, start, end, value) of every structural character and string of the JSON text s; value is the decoded string."""
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if c == '"':
+            try:
+                value, end = json.decoder.scanstring(s, i + 1)
+            except json.JSONDecodeError:
+                return
+            yield c, i, end, value
+            i = end
+            continue
+        if c in "{}[],:":
+            yield c, i, i + 1, None
+        elif c not in _JSON_WHITE:
+            while i < len(s) and s[i] not in _JSON_WHITE + ',:]}"':
+                i += 1
+            continue
+        i += 1
+
+
+def _is_long_repeat(keys: dict, value: str, spelled: str) -> bool:
+    """Does this key, of LONG_KEY_BYTES or more, repeat one that the object has under another spelling?  Otherwise remember it."""
+    if len(value.encode("utf-8", "surrogatepass")) >= LONG_KEY_BYTES and keys.get(value, spelled) != spelled:
+        return True
+    keys.setdefault(value, spelled)
+    return False
+
+
+def _long_key_step(stack: list, token: tuple, s: str):
+    """One token of the text; (start, end) of a long key repeated by another spelling, or None.  An open object is [keys, expecting a key]."""
+    c, start, end, value = token
+    top = stack[-1] if stack else None
+    if c == "{":
+        stack.append([{}, True])
+    elif c == "[":
+        stack.append(None)
+    elif c in "}]" and stack:
+        stack.pop()
+    elif c in ",:" and top is not None:
+        top[1] = c == ","
+    elif c == '"' and top is not None and top[1] and _is_long_repeat(top[0], value, s[start:end]):
+        return start, end
+    return None
+
+
+def _long_key_repeat(raw: bytes):
+    """The place (start, end) of the second spelling of a key of LONG_KEY_BYTES or more that an object repeats under another spelling, or None."""
+    try:
+        s = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    stack: list = []
+    for token in _json_tokens(s):
+        found = _long_key_step(stack, token, s)
+        if found:
+            return found
+    return None
+
+
+def _without_long_key_repeat(raw: bytes):
+    """What the board says about a text whose only repeat is a long key spelled another way: Python's answer to the text with that second key
+    made another key (it is not compared, so it is not seen as repeated).  None when the text has no such repeat."""
+    found = _long_key_repeat(raw)
+    if found is None:
+        return None
+    s = raw.decode("utf-8")
+    return python_answer((s[:found[1] - 1] + "Z" + s[found[1] - 1:]).encode("utf-8"), ENVS[0])
 
 
 # ---------------------------------------------------------------- the cases
@@ -572,10 +645,7 @@ def cases_long_keys() -> list:
         for label, k1, k2, repeated in (("plain twice", plain, plain, True), ("escape second", plain, esc, True), ("escape first", esc, plain, True),
                                         ("escape twice", esc, esc, True), ("other key", plain, plain[:-1] + "b", False),
                                         ("other key by escape", plain, plain[:-1] + tail, False)):
-            text = '{"schema":"x","%s":1,"%s":2}' % (k1, k2)
-            out.append(case(f"foreign schema, key of {n}, {label}", text))
-            if repeated and n >= 96 and label in ("escape second", "escape first"):
-                LONG_KEY_DIFFERENT.add(text.encode())
+            out.append(case(f"foreign schema, key of {n}, {label}", '{"schema":"x","%s":1,"%s":2}' % (k1, k2)))
     return out
 
 
