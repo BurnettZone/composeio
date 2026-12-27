@@ -13,9 +13,13 @@ palette of the composer, so a scene cannot name it yet; Python code builds it wi
 
 What the widget accepts from the bus, and what it does with it:
 
+* The description is read by ``composeio.media.MediaDescriptor.parse`` (the media lane's own parser), so
+  every rule of that parser holds here: a description it refuses is "bad" and the widget keeps what it had;
+  only a ``schema`` other than ``composeio.media/1`` is "unsupported".  The variant is chosen by
+  ``composeio.media.choose_variant``, after the variants whose address this widget forbids are dropped.
 * Address: ``http://`` only, with a numeric IPv4 address (four decimal parts, no leading zeros) or a
-  ``.local`` name.  Any other scheme, name or form (one number, hex, octal, short forms, IPv6) is refused:
-  the description is then "unsupported".  A description comes from the bus, so no value of it may lead a
+  ``.local`` name.  A variant with any other scheme, name or form (one number, hex, octal, short forms, IPv6)
+  is not played; when no variant is left the description is "unsupported".  A description comes from the bus, so no value of it may lead a
   display out of the home network: the address, or every address the name resolves to, must lie in
   127/8, 10/8, 172.16/12, 192.168/16 or 169.254/16.  0.0.0.0, 255.255.255.255, multicast and public
   addresses are refused.  Each attempt resolves a name once, checks the answer, and connects to that
@@ -28,8 +32,9 @@ What the widget accepts from the bus, and what it does with it:
   call returns (at most one is out at a time for a feed).  Proxy settings of the environment are not
   used (``http.client`` does not read them).  Redirects are not followed (a 3xx answer counts as a failed
   attempt), so the host a description names is the only host asked.
-* Of the variants this tier can play, the one with the largest area wins, then the highest ``max_fps``
-  (a missing or wrong rate counts as the lowest), then the earliest in the list.  A new description that
+* Of the variants this tier can play (jpeg over http-mjpeg, at most 1024 by 1024 pixels and 240 frames a
+  second, a frame limit the library allows, an address above), the one with the largest area wins, then the
+  highest ``max_fps``, then the earliest in the list.  A new description that
   differs in any key of the chosen variant (also only in the frame limit) ends the running feed, forgets its
   picture and starts a new feed; an equal one changes nothing.
 * Reading is bounded: a header line, the number of header lines, a part's size (at most
@@ -48,9 +53,8 @@ What the widget accepts from the bus, and what it does with it:
   runs to its own limit (``CONNECT_SECONDS``, 3 s) before the feed's thread ends.  A name that is still
   resolving does not hold the feed's thread: that thread ends at once, and the resolver's own thread (the
   system call cannot be interrupted) ends when the call returns.
-* The description's ``live`` must be true or false (the description of the media lane is not part of this
-  repository yet; this widget asks it of any description: a missing or other value makes the whole
-  description 'bad', and the widget keeps what it had).  With ``live`` false
+* The description's ``live`` must be true or false (a missing or other value makes the whole description
+  'bad', and the widget keeps what it had).  With ``live`` false
   the producer says the stream is not running: no connection is made, and the lane is 'no_signal' (black).
   When it turns true the widget connects; when it turns false the running feed ends and its picture is
   forgotten.
@@ -81,8 +85,8 @@ What the widget accepts from the bus, and what it does with it:
 
 from __future__ import annotations
 
+import dataclasses
 import http.client
-import json
 import math
 import re
 import socket
@@ -92,11 +96,14 @@ import weakref
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from ...media import (Envelope, MediaDescriptor, MediaDescriptorError, MediaVariant,
+                      choose_variant as shared_choose_variant)
 from ..canvas import PIXEL_RGB565BE, Canvas, PixelRows, Size
 from ..widget import Constraints, Rect, Widget
 
-MIN_DIM, MAX_DIM = 16, 1024         # the picture sizes a description may promise
-MAX_DESCRIPTION = 1024              # bytes; a larger description is refused as unsupported
+MAX_DIM = 1024                      # the largest picture side this tier plays
+MAX_FPS = 240                       # the library's own limit on a variant's rate
+MAX_FRAME_BYTES = 16777216          # the library's own limit on a variant's frame size
 MAX_PICTURE = 262144                # bytes of one JPEG, at most
 MAX_LINE = 1024                     # bytes of one header line
 MAX_HEADERS = 16                    # header lines of one part
@@ -168,103 +175,65 @@ def resolve_ipv4(host: str, port: int) -> List[str]:
     return [info[4][0] for info in infos if info[0] == socket.AF_INET]
 
 
-def _load_description(description: Any) -> Tuple[str, Optional[Dict[str, Any]]]:
-    """('ok', object) | ('gone', None) | ('bad', None) | ('unsupported', None)."""
+def _is_gone(description: Any) -> bool:
+    """None, an empty or ``null`` or ``{}`` text (spaces round it allowed; bytes are read as UTF-8) and an
+    empty object all say the same thing: there is no description now."""
     if description is None:
-        return "gone", None
-    size = None
+        return True
     if isinstance(description, (bytes, bytearray)):
-        size = len(description)
         description = bytes(description).decode("utf-8", "replace")
     if isinstance(description, str):
-        size = len(description.encode("utf-8", "surrogatepass")) if size is None else size
-        if size > MAX_DESCRIPTION:
-            return "unsupported", None
-        text = description.strip()
-        if text in ("", "null", "{}"):
-            return "gone", None
-        try:
-            description = json.loads(text)
-        except (ValueError, RecursionError):
-            return "bad", None
-    if not isinstance(description, dict):
-        return "bad", None
-    if not description:
-        return "gone", None
-    if description.get("schema") != "composeio.media/1":
-        return "unsupported", None
-    return "ok", description
+        return description.strip() in ("", "null", "{}")
+    return isinstance(description, dict) and not description
 
 
-def _is_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
+def _address_allowed_here(variant: MediaVariant) -> bool:
+    """This widget's own rule about where it may connect.  An http-mjpeg variant must name ``http://`` and a
+    numeric address in a private range, or a ``.local`` name (checked again at each connect).  A variant of
+    another kind is not judged here: the library's envelope refuses it."""
+    transport = variant.transport
+    if transport.kind != "http-mjpeg":
+        return True
+    parsed = parse_http_url(transport.url)
+    return parsed is not None and (not _NUMERIC.fullmatch(parsed[0]) or address_allowed(parsed[0]))
 
 
-def _usable(v: Dict[str, Any], cap: int) -> Optional[Dict[str, Any]]:
-    """The variant as the widget keeps it, or None if this tier cannot play it."""
-    t = v.get("transport")
-    if v.get("codec") != "jpeg" or not isinstance(t, dict) or t.get("kind") != "http-mjpeg":
-        return None
-    w, h, mb = v.get("width"), v.get("height"), v.get("max_frame_bytes")
-    if not (_is_int(w) and _is_int(h) and MIN_DIM <= w <= MAX_DIM and MIN_DIM <= h <= MAX_DIM):
-        return None
-    if not _is_int(mb) or mb < 1 or (cap and mb > cap):
-        return None
-    parsed = parse_http_url(t.get("url"))
-    if parsed is None or (_NUMERIC.fullmatch(parsed[0]) and not address_allowed(parsed[0])):
-        return None
-    return {"id": v.get("id"), "width": w, "height": h, "host": parsed[0], "port": parsed[1],
-            "path": parsed[2], "max_frame_bytes": mb}
-
-
-def _rate(v: Dict[str, Any]) -> float:
-    """The variant's ``max_fps`` (above 0, at most 240); a missing or wrong one is the lowest rate."""
-    r = v.get("max_fps")
-    if isinstance(r, (int, float)) and not isinstance(r, bool) and math.isfinite(r) and 0 < r <= 240:
-        return float(r)
-    return -math.inf
-
-
-def _best_variant(variants: List[Dict[str, Any]], cap: int) -> Optional[Dict[str, Any]]:
-    """The playable variant with the largest area, then the highest rate, then the earliest; or None."""
-    best, best_key = None, None
-    for i, v in enumerate(variants):
-        found = _usable(v, cap)
-        if found is None:
-            continue
-        key = (found["width"] * found["height"], _rate(v), -i)
-        if best_key is None or key > best_key:
-            best, best_key = found, key
-    return best
+def _feed_variant(variant: MediaVariant) -> Dict[str, Any]:
+    """The variant as the widget keeps it: what the feed is built from, and what decides 'same'."""
+    host, port, path = parse_http_url(variant.transport.url) or ("", 0, "")
+    return {"id": variant.id, "width": variant.width, "height": variant.height, "host": host,
+            "port": port, "path": path, "max_frame_bytes": variant.max_frame_bytes}
 
 
 def choose_variant(description: Any, max_frame_bytes: int = 0) -> Tuple[str, Optional[Dict[str, Any]]]:
     """('ok', variant) | ('stopped', variant) | ('unsupported', None) | ('gone', None) | ('bad', None).
 
-    This chooser is the widget's own for now: the media library's shared chooser is not part of this
-    repository yet, and once it is, this one is to give way to it.
+    The description is read by ``composeio.media.MediaDescriptor.parse`` and the variant is chosen by
+    ``composeio.media.choose_variant``; this function adds only what is the widget's own.
 
-    'stopped' is a description whose ``live`` is false (the producer says the stream is not running) with a
-    variant this tier can play.  ``live`` must be true or false: a missing or other value is 'bad'.
+    * 'gone': None, an empty text, ``null``, ``{}`` or an empty object; this is looked at first.
+    * 'unsupported': a ``schema`` other than ``composeio.media/1``; or no variant is left that this tier can
+      play.  The variants it can play are jpeg over http-mjpeg, 1024 by 1024 pixels at most, 240 frames a
+      second at most, a frame limit within ``max_frame_bytes`` (the library's largest, 16777216, when that is
+      0), and an address this widget accepts: variants whose address it forbids are dropped BEFORE the
+      choice, so a public address can never win over a private one.
+    * 'bad': any other refusal of the description by the library.
+    * 'ok', or 'stopped' when ``live`` is false (the producer says the stream is not running).
 
-    Of the variants this tier can play (jpeg over http-mjpeg, an address it accepts, a size inside the
-    limits, a frame size inside ``max_frame_bytes`` when that is not 0) the one with the largest area wins,
-    then the highest ``max_fps``, then the earliest in the list."""
-    status, desc = _load_description(description)
-    if status != "ok" or desc is None:
-        return status, None
-    live = desc.get("live")
-    if not isinstance(live, bool):
-        return "bad", None
-    variants = desc.get("variants")
-    if not isinstance(variants, list) or not 1 <= len(variants) <= 8:
-        return "bad", None
-    if not all(isinstance(v, dict) for v in variants):
-        return "bad", None
-    best = _best_variant(variants, max_frame_bytes)
-    if best is None:
+    Of the variants that fit, the largest area wins, then the highest ``max_fps``, then the earliest."""
+    if _is_gone(description):
+        return "gone", None
+    try:
+        parsed = MediaDescriptor.parse(description)
+    except MediaDescriptorError as exc:
+        return ("unsupported" if exc.rule == "schema" else "bad"), None
+    kept = tuple(v for v in parsed.variants if _address_allowed_here(v))
+    envelope = Envelope({"jpeg"}, MAX_DIM, MAX_DIM, MAX_FPS, max_frame_bytes or MAX_FRAME_BYTES,
+                        {"http-mjpeg"})
+    chosen = shared_choose_variant(dataclasses.replace(parsed, variants=kept), envelope).variant
+    if chosen is None:
         return "unsupported", None
-    return ("ok" if live else "stopped"), best
+    return ("ok" if parsed.live else "stopped"), _feed_variant(chosen)
 
 
 # -- the picture ------------------------------------------------------------------------------------------
