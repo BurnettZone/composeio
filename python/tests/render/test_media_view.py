@@ -600,6 +600,38 @@ def test_the_gone_forms_are_looked_at_first():
         assert choose_variant(gone) == ("gone", None), gone
 
 
+def test_an_empty_object_or_null_is_gone_with_any_json_white_space(feeds):
+    spaces = (" ", "\t", "\n", "\r", " \r\n\t ")
+    forms = ["{%s}" % s for s in spaces] + ["%s{}%s" % (s, s) for s in spaces] + ["%snull%s" % (s, s) for s in spaces]
+    forms += ["{ \n }", " \n{\t}\r ", "\r\n", "{" + " " * 100000 + "}"]
+    for text in forms:
+        assert choose_variant(text) == ("gone", None), repr(text[:20])
+        assert choose_variant(text.encode("utf-8")) == ("gone", None), repr(text[:20])
+        assert choose_variant(bytearray(text.encode("utf-8"))) == ("gone", None), repr(text[:20])
+
+
+def test_text_that_only_looks_empty_is_bad_not_gone():
+    for text in ("{}x", "x{}", "{ , }", "{,}", "nullx", "null null", "[ ]", "[]", "{ } {}", "{}{}", "{ \x0b}",
+                 "{\u00a0}", "{ \"a\": 1 }", "nul l", "{ } ,", "NULL", "{" + " " * 100000 + "x}"):
+        for value in (text, text.encode("utf-8")):
+            assert choose_variant(value)[0] == "bad", repr(text[:20])
+
+
+def test_a_running_feed_ends_when_the_description_becomes_an_empty_object_with_a_space(feeds):
+    for empty in ("{ }", "{\n}", b"{ }"):
+        f = feeds(still(jpeg()))
+        w = feeds.widget(f, **LONG)
+        try:
+            assert live(w)
+            running = w._box.feed
+            assert w.on_descriptor(empty) == "gone"
+            assert w.lane == "no_bus" and w._box.feed is None
+            running.join(DEADLINE)
+            assert not running.is_alive()
+        finally:
+            w.stop(2.0)
+
+
 def test_addresses_are_dropped_before_the_choice_so_a_public_one_never_wins_or_plays():
     public = dotted(8, 8, 8, 8)
     big_public = variant("pub", 1000, 1000, fps=60, url=f"http://{public}/f")

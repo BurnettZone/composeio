@@ -175,15 +175,21 @@ def resolve_ipv4(host: str, port: int) -> List[str]:
     return [info[4][0] for info in infos if info[0] == socket.AF_INET]
 
 
+# JSON white space is these four characters and no others.  Written so that no part of it can be matched in
+# two ways, so a long run of spaces is read once.
+_GONE_TEXT = re.compile(r"[ \t\n\r]*(?:(?:null|\{[ \t\n\r]*\})[ \t\n\r]*)?")
+
+
 def _is_gone(description: Any) -> bool:
-    """None, an empty or ``null`` or ``{}`` text (spaces round it allowed; bytes are read as UTF-8) and an
-    empty object all say the same thing: there is no description now."""
+    """None, an empty object, and a text that is empty, ``null`` or an empty object ``{}`` as JSON: JSON white
+    space may stand before and after it and inside the braces (bytes are read as UTF-8).  All say the same
+    thing: there is no description now.  Text that only looks like one of them (``{}x``, ``[ ]``) is not."""
     if description is None:
         return True
     if isinstance(description, (bytes, bytearray)):
         description = bytes(description).decode("utf-8", "replace")
     if isinstance(description, str):
-        return description.strip() in ("", "null", "{}")
+        return _GONE_TEXT.fullmatch(description) is not None
     return isinstance(description, dict) and not description
 
 
@@ -211,7 +217,8 @@ def choose_variant(description: Any, max_frame_bytes: int = 0) -> Tuple[str, Opt
     The description is read by ``composeio.media.MediaDescriptor.parse`` and the variant is chosen by
     ``composeio.media.choose_variant``; this function adds only what is the widget's own.
 
-    * 'gone': None, an empty text, ``null``, ``{}`` or an empty object; this is looked at first.
+    * 'gone': None, an empty text, ``null``, ``{}`` (JSON white space allowed round it and inside the braces)
+      or an empty object; this is looked at first.
     * 'unsupported': a ``schema`` other than ``composeio.media/1``; or no variant is left that this tier can
       play.  The variants it can play are jpeg over http-mjpeg, 1024 by 1024 pixels at most, 240 frames a
       second at most, a frame limit within ``max_frame_bytes`` (the library's largest, 16777216, when that is
