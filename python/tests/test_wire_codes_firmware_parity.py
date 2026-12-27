@@ -50,6 +50,9 @@ CASES = [
     # media_view widget's address rules are the oracle, over a few hundred descriptions.
     ("python/scripts/gen_mv_desc_corpus_header.py",
      "cyd/test/mv_desc_corpus_generated.h"),
+    # The media lane's frame header: composebus.media writes and reads it, the golden files of spec 108 are in it.
+    ("python/scripts/gen_mv_frame_golden_header.py",
+     "cyd/test/mv_frame_golden_generated.h"),
 ]
 
 
