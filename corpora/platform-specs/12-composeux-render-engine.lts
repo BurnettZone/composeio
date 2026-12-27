@@ -440,8 +440,8 @@ The platform backend implements these drawing functions. All coordinates are in 
 
 - when: blit_rows is called on a canvas whose save() and restore() cover the fill colour and the shadow, after the caller set a shadow and a fill colour, and then the caller draws
 - then: the caller's shadow is still set and the caller's fill colour is back; the picture shows no shadow of its own
-- x-test: EMPTY: no test checks this scenario. Two tests were looked at and neither is named. test_a_shadow_the_caller_set_does_not_show runs only through `SkiaCanvas.blit_rows` (on the Skia canvas and on a subclass of it), which keeps the paint itself, so it never reaches the default. test_a_backend_that_saves_paint_gets_the_callers_shadow_and_colour_back runs a subclass of the Skia canvas and never asserts the fill colour after the call, so it cannot fail for this scenario.
-- x-test-gap: no test runs the default `blit_rows` on a canvas whose `save()` covers the paint and asserts the fill colour after. Run by hand on such a canvas, the default keeps the shadow and the fill colour, and on a plain Skia canvas it loses both; no test records either.
+- x-test: python/tests/render/test_canvas_blit_rows.py::test_the_default_on_a_canvas_whose_save_covers_the_paint_gives_it_back (the generic default, called as `Canvas.blit_rows_default` on a subclass of the Skia canvas whose save() and restore() cover the paint: the fill colour and the shadow are the caller's afterwards). Two older tests were looked at and are not this scenario: test_a_shadow_the_caller_set_does_not_show runs only through `SkiaCanvas.blit_rows`, which keeps the paint itself; test_a_backend_that_saves_paint_gets_the_callers_shadow_and_colour_back never asserts the fill colour after the call
+- x-test-gap: none: test_the_default_on_a_canvas_whose_save_covers_the_paint_gives_it_back asserts the fill colour and the shadow after the call, on a canvas whose save() covers them
 - part-of: [REQ-R-DRAW-BLIT-ROWS-SAVE-RULE]
 
 #### [SCEN-R-DRAW-BLIT-ROWS-SKIA-PAINT-KEPT] The paint on the Skia canvas
@@ -449,7 +449,7 @@ The platform backend implements these drawing functions. All coordinates are in 
 - when: blit_rows is called on the Skia canvas, at save depth 0, 1 and 9, after the caller set a fill colour, a shadow, a gradient, or a gradient with a shadow; also when a draw call fails half way, and when the call is refused for bad input
 - then: the caller's fill colour, shadow and gradient are back and draw as before; the picture has no gradient of its own; the Skia save count is as it was
 - x-test: python/tests/render/test_canvas_blit_rows.py::test_the_skia_canvas_gives_back_the_callers_fill_colour_shadow_and_gradient_after_a_blit; python/tests/render/test_canvas_blit_rows.py::test_the_callers_paint_is_back_also_when_a_draw_call_fails_half_way; python/tests/render/test_canvas_blit_rows.py::test_a_blit_that_is_refused_leaves_the_paint_too; python/tests/render/test_canvas_blit_rows.py::test_a_gradient_the_caller_set_is_not_the_pictures; python/tests/render/test_canvas_blit_rows.py::test_the_save_stack_is_as_it_was
-- x-test-gap: no test calls blit_rows_default on a canvas that inherits it and whose save() does not cover the paint, to show the limit; the limit is the text of python/composeio/render/canvas.py:883-891
+- x-test-gap: none for the limit: python/tests/render/test_canvas_blit_rows.py::test_the_default_on_a_canvas_whose_save_does_not_cover_the_paint_leaves_the_pictures_paint calls `Canvas.blit_rows_default` on a Skia canvas, whose save() does not cover the paint, and shows the limit (the fill colour is the picture's last colour and the shadow is cleared); the limit is the text of python/composeio/render/canvas.py:883-891
 - part-of: [REQ-R-DRAW-BLIT-ROWS-SAVE-RULE]
 
 ### [REQ-R-DRAW-SAVE-DEPTH-CPP] Save depth on the C++ canvases
