@@ -1,0 +1,713 @@
+/*
+ * mv_core.cpp -- see mv_core.h.  Pure C++, no allocation.
+ */
+#include "mv_core.h"
+
+#include "bus_json_text.h"
+#include "net_url.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+/* ------------------------------------------------------------------ */
+/* Reading the JSON text                                               */
+/* ------------------------------------------------------------------ */
+namespace {
+
+void ws(const char*& p) { while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p; }
+
+bool starts(const char* p, const char* word) { return !strncmp(p, word, strlen(word)); }
+
+/* The end of the string literal that begins at p (a quote): the character after its closing quote.  Checks the
+ * grammar only (no raw control character, every escape one JSON has); the text is read by bus_json_read.  nullptr if
+ * it does not end or is not well formed. */
+const char* lit_end(const char* p) {
+    if (*p != '"') return nullptr;
+    ++p;
+    for (;;) {
+        const unsigned char c = (unsigned char)*p;
+        if (c < 0x20) return nullptr;                    /* also the end of the text */
+        ++p;
+        if (c == '"') return p;
+        if (c != '\\') continue;
+        const char e = *p;
+        if (e == 'u') {
+            ++p;
+            for (int i = 0; i < 4; ++i, ++p)
+                if (bus_hex_digit(*p) < 0) return nullptr;
+        } else if (e && strchr("\"\\/bfnrt", e)) {
+            ++p;
+        } else {
+            return nullptr;
+        }
+    }
+}
+
+/* The end of the number (or of NaN, Infinity, -Infinity) at p.  *integer: no fraction and no exponent. */
+const char* num_end(const char* p, bool* integer) {
+    *integer = false;
+    if (starts(p, "NaN")) return p + 3;
+    if (starts(p, "Infinity")) return p + 8;
+    if (starts(p, "-Infinity")) return p + 9;
+    const char* q = p;
+    if (*q == '-') ++q;
+    if (*q == '0') ++q;
+    else if (*q >= '1' && *q <= '9') { while (*q >= '0' && *q <= '9') ++q; }
+    else return nullptr;
+    *integer = true;
+    if (*q == '.') {
+        ++q;
+        if (!(*q >= '0' && *q <= '9')) return nullptr;
+        while (*q >= '0' && *q <= '9') ++q;
+        *integer = false;
+    }
+    if (*q == 'e' || *q == 'E') {
+        ++q;
+        if (*q == '+' || *q == '-') ++q;
+        if (!(*q >= '0' && *q <= '9')) return nullptr;
+        while (*q >= '0' && *q <= '9') ++q;
+        *integer = false;
+    }
+    return q;
+}
+
+/* two string literals that spell the same text */
+bool same_key(const char* a, const char* b) {
+    const char* ae = lit_end(a);
+    const char* be = lit_end(b);
+    if (!ae || !be) return false;
+    const bool plain = !memchr(a, '\\', (size_t)(ae - a)) && !memchr(b, '\\', (size_t)(be - b));
+    if (plain) return ae - a == be - b && !memcmp(a, b, (size_t)(ae - a));
+    char x[96], y[96];
+    if (bus_json_read(a, x, sizeof x) == BusJsonRead::Ok && bus_json_read(b, y, sizeof y) == BusJsonRead::Ok) return !strcmp(x, y);
+    return ae - a == be - b && !memcmp(a, b, (size_t)(ae - a));    /* a key too long to compare decoded: by its spelling */
+}
+
+const char* skip_value(const char* p, int depth, const char** schema_at);
+
+/* Is the key at `key` one that an earlier member of the object that begins at `obj` already has? */
+bool key_seen(const char* obj, const char* key) {
+    const char* p = obj + 1;
+    for (;;) {
+        ws(p);
+        if (p == key) return false;
+        const char* k = p;
+        p = lit_end(p);
+        if (!p) return false;
+        ws(p);
+        ++p;                                                   /* the colon */
+        if (same_key(k, key)) return true;
+        p = skip_value(p, 1, nullptr);                         /* these were read before: they are well formed */
+        if (!p) return false;
+        ws(p);
+        ++p;                                                   /* the comma */
+    }
+}
+
+/* The end of the object that begins at p.  At the top (schema_at not null) the place of the value of "schema". */
+const char* skip_object(const char* p, int depth, const char** schema_at) {
+    const char* const obj = p;
+    ++p;
+    ws(p);
+    if (*p == '}') return p + 1;
+    for (;;) {
+        ws(p);
+        const char* const key = p;
+        p = lit_end(p);
+        if (!p) return nullptr;
+        ws(p);
+        if (*p != ':') return nullptr;
+        ++p;
+        ws(p);
+        if (key_seen(obj, key)) return nullptr;
+        if (schema_at) {
+            char k[8];
+            if (bus_json_read(key, k, sizeof k) == BusJsonRead::Ok && !strcmp(k, "schema")) *schema_at = p;
+        }
+        p = skip_value(p, depth + 1, nullptr);
+        if (!p) return nullptr;
+        ws(p);
+        if (*p == ',') { ++p; continue; }
+        return *p == '}' ? p + 1 : nullptr;
+    }
+}
+
+const char* skip_array(const char* p, int depth) {
+    ++p;
+    ws(p);
+    if (*p == ']') return p + 1;
+    for (;;) {
+        p = skip_value(p, depth + 1, nullptr);
+        if (!p) return nullptr;
+        ws(p);
+        if (*p == ',') { ++p; ws(p); continue; }
+        return *p == ']' ? p + 1 : nullptr;
+    }
+}
+
+/* The end of the JSON value at p (after white space), or nullptr if it is not well formed.  The only recursion. */
+const char* skip_value(const char* p, int depth, const char** schema_at) {
+    ws(p);
+    switch (*p) {
+    case '"': return lit_end(p);
+    case '{': return depth > kMvJsonDepth ? nullptr : skip_object(p, depth, schema_at);   /* the top object is level 1 */
+    case '[': return depth > kMvJsonDepth ? nullptr : skip_array(p, depth);
+    case 't': return starts(p, "true") ? p + 4 : nullptr;
+    case 'f': return starts(p, "false") ? p + 5 : nullptr;
+    case 'n': return starts(p, "null") ? p + 4 : nullptr;
+    default: { bool integer; return num_end(p, &integer); }
+    }
+}
+
+}  // namespace
+
+/* ------------------------------------------------------------------ */
+/* The checks of a url (spec 108, IF-MEDIA-VARIANT), as media.py makes them */
+/* ------------------------------------------------------------------ */
+namespace {
+
+constexpr size_t kUrlChars = 512;
+
+/* a character that NFKC turns into one of / ? # @ : (urlsplit refuses such a host part) */
+bool nfkc_delimiter(uint32_t cp) {
+    static const uint32_t kList[] = {0x2047, 0x2048, 0x2049, 0x2100, 0x2101, 0x2105, 0x2106, 0x2a74, 0xfe13, 0xfe16,
+                                     0xfe55, 0xfe56, 0xfe5f, 0xfe6b, 0xff03, 0xff0f, 0xff1a, 0xff1f, 0xff20};
+    for (uint32_t c : kList)
+        if (c == cp) return true;
+    return false;
+}
+
+/* the code point at s (well-formed UTF-8: the text was checked) and its length */
+uint32_t code_point(const char* s, size_t* len) {
+    const unsigned char c = (unsigned char)s[0];
+    if (c < 0x80) { *len = 1; return c; }
+    if (c < 0xE0) { *len = 2; return ((uint32_t)(c & 0x1F) << 6) | (s[1] & 0x3F); }
+    if (c < 0xF0) { *len = 3; return ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(s[1] & 0x3F) << 6) | (s[2] & 0x3F); }
+    *len = 4;
+    return ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(s[1] & 0x3F) << 12) | ((uint32_t)(s[2] & 0x3F) << 6) | (s[3] & 0x3F);
+}
+
+/* a control character as Unicode names it (category Cc): C0, DEL and C1 */
+bool has_control(const char* s) {
+    for (; *s; ++s) {
+        const unsigned char c = (unsigned char)*s;
+        if (c < 0x20 || c == 0x7F) return true;
+        if (c == 0xC2 && (unsigned char)s[1] >= 0x80 && (unsigned char)s[1] <= 0x9F) return true;
+    }
+    return false;
+}
+
+bool all_hex(const char* s, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        if (bus_hex_digit(s[i]) < 0) return false;
+    return n > 0;
+}
+
+/* an IPv4 address as ipaddress reads it: four parts, no leading zero, none above 255 */
+bool ipv4_text(const char* s, size_t n) {
+    int parts = 0;
+    size_t i = 0;
+    while (i <= n) {
+        size_t j = i;
+        int v = 0;
+        while (j < n && s[j] >= '0' && s[j] <= '9' && j - i < 4) { v = v * 10 + (s[j] - '0'); ++j; }
+        const size_t digits = j - i;
+        if (!digits || digits > 3 || (digits > 1 && s[i] == '0') || v > 255) return false;
+        ++parts;
+        if (j == n) break;
+        if (s[j] != '.') return false;
+        i = j + 1;
+        if (i == n) return false;
+    }
+    return parts == 4;
+}
+
+/* the text between the brackets of a host: IPvFuture, or an IPv6 address with an optional scope (Python's ipaddress) */
+bool bracket_host_ok(const char* h, size_t n) {
+    if (n && h[0] == 'v') {                                    /* v<hex>.<anything> */
+        size_t i = 1;
+        while (i < n && bus_hex_digit(h[i]) >= 0) ++i;
+        return i > 1 && i + 1 < n && h[i] == '.';
+    }
+    const char* pct = (const char*)memchr(h, '%', n);
+    if (pct) {
+        const size_t scope = n - (size_t)(pct - h) - 1;
+        if (!scope || memchr(pct + 1, '%', scope) || memchr(pct + 1, '/', scope)) return false;
+        n = (size_t)(pct - h);
+    }
+    const char* g[12];                                         /* the groups between colons */
+    size_t gl[12];
+    int ng = 0;
+    size_t start = 0;
+    for (size_t i = 0; i <= n; ++i) {
+        if (i < n && h[i] != ':') continue;
+        if (ng == 11) return false;
+        g[ng] = h + start; gl[ng] = i - start; ++ng;
+        start = i + 1;
+    }
+    if (ng < 3) return false;
+    if (memchr(g[ng - 1], '.', gl[ng - 1])) {                  /* an IPv4 tail is two groups */
+        if (!ipv4_text(g[ng - 1], gl[ng - 1])) return false;
+        g[ng - 1] = "1"; gl[ng - 1] = 1;
+        g[ng] = "1"; gl[ng] = 1;
+        ++ng;
+    }
+    if (ng > 9) return false;
+    int skip = -1, hi = ng, lo = 0;
+    for (int i = 1; i < ng - 1; ++i)
+        if (!gl[i]) { if (skip >= 0) return false; skip = i; }
+    if (skip >= 0) {
+        hi = skip;
+        lo = ng - skip - 1;
+        if (!gl[0] && --hi) return false;
+        if (!gl[ng - 1] && --lo) return false;
+        if (8 - (hi + lo) < 1) return false;
+    } else if (ng != 8 || !gl[0] || !gl[ng - 1]) {
+        return false;
+    }
+    for (int i = 0; i < hi; ++i)
+        if (gl[i] > 4 || !all_hex(g[i], gl[i])) return false;
+    for (int i = ng - lo; i < ng; ++i)
+        if (gl[i] > 4 || !all_hex(g[i], gl[i])) return false;
+    return true;
+}
+
+/* A query key as Python reads it: percent-decoded, '+' a space, then lower case.  The one non-ASCII character whose
+ * lower case is ASCII is U+212A KELVIN SIGN, a k. */
+bool query_key_denied(const char* k, size_t n) {
+    static const char* const kDeny[] = {"password", "passwd", "pwd", "secret", "token", "apikey", "api_key",
+                                        "access_token", "auth", "key", "user", "username", "login"};
+    char t[16];
+    size_t m = 0;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)k[i];
+        if (c == '+') {
+            c = ' ';
+        } else if (c == '%' && i + 2 < n && bus_hex_digit(k[i + 1]) >= 0 && bus_hex_digit(k[i + 2]) >= 0) {
+            c = (unsigned char)(bus_hex_digit(k[i + 1]) * 16 + bus_hex_digit(k[i + 2]));
+            i += 2;
+        }
+        if (m >= sizeof t) return false;                       /* longer than every key of the list */
+        t[m++] = (char)c;
+    }
+    char u[16];
+    size_t w = 0;
+    for (size_t i = 0; i < m; ++i) {
+        unsigned char c = (unsigned char)t[i];
+        if (c == 0xE2 && i + 2 < m && (unsigned char)t[i + 1] == 0x84 && (unsigned char)t[i + 2] == 0xAA) { c = 'k'; i += 2; }
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+        u[w++] = (char)c;
+    }
+    for (const char* d : kDeny)
+        if (w == strlen(d) && !memcmp(u, d, w)) return true;
+    return false;
+}
+
+}  // namespace
+
+namespace {
+
+bool ascii_alpha(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
+
+/* The port text of a url: empty, or ASCII digits whose value is at most 65535 (leading zeros do not count). */
+bool port_text_ok(const char* s, size_t n) {
+    size_t i = 0;
+    while (i < n && s[i] == '0') ++i;
+    if (n - i > 5) return false;
+    long v = 0;
+    for (size_t k = 0; k < n; ++k) {
+        if (s[k] < '0' || s[k] > '9') return false;
+        if (k >= i) v = v * 10 + (s[k] - '0');
+    }
+    return v <= 65535;
+}
+
+/* the authority of a url, as urlsplit reads it: no login, brackets only round a valid host, a host, a port */
+bool authority_ok(const char* net, size_t nl) {
+    if (memchr(net, '@', nl)) return false;
+    const char* lb = (const char*)memchr(net, '[', nl);
+    const char* rb = (const char*)memchr(net, ']', nl);
+    if ((lb == nullptr) != (rb == nullptr)) return false;
+    for (size_t i = 0; i < nl;) {                                  /* NFKC would turn it into / ? # @ or : */
+        size_t len;
+        if (nfkc_delimiter(code_point(net + i, &len))) return false;
+        i += len;
+    }
+    const char* host = net;
+    size_t host_len;
+    const char* port;
+    size_t port_len;
+    if (lb) {
+        if (lb != net) return false;                               /* nothing before the bracket */
+        const char* close = (const char*)memchr(lb + 1, ']', nl - 1);
+        host = lb + 1;
+        host_len = (size_t)(close - host);
+        const char* after = close + 1;
+        const size_t al = (size_t)(net + nl - after);
+        if (al && after[0] != ':') return false;                   /* nothing between the bracket and the port */
+        port = al ? after + 1 : after;
+        port_len = al ? al - 1 : 0;
+        if (!bracket_host_ok(host, host_len)) return false;
+    } else {
+        const char* colon = (const char*)memchr(net, ':', nl);
+        host_len = colon ? (size_t)(colon - net) : nl;
+        port = colon ? colon + 1 : net + nl;
+        port_len = colon ? nl - host_len - 1 : 0;
+    }
+    return host_len > 0 && port_text_ok(port, port_len);
+}
+
+/* url checks of media.py: at most 512 characters, no fragment, a scheme of the kind, an authority with a host and no
+ * login, a port that is a number, no query key that may hold a secret.  (Control characters were refused before.) */
+bool url_ok(const char* u, bool rtsp) {
+    size_t chars = 0;
+    for (const char* p = u; *p; ++p)
+        if (((unsigned char)*p & 0xC0) != 0x80) ++chars;
+    if (chars > kUrlChars || strchr(u, '#')) return false;
+    const char* s = u;
+    while (*s == ' ') ++s;                                         /* urlsplit strips leading spaces */
+    const char* colon = strchr(s, ':');
+    if (!colon || colon == s || !ascii_alpha(*s)) return false;
+    char scheme[8];
+    const size_t sl = (size_t)(colon - s);
+    for (size_t i = 0; i < sl; ++i) {
+        const char c = s[i];
+        if (!(ascii_alpha(c) || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.')) return false;
+        if (i < sizeof scheme - 1) scheme[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+    }
+    if (sl > 5) return false;
+    scheme[sl] = '\0';
+    if (rtsp ? (strcmp(scheme, "rtsp") && strcmp(scheme, "rtsps")) : (strcmp(scheme, "http") && strcmp(scheme, "https"))) return false;
+    if (colon[1] != '/' || colon[2] != '/') return false;
+    const char* net = colon + 3;
+    const char* rest = net + strcspn(net, "/?");
+    if (!authority_ok(net, (size_t)(rest - net))) return false;
+    const char* q = strchr(rest, '?');
+    while (q && *q) {
+        ++q;
+        const char* amp = strchr(q, '&');
+        const char* end = amp ? amp : q + strlen(q);
+        const char* eq = (const char*)memchr(q, '=', (size_t)(end - q));
+        if (end > q && query_key_denied(q, (size_t)((eq ? eq : end) - q))) return false;
+        q = amp;
+    }
+    return true;
+}
+
+/* broker: host or host:port, host of 1 to 253 characters from [A-Za-z0-9.-], port 1 to 65535, no '@' */
+bool broker_ok(const char* b) {
+    const char* colon = strchr(b, ':');
+    const size_t hl = colon ? (size_t)(colon - b) : strlen(b);
+    if (hl < 1 || hl > 253) return false;
+    for (size_t i = 0; i < hl; ++i) {
+        const char c = b[i];
+        if (!(ascii_alpha(c) || (c >= '0' && c <= '9') || c == '.' || c == '-')) return false;
+    }
+    if (!colon) return true;
+    const size_t pl = strlen(colon + 1);
+    if (pl < 1 || pl > 5) return false;
+    long v = 0;
+    for (size_t i = 0; i < pl; ++i) {
+        if (colon[1 + i] < '0' || colon[1 + i] > '9') return false;
+        v = v * 10 + (colon[1 + i] - '0');
+    }
+    return v >= 1 && v <= 65535;
+}
+
+/* [a-z][a-z0-9_]{0,31} */
+bool id_ok(const char* s) {
+    const size_t n = strlen(s);
+    if (n < 1 || n > 32 || s[0] < 'a' || s[0] > 'z') return false;
+    for (size_t i = 1; i < n; ++i)
+        if (!((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= '0' && s[i] <= '9') || s[i] == '_')) return false;
+    return true;
+}
+
+}  // namespace
+
+/* ------------------------------------------------------------------ */
+/* The description: the four keys, the variants, the choice            */
+/* ------------------------------------------------------------------ */
+namespace {
+
+/* One member after another of the object at p, which has been read as well formed.  f(key) reads the value at p and
+ * leaves p after it; `key` is nullptr for a key main's reader could not take (too long, or an escape it refuses), which
+ * no key of the description is.  false from f ends the walk. */
+template <class F>
+bool members(const char*& p, F f) {
+    if (*p != '{') return false;
+    ++p;
+    ws(p);
+    if (*p == '}') { ++p; return true; }
+    for (;;) {
+        ws(p);
+        char key[24];
+        const BusJsonRead r = bus_json_read(p, key, sizeof key);
+        p = lit_end(p);
+        ws(p);
+        ++p;                                                    /* the colon */
+        ws(p);
+        if (!f(r == BusJsonRead::Ok ? key : nullptr)) return false;
+        ws(p);
+        if (*p == ',') { ++p; continue; }
+        ++p;                                                    /* the closing brace */
+        return true;
+    }
+}
+
+/* a string value: whole text, no control character */
+bool read_string(const char*& p, char* buf, size_t cap) {
+    if (bus_json_read(p, buf, cap) != BusJsonRead::Ok || has_control(buf)) return false;
+    p = lit_end(p);
+    return true;
+}
+
+bool read_bool(const char*& p, bool* v) {
+    if (starts(p, "true")) { *v = true; p += 4; return true; }
+    if (starts(p, "false")) { *v = false; p += 5; return true; }
+    return false;
+}
+
+/* an integer (not 360.0, not 3.6e2) from lo to hi */
+bool read_int(const char*& p, long lo, long hi, long* v) {
+    bool integer;
+    const char* e = num_end(p, &integer);
+    if (!e || !integer || *p == '-') return false;              /* every integer of the description is at least 1 or 0 */
+    if (e - p > 9) return false;
+    long x = 0;
+    for (const char* q = p; q < e; ++q) x = x * 10 + (*q - '0');
+    if (x < lo || x > hi) return false;
+    *v = x;
+    p = e;
+    return true;
+}
+
+/* a finite number */
+bool read_number(const char*& p, double* v) {
+    bool integer;
+    const char* e = num_end(p, &integer);
+    if (!e) return false;
+    const double x = strtod(p, nullptr);
+    if (!(x - x == 0.0)) return false;                          /* nan or inf */
+    *v = x;
+    p = e;
+    return true;
+}
+
+enum Transport : uint8_t { kTNone, kTBus, kTHttp, kTRtsp };
+
+struct Variant {
+    char id[kMvIdMax] = {0};
+    bool jpeg = false;
+    long w = 0, h = 0, maxb = 0;
+    double fps = 0.0;
+    Transport kind = kTNone;
+    char lane[kMvIdMax] = {0};
+};
+
+struct Reader {
+    explicit Reader(const MvEnvelope& e) : env(e) { url[0] = '\0'; }
+    const MvEnvelope& env;
+    char url[kMvDescMax + 1];                  /* the url of the variant being read, as text */
+    char ids[kMvMaxVariants][kMvIdMax];
+    int nvar = 0;
+    MvDescriptor best;
+    double best_fps = 0.0;
+    uint32_t best_area = 0;
+    bool live = true;
+};
+
+bool read_transport(const char*& p, Reader& r, Variant& v) {
+    char kind[16] = {0}, broker[260] = {0};
+    bool have_kind = false, have_lane = false, have_url = false, have_broker = false;
+    r.url[0] = '\0';
+    const bool ok = members(p, [&](const char* key) {
+        if (!key) return false;
+        if (!strcmp(key, "kind") && !have_kind) { have_kind = true; return read_string(p, kind, sizeof kind); }
+        if (!strcmp(key, "lane") && !have_lane) { have_lane = true; return read_string(p, v.lane, sizeof v.lane); }
+        if (!strcmp(key, "url") && !have_url) { have_url = true; return read_string(p, r.url, sizeof r.url); }
+        if (!strcmp(key, "broker") && !have_broker) { have_broker = true; return read_string(p, broker, sizeof broker); }
+        return false;
+    });
+    if (!ok || !have_kind) return false;
+    if (!strcmp(kind, "bus")) {
+        v.kind = kTBus;
+        return have_lane && !have_url && id_ok(v.lane) && (!have_broker || broker_ok(broker));
+    }
+    if (!strcmp(kind, "http-mjpeg")) v.kind = kTHttp;
+    else if (!strcmp(kind, "rtsp")) v.kind = kTRtsp;
+    else return false;                                          /* any other kind: the variant is invalid */
+    return have_url && !have_lane && !have_broker && url_ok(r.url, v.kind == kTRtsp);
+}
+
+bool read_variant(const char*& p, Reader& r, Variant& v) {
+    unsigned seen = 0;
+    char codec[8] = {0};
+    const bool ok = members(p, [&](const char* key) {
+        if (!key) return false;
+        static const char* const kKeys[] = {"id", "codec", "width", "height", "max_fps", "max_frame_bytes", "transport"};
+        unsigned bit = 0;
+        for (unsigned i = 0; i < 7; ++i)
+            if (!strcmp(key, kKeys[i])) bit = 1u << i;
+        if (!bit || (seen & bit)) return false;
+        seen |= bit;
+        long x;
+        switch (bit) {
+        case 1: return read_string(p, v.id, sizeof v.id) && id_ok(v.id);
+        case 2: return read_string(p, codec, sizeof codec) && (!strcmp(codec, "jpeg") || !strcmp(codec, "h264"));
+        case 4: if (!read_int(p, 1, 16384, &x)) return false; v.w = x; return true;
+        case 8: if (!read_int(p, 1, 16384, &x)) return false; v.h = x; return true;
+        case 16: return read_number(p, &v.fps) && v.fps > 0.0 && v.fps <= 240.0;
+        case 32: if (!read_int(p, 1, (long)kMvFrameBytesCeiling, &x)) return false; v.maxb = x; return true;
+        default: return read_transport(p, r, v);
+        }
+    });
+    v.jpeg = !strcmp(codec, "jpeg");
+    return ok && seen == 127;
+}
+
+/* does the variant fit what this build can realize?  Fills `d` with what the feed is built from. */
+bool fits(const Reader& r, const Variant& v, MvDescriptor* d) {
+    const MvEnvelope& e = r.env;
+    const uint32_t cap = e.max_frame_bytes ? e.max_frame_bytes : kMvFrameBytesCeiling;
+    if (!v.jpeg || v.w > e.max_width || v.h > e.max_height || (uint32_t)v.maxb > cap) return false;
+    if (v.kind == kTBus) {
+        if (!e.bus) return false;
+        d->kind = MvKind::Bus;
+        snprintf(d->lane, sizeof d->lane, "%s", v.lane);
+        return true;
+    }
+    if (v.kind != kTHttp || !e.http) return false;
+    NetHttpUrl u;
+    if (!net_parse_http_url(r.url, &u) || strlen(r.url) >= kMvUrlMax) return false;
+    if (u.numeric) {
+        char host[16];
+        if (u.host_len >= sizeof host) return false;
+        memcpy(host, r.url + kNetHttpHostOffset, u.host_len);
+        host[u.host_len] = '\0';
+        if (!net_address_allowed(host)) return false;           /* dropped before the choice */
+    }
+    d->kind = MvKind::Http;
+    memcpy(d->url, r.url, strlen(r.url) + 1);
+    d->host_len = (uint16_t)u.host_len;
+    d->port = u.port;
+    d->path_off = (uint16_t)u.path_off;
+    d->numeric = u.numeric;
+    return true;
+}
+
+/* one variant has been read: keep it if it is the best that fits so far (the earlier one wins a tie) */
+void consider(Reader& r, const Variant& v) {
+    MvDescriptor d;
+    if (!fits(r, v, &d)) return;
+    const uint32_t area = (uint32_t)v.w * (uint32_t)v.h;
+    if (r.best.supported && !(area > r.best_area || (area == r.best_area && v.fps > r.best_fps))) return;
+    snprintf(d.variant, sizeof d.variant, "%s", v.id);
+    d.width = (uint16_t)v.w;
+    d.height = (uint16_t)v.h;
+    d.rate = (float)v.fps;
+    d.max_frame_bytes = (uint32_t)v.maxb;
+    d.supported = true;
+    r.best = d;
+    r.best_area = area;
+    r.best_fps = v.fps;
+}
+
+bool read_variants(const char*& p, Reader& r) {
+    if (*p != '[') return false;
+    ++p;
+    ws(p);
+    for (;;) {
+        if (r.nvar >= kMvMaxVariants) return false;                /* 1 to 8 variants (a ninth, or none, is refused) */
+        Variant v;
+        if (!read_variant(p, r, v)) return false;
+        for (int i = 0; i < r.nvar; ++i)
+            if (!strcmp(r.ids[i], v.id)) return false;             /* ids are unique */
+        memcpy(r.ids[r.nvar++], v.id, sizeof v.id);
+        consider(r, v);
+        ws(p);
+        if (*p == ',') { ++p; ws(p); continue; }
+        ++p;                                                       /* the closing bracket */
+        return true;
+    }
+}
+
+/* the four keys, each once, of the object at p (read as well formed, its schema already found to be ours) */
+bool read_description(const char* p, Reader& r) {
+    unsigned seen = 0;
+    return members(p, [&](const char* key) {
+        if (!key) return false;
+        unsigned bit = 0;
+        if (!strcmp(key, "schema")) bit = 1;
+        else if (!strcmp(key, "live")) bit = 2;
+        else if (!strcmp(key, "variants")) bit = 4;
+        else if (!strcmp(key, "updated_at")) bit = 8;
+        if (!bit || (seen & bit)) return false;
+        seen |= bit;
+        double t;
+        switch (bit) {
+        case 1: p = lit_end(p); return true;                       /* checked before: it is ours */
+        case 2: return read_bool(p, &r.live);
+        case 4: return read_variants(p, r);
+        default: return read_number(p, &t) && t >= 0.0;
+        }
+    }) && seen == 15 && r.nvar >= 1;
+}
+
+}  // namespace
+
+MvDescStatus mv_desc_parse(const char* text, size_t len, const MvEnvelope& env, MvDescriptor& out) {
+    out = MvDescriptor();
+    if (!text) return MvDescStatus::Gone;
+    if (len > kMvDescMax) return MvDescStatus::Unsupported;
+    if (memchr(text, '\0', len) || !bus_utf8_valid(text, len)) return MvDescStatus::Bad;
+    const char* p = text;
+    ws(p);
+    if (!*p) return MvDescStatus::Gone;
+    if (starts(p, "null")) {
+        const char* a = p + 4;
+        ws(a);
+        return *a ? MvDescStatus::Bad : MvDescStatus::Gone;
+    }
+    if (*p == '{') {
+        const char* a = p + 1;
+        ws(a);
+        if (*a == '}') {
+            ++a;
+            ws(a);
+            return *a ? MvDescStatus::Bad : MvDescStatus::Gone;
+        }
+    }
+    if (*p != '{') return MvDescStatus::Bad;
+    const char* schema_at = nullptr;
+    const char* end = skip_object(p, 1, &schema_at);
+    if (!end) return MvDescStatus::Bad;
+    ws(end);
+    if (*end || !schema_at) return MvDescStatus::Bad;               /* something after the value, or no `schema` */
+    char schema[24];
+    if (bus_json_read(schema_at, schema, sizeof schema) != BusJsonRead::Ok || strcmp(schema, "composeio.media/1") != 0)
+        return MvDescStatus::Unsupported;                           /* SCHEMA FIRST: whatever else the text holds */
+    Reader r(env);
+    if (!read_description(p, r)) return MvDescStatus::Bad;
+    if (!r.best.supported) return MvDescStatus::Unsupported;
+    out = r.best;
+    out.live = r.live;
+    return MvDescStatus::Ok;
+}
+
+MvDescStatus mv_desc_parse(const char* text, const MvEnvelope& env, MvDescriptor& out) {
+    return mv_desc_parse(text, text ? strnlen(text, kMvDescMax + 1) : 0, env, out);
+}
+
+bool mv_desc_host(const MvDescriptor& d, char* out, size_t cap) {
+    if (d.kind != MvKind::Http || d.host_len + 1 > cap) return false;
+    memcpy(out, d.url + kNetHttpHostOffset, d.host_len);
+    out[d.host_len] = '\0';
+    return true;
+}
+
+bool mv_desc_same_feed(const MvDescriptor& a, const MvDescriptor& b) {
+    return a.kind == b.kind && !strcmp(a.variant, b.variant) && a.width == b.width && a.height == b.height &&
+           a.max_frame_bytes == b.max_frame_bytes && !strcmp(a.url, b.url) && !strcmp(a.lane, b.lane);
+}
