@@ -10,6 +10,7 @@
 #include "mv_source.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -195,7 +196,14 @@ static void lane(unsigned frames) {
     std::thread source([&] { src.run(); done.store(true); });
     std::thread other([&] {
         uint32_t last_received = 0, last_connects = 0;
+        const auto start = std::chrono::steady_clock::now();
+        bool timed_out = false;
         while (!done.load()) {
+            if (!timed_out && std::chrono::steady_clock::now() - start > std::chrono::seconds(60)) {   /* a source that never runs: end the test, red */
+                timed_out = true;
+                CHECK(!"the lane source did not run: no frame in 60 seconds");
+                src.stop();
+            }
             MvSourceStats s;
             MvFrameCounters f;
             MvFrameCounters g;
