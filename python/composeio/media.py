@@ -319,12 +319,14 @@ def _check_description_size(obj: dict) -> None:
 
 
 def _check_top(obj: dict) -> None:
-    """The top-level keys, ``schema`` and ``live``."""
-    _keys("description", obj, _TOP_KEYS, _TOP_KEYS)
-    if obj["schema"] != SCHEMA:
+    """``schema`` first, then the top-level keys, then ``live``. The text as a whole is judged before
+    this (size, JSON, duplicate keys); then a schema other than SCHEMA is refused before any key is
+    looked at, so a later version with new keys is named so. A missing schema is a missing key."""
+    if "schema" in obj and obj["schema"] != SCHEMA:
         raise MediaDescriptorError(f"schema must be exactly {SCHEMA!r}, got "
                                    f"{_short(obj['schema'])}; the stream is unsupported",
                                    field="schema", rule="schema")
+    _keys("description", obj, _TOP_KEYS, _TOP_KEYS)
     if not isinstance(obj["live"], bool):
         raise MediaDescriptorError(f"live must be true or false, got {_short(obj['live'])}",
                                    field="live", rule="boolean")

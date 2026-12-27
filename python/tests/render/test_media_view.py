@@ -19,6 +19,7 @@ import json
 import os
 import select
 import socket
+import socketserver
 import struct
 import sys
 import threading
@@ -147,6 +148,15 @@ def hold(h, srv, secs=DEADLINE) -> bool:
     return False
 
 
+class QuietServer(ThreadingHTTPServer):
+    """The test feed's server.  HTTPServer.server_bind asks socket.getfqdn(host) for the server's name, which is a
+    reverse name lookup; nothing here needs the name, so the bind is TCPServer's alone."""
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[0], self.server_address[1]
+
+
 class Feed:
     """A listener on 127.0.0.1.  `behave(handler, feed, index)` decides what each connection gets."""
 
@@ -181,7 +191,7 @@ class Feed:
                 finally:
                     outer.closed[idx].set()
 
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.httpd = QuietServer(("127.0.0.1", 0), H)
         self.httpd.daemon_threads = True
         self.port = self.httpd.server_address[1]
         threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
@@ -190,11 +200,11 @@ class Feed:
         return f"http://127.0.0.1:{self.port}{path}"
 
     def description(self, url=None, w=96, h=64, max_frame_bytes=40000, live=True) -> str:
-        return json.dumps({"schema": "composeio.media/1", "live": live, "variants": [
-            {"id": "lane", "codec": "jpeg", "width": w, "height": h, "max_frame_bytes": max_frame_bytes,
-             "transport": {"kind": "bus", "lane": "camera"}},
-            {"id": "http", "codec": "jpeg", "width": w, "height": h, "max_frame_bytes": max_frame_bytes,
-             "transport": {"kind": "http-mjpeg", "url": url or self.url()}}]})
+        return json.dumps({"schema": "composeio.media/1", "live": live, "updated_at": 1.0, "variants": [
+            {"id": "lane", "codec": "jpeg", "width": w, "height": h, "max_fps": 30,
+             "max_frame_bytes": max_frame_bytes, "transport": {"kind": "bus", "lane": "camera"}},
+            {"id": "http", "codec": "jpeg", "width": w, "height": h, "max_fps": 30,
+             "max_frame_bytes": max_frame_bytes, "transport": {"kind": "http-mjpeg", "url": url or self.url()}}]})
 
     def wait_connections(self, n, secs=DEADLINE) -> bool:
         end = time.monotonic() + secs
@@ -310,10 +320,8 @@ class _NetworkGuard:
     def by_name(self, host, *args, **kwargs):
         self.refuse_name(host)
 
-    def by_address(self, host):
-        if host != "127.0.0.1":
-            self.refuse_name(host)
-        return self.real_addr(host)
+    def by_address(self, host, *args, **kwargs):
+        self.refuse_name(host)                   # a reverse lookup, 127.0.0.1 too: socket.getfqdn makes one
 
     def install(self, monkeypatch) -> None:
         for name in ("bind", "connect", "connect_ex"):
@@ -413,10 +421,10 @@ def test_url_parts():
 
 
 def good(**v):
-    base = {"id": "r", "codec": "jpeg", "width": 96, "height": 64, "max_frame_bytes": 40000,
+    base = {"id": "r", "codec": "jpeg", "width": 96, "height": 64, "max_fps": 30, "max_frame_bytes": 40000,
             "transport": {"kind": "http-mjpeg", "url": f"http://{LAN}/f"}}
     base.update(v)
-    return {"schema": "composeio.media/1", "live": True, "variants": [base]}
+    return {"schema": "composeio.media/1", "live": True, "updated_at": 1.0, "variants": [base]}
 
 
 def test_choose_variant_statuses():
@@ -424,13 +432,12 @@ def test_choose_variant_statuses():
     assert choose_variant(json.dumps(good()).encode())[0] == "ok"
     assert choose_variant(good(transport={"kind": "http-mjpeg", "url": "http://example.com/x"}))[0] == "unsupported"
     assert choose_variant(good(codec="h264"))[0] == "unsupported"
-    assert choose_variant(good(transport={"kind": "bus"}))[0] == "unsupported"
-    assert choose_variant(good(width=15))[0] == "unsupported"
-    assert choose_variant(good(height=1025))[0] == "unsupported"
-    assert choose_variant(good(width=True))[0] == "unsupported"
-    assert choose_variant(good(width=96.0))[0] == "unsupported"
-    assert choose_variant(good(max_frame_bytes=0))[0] == "unsupported"
-    assert choose_variant(good(max_frame_bytes=True))[0] == "unsupported"
+    assert choose_variant(good(transport={"kind": "bus", "lane": "camera"}))[0] == "unsupported"
+    assert choose_variant(good(transport={"kind": "bus"}))[0] == "bad"      # a bus transport with no lane
+    assert choose_variant(good(width=15))[0] == "ok"                 # the library allows 1 to 16384; was unsupported
+    assert choose_variant(good(height=1025))[0] == "unsupported"      # allowed by the library, too big for this tier
+    for wrong in (dict(width=True), dict(width=96.0), dict(max_frame_bytes=0), dict(max_frame_bytes=True)):
+        assert choose_variant(good(**wrong))[0] == "bad", wrong        # the library refuses the whole description
     assert choose_variant(good(), max_frame_bytes=39999)[0] == "unsupported"
     assert choose_variant(good(), max_frame_bytes=40000)[0] == "ok"
     for gone in (None, "", "null", "{}", {}, b"{}"):
@@ -440,25 +447,23 @@ def test_choose_variant_statuses():
                 {"schema": "composeio.media/1", "live": True, "variants": [5]},
                 {"schema": "composeio.media/1", "live": True, "variants": [good()["variants"][0]] * 9}):
         assert choose_variant(bad)[0] == "bad", bad
-    assert choose_variant("[" * 5000)[0] == "unsupported"
-    assert choose_variant("[" * 1000)[0] == "bad"                     # deeply nested, still under the size limit
+    assert choose_variant("[" * 5000)[0] == "bad"                     # nested too deep for the parser: refused as malformed
+    assert choose_variant("[" * 1000)[0] == "bad"
     other = good()
     other["schema"] = "composeio.media/2"
     assert choose_variant(other)[0] == "unsupported"
     assert choose_variant(good(), 0)[1]["host"] == LAN
 
 
-def variant(vid, w=96, h=64, fps=None, url=None, **more):
-    v = {"id": vid, "codec": "jpeg", "width": w, "height": h, "max_frame_bytes": 40000,
+def variant(vid, w=96, h=64, fps=30, url=None, **more):
+    v = {"id": vid, "codec": "jpeg", "width": w, "height": h, "max_fps": fps, "max_frame_bytes": 40000,
          "transport": {"kind": "http-mjpeg", "url": url or f"http://{LAN}/{vid}"}}
-    if fps is not None:
-        v["max_fps"] = fps
     v.update(more)
     return v
 
 
 def described(*variants):
-    return {"schema": "composeio.media/1", "live": True, "variants": list(variants)}
+    return {"schema": "composeio.media/1", "live": True, "updated_at": 1.0, "variants": list(variants)}
 
 
 def chosen(*variants, cap=0):
@@ -477,12 +482,14 @@ def test_the_largest_area_wins_then_the_highest_rate_then_the_earliest():
     assert chosen(variant("one")) == "one"
 
 
-def test_a_missing_or_wrong_rate_counts_as_the_lowest():
+def test_a_missing_or_wrong_rate_refuses_the_whole_description():
+    """The library requires max_fps above 0 and at most 240 in every variant: one wrong variant beside a good
+    one makes the description bad (it used to count as the lowest rate)."""
     for wrong in (0, -3, 241, "30", None, True, False, [30], {"x": 1}, float("nan"), float("inf"), 1e999):
-        assert chosen(variant("bad", fps=wrong), variant("slow", fps=0.5)) == "slow", wrong
-    assert chosen(variant("none"), variant("slow", fps=0.5)) == "slow"                  # missing
-    assert chosen(variant("slow", fps=0.5), variant("none")) == "slow"
-    assert chosen(variant("bad", fps="x"), variant("also", fps=None)) == "bad"          # both lowest: the earliest
+        assert chosen(variant("bad", fps=wrong), variant("slow", fps=0.5)) == "bad", wrong
+    missing = variant("none")
+    del missing["max_fps"]
+    assert chosen(missing, variant("slow", fps=0.5)) == "bad"
     assert chosen(variant("a", fps=240), variant("b", fps=239.5)) == "a"                 # the edge is a rate
 
 
@@ -497,21 +504,189 @@ def test_only_variants_this_tier_can_play_take_part_in_the_choice():
     assert chosen(variant("pub2", url=f"http://{dotted(8, 8, 8, 8)}/x"), variant("lan", 16, 16)) == "lan"
 
 
-def test_description_size_limit_is_1024_bytes():
+def sized(total):
+    """A description whose compact JSON is exactly ``total`` bytes: as few variants as hold it, urls padded."""
+    for n in range(1, 9):
+        vs = [variant(f"v{i}") for i in range(n)]
+        d = described(*vs)
+        need = total - len(json.dumps(d, separators=(",", ":")))
+        if 0 <= need <= 400 * n:
+            break
+    for v in vs:
+        add = min(need, 400)
+        v["transport"]["url"] += "p" * add
+        need -= add
+    assert need == 0
+    assert len(json.dumps(d, separators=(",", ":")).encode()) == total
+    return d
+
+
+def test_description_size_limit_is_4096_bytes_of_compact_json():
+    """The library's limit: the compact JSON, not the text.  Between 1025 and 4096 bytes used to be refused."""
     text = json.dumps(good())
     assert len(text) < 1024 and choose_variant(text)[0] == "ok"
+    assert choose_variant(sized(1025))[0] == "ok" and choose_variant(sized(4096))[0] == "ok"
+    assert choose_variant(json.dumps(sized(4096), separators=(",", ":")).encode())[0] == "ok"
+    assert choose_variant(sized(4097))[0] == "bad"
+    assert choose_variant(json.dumps(sized(1500), indent=2))[0] == "ok"       # spaces do not count
+    assert choose_variant(b"\xff" * 400)[0] == "bad"                          # not UTF-8
 
-    def padded(total):
-        return "{" + " " * (total - len(text)) + text[1:]
 
-    assert len(padded(1024).encode()) == 1024 and choose_variant(padded(1024))[0] == "ok"
-    assert choose_variant(padded(1025))[0] == "unsupported"
-    assert choose_variant(padded(1025).encode())[0] == "unsupported"
-    assert choose_variant(padded(1024).encode())[0] == "ok"
-    # the limit counts bytes, not characters: a character of three bytes counts three
-    wide = "{" + "\u20ac" * 342 + text[1:]            # 342 * 3 = 1026 bytes of white space candidates
-    assert choose_variant(wide)[0] == "unsupported"
-    assert choose_variant(b"\xff" * 400)[0] == "bad"    # 400 bytes, each read as a 3-byte replacement mark: not 1200
+def test_the_widget_reads_a_description_as_the_library_does():
+    """What the library's parser refuses, the widget calls bad (it keeps what it had); only a foreign
+    schema is unsupported.  Each of these was accepted before."""
+    def without(key):
+        d = good()
+        del d[key]
+        return d
+
+    def in_variant(**more):
+        d = good()
+        d["variants"][0].update(more)
+        return d
+
+    twin = good()["variants"][0]
+    refused = {
+        "no updated_at": without("updated_at"),
+        "an unknown key": dict(good(), name="x"),
+        "an unknown key in a variant": in_variant(note="x"),
+        "max_fps 0": in_variant(max_fps=0),
+        "one broken variant beside a good one": described(variant("a", width="x"), variant("b")),
+        "one unknown codec beside a good one": described(variant("a", codec="av1"), variant("b")),
+        "one unknown transport beside a good one": described(
+            variant("a", transport={"kind": "webrtc", "url": "x"}), variant("b")),
+        "two variants with one id": described(twin, twin),
+        "an id with a dash": in_variant(id="a-b"),
+        "a url with a query key token": in_variant(
+            transport={"kind": "http-mjpeg", "url": f"http://{LAN}/f?token=x"}),
+        "a url with a login": in_variant(transport={"kind": "http-mjpeg", "url": f"http://u:p@{LAN}/f"}),
+        "a url with a fragment": in_variant(transport={"kind": "http-mjpeg", "url": f"http://{LAN}/f#x"}),
+        "a duplicate key in the text": json.dumps(good()).replace('"live": true', '"live": false, "live": true'),
+    }
+    for label, value in refused.items():
+        assert choose_variant(value)[0] == "bad", label
+    assert choose_variant(json.dumps(good()))[0] == "ok"
+    # the control for the text case: the same text without the duplicate is accepted
+    assert choose_variant(json.dumps(good()).replace('"live": true', '"live": false'))[0] == "stopped"
+
+
+def test_a_foreign_schema_is_unsupported_before_its_keys_are_looked_at():
+    """The schema is looked at before the keys (a later version may add or drop keys), but after the text as a
+    whole: a later version that is too big, not JSON or has a duplicate key is bad, not unsupported."""
+    other = good()
+    other["schema"] = "composeio.media/2"
+    assert choose_variant(other)[0] == "unsupported"
+    assert choose_variant(dict(other, extra=1))[0] == "unsupported"
+    without_stamp = dict(other)
+    del without_stamp["updated_at"]
+    assert choose_variant(without_stamp)[0] == "unsupported"
+    assert choose_variant(json.dumps(without_stamp).encode())[0] == "unsupported"
+    too_big = dict(other, note="x" * 5000)
+    assert choose_variant(too_big)[0] == "bad" and choose_variant(json.dumps(too_big))[0] == "bad"
+    twice = '{"schema": "composeio.media/2", "schema": "composeio.media/2", "live": true}'
+    assert choose_variant(twice)[0] == "bad" and choose_variant(twice.encode())[0] == "bad"
+    missing = good()
+    del missing["schema"]
+    assert choose_variant(missing)[0] == "bad"                # no schema at all is a broken description
+    assert choose_variant(dict(good(), extra=1))[0] == "bad"  # the control: this version, an unknown key
+
+
+def test_a_description_the_library_built_is_read():
+    from composeio.media import MediaDescriptor
+    parsed = MediaDescriptor.parse(good())
+    status, got = choose_variant(parsed)
+    assert (status, got["host"], got["id"]) == ("ok", LAN, "r")
+    stopped = MediaDescriptor.parse(dict(good(), live=False))
+    assert choose_variant(stopped)[0] == "stopped"
+
+
+def test_the_gone_forms_are_looked_at_first():
+    for gone in (None, "", "null", "{}", {}, b"", b"null", b"{}", "  null ", " {} ", b" \n{}\n", "\t"):
+        assert choose_variant(gone) == ("gone", None), gone
+
+
+def test_an_empty_object_or_null_is_gone_with_any_json_white_space(feeds):
+    spaces = (" ", "\t", "\n", "\r", " \r\n\t ")
+    forms = ["{%s}" % s for s in spaces] + ["%s{}%s" % (s, s) for s in spaces] + ["%snull%s" % (s, s) for s in spaces]
+    forms += ["{ \n }", " \n{\t}\r ", "\r\n", "{" + " " * 100000 + "}"]
+    for text in forms:
+        assert choose_variant(text) == ("gone", None), repr(text[:20])
+        assert choose_variant(text.encode("utf-8")) == ("gone", None), repr(text[:20])
+        assert choose_variant(bytearray(text.encode("utf-8"))) == ("gone", None), repr(text[:20])
+
+
+def test_text_that_only_looks_empty_is_bad_not_gone():
+    for text in ("{}x", "x{}", "{ , }", "{,}", "nullx", "null null", "[ ]", "[]", "{ } {}", "{}{}", "{ \x0b}",
+                 "{\u00a0}", "{ \"a\": 1 }", "nul l", "{ } ,", "NULL", "{" + " " * 100000 + "x}"):
+        for value in (text, text.encode("utf-8")):
+            assert choose_variant(value)[0] == "bad", repr(text[:20])
+
+
+def test_white_space_that_is_not_json_white_space_outside_an_empty_object_or_null_is_bad_not_gone():
+    """A vertical tab, a form feed, a no-break space and the like are white space to ``str.strip`` but not to JSON:
+    round ``{}`` or ``null`` they make the text bad (the widget keeps its feed), as text and as UTF-8 bytes."""
+    for char in ("\x0b", "\x0c", "\x1c", "\x85", "\xa0", "\u2028", "\u3000"):
+        for core in ("{}", "null"):
+            for text in (char + core, core + char, char + core + char):
+                for value in (text, text.encode("utf-8"), bytearray(text.encode("utf-8"))):
+                    assert choose_variant(value) == ("bad", None), repr(text)
+
+
+def test_a_running_feed_ends_when_the_description_becomes_an_empty_object_with_a_space(feeds):
+    for empty in ("{ }", "{\n}", b"{ }"):
+        f = feeds(still(jpeg()))
+        w = feeds.widget(f, **LONG)
+        try:
+            assert live(w)
+            running = w._box.feed
+            assert w.on_descriptor(empty) == "gone"
+            assert w.lane == "no_bus" and w._box.feed is None
+            running.join(DEADLINE)
+            assert not running.is_alive()
+        finally:
+            w.stop(2.0)
+
+
+def test_addresses_are_dropped_before_the_choice_so_a_public_one_never_wins_or_plays():
+    public = dotted(8, 8, 8, 8)
+    big_public = variant("pub", 1000, 1000, fps=60, url=f"http://{public}/f")
+    small_home = variant("home", 96, 64)
+    assert chosen(big_public, small_home) == "home"
+    assert chosen(small_home, big_public) == "home"
+    assert chosen(big_public) == "unsupported"
+    assert chosen(variant("secure", 500, 500, url=f"https://{LAN}/f"), small_home) == "home"
+    assert chosen(variant("secure", 500, 500, url=f"https://{LAN}/f")) == "unsupported"
+
+
+def test_the_cap_of_the_caller_and_the_library_limit_bound_the_frame():
+    heavy = variant("heavy", 200, 200, max_frame_bytes=200000)
+    light = variant("light", 96, 64, max_frame_bytes=30000)
+    assert chosen(heavy, light) == "heavy"
+    assert chosen(heavy, light, cap=100000) == "light"
+    assert chosen(heavy, cap=100000) == "unsupported"
+    assert chosen(variant("max", 96, 64, max_frame_bytes=16777216)) == "max"
+
+
+def test_the_chosen_variant_keeps_what_the_feed_is_built_from():
+    status, got = choose_variant(described(variant("v", url=f"http://{LAN}:8081/a/b?c=1")))
+    assert (status, got) == ("ok", {"id": "v", "width": 96, "height": 64, "host": LAN, "port": 8081,
+                                     "path": "/a/b?c=1", "max_frame_bytes": 40000})
+
+
+def test_a_new_updated_at_alone_restarts_nothing(feeds):
+    f = feeds(still(jpeg()))
+    w = feeds.widget(f, **LONG)
+    assert live(w)
+    thread = w._box.feed
+    later = json.loads(f.description())
+    later["updated_at"] = 2.0
+    assert w.on_descriptor(later) == "same"
+    assert w._box.feed is thread and thread.is_alive() and w.lane == "live"
+    later["variants"][1]["max_fps"] = 31             # a rate is not part of what the feed is built from
+    assert w.on_descriptor(later) == "same"
+    later["variants"][1]["max_frame_bytes"] = 40001   # the frame limit is
+    assert w.on_descriptor(later) == "ok"
+    assert w._box.feed is not thread
 
 
 # ---- the picture ------------------------------------------------------------------------------------------
@@ -1396,8 +1571,8 @@ def test_an_unreachable_feed_keeps_trying_and_is_never_live(feeds, monkeypatch):
     port = f.port
     f.close()                                                # the port now refuses connections
     monkeypatch.setattr(mv, "BACKOFF_FIRST", 0.01)
-    w = MediaViewWidget("view", f"""{{"schema":"composeio.media/1","live":true,"variants":[{{"id":"r","codec":"jpeg","width":96,
-        "height":64,"max_frame_bytes":40000,"transport":{{"kind":"http-mjpeg","url":"http://127.0.0.1:{port}/x"}}}}]}}""",
+    w = MediaViewWidget("view", f"""{{"schema":"composeio.media/1","live":true,"updated_at":1,"variants":[{{"id":"r","codec":"jpeg","width":96,
+        "height":64,"max_fps":30,"max_frame_bytes":40000,"transport":{{"kind":"http-mjpeg","url":"http://127.0.0.1:{port}/x"}}}}]}}""",
                         MediaViewOptions(**LONG))
     try:
         thread = w._box.feed
@@ -2388,3 +2563,78 @@ def test_the_chunked_rule_is_one_function_of_the_head_alone():
                                  (True, None, True), (False, "chunked", True), (False, "gzip, chunked", True),
                                  (False, "Chunked;a=b, gzip", True), (False, "gzip ,\tCHUNKED", True)]:
         assert mv._is_chunked(Resp(chunked, value)) is want, (chunked, value)
+
+
+# ---- gaps closed: the delimiter, the lane after a stop, a connect that times out, the bind of the test servers ----
+
+def _delimited_by(delimiter: bytes, boundary: str):
+    data = jpeg()
+
+    def behave(h, srv, idx):
+        head(h, ctype=f"multipart/x-mixed-replace; boundary={boundary}")
+        h.wfile.write(delimiter + b"\r\nContent-Length: %d\r\n\r\n" % len(data) + data + b"\r\n")
+        h.wfile.flush()
+        hold(h, srv)
+    return behave
+
+
+def test_a_boundary_that_starts_with_two_dashes_has_its_delimiter_with_four(feeds):
+    """The boundary --x is delimited by ----x (the two dashes the protocol adds), and a feed that sends just --x
+    is understood too (the test above)."""
+    f = feeds(_delimited_by(b"----x", "--x"))
+    w = feeds.widget(f, **LONG)
+    assert live(w)
+
+
+@pytest.mark.parametrize("delimiter", [b"---x", b"--y", b"----y", b"-----x", b"x"])
+def test_a_delimiter_that_is_neither_form_is_cut(feeds, monkeypatch, delimiter):
+    monkeypatch.setattr(mv, "BACKOFF_FIRST", 0.05)
+    f = feeds(_delimited_by(delimiter, "--x"))
+    w = feeds.widget(f, **LONG)
+    assert f.wait_connections(1) and f.closed[0].wait(DEADLINE)
+    assert f.wait_connections(2)
+    assert w.lane == "starting" and w._slot.view().seq == 0
+    assert wait_for(lambda: w._box.feed.last_error == "cut: delimiter")
+
+
+def test_the_lane_after_stop_with_no_picture_reads_starting(feeds):
+    f = feeds(lambda h, srv, i: (head(h), hold(h, srv)))        # a feed that never sends a picture
+    w = feeds.widget(f, **LONG)
+    assert w.lane == "starting"
+    assert f.wait_connections(1)
+    assert w.stop(DEADLINE) is True
+    assert w._box.feed is None and w.lane == "starting"          # stopped, not gone: the description is still held
+
+
+def test_a_connect_that_times_out_is_one_error_with_its_name(monkeypatch):
+    calls = []
+
+    def times_out(ip, port, seconds):
+        calls.append((ip, port, seconds))
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(mv, "_open_socket", times_out)
+    monkeypatch.setattr(mv, "BACKOFF_FIRST", 60.0)               # one attempt only: the pause after it is long
+    w = MediaViewWidget("view", json.dumps(good()), MediaViewOptions(**LONG))
+    try:
+        thread = w._box.feed
+        assert wait_for(lambda: thread.errors == 1)
+        assert thread.last_error == "TimeoutError"
+        assert len(calls) == 1 and calls[0][:2] == (LAN, 80)
+        assert thread.errors == 1 and thread.connections == 0 and w.lane == "starting"
+    finally:
+        w.stop(2.0)
+
+
+def test_the_test_feed_servers_make_no_reverse_name_lookup_when_they_bind(feeds, no_outside_network):
+    f = feeds(still(jpeg()))                                      # the guard fails this test at its end on a lookup
+    assert f.httpd.server_name == "127.0.0.1" and f.httpd.server_port == f.port
+    assert no_outside_network == []
+
+
+def test_the_guard_notes_the_reverse_lookup_of_a_plain_http_server(no_outside_network):
+    noted = no_outside_network
+    server = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)     # HTTPServer.server_bind: getfqdn
+    server.server_close()
+    assert noted and all(kind == "lookup" for kind, _ in noted)
+    noted.clear()                                                # this refusal was the point of this test
