@@ -38,7 +38,9 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import ipaddress
 import os
+import socket
 import sys
 import threading
 import time
@@ -74,10 +76,14 @@ MANIFEST_BUDGET_S = 30.0
 # moment it reaches its parking point. Before that, a source may still be in its
 # synchronous first tick, which does real host I/O: lts_engine_status builds the
 # engine store over every registered corpus (measured 2.3-2.8s with 60 corpora),
-# daemon_watch health-GETs mqtt-broker.local (measured 5.0s when mDNS cannot
-# resolve it; urlopen's timeout does not bound the lookup). JOIN_BUDGET_S measured
-# from inside that tick timed the HOST, not stop(). This is a liveness bound on an
-# event, not the measurement, so it is generous; JOIN_BUDGET_S is unchanged.
+# daemon_watch health-GETs its storage host. JOIN_BUDGET_S measured from inside
+# that tick timed the HOST, not stop(). This is a liveness bound on an event, not
+# the measurement, so it is generous; JOIN_BUDGET_S is unchanged. It must not bound
+# a NAME LOOKUP: urlopen's timeout does not cover the lookup, so a name is timed by
+# the resolver alone (5.0s for an mDNS miss on a quiet Mac; on the macOS CI runner
+# of PR #111, about 30s once the suite was 13 minutes in, which failed leg 2c twice
+# while the source was still inside its first lookup). `no_name_lookups` below
+# keeps every lookup out of this test.
 PARKED_BUDGET_S = 30.0
 
 
@@ -203,9 +209,67 @@ def isolated_locks(tmp_path, monkeypatch):
     source_bus.reset_for_tests()
 
 
+def _is_address(host) -> bool:
+    try:
+        ipaddress.ip_address(host.decode() if isinstance(host, bytes) else host)
+        return True
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+@pytest.fixture
+def no_name_lookups(monkeypatch):
+    """No source asks a resolver while this test times it; the fixture's value is the
+    list of lookups it refused.
+
+    A name lookup's duration is the resolver's, and urlopen's timeout does not bound
+    it, so a lookup inside a source's first tick makes leg 2c measure the HOST. That
+    is how this test failed twice on PR #111's macOS CI: daemon_watch health-GETs its
+    storage host, `--storage-host` defaults to `COMPOSEIO_MQTT_BROKER`, else
+    mqtt-broker.local, and that runner's resolver took about 30s for the lookup.
+
+    So daemon_watch's storage host is numeric here (its health GET is then bounded
+    by its own 1s timeout and fails at once on a port nobody serves), and any lookup
+    of a name, or any reverse lookup, is refused BEFORE the system call and noted;
+    the test fails at its end if anything was noted, naming the lookup and the
+    thread, so a source that starts looking a name up is a red test, not a slow one.
+    """
+    monkeypatch.setenv("COMPOSEIO_MQTT_BROKER", "127.0.0.1")
+    noted: list = []
+    real_info = socket.getaddrinfo
+
+    def refuse(kind, host):
+        noted.append((kind, repr(host), threading.current_thread().name))
+        raise socket.gaierror(socket.EAI_NONAME, f"no_name_lookups: no {kind} of {host!r}")
+
+    def getaddrinfo(host, *args, **kwargs):
+        if host is not None and not _is_address(host):
+            refuse("getaddrinfo", host)
+        return real_info(host, *args, **kwargs)
+
+    def by_name(kind):
+        real = getattr(socket, kind)
+
+        def lookup(host, *args, **kwargs):
+            if not _is_address(host):
+                refuse(kind, host)
+            return real(host, *args, **kwargs)
+        return lookup
+
+    def reverse(kind):
+        return lambda host, *args, **kwargs: refuse(kind, host)
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    for kind in ("gethostbyname", "gethostbyname_ex"):
+        monkeypatch.setattr(socket, kind, by_name(kind))
+    for kind in ("gethostbyaddr", "getnameinfo"):
+        monkeypatch.setattr(socket, kind, reverse(kind))
+    return noted
+
+
 @pytest.mark.parametrize("name", _converted_names())
 def test_converted_source_blocks_and_then_stops(name, tmp_path, isolated_locks,
-                                                monkeypatch):
+                                                no_name_lookups, monkeypatch):
     ds, sources = _converted_sources(tmp_path)
     src = next(s for s in sources if s.name == name)
 
@@ -315,6 +379,13 @@ def test_converted_source_blocks_and_then_stops(name, tmp_path, isolated_locks,
         f"{took:.2f}s). A source that blocks forever and cannot be stopped is "
         f"the other half of the [CXC-SOB-RUN-BLOCKS] defect: it hangs console "
         f"shutdown and leaves an orphan holding the flock across a bounce.")
+
+    # ---- the timings above are the source's, not a resolver's ----------- #
+    assert no_name_lookups == [], (
+        f"{name}: a name lookup ran while this test timed the source, so the legs "
+        f"above measured the resolver, not the source (urlopen's timeout does not "
+        f"bound a lookup). Refused: {no_name_lookups!r}. Give the source a numeric "
+        f"host here, as `no_name_lookups` does for daemon_watch's storage host.")
 
 
 def test_at_least_one_source_is_converted():

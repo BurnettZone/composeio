@@ -433,6 +433,10 @@ LOOP_ALLOW = {
         "the CAN receive loop (a 0.1 s `read_frame` timeout is its pacing, not a periodic tick): every "
         "Exception is logged at ERROR and the loop pauses 0.5 s before it reads again; it ends when "
         "`_running` is cleared",
+    ("python/composeio/media_lane_mqtt.py", "MQTTMediaLane._stop"):
+        "bounded (at most STOP_TIMEOUT_S, 1.5 s, of which the loop is the last 0.5 s) wait for a media "
+        "lane's late connections to end while it asks each to end again; it ends by deadline and runs "
+        "only inside stop(), not a tick (abort() catches its own errors)",
     ("python/composeio/fleet.py", "poll_fleet"):
         "the loop it covers is the bounded wait (`connect_timeout`) for the transport to connect, before "
         "the one report is built; it ends by deadline",

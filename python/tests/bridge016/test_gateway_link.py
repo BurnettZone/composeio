@@ -14,13 +14,14 @@ from composebus.transport import Transport
 from composeio.transport_mqtt import MQTTTransport
 from composeio.transport_uart import UARTTransport
 
-#: The 17 fields of LinkDeclaration (IF-LINK-DECLARATION).
+#: The 18 fields of LinkDeclaration: the 17 of IF-LINK-DECLARATION, and media_bytes_per_s, which
+#: spec 108 (IF-MEDIA-LINK-DECLARATION) adds as the 18th.
 LINK_FIELDS = (
     "max_payload_bytes", "max_send_msgs_per_s", "max_receive_msgs_per_s",
     "ordered", "lossy", "retains_state", "typical_latency_ms",
     "carries_identity", "carries_source", "carries_seq", "carries_present_at",
     "rate_limited", "replays_after_outage", "carried_kinds", "max_hold_s",
-    "carries_gw", "clock_shared",
+    "carries_gw", "clock_shared", "media_bytes_per_s",
 )
 
 
@@ -59,8 +60,8 @@ def _stub_with_profile(profile):
 def test_scen_link_declaration_all_fields():
     """SCEN-LINK-DECLARATION-ALL-FIELDS.
 
-    A declaration built with test values for all 17 fields reads each field back
-    as given, and unknown_fields() is empty.
+    A declaration built with test values for all 18 fields (17, and spec 108's
+    media_bytes_per_s) reads each field back as given, and unknown_fields() is empty.
     """
     from composebus.transport_contract import LinkDeclaration
 
@@ -82,6 +83,7 @@ def test_scen_link_declaration_all_fields():
         "carried_kinds": frozenset({"state", "event", "command", "ack"}),
         "typical_latency_ms": 2,
         "max_hold_s": 0,
+        "media_bytes_per_s": 0,
     }
     decl = LinkDeclaration(**given)
     for field in LINK_FIELDS:
@@ -273,7 +275,8 @@ def test_scen_no_declaration_reads_as_unknown():
     """SCEN-NO-DECLARATION-READS-AS-UNKNOWN.
 
     A transport whose TransportProfile has link None, and one with no profile at
-    all. link_declaration on each: all 17 fields named as unknown, and
+    all. link_declaration on each: all 18 fields named as unknown (17, and spec 108's
+    media_bytes_per_s), and
     guarantees("ordered") is False.
     """
     from composebus.transport_contract import TransportProfile, link_declaration
@@ -283,7 +286,7 @@ def test_scen_no_declaration_reads_as_unknown():
 
     for transport in (with_profile, no_profile):
         decl = link_declaration(transport)
-        assert len(decl.unknown_fields()) == 17
+        assert len(decl.unknown_fields()) == 18
         assert set(decl.unknown_fields()) == set(LINK_FIELDS)
         assert decl.guarantees("ordered") is False
 

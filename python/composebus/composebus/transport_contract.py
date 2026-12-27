@@ -99,8 +99,9 @@ class FarSide(Enum):
 # field is None = UNKNOWN by default, and unknown is never read as perfect.
 # --------------------------------------------------------------------------- #
 
-#: The kinds a link may carry or replay. `media` is reserved: accepted here,
-#: declared by no built-in transport.
+#: The kinds a link may carry or replay. `media` is declared only by a media
+#: lane (spec 108: `composebus.media`'s in-process lane, composeio's MQTT lane),
+#: never by a bus transport, so a media route over a bus link is refused.
 LINK_KINDS = frozenset({"state", "event", "command", "log", "ack", "media"})
 
 _LINK_FLAG_FIELDS = (
@@ -110,7 +111,7 @@ _LINK_FLAG_FIELDS = (
 )
 _LINK_RATE_FIELDS = (
     "max_send_msgs_per_s", "max_receive_msgs_per_s", "typical_latency_ms",
-    "max_hold_s",
+    "max_hold_s", "media_bytes_per_s",
 )
 _LINK_KIND_FIELDS = ("replays_after_outage", "carried_kinds")
 
@@ -183,7 +184,11 @@ def _kind_set_field(name: str, v) -> frozenset:
 @dataclass(frozen=True)
 class LinkDeclaration:
     """What a link carries, from the declaring transport's view
-    ([REQ-LINK-DECLARATION-FIELDS]). 17 fields, each None (unknown) by default.
+    ([REQ-LINK-DECLARATION-FIELDS]). 18 fields, each None (unknown) by default.
+    The 18th, ``media_bytes_per_s`` (spec 108, IF-MEDIA-LINK-DECLARATION), is the bytes a
+    second of media frames the link carries: finite and not negative when set, 0 meaning the
+    link carries no media bytes; a media lane sheds frames over it
+    (REQ-MEDIA-OVER-BUDGET-AND-OVERSIZE).
 
     Refused at construction with ValueError naming the field
     ([REQ-LINK-DECLARATION-VALUE-RANGE]): a max_payload_bytes that is not an int or is below 1; a
@@ -209,6 +214,7 @@ class LinkDeclaration:
     max_hold_s: Optional[float] = None
     carries_gw: Optional[bool] = None
     clock_shared: Optional[bool] = None
+    media_bytes_per_s: Optional[float] = None
 
     def __post_init__(self) -> None:
         _check_payload_field(self.max_payload_bytes)
