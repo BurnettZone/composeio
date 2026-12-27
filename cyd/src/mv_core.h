@@ -18,7 +18,24 @@
  *   MvWatchdog, MvAge, MvBackoff    the stall check of the two tasks, the age of a picture on the glass, the reconnect delays.
  *
  * Text is read with bus_json_text.h (escapes, UTF-8, whole or refused); there is no second string reader here.
- * Recursion: the one recursive function (skipping a value the description does not use) stops at kMvJsonDepth.
+ * Recursion: none.  What is open while a text is checked is a count and a bit for each level (64 bytes), so no nesting is refused for
+ * being deep.
+ *
+ * STACK.  The reader's own frames are small.  What it needs besides is the url being checked (up to kMvDescMax + 1 bytes),
+ * and that is the caller's: an MvParseWork handed in.  The deepest chain of calls, as static frames from the compiler
+ * (-fstack-usage and -fcallgraph-info=su with the flags PlatformIO gave the cyd and waveshare_c6 builds, -Og; the library
+ * functions it calls are not in the figures: strtod, at a shallower place, has a frame of 176 bytes on the Xtensa chip and
+ * 208 on the RISC-V one):
+ *                                              Xtensa (cyd)    RISC-V (waveshare_c6)
+ *   mv_desc_parse(..., work)                       1,440 bytes     1,264 bytes
+ *   MvDescKeeper::on_bus                           1,488           1,296
+ *   MvDescKeeper::load_stored (mv_desc_unpack)     1,536           1,328
+ *   mv_desc_parse without a work area              2,480           2,304      (the url, 1 KB, is on the stack then)
+ *   mv_desc_unpack without a work area             4,176           3,984      (both buffers on the stack: for host tests)
+ * The keeper holds its own work area (MvParseWork, 2.6 KB of the 3.3 KB of an MvDescKeeper), so on_bus and load_stored need
+ * the figures of the first three rows on the task that calls them, beside what that task uses itself.  A call of on_bus does
+ * NOT belong in a task with little stack, the MQTT task of a small board included, unless there is room for these 1.5 KB; the
+ * forms without a work area do not belong on any small task.
  */
 #ifndef MV_CORE_H
 #define MV_CORE_H
@@ -49,13 +66,12 @@ private:
 /* The description                                                     */
 /* ------------------------------------------------------------------ */
 /* A description is at most this many bytes of text (the room of the bus event that carries it); a larger one is
- * refused as Unsupported.  Python's reader takes up to 4096 bytes of compact JSON.  (The other place where the two
- * differ is the depth of nesting, step 4 below.) */
+ * refused as Unsupported.  Python's reader takes up to 4096 bytes of compact JSON: this is the one difference. */
 static constexpr size_t kMvDescMax = 1024;
 static constexpr size_t kMvIdMax = 33;          /* an id or a lane: 1 to 32 characters, with its terminator */
 static constexpr size_t kMvUrlMax = 513;        /* a url of the description: at most 512 characters, with its terminator */
 static constexpr int kMvMaxVariants = 8;
-static constexpr int kMvJsonDepth = 16;         /* nesting of arrays and objects, the description's own is 4 */
+static constexpr int kMvJsonDepth = (int)(kMvDescMax / 2);   /* the deepest nesting a well formed text of kMvDescMax bytes can have (2 bytes a level); the description's own is 4 */
 static constexpr uint32_t kMvFrameBytesCeiling = 16777216;   /* the largest max_frame_bytes the description allows */
 
 enum class MvKind : uint8_t {
@@ -97,15 +113,23 @@ enum class MvDescStatus : uint8_t {
     Bad,           /* anything else that is refused: syntax, a missing or unknown key, a value out of range */
 };
 
+/* The room the reader needs beyond its own small frames: the url being checked, the description that mv_desc_unpack writes out
+ * from a stored record, and the one the keeper has just read.  The caller supplies it, so that the stack stays small (see STACK
+ * at the top).  One reader at a time may use one work area. */
+struct MvParseWork {
+    char text[kMvDescMax + 1];     /* mv_desc_unpack: the stored fields written out as a description */
+    char url[kMvDescMax + 1];      /* the url, or the broker, of a variant being checked */
+    MvDescriptor d;                /* MvDescKeeper: the description just read, until it is known to be good */
+};
+
 /* Reads the description text[0 .. len), which is followed by a NUL (as every bus text is).  Order of the checks:
  *   1  more than kMvDescMax bytes: Unsupported.
  *   2  a NUL inside the text, or text that is not well-formed UTF-8: Bad.
  *   3  empty, "null" or an empty object, with white space (space, tab, carriage return, line feed: no other character)
  *      round it and inside the braces: Gone.
  *   4  the whole text is read as JSON (RFC 8259 and, as Python's json module does, the tokens NaN, Infinity and
- *      -Infinity); a duplicate key at any depth, a surrogate escape on its own in any string, nesting beyond
- *      kMvJsonDepth (Python reads deeper: under a foreign schema it says Unsupported where this says Bad), or
- *      anything after the value: Bad.  The top level must be an object.
+ *      -Infinity); a duplicate key at any depth, a surrogate escape on its own in any string, or anything after the
+ *      value: Bad.  The top level must be an object.  Nesting is not limited (the text is: step 1).
  *   5  SCHEMA FIRST: a `schema` that is not the text composeio.media/1 is Unsupported, whatever the other keys are,
  *      or are missing, and wherever `schema` stands in the text.  No `schema` at all is Bad.
  *   6  exactly the four keys, each of its type and range; 1 to 8 variants of exactly the seven keys, unique ids, a
@@ -117,6 +141,8 @@ enum class MvDescStatus : uint8_t {
  *      largest area wins, then the highest max_fps, then the earliest.  None: Unsupported.
  * On Ok `out` is the chosen variant with `live` set; otherwise `out` is empty. */
 MvDescStatus mv_desc_parse(const char* text, size_t len, const MvEnvelope& env, MvDescriptor& out);
+/* The same with the work area given: the stack use is the small figure of "Stack" below. */
+MvDescStatus mv_desc_parse(const char* text, size_t len, const MvEnvelope& env, MvDescriptor& out, MvParseWork& work);
 /* The same for a C string.  nullptr: Gone. */
 MvDescStatus mv_desc_parse(const char* text, const MvEnvelope& env, MvDescriptor& out);
 /* The host of a descriptor of kind Http, terminated; false if it does not fit `cap`. */
@@ -137,6 +163,7 @@ size_t mv_desc_pack(const MvDescriptor* d, uint8_t* buf, size_t cap);
  * record that this build could not have chosen is not used).  *present tells whether it holds a description.  A record
  * that fails any check is ignored: the caller starts as if nothing were stored. */
 bool mv_desc_unpack(const uint8_t* buf, size_t n, const MvEnvelope& env, MvDescriptor& out, bool* present);
+bool mv_desc_unpack(const uint8_t* buf, size_t n, const MvEnvelope& env, MvDescriptor& out, bool* present, MvParseWork& work);
 
 enum class MvDescEvent : uint8_t {
     Same,          /* nothing that the feed is built from changed (a new updated_at alone, or a new max_fps) */
@@ -181,6 +208,7 @@ private:
     const MvLockOps* _lock;
     MvEnvelope _env;
     MvDescriptor _d;
+    MvParseWork _work;               /* on_bus and load_stored read with it: they are not called at the same time */
     bool _present = false;
     bool _bus_spoke = false;
     bool _store_dirty = false;

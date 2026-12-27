@@ -13,6 +13,9 @@
 /* ------------------------------------------------------------------ */
 /* Reading the JSON text                                               */
 /* ------------------------------------------------------------------ */
+/* An empty descriptor to copy from: assigning `MvDescriptor()` would build a second one on the stack first. */
+static const MvDescriptor kEmpty;
+
 namespace {
 
 void ws(const char*& p) { while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p; }
@@ -104,9 +107,27 @@ bool same_key(const char* a, const char* b) {
     return ae - a == be - b && !memcmp(a, b, (size_t)(ae - a));    /* a key too long to compare decoded: by its spelling */
 }
 
-const char* skip_value(const char* p, int depth, const char** schema_at);
+/* A value that is known to be well formed (it was read before): the end of it, found by its brackets. */
+const char* step_over(const char* p) {
+    ws(p);
+    if (*p == '"') return lit_end(p);
+    if (*p != '{' && *p != '[') {
+        while (*p && !strchr(",]} \t\r\n", *p)) ++p;
+        return p;
+    }
+    int depth = 0;
+    do {
+        const char c = *p;
+        if (c == '"') { p = lit_end(p); continue; }
+        if (c == '{' || c == '[') ++depth;
+        else if (c == '}' || c == ']') --depth;
+        ++p;
+    } while (depth > 0 && *p);
+    return p;
+}
 
-/* Is the key at `key` one that an earlier member of the object that begins at `obj` already has? */
+/* Is the key at `key` one that an earlier member of the object that begins at `obj` already has?  The earlier members
+ * were read before and are well formed. */
 bool key_seen(const char* obj, const char* key) {
     const char* p = obj + 1;
     for (;;) {
@@ -118,65 +139,90 @@ bool key_seen(const char* obj, const char* key) {
         ws(p);
         ++p;                                                   /* the colon */
         if (same_key(k, key)) return true;
-        p = skip_value(p, 1, nullptr);                         /* these were read before: they are well formed */
-        if (!p) return false;
+        p = step_over(p);
         ws(p);
         ++p;                                                   /* the comma */
     }
 }
 
-/* The end of the object that begins at p.  At the top (schema_at not null) the place of the value of "schema". */
-const char* skip_object(const char* p, int depth, const char** schema_at) {
-    const char* const obj = p;
-    ++p;
-    ws(p);
-    if (*p == '}') return p + 1;
-    for (;;) {
-        ws(p);
-        const char* const key = p;
-        p = lit_end(p);
-        if (!p) return nullptr;
-        ws(p);
-        if (*p != ':') return nullptr;
-        ++p;
-        ws(p);
-        if (key_seen(obj, key)) return nullptr;
-        if (schema_at) {
-            char k[8];
-            if (bus_json_read(key, k, sizeof k) == BusJsonRead::Ok && !strcmp(k, "schema")) *schema_at = p;
+/* The start of the innermost object that is open at `key`, which stands inside `depth` open objects and arrays of the text
+ * that begins at `text` (well formed up to `key`).  One pass, no stack: the last opener that brought the depth to `depth`. */
+const char* object_start(const char* text, const char* key, int depth) {
+    const char* start = nullptr;
+    int d = 0;
+    for (const char* p = text; p < key;) {
+        const char c = *p;
+        if (c == '"') {
+            p = lit_end(p);
+            if (!p) return nullptr;
+            continue;
         }
-        p = skip_value(p, depth + 1, nullptr);
-        if (!p) return nullptr;
-        ws(p);
-        if (*p == ',') { ++p; continue; }
-        return *p == '}' ? p + 1 : nullptr;
+        if (c == '{' || c == '[') {
+            if (++d == depth) start = p;
+        } else if (c == '}' || c == ']') {
+            --d;
+        }
+        ++p;
     }
+    return start;
 }
 
-const char* skip_array(const char* p, int depth) {
-    ++p;
-    ws(p);
-    if (*p == ']') return p + 1;
+/* The end of the JSON value at p, or nullptr if it is not well formed.  NO RECURSION and no limit of nesting that a text
+ * could meet: what is open is a count and one bit for each level, and a text of at most kMvDescMax bytes cannot be well
+ * formed and nest deeper than kMvJsonDepth levels (a level takes two bytes, its opener and its closer).  `text` is where the
+ * whole text begins.  schema_at (not null): the place of the value of "schema" in the top object. */
+const char* skip_json(const char* text, const char* p, const char** schema_at) {
+    uint8_t is_object[kMvJsonDepth / 8];                       /* bit n of the levels that are open: an object, not an array */
+    int n = 0;
+    enum { kValue, kMember, kAfter } st = kValue;              /* a value, the key of a member, or a value has just ended */
     for (;;) {
-        p = skip_value(p, depth + 1, nullptr);
-        if (!p) return nullptr;
-        ws(p);
-        if (*p == ',') { ++p; ws(p); continue; }
-        return *p == ']' ? p + 1 : nullptr;
-    }
-}
-
-/* The end of the JSON value at p (after white space), or nullptr if it is not well formed.  The only recursion. */
-const char* skip_value(const char* p, int depth, const char** schema_at) {
-    ws(p);
-    switch (*p) {
-    case '"': return lit_end(p);
-    case '{': return depth > kMvJsonDepth ? nullptr : skip_object(p, depth, schema_at);   /* the top object is level 1 */
-    case '[': return depth > kMvJsonDepth ? nullptr : skip_array(p, depth);
-    case 't': return starts(p, "true") ? p + 4 : nullptr;
-    case 'f': return starts(p, "false") ? p + 5 : nullptr;
-    case 'n': return starts(p, "null") ? p + 4 : nullptr;
-    default: { bool integer; return num_end(p, &integer); }
+        if (st == kMember) {
+            ws(p);
+            const char* const key = p;
+            p = lit_end(p);
+            if (!p) return nullptr;
+            ws(p);
+            if (*p != ':') return nullptr;
+            ++p;
+            ws(p);
+            const char* const obj = object_start(text, key, n);
+            if (!obj || key_seen(obj, key)) return nullptr;
+            if (schema_at && n == 1) {
+                char k[8];
+                if (bus_json_read(key, k, sizeof k) == BusJsonRead::Ok && !strcmp(k, "schema")) *schema_at = p;
+            }
+            st = kValue;
+        } else if (st == kValue) {
+            ws(p);
+            const char c = *p;
+            if (c == '{' || c == '[') {
+                if (n >= kMvJsonDepth) return nullptr;         /* more openers than a well formed text of this size can hold */
+                if (c == '{') is_object[n >> 3] = (uint8_t)(is_object[n >> 3] | (1u << (n & 7)));
+                else is_object[n >> 3] = (uint8_t)(is_object[n >> 3] & ~(1u << (n & 7)));
+                ++n;
+                ++p;
+                ws(p);
+                if (*p == (c == '{' ? '}' : ']')) { ++p; --n; st = kAfter; }
+                else st = c == '{' ? kMember : kValue;
+                continue;
+            }
+            switch (c) {
+            case '"': p = lit_end(p); break;
+            case 't': p = starts(p, "true") ? p + 4 : nullptr; break;
+            case 'f': p = starts(p, "false") ? p + 5 : nullptr; break;
+            case 'n': p = starts(p, "null") ? p + 4 : nullptr; break;
+            default: { bool integer; p = num_end(p, &integer); break; }
+            }
+            if (!p) return nullptr;
+            st = kAfter;
+        } else {
+            if (n == 0) return p;
+            ws(p);
+            const bool object = (is_object[(n - 1) >> 3] >> ((n - 1) & 7)) & 1u;
+            if (*p == ',') { ++p; st = object ? kMember : kValue; }
+            else if (*p == (object ? '}' : ']')) { ++p; --n; }
+            else return nullptr;
+        }
     }
 }
 
@@ -524,41 +570,63 @@ struct Variant {
     double fps = 0.0;
     Transport kind = kTNone;
     char lane[kMvIdMax] = {0};
+    /* http-mjpeg: what its url says, found where the url is read (before the other keys are known).  The url itself is
+     * not kept: only the place of its text, which is read again into the output if this variant is the one chosen. */
+    const char* url_at = nullptr;
+    bool http_ok = false;                      /* a url that net_parse_http_url reads, short enough, at an address that is allowed */
+    NetHttpUrl u;
 };
 
+/* Nothing here is large: the url being checked is in the caller's work area, and the variant that is winning so far is
+ * written straight into the caller's output. */
 struct Reader {
-    explicit Reader(const MvEnvelope& e) : env(e) { url[0] = '\0'; }
+    Reader(const MvEnvelope& e, char* work_url, MvDescriptor& o) : env(e), url(work_url), out(o) {}
     const MvEnvelope& env;
-    char url[kMvDescMax + 1];                  /* the url of the variant being read, as text */
+    char* const url;                           /* kMvDescMax + 1 bytes: the url, or the broker, being checked */
+    MvDescriptor& out;                         /* the variant chosen so far (out.supported) */
     char ids[kMvMaxVariants][kMvIdMax];
     int nvar = 0;
-    MvDescriptor best;
     double best_fps = 0.0;
     uint32_t best_area = 0;
     bool live = true;
 };
 
 bool read_transport(const char*& p, Reader& r, Variant& v) {
-    char kind[16] = {0}, broker[260] = {0};
+    char kind[16] = {0};
+    const char* url_at = nullptr;
     bool have_kind = false, have_lane = false, have_url = false, have_broker = false;
-    r.url[0] = '\0';
+    r.url[0] = '\0';                                            /* holds the url, or the broker: a transport with both is refused */
     const bool ok = members(p, [&](const char* key) {
         if (!key) return false;
         if (!strcmp(key, "kind") && !have_kind) { have_kind = true; return read_string(p, kind, sizeof kind); }
         if (!strcmp(key, "lane") && !have_lane) { have_lane = true; return read_string(p, v.lane, sizeof v.lane); }
-        if (!strcmp(key, "url") && !have_url) { have_url = true; return read_string(p, r.url, sizeof r.url); }
-        if (!strcmp(key, "broker") && !have_broker) { have_broker = true; return read_string(p, broker, sizeof broker); }
+        if (!strcmp(key, "url") && !have_url) { have_url = true; url_at = p; return read_string(p, r.url, kMvDescMax + 1); }
+        if (!strcmp(key, "broker") && !have_broker) { have_broker = true; return read_string(p, r.url, kMvDescMax + 1); }
         return false;
     });
     if (!ok || !have_kind) return false;
     if (!strcmp(kind, "bus")) {
         v.kind = kTBus;
-        return have_lane && !have_url && id_ok(v.lane) && (!have_broker || broker_ok(broker));
+        return have_lane && !have_url && id_ok(v.lane) && (!have_broker || broker_ok(r.url));
     }
     if (!strcmp(kind, "http-mjpeg")) v.kind = kTHttp;
     else if (!strcmp(kind, "rtsp")) v.kind = kTRtsp;
     else return false;                                          /* any other kind: the variant is invalid */
-    return have_url && !have_lane && !have_broker && url_ok(r.url, v.kind == kTRtsp);
+    if (!(have_url && !have_lane && !have_broker && url_ok(r.url, v.kind == kTRtsp))) return false;
+    if (v.kind == kTHttp && net_parse_http_url(r.url, &v.u) && strlen(r.url) < kMvUrlMax) {
+        v.http_ok = true;
+        if (v.u.numeric) {                                      /* an address outside the ranges: dropped before the choice */
+            char host[16];
+            v.http_ok = v.u.host_len < sizeof host;
+            if (v.http_ok) {
+                memcpy(host, r.url + kNetHttpHostOffset, v.u.host_len);
+                host[v.u.host_len] = '\0';
+                v.http_ok = net_address_allowed(host);
+            }
+        }
+        v.url_at = url_at;
+    }
+    return true;
 }
 
 bool read_variant(const char*& p, Reader& r, Variant& v) {
@@ -587,51 +655,50 @@ bool read_variant(const char*& p, Reader& r, Variant& v) {
     return ok && seen == 127;
 }
 
-/* does the variant fit what this build can realize?  Fills `d` with what the feed is built from. */
-bool fits(const Reader& r, const Variant& v, MvDescriptor* d) {
+/* dst gets src, cut to fit and terminated (the reader does not call snprintf: it needs more stack than the reader's own frames) */
+void copy_text(char* dst, size_t cap, const char* src) {
+    const size_t n = strnlen(src, cap - 1);
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+/* does the variant fit what this build can realize? */
+bool fits(const Reader& r, const Variant& v) {
     const MvEnvelope& e = r.env;
     const uint32_t cap = e.max_frame_bytes ? e.max_frame_bytes : kMvFrameBytesCeiling;
     if (!v.jpeg || v.w > e.max_width || v.h > e.max_height || (uint32_t)v.maxb > cap) return false;
-    if (v.kind == kTBus) {
-        if (!e.bus) return false;
-        d->kind = MvKind::Bus;
-        snprintf(d->lane, sizeof d->lane, "%s", v.lane);
-        return true;
-    }
-    if (v.kind != kTHttp || !e.http) return false;
-    NetHttpUrl u;
-    if (!net_parse_http_url(r.url, &u) || strlen(r.url) >= kMvUrlMax) return false;
-    if (u.numeric) {
-        char host[16];
-        if (u.host_len >= sizeof host) return false;
-        memcpy(host, r.url + kNetHttpHostOffset, u.host_len);
-        host[u.host_len] = '\0';
-        if (!net_address_allowed(host)) return false;           /* dropped before the choice */
-    }
-    d->kind = MvKind::Http;
-    memcpy(d->url, r.url, strlen(r.url) + 1);
-    d->host_len = (uint16_t)u.host_len;
-    d->port = u.port;
-    d->path_off = (uint16_t)u.path_off;
-    d->numeric = u.numeric;
-    return true;
+    if (v.kind == kTBus) return e.bus;
+    return v.kind == kTHttp && e.http && v.http_ok;
 }
 
-/* one variant has been read: keep it if it is the best that fits so far (the earlier one wins a tie) */
-void consider(Reader& r, const Variant& v) {
-    MvDescriptor d;
-    if (!fits(r, v, &d)) return;
+/* one variant has been read: keep it if it is the best that fits so far (the earlier one wins a tie).  false: the url
+ * could not be read again (it was read whole before, with a larger room, so this does not happen). */
+bool consider(Reader& r, const Variant& v) {
+    if (!fits(r, v)) return true;
     const uint32_t area = (uint32_t)v.w * (uint32_t)v.h;
-    if (r.best.supported && !(area > r.best_area || (area == r.best_area && v.fps > r.best_fps))) return;
-    snprintf(d.variant, sizeof d.variant, "%s", v.id);
+    if (r.out.supported && !(area > r.best_area || (area == r.best_area && v.fps > r.best_fps))) return true;
+    MvDescriptor& d = r.out;
+    d = kEmpty;
+    if (v.kind == kTBus) {
+        d.kind = MvKind::Bus;
+        copy_text(d.lane, sizeof d.lane, v.lane);
+    } else {
+        if (bus_json_read(v.url_at, d.url, sizeof d.url) != BusJsonRead::Ok) return false;
+        d.kind = MvKind::Http;
+        d.host_len = (uint16_t)v.u.host_len;
+        d.port = v.u.port;
+        d.path_off = (uint16_t)v.u.path_off;
+        d.numeric = v.u.numeric;
+    }
+    copy_text(d.variant, sizeof d.variant, v.id);
     d.width = (uint16_t)v.w;
     d.height = (uint16_t)v.h;
     d.rate = (float)v.fps;
     d.max_frame_bytes = (uint32_t)v.maxb;
     d.supported = true;
-    r.best = d;
     r.best_area = area;
     r.best_fps = v.fps;
+    return true;
 }
 
 bool read_variants(const char*& p, Reader& r) {
@@ -645,7 +712,7 @@ bool read_variants(const char*& p, Reader& r) {
         for (int i = 0; i < r.nvar; ++i)
             if (!strcmp(r.ids[i], v.id)) return false;             /* ids are unique */
         memcpy(r.ids[r.nvar++], v.id, sizeof v.id);
-        consider(r, v);
+        if (!consider(r, v)) return false;
         ws(p);
         if (*p == ',') { ++p; ws(p); continue; }
         ++p;                                                       /* the closing bracket */
@@ -677,8 +744,11 @@ bool read_description(const char* p, Reader& r) {
 
 }  // namespace
 
-MvDescStatus mv_desc_parse(const char* text, size_t len, const MvEnvelope& env, MvDescriptor& out) {
-    out = MvDescriptor();
+namespace {
+
+/* mv_desc_parse with the room for the url given: `url` holds kMvDescMax + 1 bytes. */
+MvDescStatus parse_in(const char* text, size_t len, const MvEnvelope& env, MvDescriptor& out, char* url) {
+    out = kEmpty;
     if (!text) return MvDescStatus::Gone;
     if (len > kMvDescMax) return MvDescStatus::Unsupported;
     if (memchr(text, '\0', len) || !bus_utf8_valid(text, len)) return MvDescStatus::Bad;
@@ -701,19 +771,29 @@ MvDescStatus mv_desc_parse(const char* text, size_t len, const MvEnvelope& env, 
     }
     if (*p != '{') return MvDescStatus::Bad;
     const char* schema_at = nullptr;
-    const char* end = skip_object(p, 1, &schema_at);
+    const char* end = skip_json(text, p, &schema_at);
     if (!end) return MvDescStatus::Bad;
     ws(end);
     if (*end || !schema_at) return MvDescStatus::Bad;               /* something after the value, or no `schema` */
     char schema[24];
     if (bus_json_read(schema_at, schema, sizeof schema) != BusJsonRead::Ok || strcmp(schema, "composeio.media/1") != 0)
         return MvDescStatus::Unsupported;                           /* SCHEMA FIRST: whatever else the text holds */
-    Reader r(env);
-    if (!read_description(p, r)) return MvDescStatus::Bad;
-    if (!r.best.supported) return MvDescStatus::Unsupported;
-    out = r.best;
+    Reader r(env, url, out);
+    if (!read_description(p, r)) { out = kEmpty; return MvDescStatus::Bad; }
+    if (!out.supported) { out = kEmpty; return MvDescStatus::Unsupported; }
     out.live = r.live;
     return MvDescStatus::Ok;
+}
+
+}  // namespace
+
+MvDescStatus mv_desc_parse(const char* text, size_t len, const MvEnvelope& env, MvDescriptor& out, MvParseWork& work) {
+    return parse_in(text, len, env, out, work.url);
+}
+
+MvDescStatus mv_desc_parse(const char* text, size_t len, const MvEnvelope& env, MvDescriptor& out) {
+    char url[kMvDescMax + 1];
+    return parse_in(text, len, env, out, url);
 }
 
 MvDescStatus mv_desc_parse(const char* text, const MvEnvelope& env, MvDescriptor& out) {
@@ -821,7 +901,12 @@ bool rebuilt_description(const uint8_t* b, size_t end, char* json, size_t cap) {
 }  // namespace
 
 bool mv_desc_unpack(const uint8_t* b, size_t n, const MvEnvelope& env, MvDescriptor& out, bool* present) {
-    out = MvDescriptor();
+    MvParseWork work;
+    return mv_desc_unpack(b, n, env, out, present, work);
+}
+
+bool mv_desc_unpack(const uint8_t* b, size_t n, const MvEnvelope& env, MvDescriptor& out, bool* present, MvParseWork& work) {
+    out = kEmpty;
     if (present) *present = false;
     if (!b || n < 9 || memcmp(b, "MVD3", 4) != 0) return false;
     const uint32_t want = crc32_update(0, b, n - 4);
@@ -834,9 +919,8 @@ bool mv_desc_unpack(const uint8_t* b, size_t n, const MvEnvelope& env, MvDescrip
         return true;
     }
     if (b[4] != 1 || n < 9 + 8) return false;
-    char json[kMvDescMax + 1];
-    if (!rebuilt_description(b, n - 4, json, sizeof json)) return false;
-    if (mv_desc_parse(json, env, out) != MvDescStatus::Ok) { out = MvDescriptor(); return false; }
+    if (!rebuilt_description(b, n - 4, work.text, sizeof work.text)) return false;
+    if (mv_desc_parse(work.text, strlen(work.text), env, out, work) != MvDescStatus::Ok) { out = kEmpty; return false; }
     if (present) *present = true;
     return true;
 }
@@ -845,8 +929,8 @@ bool mv_desc_unpack(const uint8_t* b, size_t n, const MvEnvelope& env, MvDescrip
 /* The keeper                                                          */
 /* ------------------------------------------------------------------ */
 MvDescEvent MvDescKeeper::on_bus(const char* text) {
-    MvDescriptor n;
-    const MvDescStatus st = mv_desc_parse(text, _env, n);
+    MvDescriptor& n = _work.d;
+    const MvDescStatus st = mv_desc_parse(text, text ? strnlen(text, kMvDescMax + 1) : 0, _env, n, _work);
     MvGuard g(_lock);
     _bus_spoke = true;
     switch (st) {
@@ -856,7 +940,7 @@ MvDescEvent MvDescKeeper::on_bus(const char* text) {
     case MvDescStatus::Gone:
         if (!_present) return MvDescEvent::Same;
         _present = false;
-        _d = MvDescriptor();
+        _d = kEmpty;
         ++_gen; ++_changes;
         _store_dirty = true;
         return MvDescEvent::Gone;
@@ -887,9 +971,9 @@ MvDescEvent MvDescKeeper::on_bus(const char* text) {
 }
 
 bool MvDescKeeper::load_stored(const uint8_t* buf, size_t n) {
-    MvDescriptor d;
+    MvDescriptor& d = _work.d;
     bool present = false;
-    if (!mv_desc_unpack(buf, n, _env, d, &present)) return false;
+    if (!mv_desc_unpack(buf, n, _env, d, &present, _work)) return false;
     MvGuard g(_lock);
     if (_bus_spoke) return false;
     if (present) {

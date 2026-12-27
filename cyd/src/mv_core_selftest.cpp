@@ -192,11 +192,18 @@ static void test_schema_first() {
     CHECK(st("{\"live\":true}") == MvDescStatus::Bad);
     std::string no_schema = "{\"live\":true,\"variants\":[" + v + "],\"updated_at\":1.0}";
     CHECK(st(no_schema) == MvDescStatus::Bad);
-    /* nesting: the description's own is 4; the limit is kMvJsonDepth */
-    std::string deep = "{\"schema\":\"x\",\"a\":" + std::string(kMvJsonDepth - 1, '[') + std::string(kMvJsonDepth - 1, ']') + "}";
-    CHECK(st(deep) == MvDescStatus::Unsupported);
-    deep = "{\"schema\":\"x\",\"a\":" + std::string(kMvJsonDepth, '[') + std::string(kMvJsonDepth, ']') + "}";
-    CHECK(st(deep) == MvDescStatus::Bad);
+    /* nesting is never refused for being deep: the description's own is 4, a text of 1024 bytes holds at most 500 levels, and all are read */
+    for (int depth : {1, 16, 17, 100, 490}) {
+        const std::string deep = "{\"schema\":\"x\",\"a\":" + std::string((size_t)depth, '[') + std::string((size_t)depth, ']') + "}";
+        CHECK(deep.size() <= kMvDescMax && st(deep) == MvDescStatus::Unsupported);
+    }
+    std::string objects, closing;
+    for (int i = 0; i < 40; ++i) { objects += "{\"k\":"; closing += "}"; }
+    CHECK(st("{\"schema\":\"x\",\"a\":" + objects + "{\"d\":1,\"d\":2}" + closing + "}") == MvDescStatus::Bad);       /* a repeated key, 41 levels down */
+    CHECK(st("{\"schema\":\"x\",\"a\":" + objects + "{\"d\":1,\"e\":2}" + closing + ",\"d\":1}") == MvDescStatus::Unsupported);
+    CHECK(st("{\"schema\":\"x\",\"a\":" + objects + "{\"d\":1,\"e\":2}" + closing + ",\"a\":1}") == MvDescStatus::Bad);
+    /* more openers than a well formed text of this size could hold: not a text at all */
+    CHECK(st("{\"schema\":\"x\",\"a\":" + std::string(600, '[')) == MvDescStatus::Bad);
 }
 
 static void test_strict_description() {
@@ -987,6 +994,32 @@ static void test_sizes() {
     CHECK(sizeof(MvAge) >= 2 * MvAge::kBins * sizeof(uint32_t));
 }
 
+/* The reader with the caller's work area gives the same answer as without, and the work area is used again and again. */
+static void test_work_area() {
+    static MvParseWork work;
+    const std::string v = hv("a", home_url());
+    const std::string texts[] = {kGolden, media1(v), media1(v, "false"), media1(v, "true", "composeio.media/2"), "", "null", "{}", "{\"schema\":",
+                                 media1(hv("a", "http://192.0.2.9/x")), media1(hv("a", home_url()) + "," + hv("a", home_url())),
+                                 "{\"schema\":\"composeio.media/1\",\"live\":true,\"variants\":[{\"id\":\"a\",\"codec\":\"jpeg\",\"width\":8,\"height\":8,\"max_fps\":5,"
+                                 "\"max_frame_bytes\":900,\"transport\":{\"kind\":\"bus\",\"lane\":\"x\",\"broker\":\"b.local:1883\"}}],\"updated_at\":0}"};
+    for (int round = 0; round < 3; ++round)
+        for (const std::string& t : texts) {
+            MvDescriptor a, b;
+            const MvDescStatus sa = mv_desc_parse(t.c_str(), t.size(), kBoth, a);
+            const MvDescStatus sb = mv_desc_parse(t.c_str(), t.size(), kBoth, b, work);
+            CHECK(sa == sb && a.supported == b.supported && mv_desc_same_feed(a, b) && a.live == b.live && a.rate == b.rate);
+        }
+    /* mv_desc_unpack through the work area: a stored record comes back as it went in, and a bad one does not */
+    MvDescriptor d, back;
+    CHECK(mv_desc_parse(kGolden, kBoth, d) == MvDescStatus::Ok);
+    uint8_t buf[700];
+    const size_t n = mv_desc_pack(&d, buf, sizeof buf);
+    bool present = false;
+    CHECK(n > 0 && mv_desc_unpack(buf, n, kBoth, back, &present, work) && present && mv_desc_same_feed(d, back));
+    buf[n - 5] ^= 1;
+    CHECK(!mv_desc_unpack(buf, n, kBoth, back, &present, work) && !back.supported);
+}
+
 int mv_core_corpus_selftest();
 
 int main() {
@@ -996,6 +1029,7 @@ int main() {
     test_gone_and_limits();
     test_schema_first();
     test_strict_description();
+    test_work_area();
     test_keeper();
     test_stored_copy();
     test_keeper_threads();

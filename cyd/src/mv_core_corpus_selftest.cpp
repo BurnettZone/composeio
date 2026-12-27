@@ -58,7 +58,7 @@ int mv_core_corpus_selftest() {
             ++fails;
         }
     printf("corpus: %d descriptions, %d addresses, %d names; %d with an exception:", kMvCorpusCaseCount, kMvCorpusAddrCount, kMvCorpusNameCount, exceptions);
-    for (int r = 1; r < 3; ++r) printf(" reason %d: %d;", r, by_reason[r]);
+    for (int r = 1; r < 2; ++r) printf(" reason %d: %d;", r, by_reason[r]);
     printf("\n");
     return fails;
 }

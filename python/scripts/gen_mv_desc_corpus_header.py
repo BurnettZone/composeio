@@ -38,7 +38,6 @@ from composeio.render.widgets import media_view as mv  # noqa: E402
 OUT = os.path.join(REPO, "cyd", "test", "mv_desc_corpus_generated.h")
 SEED = 20261227
 MAX_TEXT = 1024
-MAX_DEPTH = 16
 
 #: The envelopes of the cases: (max_width, max_height, max_frame_bytes (0: the ceiling), http built, bus built)
 ENVS = [(360, 360, 48000, True, False), (1024, 1024, 0, True, False), (1280, 1024, 0, True, True), (640, 480, 65536, False, True)]
@@ -47,9 +46,8 @@ ENVS = [(360, 360, 48000, True, False), (1024, 1024, 0, True, False), (1280, 102
 EXCEPTIONS = [
     "",
     "the text is over 1024 bytes: the board takes at most the room of its bus event, Python up to 4096 bytes",
-    "nesting beyond 16 levels under a foreign schema: Python reads about a thousand levels, the board stops at 16",
 ]
-EX_SIZE, EX_DEPTH = 1, 2
+EX_SIZE = 1
 
 
 class Raw(str):
@@ -149,25 +147,10 @@ def python_answer(raw: bytes, env) -> Answer:
     return Answer("ok" if d.live else "stopped", choice.variant, parsed.get(choice.variant.id))
 
 
-def _depth(raw: bytes) -> int:
-    depth = best = 0
-    in_str = esc = False
-    for c in raw:
-        if in_str:
-            esc, in_str = (not esc and c == 0x5C), not (c == 0x22 and not esc)
-            continue
-        in_str = c == 0x22
-        depth += (c in b"[{") - (c in b"]}")
-        best = max(best, depth)
-    return best
-
-
 def expectation(raw: bytes, answer: Answer) -> tuple:
     """(word the firmware must give, exception number)."""
     if len(raw) > MAX_TEXT:
         return "unsupported", EX_SIZE
-    if answer.word != "bad" and _depth(raw) > MAX_DEPTH:
-        return "bad", EX_DEPTH
     return answer.word, 0
 
 
@@ -449,6 +432,66 @@ def cases_gone() -> list:
     return out
 
 
+def cases_skipping() -> list:
+    """Texts that the reader steps over without using: repeated keys after nested members, brackets and braces inside strings,
+    arrays and objects mixed, and nesting from a few levels to as deep as 1024 bytes allow (the board has no limit of its own)."""
+    out = []
+    pre = '{"schema":"x",'
+    for label, body in (
+            ("repeat after a nested array", '"a":[1,[2,[3]]],"b":0,"a":2}'),
+            ("repeat after an object in an array", '"a":[{"k":[]},{}],"a":1}'),
+            ("repeat after brackets in a string", '"a":"]}[{","b":1,"a":2}'),
+            ("repeat after escaped quotes and brackets", '"a":"\\"]}\\"","b":{"c":[{}]},"b":1}'),
+            ("repeat of an escaped key", '"a":{"x":[1]},"\\u0061":1}'),
+            ("repeat of a key with a bracket in it", '"a]":[],"b":{"a]":1},"a]":3}'),
+            ("repeat after a number and a literal", '"a":-1.5e3,"b":true,"c":null,"d":false,"a":1}'),
+            ("repeat after nested empties", '"a":[],"b":{},"c":[[]],"d":[{}],"a":1}'),
+            ("same keys at different depths", '"a":{"a":{"a":[{"a":1}]}},"b":{"a":1}}'),
+            ("repeat after brackets in a string inside an array", '"b":["]}"],"a":1,"a":2}'),
+            ("repeat after brackets in a string inside an object", '"b":{"k":"}]"},"a":1,"a":2}'),
+            ("repeat after a quote and brackets inside an array", '"b":["\\"}]\\""],"a":1,"a":2}'),
+            ("repeat after an opening bracket in a string inside an array", '"b":["[[{"],"a":1,"a":2}'),
+            ("a schema key one level down", '"a":{"schema":"composeio.media/1"}}'),
+            ("a schema key in an array", '"a":[{"schema":"composeio.media/1"}]}'),
+            ("same key in sibling arrays", '"a":[{"k":1}],"b":[{"k":2}],"c":{"k":3}}'),
+            ("member after a deep sibling", '"a":' + "[" * 10 + "]" * 10 + ',"b":' + "[" * 10 + "]" * 10 + "}"),
+            ("repeat after a deep sibling", '"a":' + "[" * 10 + "]" * 10 + ',"b":1,"a":2}'),
+            ("whitespace in the members", '\n "a" : [ 1 , { "b" : [ ] } ] ,\t"c" : { } , "a" : 1 }'),
+            ("trailing comma in a nested object", '"a":{"b":1,}}'),
+            ("trailing comma in a nested array", '"a":[1,]}'),
+            ("missing colon in a nested object", '"a":{"b" 1}}'),
+            ("missing comma in a nested array", '"a":[1 2]}'),
+            ("mismatched brackets", '"a":[1}}'),
+            ("mismatched braces", '"a":{"b":1]}'),
+            ("a nested value that is cut", '"a":[1,{"b":'),
+            ("a lone colon after a key", '"a":}')):
+        out.append(case(f"foreign schema, {label}", pre + body, 1))
+        out.append(case(f"good schema, {label}", pre.replace('"x"', '"composeio.media/1"') + body, 1))
+    # the url and the broker share one room while a transport is read: a transport that holds both is refused, whichever comes
+    # last and whatever the broker's text is (here it is itself a good url)
+    good = f"http://{HOME}:8090/a"
+    for label, members in (("url then broker", f'"url":"{good}","broker":"{good}"'), ("broker then url", f'"broker":"{good}","url":"{good}"'),
+                           ("url then broker that is a host", f'"url":"{good}","broker":"cam.local:1883"'),
+                           ("broker that is a url, then a bad url", f'"broker":"{good}","url":"x"')):
+        for kind in ("http-mjpeg", "rtsp"):
+            tr = '{"kind":"' + kind + '",' + members + "}"
+            out.append(case(f"{kind} with {label}", dump(desc(variants=[variant(transport=Raw(tr))])), 1))
+    for opener, closer, name, depths in (("[", "]", "array", (15, 16, 17, 100, 300, 490)), ('{"k":', "}", "object", (15, 16, 17, 60, 150)),
+                                          ('[{"k":', "}]", "mixed", (15, 16, 17, 40, 100))):
+        for depth in depths:
+            inner = ("1" if closer != "]" else "")
+            out.append(case(f"foreign schema, {name} nesting {depth} below the top",
+                            pre + '"a":' + opener * depth + inner + closer * depth + "}", 1))
+            out.append(case(f"good schema, {name} nesting {depth} below the top",
+                            pre.replace('"x"', '"composeio.media/1"') + '"a":' + opener * depth + inner + closer * depth + "}", 1))
+    for depth in (1, 16, 17, 30, 120):                     # a repeated key deep down, and one that is only like it
+        deep = '{"k":' * depth
+        out.append(case(f"foreign schema, repeated key at nesting {depth}", pre + '"a":' + deep + '{"d":1,"d":2}' + "}" * depth + "}", 1))
+        out.append(case(f"foreign schema, the same key at nesting {depth} and above it", pre + '"d":1,"a":' + deep + '{"d":1}' + "}" * depth + "}", 1))
+        out.append(case(f"foreign schema, repeated key after a deep sibling at {depth}", pre + '"a":' + deep + "1" + "}" * depth + ',"b":1,"b":2}', 1))
+    return out
+
+
 def cases_schema() -> list:
     out = []
     for value in ('"composeio.media/1"', '"composeio.media/2"', '"composeio.media/10"', '"composeio.media/0"', '"composeio.media/1 "', '" composeio.media/1"',
@@ -510,7 +553,7 @@ def cases_sizes() -> list:
 
 def all_cases() -> list:
     parts = (cases_good, cases_top_keys, cases_numbers, cases_strings, cases_transport, cases_urls, cases_choice, cases_variant_counts,
-             cases_keys_and_order, cases_escapes, cases_json_syntax, cases_gone, cases_schema, cases_sizes)
+             cases_keys_and_order, cases_escapes, cases_json_syntax, cases_gone, cases_skipping, cases_schema, cases_sizes)
     return [c for part in parts for c in part()]
 
 
