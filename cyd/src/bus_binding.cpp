@@ -26,6 +26,8 @@
  * stored stays a trial the next boot starts again; a revert that cannot be stored is not restarted on and is tried
  * again; a revert that has begun reads as the previous binding, never as a mix); only a command that changes a stored
  * binding in place drops the tier when it stops half way.  A revert of the first-ever trial of a tier makes the tier Empty.
+ * NOT COVERED: a board that was cut in the middle of a revert (the stored `state` is 3) and is then given firmware from
+ * before this change; see "Older firmware" at store_record().
  *
  * ⚠ BENCH-UNVERIFIED LIVE PATH.  A green compile proves none of: NVS survives
  * a reboot, the store+broker round-trip confirms, the timer reverts within the
@@ -97,10 +99,10 @@ static esp_timer_handle_t s_revert_timer = nullptr;
 static uint32_t s_trial_reverts = 0;
 static uint16_t s_trial_tfp = 0;
 static uint16_t s_trial_deny = 0;
-/* A confirm or a revert that could not be stored is said once, not at every new try. */
 /* Both planes have held for this trial (set once, never cleared during the boot).  From then on the revert does nothing,
  * whatever the store did with the confirm: a store that cannot take the confirm never turns it into a revert. */
 static std::atomic<bool> s_trial_proven(false);
+/* A confirm or a revert that could not be stored is said once, not at every new try. */
 static bool     s_confirm_failure_said = false;
 static bool     s_revert_failure_said = false;
 /* A revert that cannot be stored is tried again after this; one that finds the store taken looks again after this. */
@@ -279,7 +281,20 @@ static bool load_record(BindTier t, BindRecord* r) {
  *    binding are left (an Empty tier's addresses are never read).  The tier is then Empty, the next boot falls to the next
  *    tier or the compiled address, and the counters stay, so the three-revert latch holds for a first-ever trial and a
  *    second try of the same address is a trial again until it has been reverted three times.
- * Every result is kept and the first failure stops the writing. */
+ * Every result is kept and the first failure stops the writing.
+ *
+ * Older firmware.  Firmware from before this change does not know the `state` value 3 (Reverting).  In the code before
+ * this change: load_record keeps any value of the byte as the state; the resolve treats every state but
+ * Empty as a stored binding and only Trial as a trial; the command treats anything but Trial and Confirmed as a record it
+ * may replace.  So a board that was cut in the middle of a revert (`state` 3) and is then given older firmware is NOT
+ * covered by this change.  At its next boot it runs on the keys of the current binding, which may be a mix of the trial's
+ * and the previous binding's keys, as a confirmed binding: no trial, no timer, no revert.  A command for the binding that was
+ * meant is not a no-op there (the record is not Confirmed): it becomes a trial whose previous binding is that mix,
+ * so if the trial fails the board reverts to the mix; if it is confirmed the board runs on the whole binding it asked for.
+ * The way back is that command, left to be confirmed, or the button's erase of the tier.  The host test
+ * `native_bus_binding_nvs` does not run the older code; the case was run by hand, with main's code against a store cut in
+ * a revert.  Nothing here changes it: older firmware cannot be taught the value.  This change does not replace a record
+ * in two slots either (which would keep the old binding when a command stops half way); that stays a later change. */
 enum class StoreMode : uint8_t { Command, Confirm, Revert };
 static bool store_record(BindTier t, const BindRecord* r, StoreMode mode) {
     ensure_nvs();
