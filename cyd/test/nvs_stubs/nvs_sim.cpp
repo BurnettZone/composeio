@@ -17,9 +17,19 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "nvs_sim.h"
+#include "esp_timer.h"
 #include <cstring>
 #include <map>
 #include <vector>
+
+struct SimTimer {
+    void (*cb)(void*) = nullptr;
+    void* arg = nullptr;
+    bool exists = false, armed = false;
+    uint64_t delay_us = 0;
+    int starts = 0, stops = 0;
+};
+static SimTimer g_timer;
 
 namespace {
 struct Val { int type; uint32_t num; std::string str; size_t entries; };   // type 1=u8 2=u32 3=str 4=blob
@@ -33,6 +43,10 @@ int g_fail_after = -1;
 int g_cut_after = -1;      // power cut: after this many sets every write, erase and commit fails until the next power cycle
 bool g_dead = false;
 bool g_fail_commit = false, g_fail_erase = false;
+int g_fail_one = -1;       // only the set with this many sets before it fails
+bool g_fail_erase_once = false;
+bool g_cut_at_commit = false;
+std::vector<std::string> g_log;
 NvsSimStats g_stats;
 const char* g_base = nullptr;
 size_t g_depth = 0;
@@ -72,8 +86,11 @@ esp_err_t put(nvs_handle_t h, const char* key, Val v) {
     if (g_cut_after > 0) g_cut_after--;
     if (g_fail_after == 0) { g_stats.failed_sets++; return ESP_ERR_NVS_NOT_ENOUGH_SPACE; }
     if (g_fail_after > 0) g_fail_after--;
+    if (g_fail_one == 0) { g_fail_one = -1; g_stats.failed_sets++; return ESP_ERR_NVS_NOT_ENOUGH_SPACE; }
+    if (g_fail_one > 0) g_fail_one--;
     if (used() + v.entries > capacity()) { g_stats.failed_sets++; return ESP_ERR_NVS_NOT_ENOUGH_SPACE; }
     g_vals[mk(hd->ns, key)] = v;
+    g_log.push_back(std::string("set ") + key);
     g_stats.sets++;
     return ESP_OK;
 }
@@ -110,6 +127,7 @@ esp_err_t nvs_commit(nvs_handle_t h) {
     Probe probe;
     if (h == 0 || h > g_h.size() || !g_h[h - 1].open) return ESP_ERR_NVS_INVALID_HANDLE;
     if (!g_h[h - 1].rw) return ESP_ERR_NVS_READ_ONLY;
+    if (g_cut_at_commit) { g_cut_at_commit = false; g_dead = true; }
     if (g_fail_commit || g_dead) return ESP_FAIL;
     g_stats.commits++;
     return ESP_OK;
@@ -138,17 +156,20 @@ esp_err_t nvs_erase_key(nvs_handle_t h, const char* k) {
     Probe probe;
     Hnd* hd; esp_err_t e = check_set(h, k, &hd);
     if (e != ESP_OK) return e;
-    if (g_fail_erase || g_dead) return ESP_FAIL;
-    return g_vals.erase(mk(hd->ns, k)) ? ESP_OK : ESP_ERR_NVS_NOT_FOUND;
+    if (g_fail_erase || g_fail_erase_once || g_dead) { g_fail_erase_once = false; g_stats.failed_erases++; return ESP_FAIL; }
+    g_stats.erases++;
+    if (!g_vals.erase(mk(hd->ns, k))) return ESP_ERR_NVS_NOT_FOUND;
+    g_log.push_back(std::string("erase ") + k);
+    return ESP_OK;
 }
 
 // ---- test control ----
 void nvs_sim_reset(int pages) {
     g_vals.clear(); g_ns.clear(); g_h.clear();
     g_pages = pages; g_init = false; g_stats = NvsSimStats();
-    g_fail_after = -1; g_cut_after = -1; g_dead = false; g_fail_commit = false; g_fail_erase = false; g_base = nullptr; g_depth = 0;
+    g_fail_after = -1; g_fail_one = -1; g_cut_after = -1; g_dead = false; g_fail_commit = false; g_fail_erase = false; g_fail_erase_once = false; g_cut_at_commit = false; g_base = nullptr; g_depth = 0; g_log.clear(); g_timer = SimTimer();
 }
-void nvs_sim_power_cycle(void) { g_h.clear(); g_init = false; g_dead = false; g_cut_after = -1; }
+void nvs_sim_power_cycle(void) { g_h.clear(); g_init = false; g_dead = false; g_cut_after = -1; g_fail_one = -1; g_fail_erase_once = false; g_cut_at_commit = false; g_timer = SimTimer(); }
 bool nvs_sim_fill_blob(const char* ns, const char* key, size_t len) {
     g_ns[ns] = 1;
     Val v{4, 0, "", span(4, len)};
@@ -165,9 +186,55 @@ bool nvs_sim_get_str(const char* ns, const char* key, std::string* out) {
     return true;
 }
 void nvs_sim_fail_after_sets(int n) { g_fail_after = n; }
+void nvs_sim_fail_one_set(int n) { g_fail_one = n; }
 void nvs_sim_cut_after_sets(int n) { g_cut_after = n; g_dead = false; }
 void nvs_sim_fail_commit(bool on) { g_fail_commit = on; }
+void nvs_sim_cut_at_commit(void) { g_cut_at_commit = true; }
 void nvs_sim_fail_erase(bool on) { g_fail_erase = on; }
+void nvs_sim_fail_one_erase(void) { g_fail_erase_once = true; }
+bool nvs_sim_get_num(const char* ns, const char* key, uint32_t* out) {
+    auto it = g_vals.find(mk(ns, key));
+    if (it == g_vals.end() || (it->second.type != 1 && it->second.type != 2)) return false;
+    *out = it->second.num;
+    return true;
+}
+bool nvs_sim_erase_key(const char* ns, const char* key) { return g_vals.erase(mk(ns, key)) != 0; }
+std::string nvs_sim_dump(const char* ns) {
+    std::string out, pre = std::string(ns) + "\x01";
+    for (auto& kv : g_vals) {
+        if (kv.first.compare(0, pre.size(), pre) != 0) continue;
+        out += kv.first.substr(pre.size()) + "=";
+        out += kv.second.type == 3 ? kv.second.str : std::to_string(kv.second.num);
+        out += ";";
+    }
+    return out;
+}
+void nvs_sim_log_clear(void) { g_log.clear(); }
+size_t nvs_sim_log_size(void) { return g_log.size(); }
+std::string nvs_sim_log_entry(size_t i) { return i < g_log.size() ? g_log[i] : std::string(); }
 void nvs_sim_depth_mark(const void* base) { g_base = (const char*)base; g_depth = 0; }
 size_t nvs_sim_depth(void) { return g_depth; }
 NvsSimStats nvs_sim_stats(void) { return g_stats; }
+
+// ---- the revert timer (esp_timer.h stub) ----
+esp_err_t esp_timer_create(const esp_timer_create_args_t* a, esp_timer_handle_t* h) {
+    g_timer = SimTimer();
+    g_timer.cb = a->callback; g_timer.arg = a->arg; g_timer.exists = true;
+    *h = &g_timer;
+    return ESP_OK;
+}
+esp_err_t esp_timer_start_once(esp_timer_handle_t h, uint64_t d) { h->armed = true; h->delay_us = d; h->starts++; return ESP_OK; }
+esp_err_t esp_timer_stop(esp_timer_handle_t h) { h->armed = false; h->stops++; return ESP_OK; }
+esp_err_t esp_timer_delete(esp_timer_handle_t h) { h->exists = false; h->armed = false; return ESP_OK; }
+bool nvs_sim_timer_exists(void) { return g_timer.exists; }
+bool nvs_sim_timer_armed(void) { return g_timer.exists && g_timer.armed; }
+uint64_t nvs_sim_timer_delay_us(void) { return g_timer.delay_us; }
+int nvs_sim_timer_starts(void) { return g_timer.starts; }
+int nvs_sim_timer_stops(void) { return g_timer.stops; }
+void nvs_sim_timer_force_arm(void) { if (g_timer.exists) { g_timer.armed = true; } }
+bool nvs_sim_timer_fire(void) {
+    if (!nvs_sim_timer_armed()) return false;
+    g_timer.armed = false;
+    g_timer.cb(g_timer.arg);
+    return true;
+}

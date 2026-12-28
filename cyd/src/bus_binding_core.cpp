@@ -446,8 +446,8 @@ size_t binding_ack_cached(char* out, size_t cap, const char* name, bool unknown_
     return bus_ack_echo(out, cap, "bus", "=", name, name ? strlen(name) : 0, tail);
 }
 
-size_t binding_ack_refused(char* out, size_t cap, const char* error) {
-    return bus_ack_echo(out, cap, "bus REFUSED", ": ", error, error ? strlen(error) : 0, "");
+size_t binding_ack_refused(char* out, size_t cap, const char* error, bool unknown_key) {
+    return bus_ack_echo(out, cap, "bus REFUSED", ": ", error, error ? strlen(error) : 0, unknown_key ? kBindAckUnknownKey : "");
 }
 
 const char* binding_default_reason(bool store_required, bool store_ok,

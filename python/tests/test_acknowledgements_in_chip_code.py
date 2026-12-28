@@ -43,11 +43,25 @@ def test_a_binding_that_was_not_stored_is_answered_so_before_any_restart():
     """The command path stores the trial first; only a stored trial is answered "trial" and restarted onto.  The host test
     native_bus_binding_nvs runs this; the chip file's order is read here."""
     text = _text("bus_binding.cpp")
-    assert 'binding_ack_refused(msg, sizeof(msg), "not stored (nvs)")' in text
-    stored = text.index("if (a == BindArm::Armed && !store_record(target, &r))")
+    assert 'binding_ack_refused(msg, sizeof(msg), "not stored (nvs)", p.unknown_key)' in text
+    stored = text.index("if (a == BindArm::Armed && !store_record(target, &r, true))")
     answered = text.index("if (ackbuf[0]) ack(ackbuf);", stored)
     restarted = text.index("s_reboot();", answered)
     assert stored < answered < restarted
+
+
+def test_a_confirm_or_a_revert_that_was_not_stored_is_not_answered_as_done():
+    """The confirm and the revert of a trial store before they answer; a revert restarts only after its store.  The host
+    test native_bus_binding_nvs runs this; the chip file's order is read here."""
+    text = _text("bus_binding.cpp")
+    confirm = text[text.index("static void try_confirm(void)"):text.index("void bus_binding_note_store_ok(void)")]
+    assert confirm.index("store_record(s_active_tier, &r, false)") < confirm.index("if (!kept) {") < confirm.index("binding_ack_confirmed(")
+    assert '"confirm not stored (nvs)"' in confirm
+    revert = text[text.index("static void revert_callback(void*)"):text.index("void bus_binding_boot_init(")]
+    assert revert.index("store_record(s_active_tier, &rr, false)") < revert.index("if (!stored) {") < revert.index("binding_ack_reverted(")
+    assert revert.index("binding_ack_reverted(") < revert.rindex("s_reboot();")
+    assert '"revert not stored (nvs)"' in revert
+    assert "s_reboot();" not in revert[revert.index("if (!stored) {"):revert.index("binding_ack_reverted(")]
 
 
 def test_an_answer_that_could_not_be_built_is_not_published():

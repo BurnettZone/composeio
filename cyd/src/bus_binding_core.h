@@ -187,7 +187,7 @@ static constexpr char kBindAckUnknownKey[] = " (UNKNOWN KEY IGNORED)";
 size_t binding_ack_reverted(char* out, size_t cap, const char* name, const char* reason);
 size_t binding_ack_confirmed(char* out, size_t cap, const char* name, bool store_required, const char* note);
 size_t binding_ack_cached(char* out, size_t cap, const char* name, bool unknown_key);
-size_t binding_ack_refused(char* out, size_t cap, const char* error);
+size_t binding_ack_refused(char* out, size_t cap, const char* error, bool unknown_key = false);
 
 /* The trial boot confirmed BOTH planes ([CXC-REPOINT-CONFIRM]): state<-
  * confirmed, the consecutive-revert counter resets, `prev` is RETAINED as the
