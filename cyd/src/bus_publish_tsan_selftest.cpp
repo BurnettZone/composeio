@@ -91,10 +91,8 @@ static void check_whole(const TsanPort& port, int tasks, int each) {
         const int t = atoi(s.c_str() + 9);
         CHECK(t >= 0 && t < tasks);
         if (t < 0 || t >= tasks) continue;
-        const std::string head = "{\"ns\":\"t/" + std::to_string(t) + "\",\"type\":\"state\",\"val\":{\"t\":" + std::to_string(t) + ",\"i\":" + std::to_string(next[t]) + "},";
-        CHECK(s.compare(0, head.size(), head) == 0);                                  /* one task's own, in its own order */
-        const std::string tail = ",\"src\":\"iwbox\",\"scope\":\"global\",\"seq\":" + std::to_string(want_seq) + "}";
-        CHECK(s.size() >= tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0);
+        const std::string head = "{\"ns\":\"t/" + std::to_string(t) + "\",\"type\":\"state\",\"src\":\"iwbox\",\"scope\":\"global\",\"seq\":" + std::to_string(want_seq) + ",\"val\":{\"t\":" + std::to_string(t) + ",\"i\":" + std::to_string(next[t]) + "}}";
+        CHECK(s == head);                                                            /* one task's own, in its own order, with the next seq */
         next[t]++;
         want_seq++;
     }

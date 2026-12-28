@@ -90,17 +90,17 @@ VERBATIM_VALUES = [
 
 
 def message(case: tuple) -> str:
-    """The message of a case, (ns, type, val text, evt, data text, retain, exp, seq, ...), in the board's key order, each text
-    written by json.dumps; val and data are the texts given."""
+    """The message of a case, (ns, type, val text, evt, data text, retain, exp, seq, ...), in the board's key order (Python's:
+    BusMessage.to_json writes ns, type, src, scope, seq and then val, evt, data; exp is added last by the transport), each
+    text written by json.dumps; val and data are the texts given."""
     ns, type_, val_json, evt, data_json, retain, exp_s, seq = case[:8]
-    out = '{"ns":%s,"type":%s' % (dumps(ns), dumps(type_))
+    out = '{"ns":%s,"type":%s,"src":%s,"scope":"global","seq":%d' % (dumps(ns), dumps(type_), dumps(SRC), seq)
     if val_json is not None:
         out += ',"val":' + val_json
     if type_ == "event":
         out += ',"evt":' + dumps(evt)
         if data_json is not None:
             out += ',"data":' + data_json
-    out += ',"src":%s,"scope":"global","seq":%d' % (dumps(SRC), seq)
     if retain and exp_s:
         out += ',"exp":%d' % exp_s
     return out + "}"
@@ -243,14 +243,13 @@ def _emit_cases(w) -> None:
         body = json.loads(msg)
         assert body["ns"] == ns and body["type"] == t and body["seq"] == seq
         if canon:
-            d = {"ns": ns, "type": t}
+            d = {"ns": ns, "type": t, "src": SRC, "scope": "global", "seq": seq}
             if val_json is not None:
                 d["val"] = json.loads(val_json)
             if t == "event":
                 d["evt"] = evt
                 if data_json is not None:
                     d["data"] = json.loads(data_json)
-            d.update({"src": SRC, "scope": "global", "seq": seq})
             if retain and exp_s:
                 d["exp"] = exp_s
             assert dumps(d) == msg, (dumps(d), msg)
@@ -259,6 +258,81 @@ def _emit_cases(w) -> None:
             canon, cstr(msg)))
     w("};")
     w("static const int kBusBuildCaseCount = %d;" % len(cs))
+    w("")
+
+
+# ---- messages the board READS: what its reader must take for the sender, the type, the scope and the name ----
+# Each is written by Python's own json.dumps from a dict (the message as composebus.BusMessage.to_json writes it, in its
+# key order, and in other orders), with an envelope key (src, type, ns, scope, val) also inside val or data; what the reader
+# must find is what json.loads finds at the top level of the text.
+NESTED = {"src": "box-9", "type": "event", "ns": "z/z", "scope": "local", "val": 1, "seq": 77}
+READ_VALUES = [
+    NESTED,
+    [NESTED, [NESTED]],
+    {"deep": {"a": [{"src": "usb"}, {"type": "state"}]}},
+    {"k": "{\"src\":\"box-8\"}", "}": "]", "q": "say \"src\": \"x\""},
+    "{\"src\":\"box-7\",\"type\":\"event\"}",
+    "text",
+    7,
+    None,
+]
+
+
+def _read_messages():
+    """(text, expected) pairs: expected is what json.loads finds at the top level for src, type, scope, ns and the val text."""
+    from composebus.transport import BusMessage
+    out = []
+    for v in READ_VALUES:
+        for kind in ("state", "heartbeat", "event"):
+            msg = BusMessage(namespace="a/b", type=MessageType(kind), value=None if kind == "event" else v, source="box-1",
+                             timestamp=1.5, scope="global", sequence=5, event_type="tick" if kind == "event" else "",
+                             data={"nested": v} if kind == "event" else {})
+            d = msg.to_json()
+            orders = [list(d), list(reversed(list(d))), sorted(d), sorted(d, reverse=True)]
+            for keys in orders:
+                text = dumps({k: d[k] for k in keys})
+                top = json.loads(text)
+                out.append((text, top))
+    # nested keys while the real one is missing, and a duplicate: the top-level one, the last one
+    for v in READ_VALUES[:4]:
+        out.append((dumps({"ns": "a/b", "val": v}), {"ns": "a/b", "val": v}))
+        out.append((dumps({"val": v, "src": "box-1"}), {"val": v, "src": "box-1"}))
+    for text in ('{"src":"box-1","val":{"src":"box-9"},"src":"box-2","type":"state"}',
+                 '{"type":"event","val":1,"type":"state","src":"box-3"}',
+                 '{"s\\u0072c":"box-4","val":{"src":"box-9"}}',
+                 '{"val":{"src":"box-9"} , "src" : "box-5" , "type" : "heartbeat" }'):
+        out.append((text, json.loads(text)))
+    return out
+
+
+def _emit_read(w) -> None:
+    w("struct BusReadCase {")
+    w("    const char* text;       /* a message as Python's json.dumps writes it (or by hand, for a duplicate key) */")
+    w("    const char* src;       /* what json.loads finds at the top level; nullptr = no src, or not a string */")
+    w("    const char* type;")
+    w("    const char* scope;")
+    w("    const char* ns;")
+    w("    int val_kind;          /* 0 none, 1 string, 2 object or array (val_text is its text), 3 other */")
+    w("    const char* val_text;  /* the text of a string value, or of an object or array in Python's compact form */")
+    w("};")
+    msgs = _read_messages()
+    w("static const BusReadCase kBusReadCases[] = {")
+    for text, top in msgs:
+        def sv(k):
+            v = top.get(k)
+            return opt(v if isinstance(v, str) else None)
+        v = top.get("val", None)
+        if "val" not in top:
+            kind, vt = 0, None
+        elif isinstance(v, str):
+            kind, vt = 1, v
+        elif isinstance(v, (dict, list)):
+            kind, vt = 2, dumps(v)
+        else:
+            kind, vt = 3, None
+        w("    {%s, %s, %s, %s, %s, %d, %s}," % (cstr(text), sv("src"), sv("type"), sv("scope"), sv("ns"), kind, opt(vt)))
+    w("};")
+    w("static const int kBusReadCaseCount = %d;" % len(msgs))
     w("")
 
 
@@ -299,6 +373,7 @@ def main() -> int:
     L = []
     _emit_top(L.append)
     _emit_cases(L.append)
+    _emit_read(L.append)
     _emit_json(L.append)
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     with open(OUT, "w", encoding="utf-8") as f:

@@ -90,17 +90,28 @@ def test_a_canonical_message_is_what_json_dumps_writes_in_the_board_key_order():
         message = strs[-1]
         assert message == GEN.message((ns, t, val_json, evt, data_json, retain, exp_s, seq))
         if canon:
-            d = {"ns": ns, "type": t}
+            d = {"ns": ns, "type": t, "src": GEN.SRC, "scope": "global", "seq": seq}
             if val_json is not None:
                 d["val"] = json.loads(val_json)
             if t == "event":
                 d["evt"] = evt
                 if data_json is not None:
                     d["data"] = json.loads(data_json)
-            d.update({"src": GEN.SRC, "scope": "global", "seq": seq})
             if retain and exp_s:
                 d["exp"] = exp_s
             assert message == json.dumps(d, ensure_ascii=False, separators=(",", ":"))
+
+
+def test_the_key_order_is_the_order_composebus_writes_and_the_envelope_keys_come_before_val_and_data():
+    from composebus.transport import BusMessage, MessageType
+    python_order = list(BusMessage(namespace="a/b", type=MessageType.EVENT, value=1, source="s", event_type="e", data={"k": 1}).to_json())
+    for ns, t, val_json, evt, data_json, retain, exp_s, seq, canon in GEN.cases():
+        keys = list(json.loads(GEN.message((ns, t, val_json, evt, data_json, retain, exp_s, seq))))
+        assert [k for k in python_order if k in keys] == [k for k in keys if k in python_order], keys
+        for k in ("val", "evt", "data"):
+            if k in keys:
+                assert all(keys.index(e) < keys.index(k) for e in ("ns", "type", "src", "scope", "seq")), keys
+        assert keys[-1] == "exp" or "exp" not in keys
 
 
 def test_the_qos_and_retain_of_the_two_types_are_the_python_transports_own():

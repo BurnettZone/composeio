@@ -10,9 +10,11 @@
  * publish after a connect replaces what the will left.
  *
  *   pio run -e native_bus_build && .pio/build/native_bus_build/program      Exit 0 = every check passed.
+ * (5) What the board writes is read by the board's reader, and what Python writes too (nested src, type, ns and scope in val and data).
  * The two tasks of publish (the client's own task and the others) are in bus_publish_tsan_selftest.cpp.
  */
 #include "bus_mqtt_build.h"
+#include "bus_mqtt_read.h"
 #include "bus_publish_core.h"
 #include "bus_transport.h"
 #include "bus_build_corpus_generated.h"
@@ -496,6 +498,120 @@ static void a_refused_will_leaves_the_first_alone() {
     CHECK(core2.set_will(id31.c_str(), will_of("{\"state\":\"x\"}")) && core2.mark_started(id31.c_str()));
 }
 
+/* ---- 10. what the board writes, read by the board: the reader takes the message's own src, type, ns and scope ----
+ * A value or data that holds a "src", "type", "ns", "scope" or "val" of its own must not be taken for the message's.  The
+ * messages are written by the board's builders (publish and the two state builders) and by Python (the generated
+ * kBusReadCases, in four key orders), and read by bus_mqtt_read, the step handle_data calls. */
+namespace {
+struct ReadRig {
+    BusTextRefusals refused;
+    BusEventT<1026>* ev = new BusEventT<1026>;
+    ~ReadRig() { delete ev; }
+    BusReadResult r;
+    BusHeadResult head;
+    const char* topic = "a/b";                         /* no scope in the topic: the payload's is read */
+    void read(const std::string& text, const char* own) {
+        const BusHeadIn in = { text.c_str(), topic, (int)strlen(topic), own, "" };
+        bus_mqtt_read<1026>(in, refused, 1000000, *ev, r);
+        bus_head_decide(in, refused, 1000000, head);
+    }
+    bool on() const { return r.go == BusHeadGo::GoOn; }
+};
+}
+
+static void the_board_reads_what_the_board_writes() {
+    /* values and data with envelope keys of their own */
+    const char* nested[] = {
+        "{\"src\":\"box-9\"}", "{\"src\":\"box-9\",\"type\":\"event\",\"ns\":\"z/z\",\"scope\":\"local\",\"val\":1}",
+        "[{\"src\":\"box-9\"},[{\"type\":\"event\"}]]", "{\"a\":{\"b\":{\"src\":\"box-9\",\"ns\":\"z/z\"}}}",
+        "{\"k\":\"{\\\"src\\\":\\\"box-9\\\"}\",\"s\":\"}\"}", "{\"scope\":\"local\"}", "{\"type\":\"event\"}", "{\"ns\":\"z/z\"}",
+    };
+    for (const char* v : nested) {
+        BusPublish m;
+        m.ns = "a/b"; m.val_json = v;
+        char out[1024];
+        const int n = bus_mqtt_publish_text(out, sizeof out, m, "box-1", 3);
+        CHECK(n > 0);
+        ReadRig g;
+        g.read(out, "box-9");                               /* another board: the message is not its own */
+        const bool ok = g.on() && g.head.go == BusHeadGo::GoOn && g.head.type == BusMessageType::State && !strcmp(g.head.scope, "global") &&
+                        !strcmp(g.ev->ns, "a/b") && g.ev->kind == BusEventT<1026>::Kind::String && !strcmp(g.ev->str, v);
+        if (!ok) printf("  not read as written: %s\n", out);
+        CHECK(ok);
+        ReadRig own;
+        own.read(out, "box-1");                             /* the sender itself: its own echo, dropped and not counted */
+        CHECK(!own.on() && !own.r.refused && own.refused.total == 0);
+        ReadRig usb;
+        usb.read(out, "usb");                               /* the id of nobody: a value's src must not stand for the sender */
+        CHECK(usb.on());
+        /* the same value through the string state builder, as a text */
+        char s2[1024];
+        const int k = bus_mqtt_state_text(s2, sizeof s2, "a/b", v, "box-1", 4);
+        CHECK(k > 0);
+        ReadRig t;
+        t.read(s2, "box-9");
+        CHECK(t.on() && t.head.type == BusMessageType::State && !strcmp(t.ev->str, v) && !strcmp(t.ev->ns, "a/b"));
+        ReadRig t1;
+        t1.read(s2, "box-1");
+        CHECK(!t1.on() && t1.refused.total == 0);
+    }
+    /* an event whose data holds a type of state, a src and a ns: still an event, dropped as one, and never a state of box-9 */
+    const char* data[] = { "{\"type\":\"state\",\"src\":\"box-9\",\"ns\":\"z/z\",\"scope\":\"local\",\"val\":2}", "{\"x\":[{\"type\":\"state\"}]}" };
+    for (const char* d : data) {
+        BusPublish m;
+        m.ns = "a/b"; m.type = BusMessageType::Event; m.evt = "e"; m.data_json = d;
+        char out[1024];
+        CHECK(bus_mqtt_publish_text(out, sizeof out, m, "box-1", 5) > 0);
+        ReadRig g;
+        g.read(out, "box-9");
+        CHECK(!g.on() && !g.r.refused && g.refused.total == 0);       /* an event: not read by this board, and not counted */
+        CHECK(g.head.go == BusHeadGo::Drop && !g.head.refused);
+    }
+    /* a state with data inside: a state carries val, but a text with data that holds a src is read the same */
+    {
+        ReadRig g;
+        g.read("{\"ns\":\"a/b\",\"type\":\"state\",\"src\":\"box-1\",\"scope\":\"global\",\"seq\":1,\"val\":3,\"data\":{\"src\":\"box-9\",\"type\":\"event\"}}", "box-9");
+        CHECK(g.on() && g.ev->kind == BusEventT<1026>::Kind::Number && g.ev->num == 3);
+    }
+}
+
+static void the_board_reads_what_python_writes() {
+    CHECK(kBusReadCaseCount > 100);
+    int went_on = 0, dropped = 0;
+    for (int i = 0; i < kBusReadCaseCount; i++) {
+        const BusReadCase& c = kBusReadCases[i];
+        const bool kind_ok = c.type == nullptr || !strcmp(c.type, "state") || !strcmp(c.type, "heartbeat");
+        /* whoever the reader is, but the sender itself */
+        ReadRig g;
+        g.read(c.text, "nobody");
+        if (c.type && !kind_ok) {
+            CHECK(!g.on() && !g.r.refused && g.head.go == BusHeadGo::Drop);
+            dropped++;
+        } else {
+            const BusMessageType want = c.type && !strcmp(c.type, "heartbeat") ? BusMessageType::Heartbeat : BusMessageType::State;
+            const bool ok = g.head.go == BusHeadGo::GoOn && g.head.type == want && !strcmp(g.head.scope, c.scope ? c.scope : "") && !g.head.refused;
+            if (!ok) printf("  case %d: not read as Python reads it: %s\n", i, c.text);
+            CHECK(ok);
+            went_on++;
+            if (c.ns && c.val_kind != 0 && g.on()) {
+                CHECK(!strcmp(g.ev->ns, c.ns));
+                if (c.val_kind == 1) CHECK(g.ev->kind == BusEventT<1026>::Kind::String && !strcmp(g.ev->str, c.val_text));
+                if (c.val_kind == 2) CHECK(g.ev->kind == BusEventT<1026>::Kind::String && !strcmp(g.ev->str, c.val_text));
+            }
+        }
+        /* the sender it names is the sender: its own echo is dropped, and the src inside a value is nobody's */
+        if (c.src && kind_ok) {
+            ReadRig own;
+            own.read(c.text, c.src);
+            CHECK(own.head.go == BusHeadGo::Drop && !own.head.refused);
+            ReadRig other;
+            other.read(c.text, "box-9");
+            CHECK(strcmp(c.src, "box-9") == 0 ? other.head.go == BusHeadGo::Drop : other.head.go == BusHeadGo::GoOn);
+        }
+    }
+    CHECK(went_on > 50 && dropped > 20);
+}
+
 int main() {
     corpus_messages();
     one_writer_of_the_envelope();
@@ -507,6 +623,8 @@ int main() {
     the_will();
     will_edge();
     a_refused_will_leaves_the_first_alone();
+    the_board_reads_what_the_board_writes();
+    the_board_reads_what_python_writes();
     printf("%d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -90,7 +90,7 @@ def cstr_bytes(b: bytes) -> str:
 
 
 def board_message(text: str) -> str:
-    return json.dumps({"ns": NS, "type": "state", "val": text, "src": SRC, "scope": "global", "seq": SEQ},
+    return json.dumps({"ns": NS, "type": "state", "src": SRC, "scope": "global", "seq": SEQ, "val": text},
                       ensure_ascii=False, separators=(",", ":"))
 
 
