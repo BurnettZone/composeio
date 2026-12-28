@@ -26,6 +26,9 @@
  * stored stays a trial the next boot starts again; a revert that cannot be stored is not restarted on and is tried
  * again; a revert that has begun reads as the previous binding, never as a mix); only a command that changes a stored
  * binding in place drops the tier when it stops half way.  A revert of the first-ever trial of a tier makes the tier Empty.
+ * Once a revert is stored the trial is over: an echo or a store note that arrives before the answer and the restart confirms
+ * nothing, so "reverted" is never followed by "confirmed", and the next boot is what the last answer said.  While a trial is
+ * open, a command for the tier it runs on is judged against the binding the board runs, not against what the store holds.
  * NOT COVERED: a board that was cut in the middle of a revert (the stored `state` is 3) and is then given firmware from
  * before this change; see "Older firmware" at store_record().
  *
@@ -78,7 +81,9 @@ static char s_ns_confirm[96] = "";     /* _device/<id>/bus_confirm    */
 static BusBindingPublishFn s_publish = nullptr;
 
 /* trial confirm bookkeeping */
-static bool     s_trial_active = false;
+/* Read on the MQTT task (echo, store notes, commands), the main loop (the tick, store notes) and the timer task (the revert);
+ * written under s_cmd_busy, or at boot.  Atomic like the flag and s_trial_proven next to it. */
+static std::atomic<bool> s_trial_active(false);
 static uint32_t s_trial_seq = 0;
 static bool     s_store_ok = false;
 static bool     s_echo_ok = false;
@@ -498,7 +503,9 @@ static uint32_t measure_hatch_hold(void) {
  *    is stored is "reverted" said and the board restarted.  A revert that cannot be stored is NOT restarted on: the next
  *    boot would read the same trial again, or (once the revert has begun) the previous binding.  It says so once and tries
  *    again every 30 seconds, on the binding it is running; a record that is gone altogether has nothing to store and
- *    restarts as before.  A revert that has begun to store finishes before a confirm that arrives meanwhile can take the flag. */
+ *    restarts as before.  A revert that has begun to store finishes before a confirm that arrives meanwhile can take the flag.
+ *    A stored revert ends the trial (s_trial_active) under the flag, before it is given back: a proof that arrives after it,
+ *    before the answer or during the restart's delay, finds no trial. */
 static void revert_callback(void*) {
     if (s_trial_proven.load()) return;   /* both planes held: the revert does nothing, whatever the store did */
     if (s_cmd_busy.exchange(true)) {
@@ -525,6 +532,10 @@ static void revert_callback(void*) {
             binding_revert(&rr, reason);
             stored = store_record(s_active_tier, &rr, StoreMode::Revert);
         }
+        /* The trial is over once its revert is stored (or its record is gone and the board restarts): from here an echo or a
+         * store note that arrives before the answer and the restart must not confirm it, or the board would say "reverted",
+         * then "confirmed", and the next boot would start the trial again.  Read and written under the flag. */
+        if (stored) s_trial_active = false;
     }
     s_cmd_busy.store(false);
     if (!trial) return;   /* confirmed after all: this call was already on its way */
@@ -775,6 +786,15 @@ static bool on_bus_value_locked(const char* ns, bool is_perdev, bool is_bcast, i
     BindRecord& r = s_cmd.r;
     /* an Empty tier (a first-ever trial that was reverted) has no binding to merge onto, but keeps its counters */
     bool populated = load_record(target, &r) && r.state != BindState::Empty;
+    /* The tier the board runs its trial on, while that trial is open (read under the flag): the command is judged against the
+     * binding the board RUNS, as the confirm and the revert are, and not against what the store holds.  A revert that stopped
+     * half way leaves a record that reads as the previous binding, confirmed, while the board still runs the trial: judged on
+     * that, a second change would be taken as during no trial.  `prev` and `seq` stay as stored (a revert never writes them). */
+    if (target == s_active_tier && s_trial_active) {
+        r.cur = s_active;
+        r.state = BindState::Trial;
+        populated = true;
+    }
     BusBinding& base = s_cmd.base;
     BusBinding& newb = s_cmd.newb;
     base = populated ? r.cur : compiled_floor();
