@@ -64,6 +64,19 @@ artifact-readiness: concept-capture
 - buttons: BOOT and RESET are both fitted and pressable — unlike the Hosyond, manual reset and bootloader entry are available.
 - part-of: [SPEC:CXC-BOARD-HW]
 
+### The Round GC9B72 Band-Tier Board (env round_s3) [CXC-BOARD-HW-RS3]
+
+- identity: An ESP32-S3 SuperMini class board (4 MB quad flash, native USB with no USB-to-serial chip, optional 2 MB in-package quad PSRAM) driving a round 360x360 GC9B72 panel over SPI, RGB565, no touch. Env `round_s3`, `-DROUND_S3=1`, device id prefix `rs3`. It builds (`pio run -e round_s3`); it has not run on a board in this form (see status).
+- render-tier: Band tier (`kBandHeight` 16): the picture never exists whole and PSRAM is not used for it. The CMake branch lists the same sources as `waveshare_c6` plus its own board file; a Python test pins that (`python/tests/test_round_s3_board.py`).
+- display-pins: SCLK 12 / MOSI 11 / CS 10 (the S3's SPI2 IOMUX route, which allows an 80 MHz clock) / DC 9 / RST 8 / BL 5 (LEDC, active high) / TE 4 (optional). Not used: strapping pins 0, 3, 45, 46; native USB 19, 20; flash and PSRAM 26 to 32. All numbers are in `cyd/include/round_s3_panel.h`. The wiring on a real board: not tested.
+- round-window: A pixel (x,y) is shown when (2x+1-360)^2 + (2y+1-360)^2 <= 360^2 (integers); a band is sent as one window as wide as its widest visible row. Tested on the host (env `native_round_s3_rules`) against a floating-point circle for 360 and twelve other sizes, with wrong versions of the rule. Clipping at the rim and any column offset on the glass: not tested.
+- push: A band is copied into one of two 14,400-byte internal DMA buffers and queued; the call returns while the transfer runs. A frame start waits up to 40 ms for the TE edge when a TE line was seen in the first 300 ms, and goes ahead at once when none was. A failed start-up call, a missing buffer or a refused queue entry is logged once, the panel stops updating and the rest of the firmware keeps running. Tested on the host: when a push may happen, that a refused transfer is not counted as sent, and the counters across a wrap (16 wrong versions, all caught). A driver call that really fails, TE, tearing and 80 MHz on real wiring: not tested.
+- backlight-limit: The duty is limited to 128 of 255 whatever a scene asks. The reason is a precaution (a small panel on USB power gets warm, which shortens its life); it is not a measured hard limit. The limit is tested on the host for every request from 0 to 255; the brightness on the glass: not tested.
+- wifi: The Wi-Fi driver chooses the access point (all-channel scan, sorted by signal); no code of ours picks one. Driver buffers are 16/48/32 with a block-ack window of 16 when PSRAM is found and 4/8/8 and 4 when not (the numbers are tested on the host). The TCP window of 46,080 bytes is a build setting: for a chip WITHOUT PSRAM set `CONFIG_LWIP_TCP_WND_DEFAULT` to 2880 in `cyd/sdkconfig.round_s3.defaults` and rebuild. The path without PSRAM has not run: not tested.
+- init-table: The panel's register list is the `Panel_GC9B72` list0 of LovyanGFX 1.3.1, byte for byte (302 bytes), checked on the host by length, byte sum and hash and by walking it to its end. The licence texts are in `cyd/NOTICE`.
+- status: Built and host-tested; NOT YET RUN ON A BOARD IN THIS FORM. An earlier version of this code ran one display for several days; that is not a test of this version. What a first start must show is the table in `docs/board-bringup/round-s3.md`, section 5.
+- part-of: [SPEC:CXC-BOARD-HW]
+
 ---
 
 ## 4. ESP32-C3 Super Mini + SN65HVD230 (CAN node, no display)
