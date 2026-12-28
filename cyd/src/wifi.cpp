@@ -159,7 +159,8 @@ void wifi_init(void)
     wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
 #ifdef CXC_WIFI_CONNECT_STRONGEST
     /* The default is a fast scan: the first access point found with this network name is taken, which in a house with
-     * several access points of one network can be a distant one.  Scan every channel and take the strongest. */
+     * several access points of one network can be a distant one.  Scan every channel and sort the results by signal: the Wi-Fi
+     * driver makes the choice and joins the strongest one; nothing here picks an access point. */
     wifi_config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
     wifi_config.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
 #endif
