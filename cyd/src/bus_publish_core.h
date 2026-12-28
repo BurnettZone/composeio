@@ -71,7 +71,9 @@ public:
         }
     }
 
-    /* The will: a retained state, built now with `client_id` as its source.  False when it is refused (r->code says why). */
+    /* The will: a retained state, built now with `client_id` as its source.  False when it is refused (why->code says
+     * why), and then the will set before stands as it was: the message, its topic and the client id are all found
+     * good and to fit before the first byte of the kept will is written. */
     bool set_will(const char* client_id, const BusPublish& m, BusPublishResult* why = nullptr) {
         BusPublishResult r;
         bool ok = false;
@@ -82,12 +84,7 @@ public:
         } else if (m.type != BusMessageType::State || !m.retain) {
             r.code = kBusPublishWillShape;
         } else {
-            ok = build(will_msg_, kWill, will_topic_, m, client_id ? client_id : "", 0, r);
-            if (ok) {
-                will_len_ = (int)strlen(will_msg_);
-                snprintf(will_id_, sizeof will_id_, "%s", client_id ? client_id : "");
-                will_set_ = true;
-            }
+            ok = set_will_whole(client_id ? client_id : "", m, r);
         }
         if (why) *why = r;
         return ok;
@@ -132,17 +129,46 @@ private:
         return r;
     }
 
+    /* The will into its own buffers, once the message, the topic and the client id are all known to be good and to fit.
+     * A refusal is counted once, by the first part that fails (the message, the topic, then the client id). */
+    bool set_will_whole(const char* client_id, const BusPublish& m, BusPublishResult& r) {
+        const int np = bus_mqtt_publish_text(nullptr, 0, m, client_id, 0);          /* the length it needs; nothing is written */
+        const int nt = np < 0 ? 0 : bus_mqtt_topic(nullptr, 0, prefix_, m.ns);
+        if (!send_ok(np, kWill, nt, r)) return false;
+        const size_t id_len = strlen(client_id);
+        if (id_len >= sizeof will_id_) {
+            refuse((int)id_len + 1, sizeof will_id_ - 1, refused_.note(port_.now_us()), r);
+            return false;
+        }
+        bus_mqtt_publish_text(will_msg_, kWill, m, client_id, 0);
+        bus_mqtt_topic(will_topic_, kBusTopicCap, prefix_, m.ns);
+        will_len_ = (int)strlen(will_msg_);
+        memcpy(will_id_, client_id, id_len + 1);
+        will_set_ = true;
+        return true;
+    }
+
+    /* True when a message of np bytes fits payload_cap and a topic of nt bytes fits its own room; else r is filled and
+     * the refusal is counted once. */
+    bool send_ok(int np, size_t payload_cap, int nt, BusPublishResult& r) {
+        int needed = 0; size_t room = 0; bool say = false;
+        if (bus_mqtt_send_ok(refused_, port_.now_us(), np, payload_cap, nt, kBusTopicCap, &needed, &room, &say)) return true;
+        refuse(needed, room, say, r);
+        return false;
+    }
+
+    void refuse(int needed, size_t room, bool say, BusPublishResult& r) const {
+        r.send = BusSend::Refused;
+        r.needed = needed; r.room = room; r.say = say; r.total = refused_.total;
+        r.code = needed < 0 ? needed : kBusPublishNoRoom;
+    }
+
     /* the message and its topic into the buffers given; false (with r filled) when either is refused */
     bool build(char* payload, size_t payload_cap, char* topic, const BusPublish& m, const char* src, unsigned long seq,
                BusPublishResult& r) {
         const int np = bus_mqtt_publish_text(payload, payload_cap, m, src, seq);
         const int nt = np < 0 ? 0 : bus_mqtt_topic(topic, kBusTopicCap, prefix_, m.ns);
-        int needed = 0; size_t room = 0; bool say = false;
-        if (bus_mqtt_send_ok(refused_, port_.now_us(), np, payload_cap, nt, kBusTopicCap, &needed, &room, &say)) return true;
-        r.send = BusSend::Refused;
-        r.needed = needed; r.room = room; r.say = say; r.total = refused_.total;
-        r.code = needed < 0 ? needed : kBusPublishNoRoom;
-        return false;
+        return send_ok(np, payload_cap, nt, r);
     }
 
     void publish_locked(const BusPublish& m, BusPublishResult& r) {

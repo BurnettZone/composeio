@@ -416,6 +416,86 @@ static void will_edge() {
     CHECK(core.set_will("iwbox", will_of(fits.c_str()), &why) && core.will().msg_len == 119);
 }
 
+/* ---- 5. a refused will leaves the will before it alone ---- */
+struct WillSnap {
+    bool set = false;
+    std::string topic, msg;
+    int len = 0;
+    template <class C> explicit WillSnap(const C& core) {
+        const BusWillView v = core.will();
+        set = v.topic != nullptr;
+        if (!set) return;
+        topic = v.topic;
+        msg.assign(v.msg, (size_t)v.msg_len + 1);        /* the terminator too */
+        len = v.msg_len;
+    }
+    bool same(const WillSnap& o) const { return set == o.set && topic == o.topic && msg == o.msg && len == o.len; }
+};
+
+static void a_refused_will_leaves_the_first_alone() {
+    const std::string long_val = "\"" + std::string(300, 'x') + "\"";           /* the message needs more than 256 bytes */
+    const std::string id32(32, 'k');                                            /* one byte over what will_id_ holds with its terminator */
+    const std::string long_id(40, 'i');                                         /* will_id_ holds 31 bytes and the terminator */
+    struct Bad { const char* what; BusPublish m; const char* id; bool counted; };
+    BusPublish not_retained = will_of("{\"state\":\"x\"}"); not_retained.retain = false;
+    BusPublish an_event = ev("a/b"); an_event.retain = true;
+    std::vector<Bad> bad = {
+        {"broken value", will_of("{"), "second", true},
+        {"value too long", will_of(long_val.c_str()), "second", true},
+        {"empty name", st("", "1"), "second", true},
+        {"null name", st(nullptr), "second", true},
+        {"name with +", st("a/+/b", "1"), "second", true},
+        {"name with #", st("a/#", "1"), "second", true},
+        {"event", an_event, "second", false},
+        {"not retained", not_retained, "second", false},
+        {"bad UTF-8 in the name", st("a/\xff", "1"), "second", true},
+        {"bad UTF-8 in the value", will_of("\"\xff\""), "second", true},
+        {"bad UTF-8 in the client id", will_of("{\"state\":\"x\"}"), "bx\xff", true},
+        {"client id of 32 bytes", will_of("{\"state\":\"x\"}"), id32.c_str(), true},
+        {"client id too long", will_of("{\"state\":\"x\"}"), long_id.c_str(), true},
+    };
+    for (Bad& b : bad) {
+        b.m.retain = (b.m.type == BusMessageType::Event || !strcmp(b.what, "not retained")) ? b.m.retain : true;
+        HostPort port; BusTextRefusals refused;
+        Core core(port, "composeio", refused);
+        BusPublishResult why;
+        CHECK(core.set_will("iwbox", will_of("{\"state\":\"offline\"}"), &why));
+        const WillSnap first(core);
+        const uint32_t counted = refused.total;
+        const bool ok = core.set_will(b.id, b.m, &why);
+        if (ok) printf("  accepted: %s\n", b.what);
+        CHECK(!ok);
+        const WillSnap after(core);
+        if (!first.same(after)) printf("  changed by: %s\n", b.what);
+        CHECK(first.same(after));
+        CHECK(first.set && first.len == (int)strlen(core.will().msg));
+        CHECK(refused.total == counted + (b.counted ? 1u : 0u));                   /* one refusal counts once */
+        CHECK(core.mark_started("iwbox") && !core.mark_started("another"));          /* the first client id still stands */
+    }
+    /* a refusal as the very first call leaves no will, and start() takes any id */
+    for (Bad& b : bad) {
+        HostPort port; BusTextRefusals refused;
+        Core core(port, "composeio", refused);
+        CHECK(!core.set_will(b.id, b.m) && core.will().topic == nullptr && core.mark_started("another"));
+    }
+    /* a second good will replaces the first whole, with its id */
+    HostPort port; BusTextRefusals refused;
+    Core core(port, "composeio", refused);
+    CHECK(core.set_will("iwbox", will_of("{\"state\":\"offline\"}")));
+    BusPublish second = st("other/place/status", "{\"state\":\"gone\",\"why\":\"x\"}"); second.retain = true;
+    CHECK(core.set_will("second", second));
+    const BusWillView v = core.will();
+    char want[512];
+    bus_mqtt_publish_text(want, sizeof want, second, "second", 0);
+    CHECK(v.topic && std::string(v.topic) == "composeio/global/other/place/status" && std::string(v.msg, (size_t)v.msg_len) == want);
+    CHECK(v.msg_len == (int)strlen(want) && !core.mark_started("iwbox") && core.mark_started("second"));
+    /* a client id of 31 bytes fits will_id_ and is kept whole */
+    HostPort port2; BusTextRefusals refused2;
+    Core core2(port2, "composeio", refused2);
+    const std::string id31(31, 'k');
+    CHECK(core2.set_will(id31.c_str(), will_of("{\"state\":\"x\"}")) && core2.mark_started(id31.c_str()));
+}
+
 int main() {
     corpus_messages();
     one_writer_of_the_envelope();
@@ -426,6 +506,7 @@ int main() {
     cap_zero();
     the_will();
     will_edge();
+    a_refused_will_leaves_the_first_alone();
     printf("%d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }
