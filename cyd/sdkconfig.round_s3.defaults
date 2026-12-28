@@ -1,0 +1,43 @@
+# Round-S3 board overrides (env:round_s3), layered after sdkconfig.defaults and sdkconfig.s3.defaults.
+# An ESP32-S3 SuperMini class board: 4 MB quad flash, native USB (no USB-to-serial chip), optional 2 MB quad PSRAM.
+# sdkconfig.round_s3 is generated from these files by the build; do not edit it by hand.
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+
+# In-package quad PSRAM, if the chip has it.  It is initialised, so the boot log can say what is there, but it is not
+# added to the general heap: the picture never exists whole (it is sent in 16-line bands).  The Wi-Fi driver and lwip
+# take their memory from PSRAM first (below).  A chip without PSRAM still boots.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_QUAD=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y
+CONFIG_SPIRAM_USE_CAPS_ALLOC=y
+
+# Keep the radio's credentials out of flash: the login is compiled in, so nothing is written to NVS by the Wi-Fi driver.
+CONFIG_ESP_WIFI_NVS_ENABLED=n
+
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_FREERTOS_HZ=1000
+
+# Wi-Fi and TCP sizes for a board with PSRAM.  They were chosen by throughput tests on this board with a continuous feed:
+# TCP receive window 46,080 bytes, driver buffers 16 static RX / 48 dynamic RX / 32 TX with a block-ack window of 16, and
+# lwip and driver memory taken from PSRAM first.  The driver holds each receive buffer until the application has read
+# it, so the number of buffers caps the window that can be used: a large window with the engine's small buffer counts
+# (4/8/8) is worse than a small one.  The window and the buffer counts go together; the counts are set at run time in
+# boards/round_s3_gc9b72.cpp (include/round_s3_rules.h), which keeps the small counts when no PSRAM is found.  The
+# window is fixed at build time, so a chip without PSRAM should lower it here.
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=5760
+CONFIG_LWIP_TCP_WND_DEFAULT=46080
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=40
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=48
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=32
+CONFIG_ESP_WIFI_RX_BA_WIN=16
+
+# The render loop (the main task) runs on core 1.  Core 0 has the Wi-Fi driver, lwip and the MQTT client, so a band being
+# rendered and pushed to the panel does not compete with them.
+CONFIG_ESP_MAIN_TASK_AFFINITY_CPU1=y
