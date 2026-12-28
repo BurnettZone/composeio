@@ -58,6 +58,9 @@ consumed by nothing. A module without an RTC does not have bus time; it has its 
 | TTL | `ttl` | uint8 | **NOT IMPLEMENTED at the core-message level** | Bridge hop limit. Default 3. Decremented by each bridge. Dropped at 0. Prevents infinite loops in multi-bridge topologies |
 | Priority | `pri` | — | ⛔ **RETIRED** | Superseded by [BP-WIRE-PRIORITY] |
 | Correlation ID | `cid` | uint16 | **NOT IMPLEMENTED at the core-message level** | Links a request to its response (e.g., `config_request` → `config_push`). Set by requester, echoed by responder |
+| Event tag | `evt` | string | Written by an event | The tag of what happened. A board writes 1 to 23 bytes, escaped as JSON asks. Python: `BusMessage.event_type` |
+| Event data | `data` | JSON object | Written by an event that has any | A board writes the object text its caller gives it, after checking it is one whole JSON object ([BP-MQTT-BOARD-PUBLISH]). Python: `BusMessage.data`; an empty or absent `data` reads as `{}` |
+| Age limit | `exp` | uint | Written on a retained state | Seconds a retained value may be trusted, as `composeio.transport_mqtt.EXPIRY_KEY`. Python writes it on every retained message; a board writes it when its caller gives an age limit, and leaves it out on a message that is not retained |
 
 ⛔ **`pri` is RETIRED, not merely unimplemented.** A 2-bit, application-set message-level priority
 is superseded by [BP-WIRE-PRIORITY]'s **3-bit, SERVER-COMPUTED** mechanism: `prio` is derived from
@@ -437,13 +440,14 @@ reclaimed**:
 The primary message type. Published when a module's state engine transitions to a new value.
 
 - **Value**: The new state as a semantic string (JSON) or enum index (CAN)
-- **Delivery**: At-least-once. MQTT QoS 1 — retain is specified but NOT IMPLEMENTED ([BP-MQTT-QOS] §6.2.2). CAN standard frame (no retry beyond CAN's built-in arbitration)
+- **Delivery**: At-least-once. MQTT QoS 1, retained ([BP-MQTT-QOS] §6.2.2). CAN standard frame (no retry beyond CAN's built-in arbitration)
 - **Idempotent**: Yes. Receiving the same state value twice has no effect
-- **Retained**: Yes — ⚠ **specified but NOT IMPLEMENTED**, so a new subscriber currently receives
-  NOTHING until the next publish. See the retain note in [BP-MQTT-QOS] §6.2.2
+- **Retained**: Yes on MQTT: the Python transport passes `retain` from `RETAIN_BY_TYPE`
+  (`python/tests/test_transport_mqtt_retain.py`), and a board retains a state when its caller asks
+  ([BP-MQTT-BOARD-PUBLISH]). A retained state carries the age limit `exp` ([BP-MQTT-QOS] §6.2.2)
 - **Rate**: On-change only. Modules MUST NOT republish the same state value. (Note the interaction:
-  on-change publication plus unimplemented retain is what leaves a late subscriber empty
-  indefinitely for a value that rarely changes)
+  on-change publication without retain leaves a late subscriber empty for a value that rarely
+  changes, which is what the retained state is for)
 
 ```json
 {"ns": "office_lights", "type": "state", "val": "on", "src": "panel-1", "ts": 12345, "scope": "auto", "seq": 42}
@@ -903,7 +907,7 @@ The `Bus` object auto-populates `ts`, `scope` (default `auto`), and `seq` if not
 
 ### 6.2 MQTT [BP-TRANSPORT-MQTT]
 
-Primary transport for WiFi/Ethernet networked devices and the remote loop.
+Primary transport for WiFi/Ethernet networked devices and the remote loop. What a board publishes itself: [BP-MQTT-BOARD-PUBLISH].
 
 #### 6.2.1 Topic Mapping [BP-MQTT-TOPICS]
 
@@ -934,28 +938,15 @@ The scope in the topic is the resolved scope (never `auto`). The bus runtime res
 | `time_sync` | 0 | Yes | Latest time is always more relevant than reliability |
 | `binding` | 1 | Yes | Active bindings should be queryable |
 
-> ⚠ **THE RETAIN COLUMN IS NOT YET IMPLEMENTED.** It is the specified target and stays in this
-> table — it is not to be deleted to match the code — but nothing honours it today.
-> `MQTTTransport` never passes `retain=True`: both publish sites in
-> `python/composeio/transport_mqtt.py` call `self._client.publish(topic, payload, qos=qos)` with no
-> retain argument at all, so paho's default `retain=False` applies universally. **Every "Yes" in the
-> Retain column above is currently false on the wire**, including `state`, whose own semantics
-> ([BP-TYPE-STATE]) promise that "new subscribers receive the last published state." They do not.
->
-> **The observable symptom**, and it is the mechanism exactly: a newly-opened widget shows nothing
-> until the value next changes — for a throttle, until someone physically moves the lever. A human
-> wiggling a control to populate a panel IS a manual retain.
->
-> ⛔ **CONSTRAINT ON IMPLEMENTING IT — a retained message carries NO AGE.** The broker hands a late
-> subscriber the last value with no indication whether it is one second or three days old, and the
-> receiver's age counter starts at RECEIPT, so a stale retained value looks perfectly fresh at the
-> exact moment a subscriber is least able to detect it. **Retain MUST therefore be specified INSIDE
-> the freshness contract**, not shipped as a
-> standalone MQTT fix — implemented naively it re-creates precisely the lie that contract exists to
-> prevent. This is ratified. Preferred mechanism: MQTT
-> 5's Message Expiry Interval, which the broker decrements so a retained value arrives carrying its
-> own remaining staleness — **but first verify the paho/mosquitto path actually negotiates MQTT 5
-> rather than 3.1.1**, rather than assuming it.
+> **The Retain column is implemented on the Python tier.** `python/composeio/transport_mqtt.py` passes
+> `retain` from `RETAIN_BY_TYPE`, which is this column (`python/tests/test_transport_mqtt_retain.py`
+> checks it row by row), except that a namespace declared as a command is never retained
+> ([CXC-CBK-COMMAND-NAMESPACE]). A retained message has no age of its own: the broker hands a late
+> subscriber the last value with no indication whether it is one second or three days old. So every
+> retained publish also carries the age limit `exp` in the envelope (seconds, `EXPIRY_KEY`) and, on
+> MQTT 5, a Message Expiry Interval; the receiver works out the age from them, and with neither the
+> age is unknown (`None`), not zero. A board's own publish follows the same table and the same
+> envelope: [BP-MQTT-BOARD-PUBLISH].
 
 #### 6.2.3 MQTT Payload [BP-MQTT-PAYLOAD]
 
@@ -984,6 +975,77 @@ address 198.51.100.13:1883
 topic composeio/remote/# both 1
 bridge_cafile /etc/wireguard/ca.crt
 ```
+
+#### 6.2.5 What a Board Publishes [BP-MQTT-BOARD-PUBLISH]
+
+The display firmware (`cyd/`) publishes a state or an event of its own through `BusTransport::publish`
+when its build sets `CXC_BUS_PUBLISH_CAP`, the size in bytes of the message buffer. The default is 0:
+a build that does not set it has the string and number states of `publish_state` and `publish_number`
+and nothing else. The UART and CAN transports have no such publish and refuse it. Code:
+`cyd/src/bus_mqtt_build.h` (the message), `cyd/src/bus_publish_core.h` (the steps of a publish and
+the will), `cyd/src/bus_mqtt.cpp`. Tests: the host programs `native_bus_build` and
+`native_bus_build_tsan`, and Python's own writer and reader as the corpus
+(`python/scripts/gen_bus_build_corpus_header.py`, `python/tests/test_bus_build_round_trip.py`,
+`python/scripts/bus_build_fuzz.py`).
+
+- **A state** has `val` as the JSON text the caller gives: one value (an object, an array, a string,
+  a number, `true`, `false` or `null`), or no `val` at all. QoS 1. Retained when the caller asks.
+- **An event** has `evt` (1 to 23 bytes, escaped as JSON asks) and, when the caller gives it,
+  `data` (one JSON object). QoS 0. An event with retain set is refused, as the Python table
+  (`RETAIN_BY_TYPE`) does not retain an event.
+- **`exp`** is written on a retained state whose caller gave an age limit, as a whole number of
+  seconds up to 4,294,967,295, and on nothing else. An age limit on a message that is not a retained
+  state is refused. Python reads it under `EXPIRY_KEY`.
+- **The message** is written in one key order, `ns`, `type`, `val` (a state) or `evt` and `data` (an
+  event), `src`, `scope`, `seq`, `exp`, with no blanks between them, by the one writer that also
+  writes the string and number states. The text of `val` and `data` goes in as given, blanks included.
+  `scope` is `global` and the topic is `composeio/global/<ns>`. A board writes no `ts`, and its `seq`
+  is one counter for all the names it publishes, not one for each name.
+
+```
+Topic: composeio/global/lab/printer/status
+Payload: {"ns":"lab/printer/status","type":"state","val":{"state":"ready"},"src":"box-1","scope":"global","seq":4,"exp":90}
+Topic: composeio/global/lab/printer/result
+Payload: {"ns":"lab/printer/result","type":"event","evt":"result","data":{"job_id":"j1","status":"done"},"src":"box-1","scope":"global","seq":5}
+```
+
+- **What is refused.** A publish that breaks a rule, or whose message or topic does not fit, is
+  refused whole: nothing is cut and nothing is sent. The rules: the type is a state or an event; the
+  name is 1 to 95 bytes of UTF-8 and has no `+` or `#`; a state has no `evt` or `data` and an event
+  has no `val`; the tag is 1 to 23 bytes; `val` and `data` are one whole JSON value and one whole JSON
+  object. A refusal is counted and said once, then at most once in 10 seconds with the total.
+- **What counts as a whole JSON text** is RFC 8259 with these limits of the board, each held by a case
+  of `native_bus_build`: containers nest at most 8 deep; a `\u` escape of one surrogate half is
+  refused; the bytes must be well-formed UTF-8; a number is read by its grammar only, so `1e999` is
+  taken (Python reads it as infinity) and so is an integer of more than 4,300 digits (Python's json
+  refuses it); NaN and Infinity are refused (Python's json takes them). Python's json takes a lone
+  surrogate escape, NaN, Infinity and deeper nesting, and refuses a very long integer. A run of
+  200,000 random publishes against Python's json (`python/scripts/bus_build_fuzz.py`, seed 20261228)
+  found these differences and no other.
+- **What the caller is told.** `publish` answers `Refused` (the board did not build or send it),
+  `NotConnected` (well formed, and the client is not connected or not started), `ClientDeclined` (the
+  client's queue is full or it failed) or `Handed` (the client took it). `Handed` does not say the
+  broker or a subscriber has the message. A refusal is answered whether or not the client is
+  connected.
+- **Which task.** `publish` may be called from several tasks at once (it takes one lock, held while
+  the message is built and handed to the client). It may wait as long as the client waits on the
+  network. Called on the MQTT client's own task, where the client holds its own lock while it runs
+  its handler, it is refused and counted instead of waiting (`native_bus_build_tsan`). The string
+  and number states (`publish_state`, `publish_number`) do not take that lock and count `seq` in
+  the same variable, so a board that publishes both ways does so from one task: two tasks can
+  give two messages the same `seq` (a limit, not tested).
+- **The last will.** `set_will(client_id, ...)` takes a retained state, builds it at once with that
+  `client_id` as `src`, and must be called before `start()` with the same client id: a will set after
+  `start()`, or for another id, is refused (for another id, `start()` refuses). The broker publishes
+  the will, retained at QoS 1, when the connection ends without a clean stop (MQTT drops the will
+  when the client says DISCONNECT; the board's `stop()` has not been tried against a broker).
+  Give it the name of the live status, so a late subscriber reads `offline` when the board is gone.
+  After each connect the broker may still hold the will from the connection before, so **the caller
+  publishes its live status again whenever `connect_count()` has risen**; until it does the
+  retained state is the will's (`native_bus_build`: the_will). The board does not do this for the
+  caller: it does not know the status.
+- **Not here:** the receive side, a `retained` flag on what a board receives, bus time, and the
+  fields `gw`, `ttl_ms` and `present_at`, which a board does not write.
 
 ### 6.3 CAN Bus [BP-TRANSPORT-CAN]
 
