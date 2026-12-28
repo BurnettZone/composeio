@@ -88,7 +88,7 @@ static void test_floor(void) {
     /* bounded: a short buffer is cut and still terminated; a zero-size buffer is not touched */
     char small[12];
     bus_uri_floor_mqtt(small, sizeof(small), nullptr, "http://192.0.2.10:8420", 1883);
-    CHECK(strcmp(small, "mqtt://192.0") == 0 && strlen(small) == 11, "floor: a short buffer is cut and terminated");
+    CHECK(strcmp(small, "mqtt://192.") == 0 && strlen(small) == 11, "floor: a short buffer is cut and terminated");
     char guard = 'x';
     bus_uri_floor_mqtt(&guard, 0, nullptr, "http://192.0.2.10:8420", 1883);
     CHECK(guard == 'x', "floor: zero capacity writes nothing");
