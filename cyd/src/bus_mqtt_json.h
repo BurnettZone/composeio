@@ -53,31 +53,61 @@ inline const char* bus_json_value(const char* s, const char* key) {
 /* true when snprintf's result n is a whole string in a buffer of cap bytes (terminator included) */
 inline bool bus_fits(int n, size_t cap) { return n >= 0 && (size_t)n < cap; }
 
+/* The one writer of the message a board publishes: {"ns":..,"type":..,<val>,<evt>,<data>,"src":..,"scope":"global",
+ * "seq":N,<exp>}.  The state text builder, the state number builder and the publish builder (bus_mqtt_build.h) fill a
+ * BusEnvelope and call this, so there is one form of the message and one place that writes it.  The text fields are
+ * escaped as JSON asks (bus_json_text.h); a val of kind Json and a data are JSON text that the caller has already
+ * checked (bus_json_valid), written as they are.  The result is the length the whole message needs, as snprintf gives
+ * it, so bus_fits() says whether it is whole; a text that is not well-formed UTF-8 gives kBusJsonInvalidText and a
+ * number that is not finite gives kBusJsonNotFinite. */
+enum class BusEnvVal : uint8_t { None, Text, Number, Json };
+struct BusEnvelope {
+    const char* ns = "";
+    const char* type = "state";       /* the wire name of the type */
+    BusEnvVal val_kind = BusEnvVal::None;
+    const char* val_text = "";        /* Text: escaped; Json: written as it is */
+    double val_number = 0;
+    const char* evt = nullptr;        /* written when not null */
+    const char* data_json = nullptr;  /* written when not null */
+    const char* src = "";
+    unsigned long seq = 0;
+    bool has_exp = false;
+    unsigned long exp_s = 0;
+};
+inline int bus_mqtt_envelope(char* out, size_t cap, const BusEnvelope& e) {
+    BusJsonText m(out, cap);
+    m.lit("{\"ns\":\""); m.esc(e.ns);
+    m.lit("\",\"type\":\""); m.lit(e.type);
+    m.lit("\"");
+    if (e.val_kind == BusEnvVal::Text) { m.lit(",\"val\":\""); m.esc(e.val_text); m.lit("\""); }
+    else if (e.val_kind == BusEnvVal::Number) { m.lit(",\"val\":"); m.number(e.val_number); }
+    else if (e.val_kind == BusEnvVal::Json) { m.lit(",\"val\":"); m.raw(e.val_text); }
+    if (e.evt) { m.lit(",\"evt\":\""); m.esc(e.evt); m.lit("\""); }
+    if (e.data_json) { m.lit(",\"data\":"); m.raw(e.data_json); }
+    m.lit(",\"src\":\""); m.esc(e.src);
+    m.lit("\",\"scope\":\"global\",\"seq\":"); m.unsigned_number(e.seq);
+    if (e.has_exp) { m.lit(",\"exp\":"); m.unsigned_number(e.exp_s); }
+    m.lit("}");
+    return m.finish();
+}
+
 /* {"ns":..,"type":"state","val":"<value>","src":..,"scope":"global","seq":N}: the three texts are escaped as JSON
  * asks (bus_json_text.h).  The result is the length the whole message needs, as snprintf gives it, so bus_fits() says
  * whether it is whole; a text that is not well-formed UTF-8 gives kBusJsonInvalidText. */
 inline int bus_mqtt_state_text(char* out, size_t cap, const char* ns, const char* value, const char* src,
                                unsigned long seq) {
-    BusJsonText m(out, cap);
-    m.lit("{\"ns\":\""); m.esc(ns);
-    m.lit("\",\"type\":\"state\",\"val\":\""); m.esc(value);
-    m.lit("\",\"src\":\""); m.esc(src);
-    m.lit("\",\"scope\":\"global\",\"seq\":"); m.unsigned_number(seq);
-    m.lit("}");
-    return m.finish();
+    BusEnvelope e;
+    e.ns = ns; e.val_kind = BusEnvVal::Text; e.val_text = value; e.src = src; e.seq = seq;
+    return bus_mqtt_envelope(out, cap, e);
 }
 
 /* the same with an unquoted number, %.10g: the smallest width that keeps every integer the fleet publishes exact.  A
  * number that is not finite is not JSON: kBusJsonNotFinite. */
 inline int bus_mqtt_state_number(char* out, size_t cap, const char* ns, double value, const char* src,
                                  unsigned long seq) {
-    BusJsonText m(out, cap);
-    m.lit("{\"ns\":\""); m.esc(ns);
-    m.lit("\",\"type\":\"state\",\"val\":"); m.number(value);
-    m.lit(",\"src\":\""); m.esc(src);
-    m.lit("\",\"scope\":\"global\",\"seq\":"); m.unsigned_number(seq);
-    m.lit("}");
-    return m.finish();
+    BusEnvelope e;
+    e.ns = ns; e.val_kind = BusEnvVal::Number; e.val_number = value; e.src = src; e.seq = seq;
+    return bus_mqtt_envelope(out, cap, e);
 }
 
 /* <prefix>/global/<ns>.  A name that is not well-formed UTF-8 gives kBusJsonInvalidText, and one with an MQTT
