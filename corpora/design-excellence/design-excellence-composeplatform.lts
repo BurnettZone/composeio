@@ -198,7 +198,7 @@ The Architect keeps this true as new edges are drawn (a proved pattern, a correc
 - approved-by: the project owner, 2026-12-28, in his answer to the architect's decision document (item D9)
 - how-to: carry provenance in the message or its envelope (a run generation, a connection generation, a subscription identifier, a request id) and decide against it. Equal bytes, equal values and arrival order are never evidence of sameness or staleness: a real new fact can repeat old bytes (a button press after a restart), and a real copy can come late (a retained value delivered again on a new subscription).
 - tell: the fix compares payloads, keeps 'the last value seen', or relies on one callback arriving before another; and each review round finds the same race in a new place, because the point fix moved the window and left the shape.
-- instances: the media lane recorded a packet in flight after the disconnect had cleared it, leaving a variant stuck (cured by a connection generation, commit 1720826); the MQTT transport dropped duplicates by payload equality, which also dropped retained values delivered again and presses with equal bytes (cured by MQTT 5 subscription identifiers, commit 1f9d5ed).
+- instances: the media lane forgets waiting frames by connection generation, so a send that overlaps a disconnect leaves no stale entry (commit 1720826); the MQTT transport routes overlapping copies by MQTT 5 subscription identifier, and equal bytes never suppress a publish (commit 1f9d5ed).
 - wording-source: edge-question, how-to and tell are the architect's (composeux-architect) wording, not the project owner's; the rule is his approved sentence
 - re-derive-via: EMPTY (no dusk gift yet)
 - part-of: [DOC-DX]

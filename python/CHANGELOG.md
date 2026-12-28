@@ -7,7 +7,10 @@
   call of the MCP endpoint of a ComposeServer, and what a `ComposeApp` crossover forwards from its other bus are put on
   the bus with a plain publish call, so `ActuationGuard` drives a protected name from them without an `actuation_allow`
   entry, as it did in 0.1.4 and 0.1.5. Only input that entered through an attached transport is judged by that
-  transport's table, and a plug-in child's frames never drive a protected name.
+  transport's table, and a plug-in child's frames never drive a protected name on the bus they enter. What a crossover
+  forwards counts as the host's own, also when it first came from a transport or a plug-in child. The 0.1.5 entry below
+  says that a plug-in child's frames never drive a protected name; that was too wide, because it holds on the bus they
+  enter and not for what a crossover forwards from there.
 - **A plug-in config that is refused parks with `config:` reasons.** When a ComposeServer tenant manifest carries a
   config that an installed plug-in's schema refuses, the loader parks that plug-in with one `config:<field>` reason per
   invalid field, not with a `resolve:` reason. This needs a compose-plugins whose `configure` raises `ConfigRefused`,
