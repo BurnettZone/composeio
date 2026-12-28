@@ -45,6 +45,8 @@ static const char* LINE_BETA =
     "bus=beta mqtt=mqtt://192.0.2.30:1883 store=http://192.0.2.30:8420 docs=http://192.0.2.30:8420 confirm=120";
 static const char* LINE_GAMMA =
     "bus=gamma mqtt=mqtt://192.0.2.40:1883 store=http://192.0.2.40:8420 docs=http://192.0.2.40:8420 confirm=120";
+static const char* LINE_DELTA =
+    "bus=delta mqtt=mqtt://192.0.2.50:1883 store=http://192.0.2.50:8420 docs=http://192.0.2.50:8420 confirm=120";
 static const char* LINE_PARTIAL = "bus=gamma store=http://192.0.2.99:8420";
 static const char* A_MQTT = "mqtt://192.0.2.20:1883";
 static const char* B_MQTT = "mqtt://192.0.2.30:1883";
@@ -88,6 +90,7 @@ static int said_n(const char* needle) {
 static bool said(const char* needle) { return said_n(needle) > 0; }
 static std::string last_answer() { return g_nstatus ? g_status[g_nstatus - 1] : std::string(); }
 
+static int store_failures() { NvsSimStats a = nvs_sim_stats(); return a.failed_sets + a.failed_erases + a.failed_commits; }
 static int g_fail = 0, g_pass = 0;
 static void check(bool ok, const char* what) {
     if (ok) g_pass++; else { g_fail++; printf("  FAIL: %s\n", what); }
@@ -946,6 +949,147 @@ static void case_command_after_a_half_revert() {
     check(reached_state3 > 0, "the half-stored revert was reached");
 }
 
+// --- a command that gets in while a stored revert answers or restarts, and whose store the restart cuts -----------------------
+// The revert is stored and the board is about to restart (50 ms on a board).  A command that is taken in that stretch starts
+// to store, and the restart can land inside its store: the tier has no `state` key (or holds the command's whole trial), and the
+// board, which said "reverted from beta", boots the compiled address or the command's trial, not the binding before.  The generated
+// gap runs let a second event run to its end, so they could not see it; the restart cuts it here, after each of its writes and at
+// its commit.  The flag covers the revert's answer and restart: the command is answered `busy`, writes nothing, and the next boot
+// is the binding before.
+static void case_a_command_cut_by_the_restart_of_a_revert() {
+    printf("-- a command that gets in during a stored revert's answer or restart, cut by the restart\n");
+    int runs = 0, reached = 0, wrote = 0;
+    static const char* lines[2] = {LINE_GAMMA, LINE_PARTIAL};
+    for (int ttier = 0; ttier < 2; ttier++) {          // the tier the trial runs on
+        const char* tns = ttier ? NS_ALL : NS_DEV;
+        for (int history = 0; history < 3; history++) {   // 0: over a confirmed alpha, 1: three reverts behind it, 2: first-ever trial
+            for (int ctier = 0; ctier < 2; ctier++) {       // the tier the command is for
+                const char* cns = ctier ? NS_ALL : NS_DEV;
+                for (int partial = 0; partial < 2; partial++) {
+                    for (int gap = 0; gap < 2; gap++) {       // 0: during the answer, 1: during the restart
+                        for (int n = -1; n < 32; n++) {       // n writes before the cut; -1: the cut at the commit
+                            if (history == 2) {
+                                fresh(0);
+                                command(tns, LINE_BETA);
+                                boot();
+                                bus_binding_note_store_vacuous("bus");
+                                clear_answers();
+                            } else setup_trial(history, tns);
+                            std::string before;
+                            int f0 = 0;
+                            bool ran = false;
+                            auto cmd = [&]() {
+                                before = nvs_sim_dump(TIER_NS);
+                                f0 = store_failures();
+                                if (n >= 0) nvs_sim_cut_after_sets(n); else nvs_sim_cut_at_commit();
+                                command(cns, lines[partial]);
+                                ran = true;
+                            };
+                            if (gap == 0) g_hooks.push_back(cmd); else g_on_reboot = cmd;
+                            nvs_sim_timer_fire();
+                            bool cut = store_failures() > f0;
+                            std::string after = nvs_sim_dump(TIER_NS);
+                            nvs_sim_clear_faults();
+                            runs++;
+                            if (cut) reached++;
+                            if (after != before) wrote++;
+                            bool ok = ran && said_n("REVERTED from beta") + said_n("REVERTED from alpha") == 1 && said("busy") && !said("trial (seq") &&
+                                      g_reboots == 1 && after == before;
+                            NextBoot nb = next_boot();
+                            bool next_ok = history == 2 ? (nb.src == 1 && !nb.trial) : (is_a(nb) && !nb.trial);
+                            if (!ok || !next_ok)
+                                printf("   trial tier %d history %d command tier %d partial %d gap %d cut %d: said '%s', restarts %d, next boot %s%s\n",
+                                       ttier, history, ctier, partial, gap, n, last_answer().c_str(), g_reboots, nb.name.c_str(), nb.trial ? " (trial)" : "");
+                            check(ok, "the command is answered busy, writes nothing, and the revert's answer and restart stand");
+                            check(next_ok, "and the next boot is the binding before the trial (the compiled address after a first-ever trial)");
+                            if (!cut && n >= 0) break;   // the command wrote fewer than n keys: the cuts after the last write are the commit's
+                        }
+                    }
+                }
+            }
+        }
+    }
+    printf("   %d runs, %d of them with a cut reached, %d with something written\n", runs, reached, wrote);
+}
+
+// --- a stated limit: a global command after a revert of a first-ever per-device trial that stopped half way --------------------
+// The tier's first-ever trial was reverted and the revert stopped (a failed flash write) in its first writes, so the board runs
+// the trial and the tier reads as Empty (the revert has begun: the previous binding is nothing).  A command for the OTHER (global)
+// tier then counts as the active tier's: it arms a trial and restarts, where the specification says a command for a tier below
+// the active one is only cached.  Why it is kept: "cached" would boot the global binding at the next start without a trial.  What
+// the next boot is: one whole binding, never a mix.  It needs a failed write and a global command before the retry (30 s).
+static void first_trial_then_a_stopped_revert(int k) {
+    fresh(0);
+    command(NS_DEV, LINE_ALPHA);
+    boot();
+    bus_binding_note_store_vacuous("bus");
+    clear_answers();
+    nvs_sim_fail_after_sets(k);
+    nvs_sim_timer_fire();
+    nvs_sim_clear_faults();
+    clear_answers();
+}
+static void case_a_stated_limit_global_command_after_a_stopped_first_revert() {
+    printf("-- a stated limit: a global command after a first-ever per-device revert that stopped half way arms a trial\n");
+    for (int k = 1; k <= 2; k++) {
+        first_trial_then_a_stopped_revert(k);
+        command(NS_ALL, LINE_DELTA);
+        check(said("trial (seq") && !said("cached") && g_reboots == 1, "the global command is taken as the active tier's: a trial, and a restart");
+        NextBoot nb = next_boot();
+        check(nb.src == 3 && nb.trial && nb.name == "delta" && nb.mqtt == "mqtt://192.0.2.50:1883" && nb.store == "http://192.0.2.50:8420",
+              "the next boot is that global trial, whole");
+        uint32_t reverts = 0;
+        nvs_sim_get_num(TIER_NS, "bus.d.reverts", &reverts);
+        check(k == 1 ? reverts == 0 : reverts <= 1, "the stopped revert is not counted at all when it stopped before the counters, and once at most after");
+    }
+    // a partial command there merges onto the compiled address
+    first_trial_then_a_stopped_revert(1);
+    command(NS_ALL, "bus=delta store=http://192.0.2.99:8420");
+    NextBoot nb = next_boot();
+    check(said("trial (seq") && nb.src == 3 && nb.trial && nb.mqtt == "mqtt://192.0.2.10:1883" && nb.store == "http://192.0.2.99:8420",
+          "a partial command merges onto the compiled address");
+    // the global command's own store fails: the global tier is dropped and the next boot is the compiled address
+    int stopped_ok = 0;
+    for (int k = 0; k < 16; k++) {
+        first_trial_then_a_stopped_revert(1);
+        nvs_sim_fail_after_sets(k);
+        command(NS_ALL, LINE_DELTA);
+        nvs_sim_clear_faults();
+        bool not_stored = said("not stored");
+        nb = next_boot();
+        if (not_stored) stopped_ok++;
+        check(not_stored ? (nb.src == 1 && !nb.trial) : (nb.src == 3 && nb.trial && nb.name == "delta"),
+              "the global store failing: the compiled address; stored: the global trial whole");
+    }
+    check(stopped_ok > 0, "the failed global store was reached");
+    // over a confirmed global binding the same failure drops it too (the existing cost of a failed change)
+    fresh(0);
+    command(NS_ALL, LINE_GAMMA);
+    boot();
+    bus_binding_note_store_vacuous("bus");
+    echo();
+    command(NS_DEV, LINE_ALPHA);
+    boot();
+    bus_binding_note_store_vacuous("bus");
+    nvs_sim_fail_after_sets(1);
+    nvs_sim_timer_fire();
+    nvs_sim_clear_faults();
+    clear_answers();
+    nvs_sim_fail_after_sets(2);
+    command(NS_ALL, LINE_DELTA);
+    nvs_sim_clear_faults();
+    nb = next_boot();
+    check(said("not stored") && nb.src == 1 && !nb.trial, "over a confirmed global binding, a failed global store leaves the compiled address");
+    // the control: while the trial is whole, the same command is only cached, with no restart
+    fresh(0);
+    command(NS_DEV, LINE_ALPHA);
+    boot();
+    bus_binding_note_store_vacuous("bus");
+    clear_answers();
+    command(NS_ALL, LINE_DELTA);
+    check(said("cached") && g_reboots == 0, "control: with the trial whole, a global command is cached and nothing restarts");
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // A first-ever trial on an empty tier that is reverted: the tier goes back to Empty, never to a Confirmed record with
 // empty addresses.  The counters stay, so the three-revert latch holds.
@@ -1078,9 +1222,14 @@ static void case_empty_record_from_an_older_version() {
 //   g  a command on the per-device tier for another binding (gamma)  a  the same, for the binding the board runs
 //   o  a command on the global tier for another binding (delta)      b  the same, for the binding the board runs
 //   w  the window ends (the timer's call)    l  a revert call already on its way    n  a reason noted
+// and, for the revert as writer only (W, L), four events whose STORE IS CUT by the restart that follows: a command with the
+// restart landing after each of its writes (and at its commit), the case a second event that runs to its end cannot show:
+//   c  a whole command on the per-device tier   d  a whole command on the global tier   (gamma, delta)
+//   p  a partial command on the per-device tier  q  a partial command on the global tier
+// A command that is taken there starts to store, and the restart of the revert cuts it: the tier has no `state` key and the
+// board, which said "reverted", boots the compiled address.  The flag that covers every writer is therefore kept over the
+// revert's answer and restart, and the command is answered `busy`.
 // ---------------------------------------------------------------------------------------------------------------------
-static const char* LINE_DELTA =
-    "bus=delta mqtt=mqtt://192.0.2.50:1883 store=http://192.0.2.50:8420 docs=http://192.0.2.50:8420 confirm=120";
 static const char* COMPILED_TUPLE = "compiled|mqtt://192.0.2.10:1883|http://192.0.2.10:8420|http://192.0.2.10:8420";
 
 struct TSnap { int state = -1; std::string name, mqtt, store, docs, pname, pmqtt, pstore, pdocs; };
@@ -1186,6 +1335,19 @@ static void nested_command(const char* ns, const std::string& line, char tier) {
         G.bfe[ti] = vb.compare(0, 2, tier == 'd' ? "2:" : "3:") != 0;
     }
 }
+static int g_gap_cut = 0;            // c, d, p, q: the restart cuts the command's store after this many writes; -1: at its commit
+static bool g_gap_cut_reached = false;   // ... and the cut was reached (the command wrote that far)
+static int g_nested_failed = 0;      // store steps that failed in the cut command (not the writer's own: the rules look at those)
+// a command that gets in during the revert's answer or restart and is cut, as the restart would cut it
+static void cut_command(const char* ns, const char* line, char tier) {
+    int f0 = store_failures();
+    if (g_gap_cut >= 0) nvs_sim_cut_after_sets(g_gap_cut); else nvs_sim_cut_at_commit();
+    nested_command(ns, line, tier);
+    TSnap t = read_tier(tier);   // what the cut left: a whole stored trial (cut at its commit) is a whole binding, otherwise no record
+    if (t.state > 0) learn(tup_of(t));
+    g_nested_failed = store_failures() - f0;
+    g_gap_cut_reached = g_nested_failed > 0;
+}
 static void gap_fire() {
     G.gap_fired = true;
     G.gap_at = g_nstatus;     // the answers up to here are the writer's own
@@ -1201,6 +1363,10 @@ static void gap_fire() {
         case 'w': nvs_sim_timer_fire(); break;
         case 'l': if (nvs_sim_timer_exists()) { nvs_sim_timer_force_arm(); nvs_sim_timer_fire(); } break;
         case 'n': bus_binding_note_reason("store-http-404"); break;
+        case 'c': cut_command(NS_DEV, LINE_GAMMA, 'd'); break;
+        case 'd': cut_command(NS_ALL, LINE_DELTA, 'g'); break;
+        case 'p': cut_command(NS_DEV, LINE_PARTIAL, 'd'); break;
+        case 'q': cut_command(NS_ALL, LINE_PARTIAL, 'g'); break;
     }
 }
 
@@ -1208,6 +1374,7 @@ static void gen_boot() { boot(); after_boot(); }
 
 static void apply_event(char e, int kind, int n) {
     G.ev = e; G.snapped = false; G.hit = false; G.why_not.clear();
+    g_nested_failed = 0; g_gap_cut_reached = false;
     clear_answers();
     G.snaps.clear(); G.gap_fired = false; G.gap_at = -1;
     g_on_every_reboot = []() {
@@ -1251,7 +1418,7 @@ static void apply_event(char e, int kind, int n) {
     else if (e == 'K') { bus_binding_note_store_ok(); G.pl_store = true; if (G.was_trial && G.pl_echo) G.proven = true; }
     else if (e == 'N') bus_binding_note_reason("store-http-404");
     NvsSimStats a = nvs_sim_stats();
-    G.hit = (a.failed_sets + a.failed_erases + a.failed_commits) > (b.failed_sets + b.failed_erases + b.failed_commits);
+    G.hit = (a.failed_sets + a.failed_erases + a.failed_commits) - g_nested_failed > (b.failed_sets + b.failed_erases + b.failed_commits);
     G.reboots = g_reboots;
     G.answers.clear();
     for (int i = 0; i < g_nstatus; i++) G.answers += g_status[i] + " ; ";
@@ -1418,10 +1585,11 @@ static const char* rn[] = {"", "an answer confirmed X means the next boot is X, 
         "a next boot is one whole binding, with addresses (a trial too)", "a restart only for a stored trial, a stored revert, or a record that is gone",
         "after both planes held, a revert call does nothing",
         "once reverted was said, no later confirmed for the same trial, and the next boot is what the last answer said"};
-static int g_gap_runs[6][2][10], g_gap_reached[6][2][10], g_gap_failed[6][2][10];
+static int g_gap_runs[6][2][14], g_gap_reached[6][2][14], g_gap_failed[6][2][14];
 static const char kWriters[] = "SOPCWL";
 static const char kGapKinds[] = "AR";
-static const char kGapEvents[] = "ekvgaobwln";
+static const char kGapEvents[] = "ekvgaobwlncdpq";   // the first ten run to their end; the last four are cut (c d p q)
+static const char kCutEvents[] = "cdpq";
 static void run_order(int s, const std::string& order, int pos, int kind, int n, bool* hit, char gk = 0, char ge = 0) {
     gen_start(s);
     int failed_before = g_gen_failed;
@@ -1522,7 +1690,7 @@ static void case_gaps(int s) {
                 if (skip) continue;
                 int last = (int)o.size() - 1;
                 for (const char* gk = kGapKinds; *gk; gk++) {
-                    for (const char* ge = kGapEvents; *ge; ge++) {
+                    for (const char* ge = kGapEvents; *ge && !strchr(kCutEvents, *ge); ge++) {
                         run_order(s, o, -1, 0, 0, nullptr, *gk, *ge);
                         for (int n = 0; n < 24; n++) {   // the writer's store fails at its write n (a cut is a power loss: no second event comes)
                             bool hit = false;
@@ -1530,6 +1698,17 @@ static void case_gaps(int s) {
                             if (!hit) break;
                         }
                         run_order(s, o, last, 3, 0, nullptr, *gk, *ge);   // or at its commit
+                    }
+                    if (*w != 'W' && *w != 'L') continue;
+                    // the revert as writer, stored: a command gets in and its store is cut after each of its writes, then at its commit
+                    for (const char* ge = kCutEvents; *ge; ge++) {
+                        for (int n = 0; n < 32; n++) {
+                            g_gap_cut = n;
+                            run_order(s, o, -1, 0, 0, nullptr, *gk, *ge);
+                            if (!g_gap_cut_reached) break;
+                        }
+                        g_gap_cut = -1;
+                        run_order(s, o, -1, 0, 0, nullptr, *gk, *ge);
                     }
                 }
             }
@@ -1549,7 +1728,7 @@ static void case_gaps(int s) {
     // for every pair of a writer and the event that gets in: how many runs, in how many the gap was reached, in how many a rule failed
     for (int w = 0; w < 6; w++)
         for (int k = 0; k < 2; k++)
-            for (int e = 0; e < 10; e++)
+            for (int e = 0; e < 14; e++)
                 printf("   GAP start %d writer %c gap %c event %c: %d runs, %d reached, %d failed\n", s, kWriters[w], kGapKinds[k], kGapEvents[e],
                        g_gap_runs[w][k][e], g_gap_reached[w][k][e], g_gap_failed[w][k][e]);
 }
@@ -1592,6 +1771,8 @@ static void cases_one_by_one() {
     case_no_revert_once_both_planes_held();
     case_a_proof_after_a_stored_revert();
     case_command_after_a_half_revert();
+    case_a_command_cut_by_the_restart_of_a_revert();
+    case_a_stated_limit_global_command_after_a_stopped_first_revert();
     case_first_trial_reverted();
     case_first_trial_revert_fails();
     case_empty_record_from_an_older_version();
