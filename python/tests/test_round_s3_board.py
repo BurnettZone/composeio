@@ -4,6 +4,8 @@
   * the generated sdkconfig.round_s3 holds every line of its defaults and none of the camera-picture components;
   * the CMake branch builds the same sources as the other band-tier board plus its own board file, and the two Wi-Fi
     settings exist for this board only;
+  * the board file relies on no call that failed (a push is gated, a transfer counts only when the driver accepted it) and
+    keeps no unused counters; the main task is not pinned to a core;
   * the scene lies inside the circle;
   * the backlight limit is no more than half.
 """
@@ -77,6 +79,58 @@ def test_cmake_branch_matches_the_other_band_tier_board_plus_its_own_file():
     text = CMAKE.read_text()
     assert text.index("\nif(ROUND_S3)\n") < text.index('if(NOT IDF_TARGET STREQUAL "esp32")')
     assert 'CXC_DEVICE_PREFIX="rs3"' in _branch("ROUND_S3")
+
+
+BOARD = CYD / "src" / "boards" / "round_s3_gc9b72.cpp"
+
+
+def _body(text: str, signature: str) -> str:
+    """The text of the member function that starts at `signature`, up to its closing brace at the same indent."""
+    start = text.index(signature)
+    indent = text.rfind("\n", 0, start) + 1
+    margin = text[indent:start]
+    end = text.index("\n" + margin + "}", start)
+    return text[start:end]
+
+
+def test_main_task_is_not_pinned_to_a_core():
+    for line in (CYD / "sdkconfig.round_s3.defaults").read_text().splitlines():
+        assert not line.startswith("CONFIG_ESP_MAIN_TASK_AFFINITY"), line
+    assert "CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0=y" in (CYD / "sdkconfig.round_s3").read_text().splitlines()
+
+
+def test_board_file_has_no_unused_counters_or_entry_points():
+    text = BOARD.read_text(encoding="utf-8")
+    for word in ("RoundS3Stats", "g_stats", "round_s3_stats", "round_s3_flush", "round_s3_actual_khz", "set_te_pacing",
+                 "round_s3_display.h"):
+        assert word not in text, word
+    assert not (CYD / "include" / "round_s3_display.h").exists()
+
+
+def test_board_file_relies_on_no_call_that_failed():
+    text = BOARD.read_text(encoding="utf-8")
+    assert "ESP_ERROR_CHECK" not in text
+    # a band is dropped at once unless the push is allowed, before anything is copied or waited for
+    band = _body(text, "void transfer_band(")
+    first = band.index("push_allowed(_ready, _bufs_ok, _link_ok)")
+    assert first < band.index("frame_start()") and first < band.index("memcpy(")
+    # a transfer counts as sent only if the driver accepted it, as finished only if the result came back
+    assert "after_queue(_count, e == ESP_OK)" in _body(text, "bool q_submit(")
+    assert "after_reap(_count, e == ESP_OK)" in _body(text, "bool q_reap_one(")
+    # a failed wait for a result ends the loop instead of spinning, in all three places that wait
+    for signature in ("void flush(", "bool wait_buffer(", "spi_transaction_t* q_slot("):
+        assert "if (!q_reap_one())" in _body(text, signature), signature
+    # the buffer's mark is set only after its transfer was accepted
+    pixels = _body(text, "bool q_pixels(")
+    assert pixels.index("if (!q_submit(t)) return false;") < pixels.index("_buf_seq[buf] =")
+    # a window that was not fully queued sends no pixels; a piece that was not queued does not flip the buffer
+    assert "if (!q_window(" in band and band.index("if (!q_pixels(") < band.index("_next_buf ^= 1;")
+    # missing bounce buffers: the failure is recorded where they are allocated
+    assert "_bufs_ok = _qbuf[0] && _qbuf[1];" in _body(text, "bool init_spi(")
+    # both SPI devices are checked, and start-up stops when the init sequence or a pin call fails
+    init = _body(text, "void init() override")
+    for step in ("init_gpio()", "init_spi()", "hw_reset()", "init_sequence()", "add_device(kRoundS3PixelHz)"):
+        assert re.search(rf"if \(!{re.escape(step)}\)", init), step
 
 
 def test_wifi_settings_belong_to_this_board_only():
