@@ -1,6 +1,6 @@
 # composebus changelog
 
-## 0.1.7 (not yet released)
+## 0.1.7 (December 2026)
 
 Instruction receipts and one delivery per subscription ([SPEC:CXC-INTENT-DELIVERY]). composeio and
 compose-plugins pin `composebus==0.1.7`: both call `subscribe_receipts`, which 0.1.6 lacks, and composeio's MQTT
@@ -18,11 +18,25 @@ transport sets the delivery marks below, which 0.1.6 ignores (there two overlapp
 - **A connector attached after a pattern subscription is told it.** `attach_connector` (and every connector-list
   change) calls a new external connector's `subscribe_pattern` for each pattern subscription the bus holds: a
   transport that sets `delivered_for` sends a pattern it was never asked for no copy at all.
+- **`BusMessage` has two more fields, `delivered_for` and `for_bus`, placed before `hold`.** The order is now `age_s`,
+  `delivered_for`, `for_bus`, `hold`, and the fields after `hold` follow. Code that builds a `BusMessage`
+  positionally past `age_s` must pass those later fields by keyword, or each lands in the wrong field.
 
 **Added.**
-- `ComposeIOBus.subscribe_receipts(name, callback)`: `callback(message)` with the `BusMessage` of every STATE receipt
-  on the exact name, also when the value equals the last, for a local publish and for a transport delivery; it runs
-  after the retained-command drop. `unsubscribe_receipts(name, callback)` removes one.
+- `ComposeIOBus.subscribe_receipts(name, callback)`: `callback(message)` with the `BusMessage` of a STATE receipt on the
+  exact name, also when the value equals the last; it runs after the retained-command drop. `unsubscribe_receipts(name,
+  callback)` removes one. `subscribe_receipts` hears a STATE in these cases, each covered by a test:
+  - a local `ComposeIOBus.publish_state` (`tests/test_subscribe_receipts.py::test_every_receipt_local_and_delivered_and_subscribe_stays_on_change`);
+  - a transport delivery that carries no `delivered_for` mark, to a connector attached before the subscription (the same test, and
+    `tests/test_delivered_for.py::test_a_copy_with_no_marks_goes_to_everyone_as_before`);
+  - a transport delivery for the exact name from a transport that marks its copies, to a connector attached before the
+    subscription (`tests/test_delivered_for.py::test_one_copy_per_subscription_reaches_each_subscriber_once`).
+
+  It is known not to hear: `ComposeIOBus.forward()` (the bus bridge that calls it comes in a later version); the
+  `composebus.peer` module's `CriticalAckOrigin.publish_critical` and its retries; a copy that a marking transport sends for
+  a pattern when the connector was attached after the subscription; a STATE for a name whose change subscriber raises.
+
+  Other paths are not specified in 0.1.7; a later release delivers receipts from one place.
 - The delivery marks `BusMessage.delivered_for` (the subscriptions of the receiving bus a copy is for, a frozenset of
   exact names and patterns, or None for all) and `BusMessage.for_bus` (False on a copy that serves only those). A
   transport that receives one copy of a publish per matching subscription (composeio's MQTT transport routes each copy
@@ -31,14 +45,11 @@ transport sets the delivery marks below, which 0.1.6 ignores (there two overlapp
   Neither is serialised. A transport that sets neither delivers to everyone, as before.
 - `composebus.transport.reset_delivery_marks(msg)`. The marks mean something only on the bus whose transport set
   them, so every re-send path resets them on its copy: `send_message` (and every publish through it), `forward` and
-  `with_gateway`. A message one bus received and relays or forwards reaches every subscriber of the next bus.
+  `with_gateway`. A message one bus received and relays or forwards carries no delivery marks to the next bus.
 - `ComposeIOBus.subscribe`, `subscribe_receipts` and `subscribe_pattern` return False: the bus hands the new
   subscriber no value at the join (above).
 
-## Unreleased
-
-For 0.1.7: the kernel half of the ComposeBus media lane ([SPEC:BUS-MEDIA-LANE], spec 108). The version in
-`pyproject.toml` is not moved here; 0.1.7 is cut later with the rest of its contents.
+**Also in this release: the kernel half of the ComposeBus media lane** ([SPEC:BUS-MEDIA-LANE], spec 108).
 
 - **`LinkDeclaration` has an 18th field, `media_bytes_per_s`** (None, unknown, by default; finite and
   not negative when set; 0 means the link carries no media bytes). It is checked like the other rate
@@ -85,7 +96,7 @@ For 0.1.7: the kernel half of the ComposeBus media lane ([SPEC:BUS-MEDIA-LANE], 
   otherwise it treats `present_at` as now and counts `present_at_degraded`. Late and age are judged with
   the lane's `clock` (an app passes its bus's `bus_time`), else with the same held wall clock
   (`HeldWallClock`).
-- The kernel `ComposeIOBus` is not changed. A bus that never opens a lane never imports the module.
+- The media lane needs no change to `ComposeIOBus`. A bus that never opens a lane never imports the module.
 
 ## 0.1.6 (December 2026)
 
