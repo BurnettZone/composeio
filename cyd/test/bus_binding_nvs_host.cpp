@@ -1026,7 +1026,7 @@ static void case_the_flag_at_each_end_of_a_revert_call() {
     check(g_reboots == 1 && said("busy") && !said("trial (seq") && nvs_sim_dump(TIER_NS) == before, "a revert with no record: a command during its restart is answered busy and writes nothing");
     echo();
     echo();
-    check(!said("confirmed") && nvs_sim_dump(TIER_NS) == before, "and an echo after that restart was asked (a second one too) confirms nothing: the trial is over");
+    check(!said("confirm") && nvs_sim_dump(TIER_NS) == before, "and an echo after that restart was asked (a second one too) tries no confirm and says nothing: the trial is over");
     // a call with no trial left (the revert was stored, the board went on running here): nothing restarts, and the flag is free
     setup_trial(false);
     nvs_sim_timer_fire();
