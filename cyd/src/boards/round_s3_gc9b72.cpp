@@ -19,10 +19,12 @@
  *
  * Every number is in include/round_s3_panel.h; every decision that needs no
  * hardware is in include/round_s3_rules.h, with a host test.
+ *
+ * Every call that can fail is checked, and nothing relies on a call that failed.  A failure is logged once, and the
+ * panel then does not update (push_allowed in round_s3_rules.h); the rest of the firmware keeps running.
  */
 
 #include "board_profile.h"
-#include "round_s3_display.h"
 #include "round_s3_panel.h"
 #include "round_s3_rules.h"
 #include "round_s3_gc9b72_init.h"
@@ -58,13 +60,9 @@ static const char* TAG = "round_s3";
 /* ------------------------------------------------------------------ */
 
 static constexpr size_t kQBuf  = 14400;   /* internal DMA RAM, 20 rows of 360 px, multiple of 4 */
-static constexpr int    kSlots = 16;
+static constexpr uint32_t kSlots = 16;    /* a divisor of 2^32, so the slot number stays right when the count wraps */
 
 using round_s3::RowSpan;
-
-static RoundS3Stats g_stats = {};
-static uint32_t g_actual_khz = 0;
-static bool g_te_pacing = true;
 
 static void IRAM_ATTR dc_cb(spi_transaction_t* t) {
     const intptr_t u = (intptr_t)t->user;
@@ -79,25 +77,30 @@ public:
                  kRoundS3PinSclk, kRoundS3PinMosi, kRoundS3PinCs, kRoundS3PinDc,
                  kRoundS3PinRst, kRoundS3PinBl, kRoundS3PinTe);
         quiet_led_pins();
-        init_gpio();
-        init_spi();
-        init_backlight();
-        hw_reset();
-        init_sequence();
+        init_backlight();                           /* dark until the picture is up; a failure leaves it dark */
+        if (!init_gpio()) { stop("pins not set"); return; }
+        if (!init_spi()) { stop("SPI start-up failed"); return; }
+        if (!hw_reset()) { stop("reset line not driven"); return; }
+        if (!init_sequence()) { stop("init table not sent"); return; }
         for (int y = 0; y < kRoundS3Dia; ++y) _span[y] = round_s3::row_span(y, kRoundS3Dia);
-        /* working clock */
-        spi_bus_remove_device(_spi);
-        _spi = nullptr;
-        add_device(kRoundS3PixelHz);
+        /* working clock: the init-clock device is replaced; if that cannot be done the panel keeps the slow clock */
+        if (spi_bus_remove_device(_spi) == ESP_OK) {
+            _spi = nullptr;
+            if (!add_device(kRoundS3PixelHz)) { stop("no SPI device at the working clock"); return; }
+        } else {
+            ESP_LOGW(TAG, "SPI device not removed: staying at the start-up clock");
+        }
         detect_te();
+        _ready = true;
         set_backlight(kRoundS3BlDefault);
         ESP_LOGI(TAG, "ready: SPI %u kHz (asked %u), TE %s (period %u us), backlight %d/255",
-                 (unsigned)g_actual_khz, (unsigned)(kRoundS3PixelHz / 1000),
-                 g_stats.te_enabled ? "present, pacing on" : "absent",
-                 (unsigned)g_stats.te_period_us, kRoundS3BlDefault);
+                 (unsigned)_khz, (unsigned)(kRoundS3PixelHz / 1000),
+                 _te_enabled ? "present, pacing on" : "absent",
+                 (unsigned)_te_period_us, kRoundS3BlDefault);
     }
 
     void transfer_band(const uint16_t* band_buf, uint16_t y_start, uint16_t y_end) override {
+        if (!round_s3::push_allowed(_ready, _bufs_ok, _link_ok)) return;   /* nothing is copied, queued or waited for */
         if (!_spi || !band_buf || !round_s3::band_valid(y_start, y_end, kRoundS3Dia)) return;
 
         if (round_s3::is_frame_start(y_start)) frame_start();
@@ -108,7 +111,7 @@ public:
         if (hi <= lo) return;
         const int w = hi - lo, rows = y_end - y_start + 1;
 
-        q_window(lo, y_start, hi - 1, y_end);
+        if (!q_window(lo, y_start, hi - 1, y_end)) return;
 
         const size_t rb = (size_t)w * 2, total = rb * rows;
         const uint8_t* base = reinterpret_cast<const uint8_t*>(band_buf);
@@ -117,14 +120,14 @@ public:
         while (o < total) {
             const int bi = _next_buf;
             const size_t n = round_s3::piece_len(total, o, kQBuf);
-            while (_reaped < _buf_seq[bi]) q_reap_one();     /* that buffer's last send must be done */
+            if (!wait_buffer(bi)) return;           /* that buffer's last send must be done */
             size_t done = 0, pos = o;
             while (done < n) {
                 const round_s3::Copy c = round_s3::copy_at(pos, rb, n - done);
                 memcpy(_qbuf[bi] + done, base + c.row * stride + (size_t)lo * 2 + c.col, c.len);
                 done += c.len; pos += c.len;
             }
-            q_pixels(_qbuf[bi], n, bi);
+            if (!q_pixels(_qbuf[bi], n, bi)) return;
             _next_buf ^= 1;
             o += n;
         }
@@ -133,44 +136,57 @@ public:
     }
 
     void set_backlight(uint8_t brightness) override {
+        if (!_bl_ok) return;
         const int d = round_s3::backlight_duty(brightness, kRoundS3BlMax);
-        ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, (uint32_t)d);
-        ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+        if (ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, (uint32_t)d) != ESP_OK ||
+            ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0) != ESP_OK)
+            ESP_LOGW(TAG, "backlight duty not set");
     }
-
-    void flush() { while (_reaped < _seq) q_reap_one(); }
-    void set_te_pacing(bool on) { g_te_pacing = on; }
 
 private:
     spi_device_handle_t _spi = nullptr;
     spi_transaction_t _slot[kSlots];
     uint8_t* _qbuf[2] = {nullptr, nullptr};
-    uint32_t _buf_seq[2] = {0, 0};
-    uint32_t _seq = 0, _reaped = 0;
+    uint32_t _buf_seq[2] = {0, 0};              /* the sent count of the transfer that last used each buffer */
+    round_s3::SendCount _count = {0, 0};
     int _next_buf = 0;
     RowSpan _span[kRoundS3Dia];
-    int64_t _blocked_us = 0, _frame_t0 = 0, _blocked_at_start = 0;
+    bool _ready = false;                        /* start-up finished: pins, SPI device, init table */
+    bool _bufs_ok = false;                      /* both bounce buffers exist */
+    bool _link_ok = true;                       /* no queue or result call has failed */
+    bool _bl_ok = false;                        /* the backlight PWM was set up */
+    bool _te_ok = false;                        /* the TE pin was set up as an input */
+    bool _te_enabled = false;
+    uint32_t _te_period_us = 0;
+    uint32_t _khz = 0;
 
     /* ---- bring-up ---- */
+    void stop(const char* why) {
+        ESP_LOGE(TAG, "%s: the panel will not update", why);
+        _ready = false;
+    }
+
     void quiet_led_pins() {
         for (int g : kRoundS3LedPins) {
-            gpio_reset_pin((gpio_num_t)g);
-            gpio_set_direction((gpio_num_t)g, GPIO_MODE_OUTPUT);
-            gpio_set_level((gpio_num_t)g, 0);
+            if (gpio_reset_pin((gpio_num_t)g) != ESP_OK || gpio_set_direction((gpio_num_t)g, GPIO_MODE_OUTPUT) != ESP_OK ||
+                gpio_set_level((gpio_num_t)g, 0) != ESP_OK)
+                ESP_LOGW(TAG, "LED pin %d not set low", g);
         }
     }
 
-    void init_gpio() {
+    bool init_gpio() {
         gpio_config_t o = {};
         o.mode = GPIO_MODE_OUTPUT;
         o.pin_bit_mask = (1ULL << kRoundS3PinDc) | (1ULL << kRoundS3PinRst);
-        gpio_config(&o);
-        gpio_set_level((gpio_num_t)kRoundS3PinRst, 1);
+        if (gpio_config(&o) != ESP_OK) return false;
+        if (gpio_set_level((gpio_num_t)kRoundS3PinRst, 1) != ESP_OK) return false;
         gpio_config_t i = {};
         i.mode = GPIO_MODE_INPUT;
         i.pull_down_en = GPIO_PULLDOWN_ENABLE;      /* an unwired TE reads 0, not noise */
         i.pin_bit_mask = 1ULL << kRoundS3PinTe;
-        gpio_config(&i);
+        _te_ok = gpio_config(&i) == ESP_OK;         /* TE is optional: without it frames are sent at once */
+        if (!_te_ok) ESP_LOGW(TAG, "TE pin not set up: frames will not wait for it");
+        return true;
     }
 
     bool add_device(uint32_t hz) {
@@ -183,12 +199,12 @@ private:
         dc.flags = SPI_DEVICE_NO_DUMMY;
         if (spi_bus_add_device(SPI2_HOST, &dc, &_spi) != ESP_OK) { _spi = nullptr; return false; }
         int khz = 0;
-        spi_device_get_actual_freq(_spi, &khz);
-        g_actual_khz = (uint32_t)khz;
+        if (spi_device_get_actual_freq(_spi, &khz) != ESP_OK) khz = 0;      /* only the log line uses it */
+        _khz = (uint32_t)khz;
         return true;
     }
 
-    void init_spi() {
+    bool init_spi() {
         spi_bus_config_t bus = {};
         bus.mosi_io_num = kRoundS3PinMosi;
         bus.miso_io_num = -1;
@@ -196,11 +212,16 @@ private:
         bus.quadwp_io_num = -1;
         bus.quadhd_io_num = -1;
         bus.max_transfer_sz = (int)kQBuf;
-        ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO));
-        if (!add_device(kRoundS3InitHz)) ESP_LOGE(TAG, "spi add_device failed");
+        if (spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO) != ESP_OK) return false;
+        if (!add_device(kRoundS3InitHz)) return false;
         for (int i = 0; i < 2; ++i)
             _qbuf[i] = (uint8_t*)heap_caps_aligned_alloc(64, kQBuf, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-        if (!_qbuf[0] || !_qbuf[1]) ESP_LOGE(TAG, "bounce buffers missing: the panel will not update");
+        _bufs_ok = _qbuf[0] && _qbuf[1];
+        if (!_bufs_ok) {
+            ESP_LOGE(TAG, "bounce buffers missing: the panel will not update");
+            for (int i = 0; i < 2; ++i) { heap_caps_free(_qbuf[i]); _qbuf[i] = nullptr; }
+        }
+        return true;
     }
 
     void init_backlight() {
@@ -210,7 +231,6 @@ private:
         t.duty_resolution = LEDC_TIMER_8_BIT;
         t.freq_hz = kRoundS3BlFreqHz;
         t.clk_cfg = LEDC_AUTO_CLK;
-        ledc_timer_config(&t);
         ledc_channel_config_t c = {};
         c.speed_mode = LEDC_LOW_SPEED_MODE;
         c.channel = LEDC_CHANNEL_0;
@@ -219,53 +239,60 @@ private:
         c.gpio_num = kRoundS3PinBl;
         c.duty = 0;                                 /* dark until the picture is up */
         c.hpoint = 0;
-        ledc_channel_config(&c);
+        _bl_ok = ledc_timer_config(&t) == ESP_OK && ledc_channel_config(&c) == ESP_OK;
+        if (!_bl_ok) ESP_LOGE(TAG, "backlight PWM not set up: the panel stays dark");
     }
 
-    void hw_reset() {
-        gpio_set_level((gpio_num_t)kRoundS3PinRst, 1); vTaskDelay(pdMS_TO_TICKS(10));
-        gpio_set_level((gpio_num_t)kRoundS3PinRst, 0); vTaskDelay(pdMS_TO_TICKS(20));
-        gpio_set_level((gpio_num_t)kRoundS3PinRst, 1); vTaskDelay(pdMS_TO_TICKS(130));
+    bool hw_reset() {
+        const int levels[3] = {1, 0, 1};
+        const int waits_ms[3] = {10, 20, 130};
+        for (int k = 0; k < 3; ++k) {
+            if (gpio_set_level((gpio_num_t)kRoundS3PinRst, levels[k]) != ESP_OK) return false;
+            vTaskDelay(pdMS_TO_TICKS(waits_ms[k]));
+        }
+        return true;
     }
 
     /* polling helpers: init only, queue empty */
-    void p_cmd(uint8_t c) {
+    bool p_cmd(uint8_t c) {
         spi_transaction_t t = {};
         t.user = dcu(kRoundS3PinDc, 0);
         t.flags = SPI_TRANS_USE_TXDATA;
         t.length = 8; t.tx_data[0] = c;
-        spi_device_polling_transmit(_spi, &t);
+        return spi_device_polling_transmit(_spi, &t) == ESP_OK;
     }
-    void p_data(const uint8_t* p, size_t n) {
+    bool p_data(const uint8_t* p, size_t n) {
         spi_transaction_t t = {};
         t.user = dcu(kRoundS3PinDc, 1);
         if (n <= 4) { t.flags = SPI_TRANS_USE_TXDATA; memcpy(t.tx_data, p, n); } else { t.tx_buffer = p; }
         t.length = n * 8;
-        spi_device_polling_transmit(_spi, &t);
+        return spi_device_polling_transmit(_spi, &t) == ESP_OK;
     }
 
-    /* LovyanGFX list format (round_s3_rules.h, init_step): cmd, nargs|0x80 (a delay byte follows), args..., 0xFF 0xFF ends */
-    void init_sequence() {
+    /* LovyanGFX list format (round_s3_rules.h, init_step): cmd, nargs|0x80 (a delay byte follows), args..., 0xFF 0xFF ends.
+     * Returns false when the table is malformed or a transfer failed: the panel is then in an unknown state. */
+    bool init_sequence() {
         const uint8_t* t = round_s3_init::kGc9b72;
         const size_t len = sizeof(round_s3_init::kGc9b72);
         size_t i = 0;
         uint8_t buf[64];
         for (;;) {
             const round_s3::InitStep s = round_s3::init_step(t, len, i, sizeof buf);
-            if (s.bad) { ESP_LOGE(TAG, "init table malformed"); return; }
+            if (s.bad) { ESP_LOGE(TAG, "init table malformed"); return false; }
             if (s.end) break;
-            p_cmd(s.cmd);
-            if (s.nargs) { memcpy(buf, t + s.args_at, s.nargs); p_data(buf, s.nargs); }
+            if (!p_cmd(s.cmd)) return false;
+            if (s.nargs) { memcpy(buf, t + s.args_at, s.nargs); if (!p_data(buf, s.nargs)) return false; }
             if (s.has_delay) vTaskDelay(pdMS_TO_TICKS(s.delay_ms));
             i = s.next;
         }
-        uint8_t m = kRoundS3Madctl; p_cmd(0x36); p_data(&m, 1);
-        p_cmd(0x20);                                 /* inversion off */
+        uint8_t m = kRoundS3Madctl;
+        return p_cmd(0x36) && p_data(&m, 1) && p_cmd(0x20);      /* then inversion off */
     }
 
     /* ---- TE ---- */
     void detect_te() {
-        g_stats.te_period_us = 0; g_stats.te_enabled = false;
+        _te_period_us = 0; _te_enabled = false;
+        if (!_te_ok) return;
         const gpio_num_t g = (gpio_num_t)kRoundS3PinTe;
         const int64_t t0 = esp_timer_get_time(), end = t0 + 300000;
         int edges = 0, last = gpio_get_level(g);
@@ -276,7 +303,7 @@ private:
             last = v;
         }
         const uint32_t period = round_s3::te_period_us(edges, first, lastrise);
-        if (period) { g_stats.te_period_us = period; g_stats.te_enabled = true; }
+        if (period) { _te_period_us = period; _te_enabled = true; }
     }
 
     bool wait_te(int64_t timeout_us) {
@@ -289,60 +316,75 @@ private:
 
     void frame_start() {
         flush();                                    /* previous frame fully out */
-        ++g_stats.frames;
-        if (g_stats.te_enabled && g_te_pacing) {
-            const int64_t t = esp_timer_get_time();
-            if (wait_te(kRoundS3TeTimeoutUs)) ++g_stats.te_synced; else ++g_stats.te_timeouts;
-            g_stats.te_wait_us_sum += esp_timer_get_time() - t;
-        }
-        _frame_t0 = esp_timer_get_time();
-        _blocked_at_start = _blocked_us;
+        if (_te_enabled) wait_te(kRoundS3TeTimeoutUs);   /* a timeout just sends the frame */
     }
 
-    void frame_end() {
-        flush();
-        const int64_t d = esp_timer_get_time() - _frame_t0;
-        g_stats.push_us_sum += d;
-        if (d > g_stats.push_us_max) g_stats.push_us_max = d;
-        g_stats.blocked_us_sum += _blocked_us - _blocked_at_start;
-        if (g_stats.te_period_us && d > (int64_t)g_stats.te_period_us) ++g_stats.over_period;
+    void frame_end() { flush(); }
+
+    /* Wait until every queued transfer has left the chip; gives up at once if the driver reports an error. */
+    void flush() {
+        while (!round_s3::all_done(_count))
+            if (!q_reap_one()) return;
     }
 
     /* ---- queue ---- */
-    void q_reap_one() {
-        spi_transaction_t* r = nullptr;
-        const int64_t t0 = esp_timer_get_time();
-        spi_device_get_trans_result(_spi, &r, portMAX_DELAY);
-        _blocked_us += esp_timer_get_time() - t0;
-        ++_reaped;
+    void link_failed(const char* what, esp_err_t e) {
+        if (_link_ok) ESP_LOGE(TAG, "SPI %s failed (%s): the panel will not update", what, esp_err_to_name(e));
+        _link_ok = false;
     }
+    /* A transfer counts as finished only when the driver returned its result. */
+    bool q_reap_one() {
+        spi_transaction_t* r = nullptr;
+        const esp_err_t e = spi_device_get_trans_result(_spi, &r, portMAX_DELAY);
+        _count = round_s3::after_reap(_count, e == ESP_OK);
+        if (e != ESP_OK) link_failed("result", e);
+        return e == ESP_OK;
+    }
+    bool wait_buffer(int bi) {
+        while (!round_s3::buffer_free(_count, _buf_seq[bi]))
+            if (!q_reap_one()) return false;
+        return true;
+    }
+    /* A free transaction slot, or nullptr when the link has failed. */
     spi_transaction_t* q_slot() {
-        while (_seq - _reaped >= (uint32_t)kSlots) q_reap_one();
-        spi_transaction_t* t = &_slot[_seq % kSlots];
+        while (!round_s3::slot_free(_count, kSlots))
+            if (!q_reap_one()) return nullptr;
+        spi_transaction_t* t = &_slot[_count.sent % kSlots];
         memset(t, 0, sizeof *t);
         return t;
     }
-    void q_cmd(uint8_t c) {
-        spi_transaction_t* t = q_slot();
-        t->flags = SPI_TRANS_USE_TXDATA; t->length = 8; t->tx_data[0] = c; t->user = dcu(kRoundS3PinDc, 0);
-        spi_device_queue_trans(_spi, t, portMAX_DELAY); ++_seq;
+    /* A transfer counts as sent only when the driver accepted it. */
+    bool q_submit(spi_transaction_t* t) {
+        const esp_err_t e = spi_device_queue_trans(_spi, t, portMAX_DELAY);
+        _count = round_s3::after_queue(_count, e == ESP_OK);
+        if (e != ESP_OK) link_failed("queue", e);
+        return e == ESP_OK;
     }
-    void q_data4(const uint8_t* p) {
+    bool q_cmd(uint8_t c) {
         spi_transaction_t* t = q_slot();
+        if (!t) return false;
+        t->flags = SPI_TRANS_USE_TXDATA; t->length = 8; t->tx_data[0] = c; t->user = dcu(kRoundS3PinDc, 0);
+        return q_submit(t);
+    }
+    bool q_data4(const uint8_t* p) {
+        spi_transaction_t* t = q_slot();
+        if (!t) return false;
         t->flags = SPI_TRANS_USE_TXDATA; t->length = 32; t->user = dcu(kRoundS3PinDc, 1);
         memcpy(t->tx_data, p, 4);
-        spi_device_queue_trans(_spi, t, portMAX_DELAY); ++_seq;
+        return q_submit(t);
     }
-    void q_window(int x0, int y0, int x1, int y1) {
+    bool q_window(int x0, int y0, int x1, int y1) {
         const uint8_t c[4] = {(uint8_t)(x0 >> 8), (uint8_t)x0, (uint8_t)(x1 >> 8), (uint8_t)x1};
         const uint8_t r[4] = {(uint8_t)(y0 >> 8), (uint8_t)y0, (uint8_t)(y1 >> 8), (uint8_t)y1};
-        q_cmd(0x2A); q_data4(c); q_cmd(0x2B); q_data4(r); q_cmd(0x2C);
+        return q_cmd(0x2A) && q_data4(c) && q_cmd(0x2B) && q_data4(r) && q_cmd(0x2C);
     }
-    void q_pixels(const uint8_t* p, size_t n, int buf) {
+    bool q_pixels(const uint8_t* p, size_t n, int buf) {
         spi_transaction_t* t = q_slot();
+        if (!t) return false;
         t->tx_buffer = p; t->length = n * 8; t->user = dcu(kRoundS3PinDc, 1);
-        spi_device_queue_trans(_spi, t, portMAX_DELAY); ++_seq;
-        _buf_seq[buf] = _seq;
+        if (!q_submit(t)) return false;
+        _buf_seq[buf] = _count.sent;                /* this buffer is in use until that transfer is returned */
+        return true;
     }
 };
 
@@ -360,7 +402,6 @@ public:
     }
     DisplayDriver& display() override { return _display; }
     TouchDriver* touch() override { return nullptr; }
-    RoundS3Display& impl() { return _display; }
 
 private:
     RoundS3Display _display;
@@ -372,16 +413,6 @@ static RoundS3Profile& profile_singleton() {
 }
 
 BoardProfile& board_profile() { return profile_singleton(); }
-
-RoundS3Stats& round_s3_stats() { return g_stats; }
-void round_s3_stats_reset() {
-    const uint32_t per = g_stats.te_period_us; const bool en = g_stats.te_enabled;
-    g_stats = RoundS3Stats();
-    g_stats.te_period_us = per; g_stats.te_enabled = en;
-}
-uint32_t round_s3_actual_khz() { return g_actual_khz; }
-void round_s3_set_te_pacing(bool on) { g_te_pacing = on; }
-void round_s3_flush() { profile_singleton().impl().flush(); }
 
 /* Wi-Fi driver buffers for this board, called by wifi.cpp just before the driver starts (wifi.cpp, CXC_WIFI_TUNING).  The
  * numbers are in round_s3_rules.h; the TCP window they go with is in sdkconfig.round_s3.defaults.  With PSRAM the driver and
