@@ -182,6 +182,18 @@ static void binding_answers_worst_case() {
     CHECK(n > 0 && n <= 95 && strstr(ack, "cached (global; per-device pinned) (UNKNOWN KEY IGNORED)") != nullptr, "cached with its mark: '%s'", ack);
     n = binding_ack_refused(ack, sizeof(ack), "bus= only is a RENAME — refused (need mqtt/store/docs)");
     CHECK(n > 0 && n <= 95 && strncmp(ack, "bus REFUSED: bus= only is a RENAME", 34) == 0, "refused: '%s'", ack);
+    /* the answers of a command or a trial that could not be stored, and of one turned away: whole, with the mark where the
+     * command was read */
+    n = binding_ack_refused(ack, sizeof(ack), "not stored (nvs)", true);
+    CHECK(n == strlen(ack) && strcmp(ack, "bus REFUSED: not stored (nvs) (UNKNOWN KEY IGNORED)") == 0, "not stored, with its mark: '%s'", ack);
+    n = binding_ack_refused(ack, sizeof(ack), "not stored (nvs)");
+    CHECK(n == strlen(ack) && strcmp(ack, "bus REFUSED: not stored (nvs)") == 0, "not stored: '%s'", ack);
+    n = binding_ack_refused(ack, sizeof(ack), "busy");
+    CHECK(n == strlen(ack) && strcmp(ack, "bus REFUSED: busy") == 0, "busy: '%s'", ack);
+    n = binding_ack_refused(ack, sizeof(ack), "confirm not stored (nvs)");
+    CHECK(n == strlen(ack) && strcmp(ack, "bus REFUSED: confirm not stored (nvs)") == 0, "confirm not stored: '%s'", ack);
+    n = binding_ack_refused(ack, sizeof(ack), "revert not stored (nvs)");
+    CHECK(n == strlen(ack) && strcmp(ack, "bus REFUSED: revert not stored (nvs)") == 0, "revert not stored: '%s'", ack);
 }
 
 static void binding_answers_for_a_name_that_does_not_fit() {
