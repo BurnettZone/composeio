@@ -159,8 +159,9 @@ def make_case(rng: random.Random, i: int) -> tuple[str, list, str, Gen]:
     return text, entries, "whole", g
 
 
-def judge(text: str, entries: list, kind: str, g: Gen, answer: list, classes: Counter) -> list:
-    """what differs from the built answer, and the classes of the differences from main's reader"""
+def judge(case: tuple, answer: list, classes: Counter) -> list:
+    """what differs from the built answer, and the classes of the differences from main's reader; case is (text, entries, kind, gen)"""
+    text, entries, kind, g = case
     bad = []
     cut = nbytes(text) if kind == "cut" else None
     for i, key in enumerate(ENV):
@@ -203,7 +204,7 @@ def main(argv: list[str]) -> int:
         classes[kind] += 1
         if kind in ("whole", "deep") and not oracle_ok(text, entries):
             unexplained.append(("the construction differs from json.loads", text))
-        bad = judge(text, entries, kind, g, [int(x) for x in line.split()], classes)
+        bad = judge((text, entries, kind, g), [int(x) for x in line.split()], classes)
         if bad:
             unexplained.append((bad[0], text))
     print("seed %d, %d messages" % (seed, cases))
