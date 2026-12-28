@@ -84,8 +84,10 @@ def test_wifi_settings_belong_to_this_board_only():
     for flag in ("CXC_WIFI_TUNING", "CXC_WIFI_CONNECT_STRONGEST"):
         assert text.count(flag) == 1 and flag in _branch("ROUND_S3"), flag
     wifi = (CYD / "src" / "wifi.cpp").read_text()
-    for flag in ("CXC_WIFI_TUNING", "CXC_WIFI_CONNECT_STRONGEST"):
-        assert f"#ifdef {flag}" in wifi
+    # the statement that acts must sit inside its own #ifdef ... #endif, so that no other board's build changes
+    for flag, statement in (("CXC_WIFI_TUNING", r"wifi_tune_init_config\(&cfg\);"),
+                            ("CXC_WIFI_CONNECT_STRONGEST", r"scan_method = WIFI_ALL_CHANNEL_SCAN;")):
+        assert re.search(rf"#ifdef {flag}\n(?:(?!#endif).)*?{statement}", wifi, re.S), flag
 
 
 def _boxes(node):
