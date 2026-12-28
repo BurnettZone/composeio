@@ -14,7 +14,7 @@ using namespace round_s3;
 
 /* ---- the round glass: every row against a floating-point circle, for the real panel and for other sizes ---- */
 static void test_row_spans() {
-    for (int dia : {2, 3, 7, 8, 100, 359, 360, 361}) {
+    for (int dia : {2, 3, 5, 7, 8, 13, 25, 65, 85, 100, 359, 360, 361}) {   /* 5, 13, 25, 65, 85: some rows end exactly on the circle */
         for (int y = 0; y < dia; ++y) {
             const RowSpan s = row_span(y, dia);
             int first = -1, last = -1, count = 0;
@@ -67,27 +67,30 @@ static void test_bands() {
 
 /* ---- the order rows are copied: top row first, row by row, each from the window's left edge, pieces of at most piece_max ---- */
 static void test_copy_order() {
-    const size_t piece_max = 14400;
-    for (int w : {1, 2, 17, 100, 180, 359, 360}) {
-        for (int rows : {1, 3, 16, 20}) {
-            const size_t rb = (size_t)w * 2, total = rb * rows;
-            std::vector<size_t> seen;                        /* (row, col) of every byte, in the order they are copied */
-            size_t sent = 0; int pieces = 0;
-            while (sent < total) {
-                const size_t n = piece_len(total, sent, piece_max);
-                CHECK(n > 0 && n <= piece_max);
-                size_t done = 0, pos = sent;
-                while (done < n) {
-                    const Copy c = copy_at(pos, rb, n - done);
-                    CHECK(c.len > 0 && c.col + c.len <= rb && c.len <= n - done);   /* a copy never crosses the end of a row */
-                    for (size_t k = 0; k < c.len; ++k) seen.push_back(c.row * rb + c.col + k);
-                    done += c.len; pos += c.len;
+    /* a window of w pixels, `rows` rows, pieces of up to piece_max bytes: 14,400 is the board's buffer (one piece per band);
+     * smaller ones cut a row in the middle, which the board never needs but a larger window or a smaller buffer would. */
+    for (size_t piece_max : {size_t(14400), size_t(1000), size_t(721), size_t(7), size_t(2)}) {
+        for (int w : {1, 2, 17, 100, 180, 359, 360}) {
+            for (int rows : {1, 3, 16, 20}) {
+                const size_t rb = (size_t)w * 2, total = rb * rows;
+                std::vector<size_t> seen;                    /* (row, col) of every byte, in the order they are copied */
+                size_t sent = 0; int pieces = 0;
+                while (sent < total) {
+                    const size_t n = piece_len(total, sent, piece_max);
+                    CHECK(n > 0 && n <= piece_max);
+                    size_t done = 0, pos = sent;
+                    while (done < n) {
+                        const Copy c = copy_at(pos, rb, n - done);
+                        CHECK(c.len > 0 && c.col + c.len <= rb && c.len <= n - done);   /* a copy never crosses the end of a row */
+                        for (size_t k = 0; k < c.len; ++k) seen.push_back(c.row * rb + c.col + k);
+                        done += c.len; pos += c.len;
+                    }
+                    sent += n; ++pieces;
                 }
-                sent += n; ++pieces;
+                CHECK(seen.size() == total);
+                for (size_t i = 0; i < seen.size(); ++i) if (seen[i] != i) { CHECK(seen[i] == i); break; }   /* row-major, none twice */
+                CHECK(pieces == (int)((total + piece_max - 1) / piece_max));
             }
-            CHECK(seen.size() == total);
-            for (size_t i = 0; i < seen.size(); ++i) if (seen[i] != i) { CHECK(seen[i] == i); break; }   /* row-major, none twice */
-            CHECK(pieces == (int)((total + piece_max - 1) / piece_max));
         }
     }
     CHECK(piece_len(100, 0, 40) == 40 && piece_len(100, 80, 40) == 20 && piece_len(100, 100, 40) == 0);
@@ -185,6 +188,7 @@ static void test_init_table() {
     CHECK(!init_table_ok(t, len - 2, 64));
     const uint8_t cut[] = {0x6E, 32, 0x0B, 0xFF, 0xFF};      /* says 32 arguments, has 1 */
     CHECK(!init_table_ok(cut, sizeof cut, 64));
+    CHECK(init_step(cut, sizeof cut, 0, 64).bad);            /* the entry itself runs past the end */
     const uint8_t big[] = {0x6E, 5, 1, 2, 3, 4, 5, 0xFF, 0xFF};
     CHECK(init_table_ok(big, sizeof big, 5) && !init_table_ok(big, sizeof big, 4));   /* more arguments than the buffer */
     const uint8_t nodelay[] = {0x11, 0x80, 0xFF, 0xFF};      /* delay flag, delay byte missing before the end */
