@@ -1,0 +1,464 @@
+"""Shared helpers for the tests of request and reply, layer 1 ([SPEC:REQREP-REQUEST-REPLY],
+contract 0.7; CMP-REQREP-TEST-SEAMS).
+
+Two benches. :class:`Bench` is a ``RequestHost`` (or a ``PluginManager`` with no plug-in) over
+one bus, with a fake wall clock and the COLLECTOR, in one process: its decisions are waited for
+with :meth:`Bench.settle`, which runs a no-op on the dispatch thread behind everything handed to
+it, so no test sleeps for a decision. :class:`Desk` is a ``PluginManager`` over a test host with
+REAL child plug-ins, installed and enabled as an operator does, built from :data:`PLUGIN`.
+
+The COLLECTOR is the one witness of "seen on the bus" and "never on the bus": an in-process
+subscriber of ``verbs/*`` and ``replies/*`` and an ``on_message`` callback, each recording every
+message there in order. ``test_collector_sees_a_message`` is its own negative control.
+"""
+from __future__ import annotations
+
+import gc
+import itertools
+import json
+import os
+import signal
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import psutil
+from pydantic import BaseModel
+
+from composebus.bus import ComposeIOBus
+from compose_plugins.lifecycle import PluginManager
+from compose_plugins.requests import Asker, Owner, RequestHost, request_namespace, utc_text
+from phost_helpers import end, hang, read_lines
+from wave2_helpers import TestHost, wait_for
+
+LONG = 60.0
+VERB = "decision_file"
+#: the repository's knob for the long run (``test_bounds_fuzz.py``): FUZZ_SCALE times the trials,
+#: seeds and cycles of the sweeps of request and reply; the default run is 1, the long run 20
+SCALE = int(os.environ.get("FUZZ_SCALE", "1"))
+T0 = datetime(2026, 12, 24, 12, 0, 0, tzinfo=timezone.utc)
+
+
+class Clock:
+    """The test's wall clock: it moves only by ``step``."""
+
+    def __init__(self, start: "datetime | None" = None):
+        self.now = start or T0
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def step(self, seconds: float) -> None:
+        self.now += timedelta(seconds=seconds)
+
+
+class Collector:
+    """Every message on ``verbs/*`` and ``replies/*`` of ``bus``, in order: (name, value)."""
+
+    def __init__(self, bus):
+        self.seen: "list[tuple[str, Any]]" = []
+        self.heard: "list[tuple[str, Any]]" = []         # what on_message hears there
+        bus.subscribe_pattern("verbs/*", self._hear)
+        bus.subscribe_pattern("replies/*", self._hear)
+        bus.on_message(self._message)
+
+    def _hear(self, name, new, old) -> None:
+        self.seen.append((name, new))
+
+    def _message(self, msg) -> None:
+        if msg.namespace.startswith(("verbs/", "replies/")):
+            self.heard.append((msg.namespace, msg.value))
+
+    def on(self, name: str) -> list:
+        return [value for n, value in self.seen if n == name]
+
+    def requests(self, verb: str = VERB) -> list:
+        return self.on(request_namespace(verb))
+
+    def has(self, key: str, value: Any) -> bool:
+        """Whether any message seen carries ``key`` with ``value``."""
+        return any(isinstance(v, dict) and v.get(key) == value for _, v in self.seen)
+
+
+def asked(request_id: str, verb: str = VERB, *, deadline: "datetime | None" = None,
+          now: datetime = T0, payload: "dict | None" = None, **more) -> dict:
+    """An asker's message, as a raw publisher writes it; ``more`` adds or replaces fields."""
+    when = deadline if deadline is not None else now + timedelta(seconds=300)
+    body = {"v": 1, "request_id": request_id,
+            "deadline": when if when is DROP else utc_text(when), "verb": verb,
+            "payload": {} if payload is None else payload}
+    body.update(more)
+    return {k: v for k, v in body.items() if v is not DROP}
+
+
+DROP = object()
+
+
+class TOwner(Owner):
+    """An Owner whose handle the test blocks, counts or makes raise."""
+
+    def __init__(self, verb: str = VERB, link=None, mode: str = "answer"):
+        self.verb, self.mode = verb, mode
+        self.handled: list = []
+        self.release = threading.Event()
+        self.running = 0
+        self.overlap = False
+        super().__init__(link)
+
+    def handle(self, request):
+        self.running += 1
+        self.overlap = self.overlap or self.running > 1
+        try:
+            self.handled.append(request)
+            if self.mode == "block":
+                assert self.release.wait(LONG)
+            if self.mode == "hang":
+                self.release.wait()
+            if self.mode == "raise":
+                raise RuntimeError("the handler raised")
+            if self.mode == "big":
+                return {"blob": "x" * 70_000}
+            return {"ok": True, "rid": request.request_id}
+        finally:
+            self.running -= 1
+
+
+class Raw:
+    """A carried peer that publishes by hand, through the host's guard, and records what the
+    host writes to it."""
+
+    def __init__(self, host: RequestHost, stamp: str):
+        self.link = host.carry(stamp)
+        self.got: list = []
+        if self.link.reply_to:
+            self.link.listen(self.link.reply_to, self.got.append)
+
+    def send(self, request_id: str, verb: str = VERB, **fields) -> None:
+        now = fields.pop("now", T0)
+        self.link.publish(request_namespace(verb), asked(request_id, verb, now=now, **fields))
+
+    def publish(self, name: str, body: Any) -> None:
+        self.link.publish(name, body)
+
+    def outcomes(self) -> "list[tuple[str, str | None]]":
+        return [(m["outcome"], m.get("reason")) for m in self.got]
+
+
+class Bench:
+    """One host over one bus in one process, with a fake wall clock and the collector."""
+
+    def __init__(self, host: "RequestHost | None" = None, **kw):
+        self.clock = Clock()
+        if host is None:
+            self.bus = ComposeIOBus(bus_id="bus-main")
+            host = RequestHost(self.bus, name="main", **kw)
+        else:
+            self.bus = host._the_bus()
+        self.host = host
+        host.wall = self.clock
+        self.collector = Collector(self.bus)
+        self.allowed: "set[tuple[str, str]]" = set()
+        host.set_may_ask(2, lambda stamp, verb, verified: (stamp, verb) in self.allowed or
+                         ("*", verb) in self.allowed)
+
+    def allow(self, stamp: str = "*", verb: str = VERB) -> None:
+        self.allowed.add((stamp, verb))
+
+    def owner(self, verb: str = VERB, mode: str = "answer") -> TOwner:
+        owner = TOwner(verb, mode=mode)
+        self.host.register_owner(owner)
+        return owner
+
+    def raw(self, stamp: str = "harness:agent-7") -> Raw:
+        return Raw(self.host, stamp)
+
+    def asker(self, stamp: str = "harness:agent-7") -> Asker:
+        asker = Asker(self.host.carry(stamp))
+        asker.wall = self.clock
+        return asker
+
+    def request(self, request_id: str, verb: str = VERB, carrier: str = "harness:agent-7",
+                **kw):
+        kw.setdefault("deadline", self.clock() + timedelta(seconds=300))
+        return self.host.request(carrier, verb, kw.pop("payload", {}), request_id=request_id,
+                                 **kw)
+
+    def settle(self) -> None:
+        """Wait until the dispatch thread has decided everything handed to it so far."""
+        self.host._call(lambda: None)
+
+    def step(self, seconds: float) -> None:
+        """Move the wall clock and let the host end what is due."""
+        self.clock.step(seconds)
+        self.host._call(self.host._expire_due)
+
+    def wait_handled(self, owner: TOwner, count: int) -> None:
+        assert wait_for(lambda: len(owner.handled) >= count, LONG), owner.handled
+
+    def close(self) -> None:
+        self.host.close()
+        gc.collect()                    # as Desk.close: leave no descriptor to the next test
+
+
+# --------------------------------------------------------------------------- #
+# The plug-in for the tests with real children. "@" is its domain.
+# --------------------------------------------------------------------------- #
+PLUGIN = '''\
+"""A plug-in for the tests of request and reply: an owner, an asker, or a raw publisher."""
+import json
+import os
+import socket
+import threading
+import time
+from typing import ClassVar
+
+from pydantic import BaseModel
+
+from composebus.plugin import ComposePlugin
+from compose_plugins.requests import Asker, Owner
+
+DO, JOB, STATE, DONE = "plugins/@/do", "plugins/@/job", "plugins/@/s", "plugins/@/done"
+
+
+def write_raw(data):
+    """As a hostile child does: past the filter of the child, right onto the link."""
+    for fd in range(3, 1024):
+        try:
+            link = socket.socket(fileno=fd)
+        except OSError:
+            continue
+        try:
+            if link.family == socket.AF_UNIX:
+                link.sendall(data)
+                return
+        finally:
+            link.detach()
+
+
+class _Owner(Owner):
+    def __init__(self, plugin, link):
+        self.verb, self.plugin = plugin.config.verb, plugin
+        super().__init__(link)
+
+    def handle(self, request):
+        p = self.plugin
+        p._write("handle", request.request_id, request.stamped_by, request.bus_id,
+                 request.reply_to, request.idem_key, request.verb, request.stamp_verified,
+                 request.deadline.isoformat())
+        if p.config.mode == "block":
+            while not os.path.exists(p.config.out + ".go"):
+                time.sleep(0.02)
+        if p.config.mode == "silent":
+            while True:
+                time.sleep(1)
+        if p.config.mode == "raise":
+            raise RuntimeError("the handler raised")
+        if p.config.mode == "big":
+            return {"blob": "x" * 70000}
+        return {"ok": True, "rid": request.request_id}
+
+
+class P(ComposePlugin):
+    class Config(BaseModel):
+        out: str = ""
+        mode: str = ""
+        verb: str = ""
+
+    name = "@"
+    publishes = [DONE]
+    subscribes = [DO, JOB, STATE]
+    bus_types: ClassVar[dict] = {DONE: "EVENT", DO: "EVENT", JOB: "EVENT", STATE: "STATE"}
+
+    def start(self, bus):
+        self._bus = bus
+        self._lock = threading.Lock()
+        self._out = open(self.config.out, "a") if self.config.out else None
+        link = getattr(self, "request_link", None)
+        self._write("start", None if link is None else link.reply_to)
+        self.owner = _Owner(self, link) if link is not None and self.config.mode else None
+        self.asker = Asker(link) if link is not None else None
+        bus.on_message(self._on)
+
+    def _write(self, *line):
+        if self._out is not None:
+            with self._lock:
+                self._out.write(json.dumps(line) + "\\n")
+                self._out.flush()
+
+    def _on(self, msg):
+        if msg.source in ("_host", "test") and msg.namespace == DO:
+            threading.Thread(target=self._do, args=(dict(msg.data),), daemon=True).start()
+        elif msg.source == "_host" and msg.namespace.startswith(("verbs/", "replies/")):
+            value = msg.value if isinstance(msg.value, dict) else {}
+            self._write("saw", msg.namespace, value.get("request_id"), value.get("outcome"))
+
+    def _do(self, order):
+        if "ask" in order:
+            o = self.asker.ask(**order["ask"])
+            self._write("outcome", order.get("tag"), o.outcome, o.reason, o.reached, o.stops,
+                        o.payload, o.text)
+        for name, value in order.get("say", ()):
+            self._bus.publish_state(name, value)
+        if "raw" in order:
+            with open(order["raw"], "rb") as fh:
+                write_raw(fh.read())
+        self._write("done", order.get("tag"))
+
+    def stop(self):
+        self._write("stop")
+'''
+
+
+class Config(BaseModel):
+    out: str = ""
+    mode: str = ""
+    verb: str = ""
+
+
+CONFIG_SCHEMA = Config.model_json_schema()
+
+
+def manifest(domain: str, verbs: "dict | None" = None, contract: str = "0.7",
+             version: str = "1.0.0", floor: str = "inprocess") -> dict:
+    """The built manifest of :data:`PLUGIN`; without the key ``verbs`` when it is None."""
+    out = {
+        "contract": contract, "domain": domain, "name": domain.capitalize(), "version": version,
+        "description": "A plug-in for the tests of request and reply.",
+        "documentation": f"https://example.invalid/{domain}", "requirements": [],
+        "run": {"form": "python", "entry": f"{domain}.plugin:P"},
+        "isolation_floor": floor, "hosts": {"testhost": {}},
+        "config_schema": CONFIG_SCHEMA,
+        "bus": {"publishes": [{"namespace": f"plugins/{domain}/done", "type": "EVENT"}],
+                "subscribes": [{"namespace": f"plugins/{domain}/do", "type": "EVENT"},
+                               {"namespace": f"plugins/{domain}/job", "type": "EVENT"},
+                               {"namespace": f"plugins/{domain}/s", "type": "STATE"}]}}
+    if verbs is not None:
+        out["verbs"] = verbs
+    return out
+
+
+def package(root: Path, data: dict) -> Path:
+    domain = data["domain"]
+    top = Path(root) / f"src-{len(list(Path(root).glob('src-*')))}-{domain}"
+    (top / domain).mkdir(parents=True)
+    (top / domain / "__init__.py").write_text("")
+    (top / domain / "plugin.py").write_text(PLUGIN.replace("@", domain))
+    (top / "manifest.json").write_text(json.dumps(data, indent=2) + "\n")
+    return top
+
+
+class Desk:
+    """A PluginManager over a test host, with real children and the collector."""
+
+    _tags = itertools.count(1)
+
+    def __init__(self, root: Path, level: str = "subprocess", host=None, **pm_kw):
+        self.root = Path(root)
+        self.host = host or TestHost(self.root / "state", level)
+        self.pm = PluginManager(self.host, **pm_kw)
+        self.bus = self.host.bus()
+        self.collector = Collector(self.bus)
+        self.clock = Clock(datetime.now(timezone.utc).replace(microsecond=0))
+        self.allowed: "set[tuple[str, str]]" = set()
+        self.pm.set_may_ask(2, lambda stamp, verb, verified: (stamp, verb) in self.allowed)
+
+    def source(self, domain: str, verbs: "dict | None" = None, **kw) -> Path:
+        return package(self.root, manifest(domain, verbs, **kw))
+
+    def install(self, src: Path) -> None:
+        prompt = self.pm.prepare_install(src)
+        self.pm.install(src, consented_sha256=prompt.manifest_sha256, operator="op",
+                        accepted=True)
+
+    def update(self, src: Path):
+        prompt = self.pm.prepare_upgrade(src)
+        self.pm.upgrade(src, consented_sha256=prompt.manifest_sha256, operator="op",
+                        accepted=True)
+        return prompt
+
+    def add(self, domain: str, verbs: "dict | None" = None, *, mode: str = "",
+            verb: str = VERB, **how) -> Path:
+        """Install (and enable) a plug-in; the result is the file it writes into. ``how``:
+        ``contract`` ("0.7"), ``floor`` ("inprocess"), ``enable`` (True)."""
+        enable = how.pop("enable", True)
+        self.install(self.source(domain, verbs, **how))
+        out = self.root / f"{domain}.out"
+        self.pm.configure(domain, {"out": str(out), "mode": mode, "verb": verb}, operator="op")
+        if enable:
+            assert self.pm.enable(domain, operator="op") == "running", self.pm.status(domain)
+            assert wait_for(lambda: any(x[0] == "start" for x in read_lines(out)), LONG)
+        return out
+
+    def lines(self, domain: str, what: "str | None" = None) -> list:
+        got = read_lines(self.root / f"{domain}.out")
+        return got if what is None else [x for x in got if x[0] == what]
+
+    def do(self, domain: str, wait: bool = True, **order) -> int:
+        tag = next(self._tags)
+        self.bus.publish_event(f"plugins/{domain}/do", "do", {"tag": tag, **order},
+                               source="test")
+        if wait:
+            assert wait_for(lambda: ["done", tag] in self.lines(domain), LONG), \
+                self.lines(domain)
+        return tag
+
+    def outcome(self, domain: str, tag: int) -> list:
+        assert wait_for(lambda: [x for x in self.lines(domain, "outcome") if x[1] == tag],
+                        LONG), self.lines(domain)
+        return [x for x in self.lines(domain, "outcome") if x[1] == tag][0]
+
+    def pid(self, domain: str) -> int:
+        return self.pm.running(domain).pid
+
+    def hang(self, domain: str) -> None:
+        hang(self.pid(domain))
+
+    def settle(self) -> None:
+        self.pm._call(lambda: None)
+
+    def request(self, request_id: str, verb: str = VERB, carrier: str = "harness:t", **kw):
+        kw.setdefault("deadline", self.pm.wall() + timedelta(seconds=300))
+        return self.pm.request(carrier, verb, kw.pop("payload", {}), request_id=request_id,
+                               **kw)
+
+    def close(self) -> None:
+        for domain in self.pm.installs.domains():
+            run = self.pm.running(domain)
+            pid = run.pid if run is not None else None
+            if pid is not None:
+                try:
+                    os.kill(pid, signal.SIGCONT)    # a stopped child ends too
+                except OSError:
+                    pass
+            end(pid)
+        self.pm.close()
+        # the runs, links and pipes of this host stand in reference cycles: collect them now, so
+        # that their descriptors are not left open for the tests that come after (a child that
+        # looks for its link among the low descriptor numbers would not find it)
+        gc.collect()
+
+
+def quick_start_bound(monkeypatch, seconds: float) -> None:
+    """A start's bound of ``seconds`` for the in-process runs a test starts (15 s otherwise): for a
+    test that holds the host's hook on purpose and so waits out a start's bound, whose length is
+    not what it tests."""
+    from compose_plugins.runner import InprocessPlugin
+    monkeypatch.setattr(InprocessPlugin, "start_timeout", seconds, raising=False)
+
+
+def gone(pid: int) -> bool:
+    try:
+        p = psutil.Process(pid)
+        return not p.is_running() or p.status() == psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return True
+
+
+def within_s(limit: float, start: float) -> bool:
+    return time.monotonic() - start <= limit
+
+
+__all__ = ["Bench", "Clock", "Collector", "DROP", "Desk", "LONG", "Raw", "SCALE", "T0", "TOwner",
+           "VERB", "asked", "gone", "manifest", "package", "quick_start_bound", "within_s"]

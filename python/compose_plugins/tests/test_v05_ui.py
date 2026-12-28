@@ -489,11 +489,11 @@ def _table_schema_problems() -> "list[str]":
     # the library constant, the shipped schema and the four earlier schema files
     shipped5 = json.loads(resources.files("compose_plugins.schema")
                           .joinpath("manifest-0.5.schema.json").read_text())
-    if not (HOST_CONTRACT == "0.6" and shipped5["x-compose-plugins-contract"] == "0.5"):
+    if not (HOST_CONTRACT == "0.7" and shipped5["x-compose-plugins-contract"] == "0.5"):
         problems.append(f"constant {HOST_CONTRACT!r} vs schema "
                         f"{shipped5['x-compose-plugins-contract']!r}")
-    if M.schema()["x-compose-plugins-contract"] != "0.6":
-        problems.append("schema() is not the 0.6 schema")
+    if M.schema()["x-compose-plugins-contract"] != "0.7":
+        problems.append("schema() is not the 0.7 schema")
     if "ui" not in shipped5["properties"]:
         problems.append("the 0.5 schema has no ui property")
     for c in ("0.1", "0.2", "0.3", "0.4"):
@@ -509,12 +509,12 @@ def _table_refusal_problems() -> "list[str]":
     # the version table itself
     from compose_plugins.errors import ContractVersionRefused
     from compose_plugins.version import check_contract
-    for c in ("0.0", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6"):
+    for c in ("0.0", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7"):
         check_contract(c)
     with pytest.raises(ContractVersionRefused) as ei:
-        check_contract("0.7")
-    if not ("contract 0.7" in str(ei.value) and "contract 0.6" in str(ei.value)):
-        problems.append(f"0.7 refusal does not name both versions: {ei.value}")
+        check_contract("0.8")
+    if not ("contract 0.8" in str(ei.value) and "contract 0.7" in str(ei.value)):
+        problems.append(f"0.8 refusal does not name both versions: {ei.value}")
     # a 0.4 library refuses a 0.5 manifest by the same rule, naming both
     with pytest.raises(ContractVersionRefused) as ei4:
         check_contract("0.5", host_contract="0.4")
@@ -541,7 +541,7 @@ def test_CXC_PC_V05_T_VERSION_TABLE_0_5(tmp_path):
          ("may_not_embed", "defined from contract 0.4")),
         ("0.2-caps", "0.2", _ABSENT, {"capabilities": ["agent-messaging"]}, False,
          ("capabilities", "defined from contract 0.3")),
-        ("0.7-plain", "0.7", _ABSENT, {}, False, ("0.7", "0.6")),
+        ("0.8-plain", "0.8", _ABSENT, {}, False, ("0.8", "0.7")),
     ]
     problems = [p for row in rows for p in _table_row_problems(tmp_path, row)]
     problems += _table_schema_problems() + _table_refusal_problems()
@@ -587,11 +587,11 @@ def _type_of(prop: dict) -> str:
 
 def _check_pinned(s5: dict, validator_core, validator_optional, validator_required) -> "list[str]":
     bad = []
-    if set(s5["properties"]) != set(FROZEN_0_5) or set(validator_core) != set(FROZEN_0_5) | {"notices", "tab"}:
+    if set(s5["properties"]) != set(FROZEN_0_5) or set(validator_core) != set(FROZEN_0_5) | {"notices", "tab", "verbs"}:
         bad.append("field set differs")
     if set(s5["required"]) != {f for f, (r, _, _) in FROZEN_0_5.items() if r == "required"}:
         bad.append("required set differs")
-    if set(validator_optional) != {f for f, (r, _, _) in FROZEN_0_5.items() if r == "optional"} | {"notices", "tab"}:
+    if set(validator_optional) != {f for f, (r, _, _) in FROZEN_0_5.items() if r == "optional"} | {"notices", "tab", "verbs"}:
         bad.append("validator optional set differs")
     for field, (_, typ, _) in FROZEN_0_5.items():
         if field in s5["properties"] and _type_of(s5["properties"][field]) != typ:
@@ -651,7 +651,7 @@ def _frozen_file_problems() -> "list[str]":
     extra = [p for p in on_disk if p not in BASE_DIGESTS]
     if extra:
         problems.append(f"files added under fixtures/: {extra}")
-    if HOST_CONTRACT != "0.6":
+    if HOST_CONTRACT != "0.7":
         problems.append(f"HOST_CONTRACT is {HOST_CONTRACT!r}")
     return problems
 

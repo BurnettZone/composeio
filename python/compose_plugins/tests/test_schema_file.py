@@ -40,8 +40,9 @@ def test_schema_is_valid_draft_2020_12_and_accepts_the_valid_manifest():
 def test_schema_carries_the_contract_version():
     s = schema()
     assert s["x-compose-plugins-contract"] == HOST_CONTRACT
-    # [CXC-PC-V05-VERSION-0-5] rules (1) and (6): the host schema is the 0.6 one
-    assert s["properties"]["contract"]["enum"] == ["0.0", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6"]
+    # [CXC-PC-V05-VERSION-0-5] rules (1) and (6): the host schema is the 0.7 one
+    assert s["properties"]["contract"]["enum"] == ["0.0", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6",
+                                                   "0.7"]
 
 
 def test_schema_field_set_equals_the_validators():
@@ -90,6 +91,8 @@ DEDICATED_TESTS = {
     # (0.6) the two fields 0.6 adds
     "notices": ("test_phost_manifest", "test_entries_that_pass"),
     "tab": ("test_ppage_units", "test_tab_has_one_line_in_the_consent"),
+    # (0.7) the one field 0.7 adds (request and reply)
+    "verbs": ("test_reqrep_manifest", "test_verbs_entries"),
 }
 
 

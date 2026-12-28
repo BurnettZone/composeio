@@ -223,6 +223,10 @@ THREAD_ALLOW = {
         "periodic tick; a write error (OSError, a TimeoutError among them) ends it on purpose and "
         "is reported as the plug-in's status by `_broken` (found when this scan met the host's "
         "queue-and-writer change)",
+    ("python/compose_plugins/compose_plugins/runner.py", "StatusTeller._run"):
+        "(contract 0.7) the one thread that tells a plug-in's statuses to the host: it blocks on its "
+        "queue, not a periodic tick; each call of the host's hook is in StatusTeller._tell, which "
+        "catches every exception (logged once per kind, counted), so none ends the loop",
     ("python/composebus/composebus/peer/hub.py", "PeerHub._accept_loop"):
         "socket accept loop: ends when the listening socket closes (OSError), by design",
     ("python/composebus/composebus/peer/frame.py", "MuxConn._writer"):
@@ -418,6 +422,20 @@ LOOP_ALLOW = {
         "the conformance harness: a bounded wait for a condition in a test run",
     ("python/compose_plugins/compose_plugins/runner.py", "_Writer._next"):
         "blocks on its queue for the next item to write; ends with the writer, not a periodic tick",
+    ("python/compose_plugins/compose_plugins/runner.py", "StatusTeller._run"):
+        "(contract 0.7) blocks on its queue for a plug-in's next status to tell; ends when the "
+        "plug-in is stopped and nothing is queued, or at close; not a periodic tick",
+    ("python/compose_plugins/compose_plugins/lifecycle.py", "_DomainLock.acquire"):
+        "(contract 0.7) a plug-in lock's acquire: it waits on its condition until the lock is free "
+        "or its timeout ends (the dispatch thread never waits: a lock held by another thread is "
+        "refused before the loop); not a periodic tick, and a raise ends the one call",
+    ("python/compose_plugins/compose_plugins/requests.py", "Owner._next"):
+        "request and reply (contract 0.7): the owner's one worker blocks on its queue for the "
+        "next request; ends with Owner.close(), not a periodic tick",
+    ("python/compose_plugins/compose_plugins/requests.py", "Asker._await"):
+        "request and reply (contract 0.7): the bounded wait of ONE ask for its one outcome, in the "
+        "caller's own thread, which ends at deadline + reply_grace_s at the latest; not a tick, and "
+        "an exception in it goes to the caller of ask",
     ("python/composeio/app.py", "ComposeApp.run_forever"):
         "keep-alive idle of the main thread: the work is on other threads (each reaches the guard); "
         "Ctrl-C ends it",

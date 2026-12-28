@@ -374,8 +374,8 @@ def test_CXC_PC_V02_T_INSTALL_LOG_DIVERGENCE(tmp_path):
     st, h, clean = wsgi(app, "", "/")
     norm = clean.replace(app.csrf_token("op"), "{CSRF}")
     golden = (GOLDEN / "index_hello_world_installed.html").read_text()
-    # [CXC-PC-V05-READS-0-4-UNCHANGED] rule (3): the footer names contract 0.6
-    assert norm == golden.replace(", contract 0.1</footer>", ", contract 0.6</footer>")
+    # [CXC-PC-V05-READS-0-4-UNCHANGED] rule (3): the footer names the host's contract, 0.7
+    assert norm == golden.replace(", contract 0.1</footer>", ", contract 0.7</footer>")
     assert "Install log findings" not in clean
     # event N in the log, the record at N-1
     _append_raw(pm, line(2, event="enable", from_state="installed", to_state="enabled",
@@ -764,7 +764,7 @@ def test_CXC_PC_V02_T_INSTALL_LOG_FINDINGS_METHOD_both_unreadable(tmp_path):
 
 
 # =========================================================================== #
-# Candidate review c48ab58, A1 (ruled): a class name that is not an
+# A class name that is not an
 # identifier is recorded as a safe token, so an abort is ALWAYS written and no
 # text of the class name reaches the log, a finding or InstallLogRefused.
 # =========================================================================== #

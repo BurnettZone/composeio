@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
 from .errors import ConsentRefused
+from .requests import VERB
 from .manifest import (
     BUS_GRANT_RE, CODE_GRANT_RE, FILESYSTEM_ACCESS, ISOLATION_LEVELS,
     NETWORK_DIRECTIONS, Manifest, check_host_name, has_line_break, is_blank, matches,
@@ -58,6 +59,9 @@ def code_grant(pin: str) -> str:
 
 NOTICE_PUBLISH_PREFIX = "notice.publish:"
 NOTICE_SUBSCRIBE_PREFIX = "notice.subscribe:"
+#: (0.7) the grants of request and reply, one for each entry of ``verbs``
+VERB_GRANT_PREFIXES = {"answers": "verb.answer:", "asks": "verb.ask:", "watches": "verb.watch:"}
+VERB_GRANT_RE = re.compile(rf"verb\.(?:answer|ask|watch):{VERB}")
 NETWORK_GRANT_PREFIX = "permission.network:"
 FILESYSTEM_GRANT_PREFIX = "permission.filesystem:"
 
@@ -127,6 +131,8 @@ def granted_set(manifest: Manifest, *, host: str,
     grants += [bus_subscribe_grant(ns, t) for ns, t in manifest.subscribes]
     grants += [NOTICE_PUBLISH_PREFIX + kind for kind in manifest.notice_publishes]
     grants += [NOTICE_SUBSCRIBE_PREFIX + entry for entry in manifest.notice_subscribes]
+    grants += [prefix + verb for key, prefix in VERB_GRANT_PREFIXES.items()
+               for verb in manifest.verbs(key)]
     grants += [grant for _, _, grant in manifest.page_grants]
     grants += [network_grant(d, t) for d, t, _ in manifest.network_permissions]
     grants += [filesystem_grant(a, p) for a, p, _ in manifest.filesystem_permissions]
@@ -448,6 +454,23 @@ def _notice_lines(prev: "set[str] | None", manifest: Manifest,
                         NOTICE_SUBSCRIBE_PREFIX + entry) for entry in manifest.notice_subscribes]
 
 
+#: (0.7) CFG-REQREP-CONSENT-LINES: what the consent screen says of each entry of ``verbs``
+VERB_LINES = {
+    "answers": 'answers "{}" requests from other plug-ins and from agents, and acts on them',
+    "asks": 'asks for "{}", which the plug-in that answers it acts on',
+    "watches": 'reads the requests for "{}", which other plug-ins and agents send, and does not '
+               "answer them",
+}
+
+
+def _verb_lines(prev: "set[str] | None", manifest: Manifest,
+                runs_as: str) -> "list[ConsentLine]":
+    """(0.7) One line, labelled ``verbs``, for each entry answered, asked and watched."""
+    end = NOTICE_INPROCESS_SUFFIX if runs_as == "inprocess" else ""
+    return [_line(prev, "verbs", VERB_LINES[key].format(verb) + end, prefix + verb)
+            for key, prefix in VERB_GRANT_PREFIXES.items() for verb in manifest.verbs(key)]
+
+
 def without_waking(content: "ConsentContent") -> "ConsentContent":
     """(0.6) ``content`` for a host whose notices from plug-ins never wake an agent."""
     return replace(content, lines=tuple(
@@ -552,6 +575,7 @@ def render_consent(manifest: Manifest, *, host: str, runs_as: str,
     out += _code_lines(prev, data)
     out += _bus_lines(prev, manifest)
     out += _notice_lines(prev, manifest, runs_as)
+    out += _verb_lines(prev, manifest, runs_as)
     out += [_line(prev, *page) for page in manifest.page_grants]
     out += _permission_lines(prev, manifest)
     out += _host_lines(prev, manifest, host, render_host_section)
@@ -649,6 +673,8 @@ def grant_problem(grant: object, host: str) -> "str | None":
         ok = CODE_GRANT_RE.fullmatch(grant) is not None
     elif grant.startswith(("notice.", "ui.")):
         ok = grant in ("ui.tab", "ui.home_network") or _notice_grant_ok(grant)
+    elif grant.startswith("verb."):
+        ok = VERB_GRANT_RE.fullmatch(grant) is not None
     elif grant.startswith(NETWORK_GRANT_PREFIX):
         direction, sep, target = grant[len(NETWORK_GRANT_PREFIX):].partition(":")
         ok = bool(sep) and direction in NETWORK_DIRECTIONS \
@@ -667,7 +693,8 @@ def grant_problem(grant: object, host: str) -> "str | None":
                 f"(bus.publish:<namespace>:<TYPE>, bus.subscribe:<namespace>:<TYPE>, "
                 f"code:<pep503-name>==<version>, permission.network:<direction>:<target>, "
                 f"permission.filesystem:<access>:<path>, notice.publish:<kind>, "
-                f"notice.subscribe:<entry>, ui.tab, ui.home_network, {host}:<permission>)")
+                f"notice.subscribe:<entry>, ui.tab, ui.home_network, verb.answer:<verb>, "
+                f"verb.ask:<verb>, verb.watch:<verb>, {host}:<permission>)")
     return None
 
 

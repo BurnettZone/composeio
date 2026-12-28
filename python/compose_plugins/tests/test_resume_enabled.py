@@ -23,7 +23,7 @@ import pytest
 
 from test_v05_ui_process import UiHost, _make, free_port, ping_answered
 from v03_helpers import D, do_install
-from wave2_helpers import MADE, wait_for
+from wave2_helpers import MADE, told, wait_for
 
 from compose_plugins.errors import PluginContractRefusal
 from compose_plugins.lifecycle import ALLOWED, OPERATIONS, _HOLDERS, PluginManager, TransitionRefused
@@ -176,6 +176,7 @@ def test_resume_of_any_other_state_names_it_and_changes_nothing(tmp_path, level,
         pm.uninstall(D, operator="op")
     assert pm.state(D) == state
     before = files(host.state_root)
+    told(pm)
     statuses, assigned = list(host.statuses), host.assign_calls
     with pytest.raises(TransitionRefused) as ei:
         pm.resume(D)
@@ -229,6 +230,7 @@ def test_resume_of_a_plugin_started_in_this_manager_returns_its_status_and_does_
     host, pm = stack(Path(tmp_path) / "state", level)
     do_install(pm, plugin_source(tmp_path, "src"))
     pm.enable(D, operator="op")
+    told(pm)
     run, statuses, assigned = pm.running(D), list(host.statuses), host.assign_calls
     before = files(host.state_root)
     assert pm.resume(D) == "running" and pm.resume(D) == "running"
@@ -253,6 +255,7 @@ def test_two_calls_at_once_start_one_process(tmp_path, level, monkeypatch):
         t.join(30)
     assert got == ["running", "running"]
     assert pm.instantiations == 1
+    told(pm)
     assert host.statuses.count((D, "running")) == 1
     if level == "subprocess":
         assert [c.pid for c in children()] == [pm.running(D).pid]
@@ -308,6 +311,7 @@ def test_resume_runs_the_drift_and_import_checks_as_enable_does(tmp_path, level,
     before = files(host.state_root)
     status = pm.resume(D)                          # does not raise
     assert status.startswith("failed(") and needle in status, status
+    told(pm)
     assert pm.status(D) == status and host.statuses[-1] == (D, status)
     assert pm.running(D) is None and pm.instantiations == 0
     assert pm.state(D) == "enabled"
@@ -321,6 +325,7 @@ def test_resume_parks_a_bad_configuration_as_enable_does_and_writes_nothing(tmp_
     before = files(host.state_root)
     status = pm.resume(D)
     assert status.startswith("parked(config:greeting:"), status
+    told(pm)
     assert pm.status(D) == status and host.statuses[-1] == (D, status)
     assert pm.running(D) is None and pm.instantiations == 0 and pm.state(D) == "enabled"
     untouched(host, before)
@@ -393,6 +398,7 @@ def test_a_failed_start_is_failed_status_with_the_record_enabled_and_nothing_wri
         status = pm.resume(D)                                      # never raises for these
         assert status.startswith("failed(") and needle in status, status
         assert pm.state(D) == "enabled" and pm.record(D)["state"] == "enabled"
+        told(pm)
         assert pm.status(D) == status and host.statuses[-1] == (D, status)
         untouched(host, before)
         if level == "subprocess" and kind != "boom":
@@ -417,6 +423,7 @@ def test_after_a_failed_start_resume_may_be_called_again_and_works_once_the_caus
     first = pm.resume(D)
     assert first.startswith("failed(") and "boom at start" in first
     again = pm.resume(D)                                 # still failing: again, not "already"
+    told(pm)
     assert again.startswith("failed(") and [s for _, s in host.statuses].count(again) >= 1
     assert pm.instantiations == 2
     monkeypatch.delenv("RESUME_BOOM")
@@ -433,6 +440,7 @@ def test_the_library_never_retries_a_failed_resume_by_itself(tmp_path, monkeypat
     host, pm = enabled_host(tmp_path, level, "closed", ui=False)
     monkeypatch.setenv("RESUME_BOOM", "1")
     assert pm.resume(D).startswith("failed(")
+    told(pm)
     mark = (pm.instantiations, list(host.statuses), host.assign_calls)
     monkeypatch.delenv("RESUME_BOOM")      # the cause is gone; only a call can start it
     pm.tick()

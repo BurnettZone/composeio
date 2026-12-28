@@ -6,10 +6,10 @@ time, in the running process, and ``test_bounds_fuzz.py`` must go red: one of th
 for the fault, or another that is run after it. A fault that no entry sees is a limit that the
 instrument does not guard, and fails its own test.
 
-The faults are the 15 planted by the fourth review (marks per name, inbox per name and in all,
+The faults are 15 planted limits (marks per name, inbox per name and in all,
 the clamps of ``after_s``, ``validity_s`` and ``total``, digests a step, tickets, the quiet name,
 audiences, the status, the notice, the frame, the last words, the queue bytes), and one for each
-limit that this round adds. The control is the same entries without a fault, in
+further limit listed after them in FAULTS. The control is the same entries without a fault, in
 ``test_bounds_fuzz.py`` itself."""
 from __future__ import annotations
 
@@ -222,7 +222,7 @@ WIDE_LEN = ("size += TEXT + len(one) if one.isascii() else TEXT_WIDE + WIDE * le
             "size += TEXT + len(one) if one.isascii() else TEXT_WIDE")
 
 FAULTS = [
-    # the 15 of the fourth review
+    # the 15 planted limits
     ("marks-per-name", constant(S, "MARKS_PER_NAME", 20_000), ["fuzz4"]),
     ("inbox-per-name", constant(C, "INBOX_PER_NAME", 400), ["fuzz1", "peaks"]),
     ("after_s-clamp", undone("after_s"), ["fuzz1"]),
@@ -241,7 +241,7 @@ FAULTS = [
     ("weight-container", constant(W, "CONTAINER", 1), ["weight"]),
     ("weight-number", constant(W, "NUMBER", 1), ["weight"]),
     ("weight-text", constant(W, "TEXT", 1), ["weight"]),
-    # what the sixth review found that no test saw: each of these stayed green
+    # faults that no test saw before these entries: each of them stayed green
     *both("weight-dict-keys-not-walked", at_the_line(W, "weight", *KEYS), "unit_weight_keys"),
     # three prices that the instrument cannot see by behaviour, and say so: ENTRY and DICT_EXTRA
     # are covered by the prices of the keys and values that go with them (held / weight stays under
@@ -257,10 +257,12 @@ FAULTS = [
     *both("weight-ascii-text-length", at_the_line(W, "weight", *ASCII_LEN)),
     *both("weight-wide-header", constant(W, "TEXT_WIDE", 1)),
     ("exact-check-of-events-removed", at_the_line(
-        R.SubprocessPlugin, "_handle_line", "if is_too_heavy(", 'if obj.get("type") != "event" and is_too_heavy('),
+        R.SubprocessPlugin, "_overweight", "return is_too_heavy(",
+        'return obj.get("type") != "event" and is_too_heavy('),
      ["event_weight"]),
     ("exact-check-of-events-removed (instrument)", at_the_line(
-        R.SubprocessPlugin, "_handle_line", "if is_too_heavy(", 'if obj.get("type") != "event" and is_too_heavy('),
+        R.SubprocessPlugin, "_overweight", "return is_too_heavy(",
+        'return obj.get("type") != "event" and is_too_heavy('),
      ["weight"]),
     *both("count-without-colon", constant(W, "_NODE_BYTES", (b"[", b"{", b","))),
     *both("count-without-comma", constant(W, "_NODE_BYTES", (b"[", b"{", b":"))),
@@ -281,7 +283,7 @@ FAULTS = [
     ("queue-bytes", bytes_off, ["queue"]),
     ("frame-cap", lambda mp: mp.setattr(F.is_too_big, "__defaults__", (256 * 1024 * 1024,)),
      ["peaks"]),
-    # what this round adds
+    # the further limits
     ("period-clamp", undone("period_s"), ["fuzz1"]),
     ("names-limit", constant(Collector, "names_limit", HUGE), ["defaults", "fuzz1"]),
     ("emitters-limit", constant(Collector, "emitters_limit", HUGE), ["defaults", "fuzz1"]),

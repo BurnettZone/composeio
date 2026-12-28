@@ -63,6 +63,22 @@ def manifest() -> dict:
     return valid_manifest()
 
 
+#: (0.7) The reproductions in test_reqrep_status_tell_*.py are kept unchanged. One of them stops at
+#: what it measured before 0.7, which 0.7 changes on purpose; it is marked here, strict, so that it
+#: is red if the old behaviour comes back.
+_CHANGED_IN_0_7 = {
+    "test_reqrep_status_tell_from_child_reader.py::test_slow_hook_on_a_starts_running[18]": (
+        TimeoutError, "past the start's bound (15 s) enable fails as a failed tell"),
+}
+
+
+def pytest_collection_modifyitems(items):
+    for item in items:
+        changed = _CHANGED_IN_0_7.get(f"{item.path.name}::{item.name}")
+        if changed is not None:
+            item.add_marker(pytest.mark.xfail(raises=changed[0], strict=True, reason=changed[1]))
+
+
 @pytest.fixture(autouse=True)
 def _release_plugin_managers():
     """Release every PluginManager a test made (its in-process modules too)."""
