@@ -88,7 +88,7 @@ def test_every_baked_message_is_read_by_python_as_the_publish_that_was_meant():
 def test_a_canonical_message_is_what_json_dumps_writes_in_the_board_key_order():
     for (ns, t, val_json, evt, data_json, retain, exp_s, seq, canon), (strs, _l, _n) in zip(GEN.cases(), _case_rows()):
         message = strs[-1]
-        assert message == GEN.message(ns, t, val_json, evt, data_json, retain, exp_s, seq)
+        assert message == GEN.message((ns, t, val_json, evt, data_json, retain, exp_s, seq))
         if canon:
             d = {"ns": ns, "type": t}
             if val_json is not None:

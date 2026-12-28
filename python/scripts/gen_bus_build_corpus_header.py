@@ -89,8 +89,10 @@ VERBATIM_VALUES = [
 ]
 
 
-def message(ns, type_, val_json, evt, data_json, retain, exp_s, seq) -> str:
-    """The message in the board's key order, each text written by json.dumps; val and data are the texts given."""
+def message(case: tuple) -> str:
+    """The message of a case, (ns, type, val text, evt, data text, retain, exp, seq, ...), in the board's key order, each text
+    written by json.dumps; val and data are the texts given."""
+    ns, type_, val_json, evt, data_json, retain, exp_s, seq = case[:8]
     out = '{"ns":%s,"type":%s' % (dumps(ns), dumps(type_))
     if val_json is not None:
         out += ',"val":' + val_json
@@ -237,7 +239,7 @@ def _emit_cases(w) -> None:
     cs = cases()
     w("static const BusBuildCase kBusBuildCases[] = {")
     for ns, t, val_json, evt, data_json, retain, exp_s, seq, canon in cs:
-        msg = message(ns, t, val_json, evt, data_json, retain, exp_s, seq)
+        msg = message((ns, t, val_json, evt, data_json, retain, exp_s, seq))
         body = json.loads(msg)
         assert body["ns"] == ns and body["type"] == t and body["seq"] == seq
         if canon:
