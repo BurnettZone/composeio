@@ -36,7 +36,7 @@ def test_the_shim_sets_the_seam_the_controllers_need():
     assert "bus_uri_floor_mqtt(" in text
     # the floor is derived from the store address and the port; the demo shell's MQTT_BROKER is not read
     code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith(("*", "/*")))
-    assert "MQTT_BROKER)" not in code and "MQTT_BROKER " not in code.replace("MQTT_BROKER_URI", "")
+    assert not re.search(r"\bMQTT_BROKER\b(?!_URI)", code)
 
 
 def test_the_shim_does_not_read_a_wifi_config_or_put_cyd_include_on_the_path():
