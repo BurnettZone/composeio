@@ -56,10 +56,16 @@ struct FakeHost {
     int sleeps = 0, sleep_limit = 100000;
     std::vector<uint32_t> slept;
     int beats = 0;
+    int link_blips = 0;                    /* the next link_up() calls that answer false, one each, before the link is up again */
     MvLaneSource* src = nullptr;
     std::function<void(int)> on_sleep;     /* called after each sleep with the number of sleeps so far */
+    std::function<void()> on_beat;         /* called at each beat of the task */
     static uint32_t now_ms(void* u) { return ((FakeHost*)u)->now; }
-    static bool link_up(void* u) { return ((FakeHost*)u)->link; }
+    static bool link_up(void* u) {
+        FakeHost* h = (FakeHost*)u;
+        if (h->link_blips > 0) { --h->link_blips; return false; }
+        return h->link;
+    }
     static void sleep_ms(void* u, uint32_t ms) {
         FakeHost* h = (FakeHost*)u;
         h->now += ms;
@@ -67,7 +73,7 @@ struct FakeHost {
         if (h->on_sleep) h->on_sleep(h->sleeps + 1);
         if (++h->sleeps >= h->sleep_limit && h->src) h->src->stop();
     }
-    static void beat(void* u) { ++((FakeHost*)u)->beats; }
+    static void beat(void* u) { FakeHost* h = (FakeHost*)u; ++h->beats; if (h->on_beat) h->on_beat(); }
     MvSourceHost host() { return {now_ms, link_up, sleep_ms, beat, this}; }
 };
 
@@ -510,16 +516,18 @@ static void test_switch_with_a_picture_held() {
  * one that waits, and the one in use (asked: the draw task's next call carries it out, and the bytes it holds do not change meanwhile).
  * The change is a new description, `live` false, a withdrawn description, or a lost link; two buffers and three; the picture
  * waiting or in use.  A picture of the old stream is never taken as the new feed's. */
-enum Change { kOtherStream, kLiveFalse, kWithdrawn, kLinkLost, kChanges };
-enum Moment { kInWait, kInWaitAfterFailedOpen, kAtTheEnd, kInOpenOk, kInOpenFailed, kMoments };
-static const char* const kChangeName[] = {"other stream", "live false", "withdrawn", "link lost"};
-static const char* const kMomentName[] = {"in the wait after an end", "in the wait after a failed open", "as the connection ends", "inside an open that succeeds", "inside an open that fails"};
+enum Change { kOtherStream, kLiveFalse, kWithdrawn, kLinkLost, kLinkBlip, kChanges };      /* a blip: the link is down for one look, and up again */
+enum Moment { kInWait, kInWaitAfterFailedOpen, kAtTheEnd, kInOpenOk, kInOpenFailed, kAtTheLoopTop, kAtTheLoopTopAfterFailedOpen, kMoments };
+static const char* const kChangeName[] = {"other stream", "live false", "withdrawn", "link lost", "link blip"};
+static const char* const kMomentName[] = {"in the wait after an end", "in the wait after a failed open", "as the connection ends", "inside an open that succeeds", "inside an open that fails",
+                                          "at the top of the loop after a wait", "at the top of the loop after a wait that followed a failed open"};
 
 static void do_change(Rig& r, int kind) {
     if (kind == kOtherStream) r.keeper.on_bus(bus_description(5000, "camera", "v640").c_str());
     else if (kind == kLiveFalse) r.keeper.on_bus(bus_description(5000, "camera", "v320", "false").c_str());
     else if (kind == kWithdrawn) r.keeper.on_bus("{}");
-    else r.fh.link = false;
+    else if (kind == kLinkLost) r.fh.link = false;
+    else r.fh.link_blips = 1;
 }
 
 static void one_change(int three, int held_in_use, int moment, int kind) {
@@ -530,6 +538,7 @@ static void one_change(int three, int held_in_use, int moment, int kind) {
     const uint8_t* held = nullptr;
     std::vector<uint8_t> copy;
     bool changed = false, probed = false, adopted_new = false;
+    int beats_to_go = 0;
     auto unchanged = [&] { return !held_in_use || (held && !memcmp(held, copy.data(), copy.size())); };
     auto probe = [&] {
         if (!changed || probed) return;
@@ -538,11 +547,11 @@ static void one_change(int three, int held_in_use, int moment, int kind) {
         size_t len = 0;
         CHECK(r.slots.current(&len) == nullptr);                                  /* nothing of the old stream is shown ... */
         CHECK(!r.slots.ready());                                                  /* ... or waits to be adopted as the new feed's */
-        if (kind != kOtherStream) r.src.stop();
+        if (kind != kOtherStream && kind != kLinkBlip) r.src.stop();                      /* the others carry on with the same or a new stream */
     };
     auto change = [&] { do_change(r, kind); changed = true; };
     const bool at_open = moment == kInOpenOk || moment == kInOpenFailed;
-    const bool failed_open = moment == kInWaitAfterFailedOpen || moment == kInOpenFailed;
+    const bool failed_open = moment == kInWaitAfterFailedOpen || moment == kInOpenFailed || moment == kAtTheLoopTopAfterFailedOpen;
     if (failed_open) r.tr.fail_open = 2;
     r.tr.steps = {
         [&](MvLaneSource& s) { send(s, frame(1, old_pic), 64); return true; },
@@ -575,12 +584,17 @@ static void one_change(int three, int held_in_use, int moment, int kind) {
     r.fh.on_sleep = [&](int n) {
         if (!changed && moment == kInWait && n == 2) { change(); return; }
         if (!changed && moment == kInWaitAfterFailedOpen && n == 7) { CHECK(r.tr.opens == 2); change(); return; }
+        /* the last slice of a wait (250 ms after the end, then 500 ms after the failed open) and the two beats after it: the wait's own and the loop's */
+        if (!changed && ((moment == kAtTheLoopTop && n == 5) || (moment == kAtTheLoopTopAfterFailedOpen && n == 15))) { beats_to_go = 2; return; }
         probe();
+    };
+    r.fh.on_beat = [&] {
+        if (beats_to_go > 0 && --beats_to_go == 0 && !changed) change();
     };
     run_for(r, 400);
     char what[160];
     snprintf(what, sizeof what, "%s buffers, picture %s, %s, %s", three ? "three" : "two", held_in_use ? "in use" : "waiting", kMomentName[moment], kChangeName[kind]);
-    if (!probed || (kind == kOtherStream && !adopted_new) || !r.identity()) { printf("FAIL (%s): probed %d adopted_new %d\n", what, probed, adopted_new); ++fails; }
+    if (!probed || ((kind == kOtherStream || kind == kLinkBlip) && !adopted_new) || !r.identity()) { printf("FAIL (%s): probed %d adopted_new %d\n", what, probed, adopted_new); ++fails; }
     if (fails != fails_before) printf("CASE RED: %s\n", what);
 }
 
