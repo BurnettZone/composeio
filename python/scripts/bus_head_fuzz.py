@@ -134,16 +134,21 @@ def expected(entries: list, key: str, cut: int | None) -> int:
     return at
 
 
+def entry_matches(top: dict, entries: list, key: str) -> bool:
+    """what json.loads found at `key` is what json.loads finds in the text of the last entry of that key"""
+    if (key in top) != (expected(entries, key, None) >= 0):
+        return False
+    return key not in top or top[key] == json.loads(next(e[5] for e in reversed(entries) if e[0] == key))
+
+
 def oracle_ok(text: str, entries: list, classes: Counter) -> bool:
     """the construction agrees with Python for the whole text; a text nested deeper than Python reads is counted and not held"""
     try:
         top = json.loads(text)
+        return all(entry_matches(top, entries, key) for key in ENV)
     except RecursionError:
         classes["python_recursion"] += 1
         return True
-    return all((key in top) == (expected(entries, key, None) >= 0) and
-               (key not in top or top[key] == json.loads(next(e[5] for e in reversed(entries) if e[0] == key)))
-               for key in ENV)
 
 
 def make_case(rng: random.Random, i: int) -> tuple[str, list, str, Gen]:
