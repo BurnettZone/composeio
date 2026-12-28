@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string>
-struct NvsSimStats { int sets = 0, failed_sets = 0, commits = 0, erases = 0, failed_erases = 0; };
+struct NvsSimStats { int sets = 0, failed_sets = 0, commits = 0, erases = 0, failed_erases = 0, failed_commits = 0; };
 void nvs_sim_reset(int pages);            /* an empty partition of `pages` pages (24 KB = 6) */
 void nvs_sim_power_cycle(void);           /* what a restart does: open handles are gone, written keys stay */
 bool nvs_sim_fill_blob(const char* ns, const char* key, size_t len);   /* another user of the partition */
@@ -16,6 +16,7 @@ void nvs_sim_fail_after_sets(int n);      /* the (n+1)th nvs_set_* after this fa
 void nvs_sim_fail_one_set(int n);         /* only the (n+1)th nvs_set_* after this fails (a transient fault); the next ones work */
 void nvs_sim_cut_after_sets(int n);       /* a power cut: after n sets every write, erase and commit fails, until the next power cycle */
 void nvs_sim_cut_at_commit(void);         /* a power cut at the next commit: it fails, and everything after it, until the next power cycle */
+void nvs_sim_clear_faults(void);          /* every injected failure and cut off, the timer and the handles left as they are */
 void nvs_sim_fail_commit(bool on);        /* nvs_commit returns an error */
 void nvs_sim_fail_erase(bool on);         /* nvs_erase_key returns an error (other than "not found") until switched off */
 void nvs_sim_fail_one_erase(void);        /* only the next nvs_erase_key fails (a transient fault) */

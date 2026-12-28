@@ -128,7 +128,7 @@ esp_err_t nvs_commit(nvs_handle_t h) {
     if (h == 0 || h > g_h.size() || !g_h[h - 1].open) return ESP_ERR_NVS_INVALID_HANDLE;
     if (!g_h[h - 1].rw) return ESP_ERR_NVS_READ_ONLY;
     if (g_cut_at_commit) { g_cut_at_commit = false; g_dead = true; }
-    if (g_fail_commit || g_dead) return ESP_FAIL;
+    if (g_fail_commit || g_dead) { g_stats.failed_commits++; return ESP_FAIL; }
     g_stats.commits++;
     return ESP_OK;
 }
@@ -188,6 +188,7 @@ bool nvs_sim_get_str(const char* ns, const char* key, std::string* out) {
 void nvs_sim_fail_after_sets(int n) { g_fail_after = n; }
 void nvs_sim_fail_one_set(int n) { g_fail_one = n; }
 void nvs_sim_cut_after_sets(int n) { g_cut_after = n; g_dead = false; }
+void nvs_sim_clear_faults(void) { g_fail_after = -1; g_fail_one = -1; g_cut_after = -1; g_dead = false; g_fail_commit = false; g_fail_erase = false; g_fail_erase_once = false; g_cut_at_commit = false; }
 void nvs_sim_fail_commit(bool on) { g_fail_commit = on; }
 void nvs_sim_cut_at_commit(void) { g_cut_at_commit = true; }
 void nvs_sim_fail_erase(bool on) { g_fail_erase = on; }

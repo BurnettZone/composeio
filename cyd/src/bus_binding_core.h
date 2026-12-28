@@ -59,6 +59,8 @@ void binding_clear(BusBinding* b);
  * [CXC-REPOINT-PAYLOAD] required rule).  This is the value-compare primitive
  * [CXC-REPOINT-RETAINED-STATE] makes retain safe with. */
 bool binding_addresses_equal(const BusBinding* a, const BusBinding* b);
+/* True when name, broker and store are all empty (a record that was never given a binding). */
+bool binding_is_empty(const BusBinding* b);
 
 /* The canonical binding string "<mqtt>|<store>|<docs>" and its CRC-16
  * fingerprint ([CXC-REPOINT-ANNOUNCE]).  Two devices on the same bus produce
@@ -110,7 +112,9 @@ int32_t binding_clamp_confirm(int32_t seconds, bool* clamped);
 enum class BindTier : uint8_t { PerDevice, Global, Compiled };
 
 /* The lifecycle of ONE tier's stored record. */
-enum class BindState : uint8_t { Empty, Confirmed, Trial };
+/* Reverting is only ever STORED (a revert has begun: the record reads as its `prev`, whatever the current-binding keys
+ * hold); the NVS layer turns it into Confirmed or Empty when it loads a record, so the code here never sees it. */
+enum class BindState : uint8_t { Empty, Confirmed, Trial, Reverting };
 
 /* ANNOUNCE source codes ([CXC-REPOINT-ANNOUNCE] bits 11..8). */
 enum class BindSource : uint8_t {
