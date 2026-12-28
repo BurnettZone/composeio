@@ -29,6 +29,7 @@ Precedents to read before writing anything, in this order:
 | `boards/hosyond_s3.cpp` | SPI on an S3, PSRAM full-frame tier, I²C capacitive touch |
 | `boards/waveshare_c6_lcd147.cpp` | ST7789, RISC-V, non-240 panel width, no touch |
 | `boards/esp32c3_st7796.cpp` | ST7796S, the widest panel (480) on the smallest RAM; band tier under a CAN transport |
+| `boards/round_s3_gc9b72.cpp` | a round panel: one window per band as wide as its widest row, queued DMA push, TE pacing; host-tested decisions in `include/round_s3_rules.h` |
 | `boards/qualia_rgb666.cpp` | a genuinely different architecture (RGB dot-clock scan-out) |
 
 Each profile **owns its display driver**. Do not refactor two panels into one parameterized driver

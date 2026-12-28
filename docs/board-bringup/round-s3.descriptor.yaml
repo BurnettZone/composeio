@@ -1,0 +1,112 @@
+# Unified board bring-up descriptor -- SINGLE SOURCE for this board.
+# Schema shared with the other *.descriptor.yaml files in this folder (same keys, same order).
+# The markdown note (round-s3.md) is the human view; the app consumes THIS file.
+# STATUS: built and host-tested; this exact version has not been on a board.  Every "verify" row below is therefore
+# an expectation to check on a first start, not a result.
+
+board_id: round-s3
+name: "ESP32-S3 SuperMini class board + GC9B72 360x360 round SPI panel (no touch)"
+
+chip:
+  part: esp32-s3             # dual core Xtensa LX7, 240 MHz
+  arch: xtensa-lx7
+  flash_kb: 4096             # 4 MB quad flash; partitions.csv (the 4 MB layout of the classic CYD) applies unchanged
+  ram_kb: 2048               # optional 2 MB in-package quad PSRAM; the board boots without it (SPIRAM_IGNORE_NOTFOUND)
+
+connect:
+  bus: usb
+  kind: native-usb-cdc        # native USB-Serial-JTAG; no USB-to-serial chip; flash and monitor share one port
+  port_glob: "/dev/cu.usbmodem*"     # the env sets no port: name it with --upload-port
+  baud: 115200
+
+flash:
+  tool: esptool               # via PlatformIO / ESP-IDF
+  cmd: "cd cyd && pio run -e round_s3 -t upload --upload-port <port>"
+  enter_bootloader: auto      # native-USB auto-download
+  retries:
+    - errno6-native-usb        # transient native-USB re-enumeration; retry the upload once
+  notes: >
+    Build wiring layers sdkconfig.defaults -> sdkconfig.s3.defaults -> sdkconfig.round_s3.defaults, plus -DROUND_S3=1
+    (CMake cache var switching src/CMakeLists.txt onto boards/round_s3_gc9b72.cpp; no touch source is compiled).
+    The ROUND_S3 branch sits above the "not esp32 -> DSL only" early return.  Everything above the board seam is the
+    classic CYD's, unchanged.  monitor: pio device monitor -e round_s3.
+    All panel constants live in cyd/include/round_s3_panel.h; every decision that needs no hardware is in
+    cyd/include/round_s3_rules.h with a host test (env native_round_s3_rules).
+    FLASH GUARD: the env sets no upload_port and pins custom_flash_expect_env = ROUND_S3_EXPECT_SERIAL.  The upload
+    is refused unless --upload-port names a port, FLASH_DENY_SERIALS is set in the host overlay, the port's serial is
+    not on it, and ROUND_S3_EXPECT_SERIAL equals the port's serial.  Read the serial passively (see RUNBOOK.md); do
+    not use esptool chip-id as an identity check: it resets the board.
+
+config_source: "bus://assets/displays/{device_id}.compose.yaml"   # same fetch as every other board
+
+requires:
+  - ref: "bus://assets/displays/{device_id}.compose.yaml"
+    kind: scene-config
+    status: present
+    note: "device_id = rs3-<last 3 bytes of the base MAC, lowercase hex>.  Fetched at boot from the store and polled again every 60 s; displays/default.compose.yaml is the fallback.  cyd/configs/round_status.compose.yaml is a small scene laid out inside the circle: put it in the store as displays/default.compose.yaml or displays/<device_id>.compose.yaml."
+  - ref: "cyd/include/wifi_config.h"
+    kind: build-input
+    status: user-made
+    note: "git-ignored.  python3 cyd/tools/gen_wifi_config.py SETTINGS_FILE writes it (names only are printed), or copy wifi_config.h.example.  The build stops when WIFI_SSID, WIFI_PASS, BUS_STORAGE_URL or MQTT_BROKER_URI is empty or malformed."
+  - ref: null
+    kind: firmware
+    status: placeholder
+    note: "no prebuilt image; built locally from cyd/ (-DROUND_S3=1)"
+
+verify:
+  machine:
+    - check: build
+      expect: "pio run -e round_s3 -> SUCCESS"
+      note: "Host-checked: builds, and every other ESP env of this tree builds as before."
+    - check: host-test
+      expect: "pio run -e native_round_s3_rules -t exec -> 'round_s3_rules: all pass'"
+      note: "The circle's rows, the band window, the copy order, the backlight limit, the TE check, Wi-Fi buffer counts, the strongest access point, the settings check and the init table."
+    - check: serial-token
+      expect: "GC9B72 360x360 round: SCLK=12 MOSI=11 CS=10 DC=9 RST=8 BL=5 TE=4"
+      note: "NOT YET SEEN ON A BOARD."
+    - check: serial-token
+      expect: "ready: SPI 80000 kHz (asked 80000), TE present, pacing on (period <us>), backlight 128/255"
+      note: "NOT YET SEEN ON A BOARD.  'TE absent' is also a valid line: the panel module may not bring the TE pad out."
+    - check: serial-token
+      expect: "Wi-Fi buffers 16/48/32, block-ack window 16 (PSRAM found)"
+      note: "NOT YET SEEN ON A BOARD.  Without PSRAM the line says 4/8/8, window 4, 'no PSRAM'."
+    - check: serial-token
+      expect: "Device id: rs3-<last 3 bytes of this board's STA MAC, lowercase hex>"
+      note: "NOT YET SEEN ON A BOARD."
+    - check: capture-pixel-diff
+      expect: "GET http://<ip>/capture.bmp"
+      note: "NOT YET SEEN ON A BOARD.  The capture is read from the same band buffer as the panel gets: it cannot show a wrong colour order or a wrong window on the glass."
+  human: >
+    NOT YET DONE.  Look at the glass: the boot splash; the round_status scene; colours (a red, a green and a blue
+    area read as red, green and blue, not swapped); nothing cut at the rim and no stripe at an edge; no tearing while
+    a value changes; the backlight at about half and never brighter.  The table in round-s3.md lists each check.
+
+quirks:
+  - id: backlight-50-percent-max
+    value: 128
+    resolved: true
+    note: "The backlight duty is limited to 128 of 255 in set_backlight(), whatever is asked, because a small panel at full backlight from USB power gets warm, which shortens its life.  This is a precaution, not a measured limit.  Change kRoundS3BlMax in round_s3_panel.h only for a panel and a supply you have checked."
+  - id: iomux-pins-for-80-mhz
+    value: "SCLK 12 / MOSI 11 / CS 10"
+    resolved: true
+    note: "These three are the S3's SPI2 IOMUX route; the GPIO matrix tops out at 40 MHz, so moving the clock or data pin off them lowers the usable clock."
+  - id: strapping-and-reserved-pins
+    value: "0, 3, 45, 46 / 19, 20 / 26..32"
+    resolved: true
+    note: "Strapping pins, the native USB, and the in-package flash and PSRAM.  None is used by the panel."
+  - id: te-pacing-optional
+    resolved: true
+    note: "The firmware looks for a tearing-effect signal for 300 ms at start.  With it, a frame start waits for the edge (up to 40 ms); without it frames are pushed at once."
+  - id: led-pins-driven-low
+    value: "48, 2"
+    resolved: true
+    note: "Some SuperMini-class boards wire an LED to these pins.  They are driven low at start so a lit LED does not compete with the picture."
+  - id: no-touch
+    resolved: true
+    note: "No touch controller; the profile's touch() returns nullptr.  By design."
+  - id: tcp-window-is-fixed-at-build-time
+    value: 46080
+    resolved: false
+    note: "The Wi-Fi driver buffer counts follow the chip (larger with PSRAM, the engine's small ones without), but the TCP window in sdkconfig.round_s3.defaults is a build setting: a chip without PSRAM should lower it there."
+
+variants: []   # single physical board
