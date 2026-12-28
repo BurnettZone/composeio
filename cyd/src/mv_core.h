@@ -77,7 +77,7 @@ private:
  * in two buffers of 96 bytes, an escaped NUL being a byte like any other; a longer key is compared by its spelling because there
  * is no second string reader to step through two literals.)  It shows only under a foreign schema, where the keys are not read
  * (under this schema an unknown key is Bad anyway), so a device that cannot play the description is told Unsupported where Python
- * says Bad.  The two rules are the only ones: python/scripts/gen_mv_desc_corpus_header.py names each as a function of the text
+ * says Bad.  These two are the known ones: python/scripts/gen_mv_desc_corpus_header.py names each as a function of the text
  * (EXCEPTIONS), and a difference to Python that neither explains fails the check. */
 static constexpr size_t kMvDescMax = 1024;
 static constexpr size_t kMvIdMax = 33;          /* an id or a lane: 1 to 32 characters, with its terminator */

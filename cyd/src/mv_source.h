@@ -22,7 +22,7 @@
  *
  * THE PICTURES OF THE STREAM.  The source asks (MvIntake::drop_all: the writer's side only asks, it never frees the picture in use) for the pictures
  * of its stream to go, the waiting one at once and the one in use at the draw task's next call, when the stream it was reading ends
- * for a reason other than its own end, and at no other time:
+ * for a reason other than its own end; the cases are the ones listed here, and a connection that ends by itself under the same description keeps the picture:
  *   - the description changes (another lane, variant or description), `live` becomes false, the description is withdrawn or
  *     the link is lost, whether a connection is open or the source is waiting to reconnect after a connection that ended by
  *     itself or an open that failed;
