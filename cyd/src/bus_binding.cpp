@@ -272,7 +272,9 @@ static bool load_record(BindTier t, BindRecord* r) {
  *    then the keys of the binding that differ from `prev`, then the counters (reverts, deny, tfp, why), then `state`
  *    Confirmed.  A stop before the first write leaves the trial whole.  A stop after it leaves a record that reads as the
  *    previous binding whole: the next boot is that binding, not a trial, with no timer, and the board has not restarted.
- *    The counters are written last, so a revert that stops is not counted, and never counted twice.  A revert to nothing
+ *    The counters are written after the binding keys: a stop before them leaves them as the trial boot read them (the
+ *    revert is not counted yet), a stop among them leaves them half changed, and the board's own retry writes them from
+ *    the counters the trial boot read, so a revert that is tried again is counted once.  A revert to nothing
  *    (the tier's first-ever trial: `prev` is empty) writes Reverting, the counters, then `state` Empty; the keys of the
  *    binding are left (an Empty tier's addresses are never read).  The tier is then Empty, the next boot falls to the next
  *    tier or the compiled address, and the counters stay, so the three-revert latch holds for a first-ever trial and a
@@ -331,7 +333,7 @@ static bool store_record(BindTier t, const BindRecord* r, StoreMode mode) {
         STORE_STEP(nvs_set_string(h, t, "store", r->cur.store));
         STORE_STEP(nvs_set_string(h, t, "docs",  r->cur.docs));
     }
-    if (mode == StoreMode::Revert) {   /* the counters last: a revert that stops is not counted, never counted twice */
+    if (mode == StoreMode::Revert) {   /* the counters after the binding keys: a stop before them leaves the count as the trial boot read it */
         STORE_STEP(nvs_set_num(h, t, "reverts", r->reverts));
         STORE_STEP(nvs_set_num(h, t, "deny",    r->deny));
         STORE_STEP(nvs_set_num(h, t, "tfp",     r->tfp));

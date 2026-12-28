@@ -545,6 +545,8 @@ static void case_revert_writes_only_what_changes() {
 static void case_revert_store_fails(bool history) {
     printf("-- a revert whose store fails (history=%d): every write failing, or the power cut, at every step\n", (int)history);
     setup_trial(history);
+    uint32_t reverts_before = 99;
+    nvs_sim_get_num(TIER_NS, "bus.d.reverts", &reverts_before);
     nvs_sim_timer_fire();
     int total = (int)nvs_sim_log_size();
     check(total == 9, "setup: the number of writes of a clean revert");
@@ -556,6 +558,8 @@ static void case_revert_store_fails(bool history) {
             char what[100];
             snprintf(what, sizeof(what), "%s at write %d", mode ? "cut" : "failing", n + 1);
             expect_revert_not_stored(what);
+            uint32_t rv = 99;
+            if (n <= 5) check(nvs_sim_get_num(TIER_NS, "bus.d.reverts", &rv) && rv == reverts_before, "a stop before the counters are written leaves them as the trial boot read them (not counted yet)");
             // the first write says "reverting" (state 3).  Before it the trial is whole; from it on the record reads as alpha,
             // whatever the keys of the binding hold, so no next boot is a trial on a mix
             check(stored_state() == (n == 0 ? 2 : 3), "the stored state key is still trial before the first write, reverting after it");
@@ -934,7 +938,7 @@ static void case_empty_record_from_an_older_version() {
 //  1  an answer "confirmed X": the next boot is X whole, not a trial
 //  2  an answer "REVERTED from X": the next boot is what the board ran on before X's trial was armed (as the store held it)
 //  3  an answer "confirmed" or "REVERTED" after a store that failed during that event: never
-//  4  a next boot that is not a trial is one whole binding, never a mix of two, and never an empty address
+//  4  a next boot is one whole binding, never a mix of two, and never an empty address (a trial too)
 //  5  the board restarts only for a stored trial, a stored revert (the tier Empty when it had nothing before), or a record that is gone
 //  6  after both planes held in this boot, a revert call does nothing: no answer, no restart, whatever the store did
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1069,8 +1073,9 @@ static void apply_event(char e, int kind, int n) {
         G.bf[ti] = vb;
         G.bfe[ti] = vb.compare(0, 2, G.target == 'd' ? "2:" : "3:") != 0;
     }
-    if (cut && (e == 'S' || e == 'O' || e == 'P')) {
-        // a cut command: the board never answered; what it stored is whole or not there, and the next boot is a stored trial or not
+    if ((cut || G.hit) && (e == 'S' || e == 'O' || e == 'P')) {
+        // a command that was cut or whose store failed: what it left is whole (the `state` key is written last) or not a record;
+        // a stored trial is a whole binding of the command, answered or not
         TSnap t = read_tier(G.target);
         if (t.state > 0) learn(tup_of(t));
         if (t.state == 2) { int ti = G.target == 'g'; G.bf[ti] = vb; G.bfe[ti] = vb.compare(0, 2, G.target == 'd' ? "2:" : "3:") != 0; }
@@ -1108,8 +1113,8 @@ static void gen_check_rules() {
         g_rule_checked[3]++;
         gen_fail(3, "answered confirmed or reverted although a store step failed in that event");
     } else if (G.hit) g_rule_checked[3]++;
-    // rule 4
-    if (!nb.trial) {
+    // rule 4 (a trial is checked too: it is one whole binding, never a mix of the trial's and the previous binding)
+    {
         g_rule_checked[4]++;
         if (nb.mqtt.empty() || nb.store.empty() || nb.name.empty()) gen_fail(4, ("an empty address or name: " + view).c_str());
         else if (!is_known(view.substr(2))) gen_fail(4, ("not one whole binding: " + view).c_str());
@@ -1229,7 +1234,7 @@ static void case_every_order_of_events() {
     for (auto& f : g_gen_failures) printf("   %s\n", f.c_str());
     static const char* rn[] = {"", "an answer confirmed X means the next boot is X, not a trial",
         "an answer reverted means the next boot is the binding before", "no confirmed or reverted answer after a failed store",
-        "a next boot that is not a trial is one whole binding, with addresses", "a restart only for a stored trial, a stored revert, or a record that is gone",
+        "a next boot is one whole binding, with addresses (a trial too)", "a restart only for a stored trial, a stored revert, or a record that is gone",
         "after both planes held, a revert call does nothing"};
     for (int r = 1; r <= 6; r++) {
         printf("   rule %d: %d runs checked, %d failed\n", r, g_rule_checked[r], g_rule_failed[r]);
