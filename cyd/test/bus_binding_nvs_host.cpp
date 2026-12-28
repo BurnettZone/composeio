@@ -7,6 +7,7 @@
 // next boot (the store is read by the code itself, after a power cycle of everything in RAM).  A green run says nothing
 // about the real flash library, the real stack of the MQTT task, or a restart on a board.
 //
+// The run takes about 36 seconds (most of it the generated orders, 716,656 runs), on one macOS machine.
 //   pio run -e native_bus_binding_nvs && .pio/build/native_bus_binding_nvs/program
 // Must print "0 failed" and exit 0.
 #include <cstdio>
