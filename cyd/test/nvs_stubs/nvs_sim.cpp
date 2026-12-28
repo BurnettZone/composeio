@@ -26,10 +26,11 @@ struct SimTimer {
     void (*cb)(void*) = nullptr;
     void* arg = nullptr;
     bool exists = false, armed = false;
-    uint64_t delay_us = 0;
+    uint64_t delay_us = 0, deadline_us = 0;
     int starts = 0, stops = 0;
 };
 static SimTimer g_timer;
+static uint64_t g_clock_us = 0;   // the simulated clock: moved only by nvs_sim_clock_advance_us
 
 namespace {
 struct Val { int type; uint32_t num; std::string str; size_t entries; };   // type 1=u8 2=u32 3=str 4=blob
@@ -230,7 +231,7 @@ esp_err_t esp_timer_create(const esp_timer_create_args_t* a, esp_timer_handle_t*
     *h = &g_timer;
     return ESP_OK;
 }
-esp_err_t esp_timer_start_once(esp_timer_handle_t h, uint64_t d) { h->armed = true; h->delay_us = d; h->starts++; return ESP_OK; }
+esp_err_t esp_timer_start_once(esp_timer_handle_t h, uint64_t d) { h->armed = true; h->delay_us = d; h->deadline_us = g_clock_us + d; h->starts++; return ESP_OK; }
 esp_err_t esp_timer_stop(esp_timer_handle_t h) { h->armed = false; h->stops++; return ESP_OK; }
 esp_err_t esp_timer_delete(esp_timer_handle_t h) { h->exists = false; h->armed = false; return ESP_OK; }
 bool nvs_sim_timer_exists(void) { return g_timer.exists; }
@@ -239,6 +240,14 @@ uint64_t nvs_sim_timer_delay_us(void) { return g_timer.delay_us; }
 int nvs_sim_timer_starts(void) { return g_timer.starts; }
 int nvs_sim_timer_stops(void) { return g_timer.stops; }
 void nvs_sim_timer_force_arm(void) { if (g_timer.exists) { g_timer.armed = true; } }
+void nvs_sim_clock_advance_us(uint64_t us) {
+    uint64_t target = g_clock_us + us;
+    while (nvs_sim_timer_armed() && g_timer.deadline_us <= target) {   // the callback may arm the timer again, for a later time
+        if (g_timer.deadline_us > g_clock_us) g_clock_us = g_timer.deadline_us;
+        nvs_sim_timer_fire();
+    }
+    g_clock_us = target;
+}
 bool nvs_sim_timer_fire(void) {
     if (!nvs_sim_timer_armed()) return false;
     g_timer.armed = false;

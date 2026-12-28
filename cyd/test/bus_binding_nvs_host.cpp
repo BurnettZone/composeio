@@ -120,7 +120,7 @@ static bool command(const char* ns, const char* line) { return bus_binding_on_bu
 // The two settings of the one glue file.  Default (env native_bus_binding_nvs): the display's, the timer's task reverts and
 // publishes.  BUS_BINDING_TEST_SEAM_ARDUINO (env native_bus_binding_nvs_arduino, which compiles the controllers' own shim,
 // firmware/reactive_core/src/bus_binding_glue_canonical.cpp): the elapsed window is taken by bus_binding_tick(), which publishes;
-// the timer's task takes it only if the tick has not, after 10 seconds, and then does not publish.
+// the timer's task takes it only if the tick has not, after 90 seconds, and then does not publish.
 #ifdef BUS_BINDING_TEST_SEAM_ARDUINO
 static const bool ARDUINO_SEAM = true;
 #else
@@ -1970,7 +1970,7 @@ static void case_floor_of_the_controllers() {
 }
 
 // ---- the revert on the tick, and the timer's task as the fallback --------------------------------------------------------------
-static const uint64_t GRACE_US = 10ULL * 1000000ULL;   // the timer's task takes the window itself if the tick has not within this
+static const uint64_t GRACE_US = 90ULL * 1000000ULL;   // the timer's task takes the window itself if the tick has not within this
 static uint32_t reverts_stored() { uint32_t v = 0; nvs_sim_get_num(TIER_NS, "bus.d.reverts", &v); return v; }
 static void expect_back_on_alpha(const char* what) {
     boot();
@@ -1985,7 +1985,7 @@ static void case_the_tick_takes_the_window() {
     nvs_sim_timer_fire();
     check(g_reboots == 0 && g_nstatus == 0 && nvs_sim_stats().sets == sets,
           "the timer's task at the window: no restart, no answer, nothing written (the publish is the loop task's)");
-    check(nvs_sim_timer_armed() && nvs_sim_timer_delay_us() == GRACE_US, "it comes back after ten seconds");
+    check(nvs_sim_timer_armed() && nvs_sim_timer_delay_us() == GRACE_US, "it comes back after ninety seconds");
     bus_binding_tick(5000);
     check(said_n("REVERTED from beta") == 1 && g_reboots == 1, "the tick reverts: one answer, one restart");
     check(!nvs_sim_timer_armed(), "the timer is stopped");
@@ -2005,12 +2005,54 @@ static void case_the_tick_takes_the_window() {
     check(g_reboots == 0 && !said("REVERTED"), "calls of the timer and ticks after the revert do nothing: no second revert, no second restart");
 }
 
+static void case_the_tick_comes_late_but_within_the_grace() {
+    printf("-- the loop is blocked for 85 seconds after the window (a slow store), then ticks: the tick still takes it and says so\n");
+    setup_trial(false);
+    nvs_sim_clock_advance_us(WINDOW_US);   // the window elapses: the timer's task offers it and arms the grace
+    check(g_reboots == 0 && nvs_sim_timer_armed() && nvs_sim_timer_delay_us() == GRACE_US, "setup: the window is offered, the grace runs");
+    nvs_sim_clock_advance_us(85ULL * 1000000ULL);
+    check(g_reboots == 0 && g_nstatus == 0 && nvs_sim_timer_armed(), "85 seconds on: the timer's task has not taken it");
+    bus_binding_tick(5000);
+    check(said_n("REVERTED from beta") == 1 && g_reboots == 1, "the tick comes: it reverts, says why, restarts, once");
+    check(!nvs_sim_timer_armed(), "the timer is stopped");
+    expect_back_on_alpha("the next boot is the binding before");
+    check(reverts_stored() == 1, "counted once");
+    // the clock running on past the grace after the tick: nothing more happens
+    clear_answers();
+    nvs_sim_clock_advance_us(60ULL * 1000000ULL);
+    bus_binding_tick(6000);
+    check(g_reboots == 0 && g_nstatus == 0, "no second revert after the grace would have ended");
+    // and when the tick does not come within the grace, the timer's task still takes the window, without publishing
+    setup_trial(false);
+    nvs_sim_clock_advance_us(WINDOW_US);
+    nvs_sim_clock_advance_us(GRACE_US - 1);
+    check(g_reboots == 0, "one microsecond before the end of the grace: nothing yet");
+    nvs_sim_clock_advance_us(1);
+    check(g_reboots == 1 && g_nstatus == 0, "at the end of the grace: the timer's task restarts, publishing nothing");
+    expect_back_on_alpha("the next boot is the binding before");
+}
+
+static void case_a_proven_trial_whose_confirm_was_not_stored_then_the_tick() {
+    printf("-- the window is offered, both planes then hold but the confirm cannot be stored, then the tick: a proven trial is not reverted\n");
+    setup_trial(false);
+    nvs_sim_timer_fire();                 // the window is offered to the tick
+    check(g_reboots == 0, "setup: offered, nothing taken");
+    nvs_sim_fail_after_sets(0);
+    echo();                               // both planes held; the confirm cannot be stored
+    check(said("confirm not stored"), "setup: the confirm was not stored");
+    nvs_sim_clear_faults();               // the store works again before the tick
+    bus_binding_tick(5000);
+    check(g_reboots == 0 && !said("REVERTED"), "the tick does not revert a proven trial: no restart, no answer of a revert");
+    uint32_t v;
+    check(!nvs_sim_get_num(TIER_NS, "bus.d.reverts", &v) || v == 0, "and none is counted");
+}
+
 static void case_the_tick_never_comes() {
     printf("-- loop() hangs: the tick never comes, and the timer's task stores the revert and restarts, saying nothing\n");
     setup_trial(false);
     nvs_sim_timer_fire();                 // the window
     check(g_reboots == 0, "setup: nothing yet after the window");
-    nvs_sim_timer_fire();                 // ten seconds later, the tick has not come
+    nvs_sim_timer_fire();                 // ninety seconds later, the tick has not come
     check(g_reboots == 1, "the timer's task restarts after the grace");
     check(g_nstatus == 0, "and published nothing at all");
     uint32_t v;
@@ -2224,6 +2266,8 @@ static void cases_one_by_one() {
 #ifdef BUS_BINDING_TEST_SEAM_ARDUINO
     case_floor_of_the_controllers();
     case_the_tick_takes_the_window();
+    case_the_tick_comes_late_but_within_the_grace();
+    case_a_proven_trial_whose_confirm_was_not_stored_then_the_tick();
     case_the_tick_never_comes();
     case_events_between_the_window_and_the_tick();
     case_the_tick_and_the_timers_task_together();

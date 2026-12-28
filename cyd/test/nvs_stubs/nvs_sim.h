@@ -32,6 +32,7 @@ uint64_t nvs_sim_timer_delay_us(void);    /* the delay of the last start */
 int nvs_sim_timer_starts(void);
 int nvs_sim_timer_stops(void);
 void nvs_sim_timer_force_arm(void);       /* arm the timer as a late call from another task could (the race of a revert timer and a confirm) */
+void nvs_sim_clock_advance_us(uint64_t us);   /* the simulated clock moves on; the timer, if armed and due by then, fires (again, if its callback arms it for a time still within) */
 bool nvs_sim_timer_fire(void);            /* runs the callback if the timer is armed (a one-shot disarms first); false if it was not armed */
 void nvs_sim_depth_mark(const void* base);  /* start a stack-depth measurement; base = the caller's __builtin_frame_address(0) */
 size_t nvs_sim_depth(void);               /* the deepest frame any nvs_* call ran in, below the mark, in bytes */

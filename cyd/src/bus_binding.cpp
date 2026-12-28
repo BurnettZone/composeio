@@ -145,7 +145,16 @@ static constexpr uint64_t kRevertLookAgainUs = 1ULL * 1000000ULL;
 /* The window has elapsed and the revert has not begun: the tick takes it (and publishes), or, after kTickGraceUs, the timer's
  * task does (and does not).  Whoever swaps it from true to false runs the revert; the other finds nothing. */
 static std::atomic<bool> s_window_elapsed(false);
-static constexpr uint64_t kTickGraceUs = 10ULL * 1000000ULL;
+/* 90 seconds.  The loop task can be inside a store fetch when the window ends, and the tick waits for it.  esp_http_client's
+ * timeout_ms (10,000 in config_fetch.cpp) holds for each step on the socket, not for the whole request.  Before the tick the
+ * loop runs at most two fetches in a row (the own file, then the default after a 404).  The slow one: the name look-up (up to 21 s:
+ * 7 s for each of three DNS servers, lwIP dns.c; none if the store is given as an address) + the connect 10 + the request 10 +
+ * the first read of the headers 10 = 51 s; the second reuses the look-up: 30 s; about 81 s in all.  Read from the ESP-IDF 5.5 sources
+ * (esp_http_client.c, esp-tls, lwIP dns.c); the IDF 4.4 under the Arduino core is assumed to behave the same, not read.
+ * Not bounded at all: a server that sends the headers or the body a few bytes at a time (each read gets its own 10 s).  A loop
+ * blocked for longer than this still reverts, correctly, but without the message.  The price: a loop that is really hung reverts
+ * 90 s after the window. */
+static constexpr uint64_t kTickGraceUs = 90ULL * 1000000ULL;
 #endif
 
 static void default_reboot(void) {
@@ -989,7 +998,9 @@ static constexpr uint32_t kEchoIntervalMs = 2000;       /* trial confirm probe  
 void bus_binding_tick(uint32_t now_ms) {
 #if BUS_BINDING_REVERT_ON_TICK
     /* The window has elapsed and the timer's task has not taken it: the revert runs here, on the task that owns the publish,
-     * and says so.  Before the publish check: a revert before the network is up is valid. */
+     * and says so.  It stands before the check that a publish function is set, so a revert before the network is up is valid.
+     * On the controllers that order cannot be seen: control_init() sets the publish function and runs before loop() calls this
+     * tick, so no tick comes while s_publish is still unset. */
     if (s_window_elapsed.exchange(false)) {
         if (s_revert_timer) esp_timer_stop(s_revert_timer);   /* the grace is not needed any more; a failed or busy revert starts its own */
         revert_run(true);

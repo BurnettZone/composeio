@@ -25,8 +25,8 @@
  *  - The revert.  controller_main.cpp publishes with PubSubClient, which is used
  *    from the loop task only.  So the timer's task does not publish: the elapsed
  *    window is taken by bus_binding_tick(); if the tick has not taken it within
- *    10 seconds (loop() is hung), the timer's task stores the revert and restarts
- *    without publishing.
+ *    90 seconds (loop() is blocked or hung), the timer's task stores the revert and
+ *    restarts without publishing.
  *  - NVS.  The Arduino core has already opened NVS (and erased it on a version
  *    error) before setup(); the glue does not erase.
  *
