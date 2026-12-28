@@ -4,8 +4,9 @@
   * the generated sdkconfig.round_s3 holds every line of its defaults and none of the camera-picture components;
   * the CMake branch builds the same sources as the other band-tier board plus its own board file, and the two Wi-Fi
     settings exist for this board only;
-  * the board file relies on no call that failed (a push is gated, a transfer counts only when the driver accepted it) and
-    keeps no unused counters; the main task is not pinned to a core;
+  * the board file keeps no unused counters and no aborting error check; its behaviour is NOT checked here but by running it on the
+    host against stand-ins for the driver calls (env native_round_s3_board; the tests below only say that this env exists and
+    what it compiles); the main task runs on core 0, as on the other boards (it is NOT left unpinned);
   * the scene lies inside the circle;
   * the backlight limit is no more than half.
 """
@@ -84,53 +85,37 @@ def test_cmake_branch_matches_the_other_band_tier_board_plus_its_own_file():
 BOARD = CYD / "src" / "boards" / "round_s3_gc9b72.cpp"
 
 
-def _body(text: str, signature: str) -> str:
-    """The text of the member function that starts at `signature`, up to its closing brace at the same indent."""
-    start = text.index(signature)
-    indent = text.rfind("\n", 0, start) + 1
-    margin = text[indent:start]
-    end = text.index("\n" + margin + "}", start)
-    return text[start:end]
-
-
-def test_main_task_is_not_pinned_to_a_core():
+def test_main_task_is_on_core_0_as_on_the_other_boards():
+    """The main task is pinned to core 0, which is the default of the other S3 board (hosyond_s3); it is not pinned to core 1 and it is
+    not left unpinned.  The defaults file of this board holds no affinity line, so the generated file shows the default."""
     for line in (CYD / "sdkconfig.round_s3.defaults").read_text().splitlines():
         assert not line.startswith("CONFIG_ESP_MAIN_TASK_AFFINITY"), line
-    assert "CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0=y" in (CYD / "sdkconfig.round_s3").read_text().splitlines()
+    for name in ("sdkconfig.round_s3", "sdkconfig.hosyond_s3"):
+        lines = (CYD / name).read_text().splitlines()
+        assert "CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0=y" in lines and "CONFIG_ESP_MAIN_TASK_AFFINITY=0x0" in lines, name
 
 
 def test_board_file_has_no_unused_counters_or_entry_points():
+    """What this holds: a few names of code that was removed because nothing called it stay out.  Nothing about behaviour."""
     text = BOARD.read_text(encoding="utf-8")
     for word in ("RoundS3Stats", "g_stats", "round_s3_stats", "round_s3_flush", "round_s3_actual_khz", "set_te_pacing",
-                 "round_s3_display.h"):
+                 "round_s3_display.h", "ESP_ERROR_CHECK"):
         assert word not in text, word
     assert not (CYD / "include" / "round_s3_display.h").exists()
 
 
-def test_board_file_relies_on_no_call_that_failed():
-    text = BOARD.read_text(encoding="utf-8")
-    assert "ESP_ERROR_CHECK" not in text
-    # a band is dropped at once unless the push is allowed, before anything is copied or waited for
-    band = _body(text, "void transfer_band(")
-    first = band.index("push_allowed(_ready, _bufs_ok, _link_ok)")
-    assert first < band.index("frame_start()") and first < band.index("memcpy(")
-    # a transfer counts as sent only if the driver accepted it, as finished only if the result came back
-    assert "after_queue(_count, e == ESP_OK)" in _body(text, "bool q_submit(")
-    assert "after_reap(_count, e == ESP_OK)" in _body(text, "bool q_reap_one(")
-    # a failed wait for a result ends the loop instead of spinning, in all three places that wait
-    for signature in ("void flush(", "bool wait_buffer(", "spi_transaction_t* q_slot("):
-        assert "if (!q_reap_one())" in _body(text, signature), signature
-    # the buffer's mark is set only after its transfer was accepted
-    pixels = _body(text, "bool q_pixels(")
-    assert pixels.index("if (!q_submit(t)) return false;") < pixels.index("_buf_seq[buf] =")
-    # a window that was not fully queued sends no pixels; a piece that was not queued does not flip the buffer
-    assert "if (!q_window(" in band and band.index("if (!q_pixels(") < band.index("_next_buf ^= 1;")
-    # missing bounce buffers: the failure is recorded where they are allocated
-    assert "_bufs_ok = _qbuf[0] && _qbuf[1];" in _body(text, "bool init_spi(")
-    # both SPI devices are checked, and start-up stops when the init sequence or a pin call fails
-    init = _body(text, "void init() override")
-    for step in ("init_gpio()", "init_spi()", "hw_reset()", "init_sequence()", "add_device(kRoundS3PixelHz)"):
-        assert re.search(rf"if \(!{re.escape(step)}\)", init), step
+def test_the_host_test_of_the_board_file_exists_and_compiles_the_whole_file():
+    """What this holds: the env is there, builds only the self-test, and the self-test includes the board file itself and not a copy.
+    That the file behaves is shown by running the env (pio run -e native_round_s3_board -t exec), not by this test."""
+    section = dict(_ini().items("env:native_round_s3_board"))
+    assert section["platform"].strip() == "native"
+    assert "round_s3_board_selftest.cpp" in section["build_src_filter"] and "round_s3_gc9b72.cpp" not in section["build_src_filter"]
+    assert "-iquote ${PROJECT_DIR}/test/round_s3_host" in section["build_flags"]
+    selftest = (CYD / "src" / "round_s3_board_selftest.cpp").read_text(encoding="utf-8")
+    assert '#include "boards/round_s3_gc9b72.cpp"' in selftest
+    for header in ("driver/gpio.h", "driver/ledc.h", "driver/spi_master.h", "esp_heap_caps.h", "esp_log.h", "esp_timer.h", "esp_wifi.h",
+                   "freertos/FreeRTOS.h", "freertos/task.h", "wifi_config.h"):
+        assert (CYD / "test" / "round_s3_host" / header).is_file(), header
 
 
 def test_wifi_settings_belong_to_this_board_only():
@@ -173,9 +158,7 @@ def test_backlight_limit_is_at_most_half():
     header = (CYD / "include" / "round_s3_panel.h").read_text()
     limit = int(re.search(r"kRoundS3BlMax\s*=\s*(\d+)", header).group(1))
     default = int(re.search(r"kRoundS3BlDefault\s*=\s*(\d+)", header).group(1))
-    assert default <= limit <= 128
-    board = (CYD / "src" / "boards" / "round_s3_gc9b72.cpp").read_text()
-    assert "backlight_duty(brightness, kRoundS3BlMax)" in board
+    assert default <= limit <= 128                           # that the board file never gives the PWM more is run in native_round_s3_board
 
 
 @pytest.mark.parametrize("name", ["round-s3.descriptor.yaml"])

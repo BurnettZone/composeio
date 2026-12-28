@@ -14,14 +14,24 @@
  *     bounce buffers and queued; the call returns while the DMA is still
  *     running, so the CPU renders the next band during the transfer.  It
  *     drains lazily (when a buffer is reused, and at a frame start).
- *  3. TE pacing: a frame start (y_start == 0) waits for the panel's
- *     tearing-effect edge when a TE line is present (measured at init).
+ *  3. TE pacing: a band that starts at row 0 waits for the panel's
+ *     tearing-effect edge when a TE line is present (measured at init).  A
+ *     partial repaint that starts below row 0 gets no TE wait.
  *
  * Every number is in include/round_s3_panel.h; every decision that needs no
  * hardware is in include/round_s3_rules.h, with a host test.
  *
- * Every call that can fail is checked, and nothing relies on a call that failed.  A failure is logged once, and the
- * panel then does not update (push_allowed in round_s3_rules.h); the rest of the firmware keeps running.
+ * Every call that can fail is checked, and nothing relies on a call that failed.  What a failure does depends on the call:
+ *   - the reset line, the output pins, the SPI bus, either SPI device, a polling transfer of the init table, a missing bounce
+ *     buffer: start-up stops, the panel stays dark and does not update (the error is logged, there is no "ready" line);
+ *   - a refused queue entry or a failed result: the error is logged once and the panel stops updating from then on
+ *     (push_allowed in round_s3_rules.h); a transfer the driver refused is not counted as sent;
+ *   - an LED pin that cannot be set low, the TE pin, removing the init-clock SPI device, the backlight PWM set-up, a backlight
+ *     duty call: a warning (the duty one only the first time) and the panel goes on; without the TE pin frames are sent at once,
+ *     after a failed device removal the panel keeps the start-up clock, and a failed PWM set-up leaves the backlight off;
+ *   - reading the actual SPI clock: not logged; only the "ready" line uses the number.
+ * In every case the rest of the firmware keeps running.  Run on the host against stand-ins for the driver calls: env
+ * native_round_s3_board (src/round_s3_board_selftest.cpp).
  */
 
 #include "board_profile.h"
@@ -80,6 +90,7 @@ public:
         init_backlight();                           /* dark until the picture is up; a failure leaves it dark */
         if (!init_gpio()) { stop("pins not set"); return; }
         if (!init_spi()) { stop("SPI start-up failed"); return; }
+        if (!alloc_buffers()) { stop("bounce buffers missing"); return; }
         if (!hw_reset()) { stop("reset line not driven"); return; }
         if (!init_sequence()) { stop("init table not sent"); return; }
         for (int y = 0; y < kRoundS3Dia; ++y) _span[y] = round_s3::row_span(y, kRoundS3Dia);
@@ -103,7 +114,7 @@ public:
         if (!round_s3::push_allowed(_ready, _bufs_ok, _link_ok)) return;   /* nothing is copied, queued or waited for */
         if (!_spi || !band_buf || !round_s3::band_valid(y_start, y_end, kRoundS3Dia)) return;
 
-        if (round_s3::is_frame_start(y_start)) frame_start();
+        if (round_s3::is_frame_start(y_start) && !frame_start()) return;     /* a failed result: nothing of this band is copied */
 
         /* one window as wide as the widest row of the band */
         const round_s3::Window win = round_s3::band_window(_span, y_start, y_end, kRoundS3Dia);
@@ -139,8 +150,10 @@ public:
         if (!_bl_ok) return;
         const int d = round_s3::backlight_duty(brightness, kRoundS3BlMax);
         if (ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, (uint32_t)d) != ESP_OK ||
-            ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0) != ESP_OK)
-            ESP_LOGW(TAG, "backlight duty not set");
+            ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0) != ESP_OK) {
+            if (!_duty_warned) ESP_LOGW(TAG, "backlight duty not set (said once)");
+            _duty_warned = true;
+        }
     }
 
 private:
@@ -155,6 +168,7 @@ private:
     bool _bufs_ok = false;                      /* both bounce buffers exist */
     bool _link_ok = true;                       /* no queue or result call has failed */
     bool _bl_ok = false;                        /* the backlight PWM was set up */
+    bool _duty_warned = false;                  /* a failed duty call was logged already */
     bool _te_ok = false;                        /* the TE pin was set up as an input */
     bool _te_enabled = false;
     uint32_t _te_period_us = 0;
@@ -213,15 +227,18 @@ private:
         bus.quadhd_io_num = -1;
         bus.max_transfer_sz = (int)kQBuf;
         if (spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO) != ESP_OK) return false;
-        if (!add_device(kRoundS3InitHz)) return false;
+        return add_device(kRoundS3InitHz);
+    }
+
+    /* Both internal DMA bounce buffers, or neither: a missing one is a start-up failure. */
+    bool alloc_buffers() {
         for (int i = 0; i < 2; ++i)
             _qbuf[i] = (uint8_t*)heap_caps_aligned_alloc(64, kQBuf, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
         _bufs_ok = _qbuf[0] && _qbuf[1];
         if (!_bufs_ok) {
-            ESP_LOGE(TAG, "bounce buffers missing: the panel will not update");
             for (int i = 0; i < 2; ++i) { heap_caps_free(_qbuf[i]); _qbuf[i] = nullptr; }
         }
-        return true;
+        return _bufs_ok;
     }
 
     void init_backlight() {
@@ -314,17 +331,20 @@ private:
         return true;
     }
 
-    void frame_start() {
-        flush();                                    /* previous frame fully out */
+    /* False when a result failed while the previous frame was drained: the band is then dropped before anything is copied. */
+    bool frame_start() {
+        if (!flush()) return false;                 /* previous frame fully out */
         if (_te_enabled) wait_te(kRoundS3TeTimeoutUs);   /* a timeout just sends the frame */
+        return true;
     }
 
     void frame_end() { flush(); }
 
-    /* Wait until every queued transfer has left the chip; gives up at once if the driver reports an error. */
-    void flush() {
+    /* Wait until every queued transfer has left the chip; false at once if the driver reports an error. */
+    bool flush() {
         while (!round_s3::all_done(_count))
-            if (!q_reap_one()) return;
+            if (!q_reap_one()) return false;
+        return true;
     }
 
     /* ---- queue ---- */
