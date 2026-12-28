@@ -1039,11 +1039,13 @@ static void case_the_flag_at_each_end_of_a_revert_call() {
 }
 
 // --- a stated limit: a global command after a revert of a first-ever per-device trial that stopped half way --------------------
-// The tier's first-ever trial was reverted and the revert stopped (a failed flash write) in its first writes, so the board runs
-// the trial and the tier reads as Empty (the revert has begun: the previous binding is nothing).  A command for the OTHER (global)
-// tier then counts as the active tier's: it arms a trial and restarts, where the specification says a command for a tier below
-// the active one is only cached.  Why it is kept: "cached" would boot the global binding at the next start without a trial.  What
-// the next boot is: one whole binding, never a mix.  It needs a failed write and a global command before the retry (30 s).
+// The tier's first-ever trial was reverted and the revert stopped (a failed flash write other than its very first, or a failed
+// commit), so the board runs the trial and the tier reads as Empty (the revert has begun: the previous binding is nothing).  A
+// command for the OTHER (global) tier then counts as the active tier's: it arms a trial and restarts, where the specification
+// says a command for a tier below the active one is only cached.  Why it is kept: "cached" would boot the global binding at the
+// next start without a trial.  What the next boot is: one whole binding, never a mix.  It needs such a failure and a global
+// command before any revert is stored: a failed retry (30 s) or a confirm that cannot be stored leaves the stretch open too.  A
+// failure of the very first write gives no limit: the tier still reads Trial and the command is answered `cached`.
 static void first_trial_then_a_stopped_revert(int k) {
     fresh(0);
     command(NS_DEV, LINE_ALPHA);
