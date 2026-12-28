@@ -79,15 +79,16 @@ pio device monitor -e round_s3
 | TE | for 300 ms at start the firmware looks for 1 to 240 rising edges per second on the TE pad. If it finds them, each frame start waits (up to 40 ms) for an edge; if not, frames are sent at once |
 | clock | the init table runs at 20 MHz, then the SPI is moved to 80 MHz |
 | backlight | LEDC PWM at 5 kHz, 8 bit. The duty is limited to 128 of 255 (half), whatever is asked. The limit is a precaution: a small panel at full backlight from USB power gets warm, which shortens its life; it is not a measured hard limit |
-| Wi-Fi | the station scans every channel and joins the strongest access point of its network name. With PSRAM found, the driver gets 16 static / 48 dynamic receive and 32 transmit buffers and a block-ack window of 16, with the TCP window of 46,080 bytes set in `sdkconfig.round_s3.defaults`; without PSRAM it keeps the engine's 4/8/8 and 4 (the TCP window is a build setting; lower it for such a chip) |
-| cores | the render loop runs on core 1; the Wi-Fi driver, lwip and the MQTT client are on core 0 |
+| Wi-Fi | the station scans every channel and the Wi-Fi driver, told to sort by signal, joins the strongest access point of its network name; no code of ours picks one. With PSRAM found, the driver gets 16 static / 48 dynamic receive and 32 transmit buffers and a block-ack window of 16, with the TCP window of 46,080 bytes set in `sdkconfig.round_s3.defaults`; without PSRAM it keeps the engine's 4/8/8 and 4. **For a chip without PSRAM you must also set `CONFIG_LWIP_TCP_WND_DEFAULT` to 2880 in `sdkconfig.round_s3.defaults` and rebuild**: the TCP window is a build setting and 46,080 bytes with small buffers is slower than a small window |
+| failures | every call that can fail is checked. If a pin, the SPI device, the init table, the bounce buffers or the SPI queue fails, the firmware logs it once and the panel stops updating; a band is then dropped at once, and a frame start or end waits for nothing. The rest of the firmware keeps running. A transfer the driver refuses is not counted as sent. The rules are in `push_allowed` and the transfer counter of `round_s3_rules.h` |
 | init table | the panel's register list is the one in LovyanGFX 1.3.1 for this controller, byte for byte; see `cyd/NOTICE` for its origin and the licence texts |
 
 ## 5. What the host test covers and what only a board shows
 
 Host test (`native_round_s3_rules`): the visible pixels of every row against a floating-point circle; the window of every band; the order
 rows are copied (top row first, row by row, no byte twice or missed); valid bands, frame start and end; the backlight limit and its
-duty; when a TE signal counts as present; the Wi-Fi buffer counts and their rule; the choice of the strongest access point; the
+duty; when a TE signal counts as present; the Wi-Fi buffer counts and their rule; when a push may happen and how transfers are counted
+(a refused transfer is not counted as sent, counters that wrap); the
 settings check; the init table's length, sum and hash against the LovyanGFX file, and that it can be walked to its end.
 
 Only a board can show:
@@ -103,5 +104,7 @@ Only a board can show:
 | 80 MHz | the log says `SPI 80000 kHz`; a speckled or dropped picture at 80 MHz means the wiring is too long or off the IOMUX pins | not yet |
 | backlight | the panel is bright enough at half and the limit holds (a larger request from a scene is not brighter) | not yet |
 | Wi-Fi | one `Connected -- IP:` line, then the scene; the buffer line says PSRAM found or not | not yet |
+| chip without PSRAM | the buffer line says `no PSRAM` (4/8/8, window 4) after you set `CONFIG_LWIP_TCP_WND_DEFAULT` to 2880 and rebuilt; the scene still arrives | not yet |
+| failed calls | a failed call is logged once (`bounce buffers missing`, `SPI queue failed`, `SPI result failed`, `SPI start-up failed`, `init table not sent`, `backlight PWM not set up`, ...) and the panel stops updating while Wi-Fi and the bus go on. The host test holds the rules (`push_allowed`, the transfer counter); the driver calls failing for real (a refused queue entry, a missing buffer, a refused device) is shown only by a board or a forced failure | not yet |
 | scene | `round_status` fits inside the circle on the glass | not yet |
 | long run | the picture keeps updating over hours; the board stays cool to the touch | not yet |

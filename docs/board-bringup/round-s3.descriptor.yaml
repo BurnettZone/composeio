@@ -60,7 +60,7 @@ verify:
       note: "Host-checked: builds, and every other ESP env of this tree builds as before."
     - check: host-test
       expect: "pio run -e native_round_s3_rules -t exec -> 'round_s3_rules: all pass'"
-      note: "The circle's rows, the band window, the copy order, the backlight limit, the TE check, Wi-Fi buffer counts, the strongest access point, the settings check and the init table."
+      note: "The circle's rows, the band window, the copy order, the backlight limit, the TE check, Wi-Fi buffer counts, when a push may happen and how transfers are counted, the settings check and the init table."
     - check: serial-token
       expect: "GC9B72 360x360 round: SCLK=12 MOSI=11 CS=10 DC=9 RST=8 BL=5 TE=4"
       note: "NOT YET SEEN ON A BOARD."
@@ -107,6 +107,6 @@ quirks:
   - id: tcp-window-is-fixed-at-build-time
     value: 46080
     resolved: false
-    note: "The Wi-Fi driver buffer counts follow the chip (larger with PSRAM, the engine's small ones without), but the TCP window in sdkconfig.round_s3.defaults is a build setting: a chip without PSRAM should lower it there."
+    note: "The Wi-Fi driver buffer counts follow the chip (larger with PSRAM, the engine's small ones without), but the TCP window in sdkconfig.round_s3.defaults is a build setting: a chip without PSRAM must lower CONFIG_LWIP_TCP_WND_DEFAULT there to 2880 and rebuild."
 
 variants: []   # single physical board
