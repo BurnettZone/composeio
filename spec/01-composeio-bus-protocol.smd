@@ -1029,7 +1029,12 @@ Payload: {"ns":"lab/printer/result","type":"event","src":"box-1","scope":"global
   `NotConnected` (well formed, and the client is not connected or not started), `ClientDeclined` (the
   client's queue is full or it failed) or `Handed` (the client took it). `Handed` does not say the
   broker or a subscriber has the message. A refusal is answered whether or not the client is
-  connected.
+  connected or started: the message is checked first (its rules, its text, its topic, its size) and
+  the connection second. Before `start()` there is no lock and no buffer to share, so the message is
+  measured and not built; every refusal is counted in one counter that all tasks share under a guard
+  of its own (`native_bus_build`: a_broken_message_is_refused_before_the_connection;
+  `native_bus_build_tsan` for the tasks). A build that sets only `CXC_BUS_WILL_CAP` has no room for a
+  message: its `publish` answers `Refused`, counted and said like any refusal.
 - **Which task.** `publish` may be called from several tasks at once (it takes one lock, held while
   the message is built and handed to the client). It may wait as long as the client waits on the
   network. Called on the MQTT client's own task, where the client holds its own lock while it runs
@@ -1039,8 +1044,20 @@ Payload: {"ns":"lab/printer/result","type":"event","src":"box-1","scope":"global
   give two messages the same `seq` (a limit, not tested).
 - **The last will.** `set_will(client_id, ...)` takes a retained state, builds it at once with that
   `client_id` as `src`, and must be called before `start()` with the same client id: a will set after
-  `start()`, or for another id, is refused (for another id, `start()` refuses). The broker publishes
-  the will, retained at QoS 1, when the connection ends without a clean stop (MQTT drops the will
+  `start()`, or for another id, is refused (for another id, `start()` refuses). The board counts as
+  started once the client really started: a client that cannot be made or started leaves the will open
+  to change and a second `start()` tries again; a `start()` after a good one changes nothing.
+  A will that does not fit the client's CONNECT message is refused, counted and said, because the
+  client could never connect with it. The client builds that message whole in its one buffer (the
+  `buffer.size` the board gives it, `kBusMqttBuffer`: 1024 bytes, 4096 on the Qualia board, or a
+  build's own setting),
+  and it takes 5 bytes of fixed header, 10 of variable header (MQTT 3.1.1), and for the client id,
+  the will topic, the will message, and the user name and password of the broker address when it has
+  any, the length of each and 2 more (2 more for an empty user name before a password); a CONNECT
+  that does not fit in the buffer is never sent (esp-mqtt, `mqtt_client.c:754`). The sum and the
+  lines of esp-mqtt it comes from are in `bus_mqtt_connect_size` (`cyd/src/bus_mqtt_build.h`);
+  `native_bus_build` holds it at its edge, a will that fits to the byte and one byte more.
+  The broker publishes the will, retained at QoS 1, when the connection ends without a clean stop (MQTT drops the will
   when the client says DISCONNECT; the board's `stop()` has not been tried against a broker).
   Give it the name of the live status, so a late subscriber reads `offline` when the board is gone.
   After each connect the broker may still hold the will from the connection before, so **the caller

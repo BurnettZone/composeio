@@ -59,6 +59,7 @@ static constexpr int kBusPublishFromClientTask = -13;    /* called on the task o
 static constexpr int kBusPublishWillShape = -14;     /* a will that is not a retained state */
 static constexpr int kBusPublishWillStarted = -15;   /* a will set after start() */
 static constexpr int kBusPublishNoRoom = -16;        /* this build has no room for a message or a will (the cap is 0) */
+static constexpr int kBusPublishWillTooBig = -17;    /* the will does not fit the client's connect message (the client's buffer) */
 
 inline const char* bus_publish_why(int code) {
     switch (code) {
@@ -77,8 +78,65 @@ inline const char* bus_publish_why(int code) {
         case kBusPublishWillShape: return "a will is a retained state";
         case kBusPublishWillStarted: return "the will was set after start";
         case kBusPublishNoRoom: return "this build has no room for it";
+        case kBusPublishWillTooBig: return "the will does not fit the client's connect message";
         default: return "refused";
     }
+}
+
+/* ---- the client's buffer, and the CONNECT message that must fit in it ----
+ *
+ * A last will is part of the CONNECT message the client sends when it connects, and the client builds that message in its
+ * one buffer, whole, never in parts.  If the message does not fit, the client cannot make it and every connect fails
+ * ("Connect message cannot be created", esp-mqtt mqtt_client.c:754), so the board never comes up on the broker.  What the
+ * message holds and what it takes in the buffer, from the esp-mqtt this tree builds with (ESP-IDF 5.5.2, the files under
+ * components/mqtt/esp-mqtt/):
+ *   - the fixed header's room, 5 bytes: MQTT_MAX_FIXED_HEADER_SIZE, lib/mqtt_msg.c:37, taken at :343 (set_message_header_size);
+ *   - the variable header of MQTT 3.1.1, 10 bytes: MQTT_3_1_1_VARIABLE_HEADER_SIZE, :39, checked at :352 (this client sets
+ *     no protocol_ver, so it speaks 3.1.1);
+ *   - each text that follows is its bytes and 2 for its length: append_string, :51 (the check is
+ *     `length + len + 2 > buffer_length`, so a message that fills the buffer exactly is made): the client id (:384), then
+ *     the will topic (:394) and the will message (:398, its length is the `msg_len` the board gives), then a user name
+ *     (:409-410, when it is not empty) and a password (:417 and :429, when it is not empty; with no user name an empty one,
+ *     2 bytes, goes first, :419-424);
+ *   - the buffer is `buffer.out_size` when that is above 0, else `buffer.size`: mqtt_client.c:419, and this board sets only
+ *     `buffer.size`, from kBusMqttBuffer below, so it is the same number the board's configuration uses.
+ * bus_mqtt_connect_size is that sum; a test in python/tests/test_bus_publish_in_chip_code.py reads the
+ * numbers out of the esp-mqtt source when it is installed, and cyd/src/bus_mqtt_build_selftest.cpp holds the sum at its
+ * boundary (a will that fits to the byte, and one byte more). */
+#ifdef QUALIA_DISPLAY
+static constexpr size_t kBusMqttBuffer = 4096;          /* structured states (contact arrays) */
+#elif defined(CXC_BUS_MQTT_BUFFER)
+static constexpr size_t kBusMqttBuffer = CXC_BUS_MQTT_BUFFER;   /* a build setting: a larger structured state */
+#else
+static constexpr size_t kBusMqttBuffer = 1024;
+#endif
+static constexpr size_t kMqttConnectFixed = 5;
+static constexpr size_t kMqttConnectVariable = 10;
+static constexpr size_t kMqttStringHead = 2;
+
+/* The bytes the CONNECT message takes in the client's buffer for a client id, a will (topic and message lengths) and a login
+ * (user name and password lengths; 0 for none). */
+inline size_t bus_mqtt_connect_size(size_t id_len, size_t will_topic_len, size_t will_msg_len, size_t user_len, size_t pass_len) {
+    size_t n = kMqttConnectFixed + kMqttConnectVariable + kMqttStringHead + id_len;
+    n += kMqttStringHead + will_topic_len + kMqttStringHead + will_msg_len;
+    if (user_len) n += kMqttStringHead + user_len;
+    if (pass_len) n += (user_len ? 0 : kMqttStringHead) + kMqttStringHead + pass_len;
+    return n;
+}
+
+/* The login esp-mqtt takes out of a broker URI (mqtt_client.c:1008-1016): the text between "//" and the first '@' of the
+ * authority, split at its first ':' into a user name and a password.  *user and *pass are their lengths (0 when there is none). */
+inline void bus_mqtt_uri_login(const char* uri, size_t* user, size_t* pass) {
+    *user = 0; *pass = 0;
+    const char* p = uri ? strstr(uri, "//") : nullptr;
+    if (!p) return;
+    p += 2;
+    const char* end = p + strcspn(p, "/?#");
+    const char* at = (const char*)memchr(p, '@', (size_t)(end - p));
+    if (!at) return;
+    const char* colon = (const char*)memchr(p, ':', (size_t)(at - p));
+    *user = (size_t)((colon ? colon : at) - p);
+    if (colon) *pass = (size_t)(at - colon - 1);
 }
 
 /* ---- is this text one whole JSON value ---- */

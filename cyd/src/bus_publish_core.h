@@ -5,6 +5,10 @@
  *
  * Port (what the transport gives this code):
  *   bool lock(); void unlock();         the publish lock; lock() is false when there is none yet (before start)
+ *   void count_lock(); void count_unlock();   a short guard of the refusal counter alone, which exists before start and is
+ *                                       never held across a call of the client (a spin guard or a critical section)
+ *   void login(size_t* user, size_t* pass);   the lengths of the user name and the password the client will connect with
+ *                                       (0 for none): they take room in the CONNECT message beside the will
  *   bool on_client_task();              true on the task that runs the MQTT client's event handler
  *   bool connected();                   the broker connection is up
  *   const char* client_id();            this board's id, the `src` of a message
@@ -21,8 +25,14 @@
  * publish may wait as long as the client waits on the network (its own documentation says up to 10 s), with the publish
  * lock held.  set_will() is for the task that calls start(), before it: it takes no lock.
  *
- * The counters below are written under the publish lock, or by the client's task alone, and read from any task.
- * Pure C++ (no ESP-IDF).
+ * A MESSAGE THAT BREAKS A RULE IS REFUSED AND COUNTED WHETHER OR NOT THE CLIENT IS STARTED OR CONNECTED.  The message is checked
+ * first (its rules, its text, its topic, its size) and the connection afterwards.  With the publish lock (after start) the check
+ * is a build into the one buffer; before start there is no lock and no shared buffer to write, so the message is measured with
+ * no buffer at all, from the id and the sequence number as they stand (nothing writes either before start).  The refusal counter
+ * is shared by every task that publishes, with or without the publish lock, so it is changed under count_lock() alone.
+ *
+ * The counters below are written under the publish lock, under count_lock(), or by the client's task alone, and read from any
+ * task.  Pure C++ (no ESP-IDF).
  */
 #ifndef BUS_PUBLISH_CORE_H
 #define BUS_PUBLISH_CORE_H
@@ -52,7 +62,7 @@ struct BusWillView {
     int retain = 1;
 };
 
-template <class Port, size_t kPayload, size_t kWill>
+template <class Port, size_t kPayload, size_t kWill, size_t kClientBuf = kBusMqttBuffer>
 class BusPublishCore {
 public:
     BusPublishCore(Port& port, const char* prefix, BusTextRefusals& refused) : port_(port), prefix_(prefix), refused_(refused) {}
@@ -60,11 +70,11 @@ public:
     BusPublishResult publish(const BusPublish& m) {
         BusPublishResult r;
         if constexpr (kPayload == 0) {
-            r.code = kBusPublishNoRoom;
+            refuse_code(kBusPublishNoRoom, 0, 0, r);       /* no room for a message in this build: a refusal like another, counted and said */
             return r;
         } else {
             if (port_.on_client_task()) return refuse_on_client_task();
-            if (!port_.lock()) { r.send = BusSend::NotConnected; return r; }   /* before start: no lock, no client */
+            if (!port_.lock()) { publish_unstarted(m, r); return r; }     /* before start: no lock, no client */
             publish_locked(m, r);
             port_.unlock();
             return r;
@@ -73,12 +83,14 @@ public:
 
     /* The will: a retained state, built now with `client_id` as its source.  False when it is refused (why->code says
      * why), and then the will set before stands as it was: the message, its topic and the client id are all found
-     * good and to fit before the first byte of the kept will is written. */
+     * good and to fit before the first byte of the kept will is written.  A will that does not fit the client's CONNECT
+     * message (kClientBuf, with the id, the topic and the login: bus_mqtt_connect_size) is refused too, because the client
+     * could never connect with it.  A refusal is counted (and its line is the caller's, when why->say). */
     bool set_will(const char* client_id, const BusPublish& m, BusPublishResult* why = nullptr) {
         BusPublishResult r;
         bool ok = false;
         if constexpr (kWill == 0) {
-            r.code = kBusPublishNoRoom;
+            refuse_code(kBusPublishNoRoom, 0, 0, r);
         } else if (started_) {
             r.code = kBusPublishWillStarted;
         } else if (m.type != BusMessageType::State || !m.retain) {
@@ -90,12 +102,22 @@ public:
         return ok;
     }
 
-    /* start() asks: false when a will was set for another client id (start() then refuses); true marks the core started. */
-    bool mark_started(const char* client_id) {
-        if (will_set_ && strcmp(will_id_, client_id ? client_id : "") != 0) return false;
+    /* May the client start with this id?  False when a will was set for another client id (start() then refuses). */
+    bool may_start(const char* client_id) const { return !will_set_ || strcmp(will_id_, client_id ? client_id : "") == 0; }
+
+    /* The core counts as started only once the client has really started: `bring_up` makes the client and starts it and says
+     * whether it did.  A start that is refused (another id) or fails leaves the core as it was: a will may still be set, and
+     * a second start tries again.  A start that succeeded is final: set_will is refused from then on, and a second start
+     * answers true and does not bring the client up again (the client is there, as bus_mqtt.cpp's mqtt_init answers). */
+    template <class F>
+    bool start_client(const char* client_id, F&& bring_up) {
+        if (started_) return true;
+        if (!may_start(client_id)) return false;
+        if (!bring_up()) return false;
         started_ = true;
         return true;
     }
+    bool started() const { return started_; }
 
     BusWillView will() const {
         BusWillView v;
@@ -129,15 +151,22 @@ private:
         return r;
     }
 
-    /* The will into its own buffers, once the message, the topic and the client id are all known to be good and to fit.
-     * A refusal is counted once, by the first part that fails (the message, the topic, then the client id). */
+    /* The will into its own buffers, once the message, the topic, the client id and the CONNECT message are all known to be good
+     * and to fit.  A refusal is counted once, by the first part that fails (the message, the topic, the client id, the connect). */
     bool set_will_whole(const char* client_id, const BusPublish& m, BusPublishResult& r) {
         const int np = bus_mqtt_publish_text(nullptr, 0, m, client_id, 0);          /* the length it needs; nothing is written */
         const int nt = np < 0 ? 0 : bus_mqtt_topic(nullptr, 0, prefix_, m.ns);
         if (!send_ok(np, kWill, nt, r)) return false;
         const size_t id_len = strlen(client_id);
         if (id_len >= sizeof will_id_) {
-            refuse((int)id_len + 1, sizeof will_id_ - 1, refused_.note(port_.now_us()), r);
+            refuse_code(kBusPublishNoRoom, (int)id_len + 1, sizeof will_id_ - 1, r);
+            return false;
+        }
+        size_t user = 0, pass = 0;
+        port_.login(&user, &pass);
+        const size_t need = bus_mqtt_connect_size(id_len, (size_t)nt, (size_t)np, user, pass);
+        if (need > kClientBuf) {
+            refuse_code(kBusPublishWillTooBig, (int)need, kClientBuf, r);
             return false;
         }
         bus_mqtt_publish_text(will_msg_, kWill, m, client_id, 0);
@@ -148,19 +177,38 @@ private:
         return true;
     }
 
+    /* count one refusal, under the counter's own guard: its line is due now (*say) and the total after it */
+    uint32_t note_refusal(bool* say) {
+        const int64_t now = port_.now_us();
+        port_.count_lock();
+        *say = refused_.note(now);
+        const uint32_t total = refused_.total;
+        port_.count_unlock();
+        return total;
+    }
+
     /* True when a message of np bytes fits payload_cap and a topic of nt bytes fits its own room; else r is filled and
      * the refusal is counted once. */
     bool send_ok(int np, size_t payload_cap, int nt, BusPublishResult& r) {
         int needed = 0; size_t room = 0; bool say = false;
-        if (bus_mqtt_send_ok(refused_, port_.now_us(), np, payload_cap, nt, kBusTopicCap, &needed, &room, &say)) return true;
-        refuse(needed, room, say, r);
+        const int64_t now = port_.now_us();
+        port_.count_lock();
+        const bool ok = bus_mqtt_send_ok(refused_, now, np, payload_cap, nt, kBusTopicCap, &needed, &room, &say);
+        const uint32_t total = refused_.total;
+        port_.count_unlock();
+        if (ok) return true;
+        r.send = BusSend::Refused;
+        r.needed = needed; r.room = room; r.say = say; r.total = total;
+        r.code = needed < 0 ? needed : kBusPublishNoRoom;
         return false;
     }
 
-    void refuse(int needed, size_t room, bool say, BusPublishResult& r) const {
+    /* a refusal with its own code (and the size it needed and the room it had, when it has them), counted once */
+    void refuse_code(int code, int needed, size_t room, BusPublishResult& r) {
+        bool say = false;
+        r.total = note_refusal(&say);
         r.send = BusSend::Refused;
-        r.needed = needed; r.room = room; r.say = say; r.total = refused_.total;
-        r.code = needed < 0 ? needed : kBusPublishNoRoom;
+        r.code = code; r.needed = needed; r.room = room; r.say = say;
     }
 
     /* the message and its topic into the buffers given; false (with r filled) when either is refused */
@@ -171,11 +219,21 @@ private:
         return send_ok(np, payload_cap, nt, r);
     }
 
+    /* Before start: there is no lock and no buffer to share, so the message is measured and not built; a message that breaks
+     * a rule is refused and counted as it is after start, and a good one is told NotConnected. */
+    void publish_unstarted(const BusPublish& m, BusPublishResult& r) {
+        const int np = bus_mqtt_publish_text(nullptr, 0, m, port_.client_id(), port_.seq_next());
+        const int nt = np < 0 ? 0 : bus_mqtt_topic(nullptr, 0, prefix_, m.ns);
+        if (!send_ok(np, kPayload, nt, r)) return;
+        r.send = BusSend::NotConnected;
+        not_connected_.fetch_add(1, std::memory_order_acq_rel);
+    }
+
     void publish_locked(const BusPublish& m, BusPublishResult& r) {
         if (!build(payload_, kPayload, topic_, m, port_.client_id(), port_.seq_next(), r)) return;
         if (!port_.connected()) {
             r.send = BusSend::NotConnected;
-            not_connected_.store(not_connected_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+            not_connected_.fetch_add(1, std::memory_order_acq_rel);
             return;
         }
         const int id = port_.client_send(topic_, payload_, bus_publish_qos(m), m.retain ? 1 : 0);

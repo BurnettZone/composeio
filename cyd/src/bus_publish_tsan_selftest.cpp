@@ -7,7 +7,10 @@
  *      task's own, the sequence numbers are consecutive in the order the client got the messages, and the counts add up;
  *   2. the client's task calls publish() from inside its handler while the other tasks publish: each such call is
  *      refused and counted, nothing waits, and the others' messages still all arrive;
- *   3. publish() before start (no lock) and with the client not connected, from several tasks at once.
+ *   3. publish() before start (no lock) and with the client not connected, from several tasks at once;
+ *   4. broken messages from several tasks at once, before start, after start with the client not connected and connected: each
+ *      is refused and counted, the total is exactly the number of calls (the counter is shared by tasks with and without
+ *      the publish lock, and has a guard of its own), and a good message is told what the connection says.
  * A deadlock would hang, so a watchdog thread ends the run with a failure after 30 seconds.
  *
  *   pio run -e native_bus_build_tsan && .pio/build/native_bus_build_tsan/program      Exit 0 = every check passed.
@@ -30,6 +33,7 @@ static thread_local bool tl_client_task = false;
 
 struct TsanPort {
     std::mutex pub;                       /* the publish lock */
+    std::mutex cnt;                       /* the refusal counter's guard: it exists before start, the publish lock does not */
     std::recursive_mutex api;             /* the client's own lock */
     std::atomic<bool> up{true};
     std::atomic<bool> lock_exists{true};
@@ -37,6 +41,9 @@ struct TsanPort {
     unsigned long seq = 0;                /* written only with the publish lock held */
     std::vector<std::string> got;         /* written only with the client's lock held */
 
+    void count_lock() { cnt.lock(); }
+    void count_unlock() { cnt.unlock(); }
+    void login(size_t* user, size_t* pass) { *user = 0; *pass = 0; }
     bool lock() { if (!lock_exists) return false; pub.lock(); return true; }
     void unlock() { pub.unlock(); }
     bool on_client_task() { return tl_client_task; }
@@ -151,11 +158,63 @@ int main() {
         port.lock_exists = true; port.up = false;
         std::atomic<int> not_handed2{0};
         publishers(core, kTasks, 500, not_handed2);
-        CHECK(not_handed2 == kTasks * 500 && core.not_connected() == (uint32_t)(kTasks * 500) && port.got.empty() && port.seq == 0);
+        CHECK(not_handed2 == kTasks * 500 && core.not_connected() == (uint32_t)(2 * kTasks * 500) && port.got.empty() && port.seq == 0);   /* before start counts too */
         port.up = true;
         std::atomic<int> not_handed3{0};
         publishers(core, kTasks, 500, not_handed3);
         CHECK(not_handed3 == 0 && port.got.size() == (size_t)(kTasks * 500));
+    }
+
+    /* 4. broken messages from several tasks at once: refused and counted, started or not, connected or not */
+    for (int started = 0; started < 2; started++) {
+        for (int connected = 0; connected < 2; connected++) {
+            TsanPort port; BusTextRefusals refused; Core core(port, "composeio", refused);
+            port.lock_exists = started != 0; port.up = connected != 0;
+            const int each = 1500;
+            std::atomic<int> answered_refused{0}, wrong_code{0}, said{0};
+            std::vector<std::thread> ts;
+            for (int t = 0; t < kTasks; t++) {
+                ts.emplace_back([&, t] {
+                    for (int i = 0; i < each; i++) {
+                        BusPublish m;
+                        m.ns = (i % 2) ? "t/#" : "t/x";
+                        m.val_json = (i % 2) ? "1" : "{\"a\":1,}";                   /* a wildcard in the name, a broken value */
+                        const BusPublishResult r = core.publish(m);
+                        if (r.send == BusSend::Refused) ++answered_refused;
+                        if (r.code != ((i % 2) ? kBusTopicWildcard : kBusPublishBadValue)) ++wrong_code;
+                        if (r.say) ++said;
+                        (void)t;
+                    }
+                });
+            }
+            for (auto& th : ts) th.join();
+            CHECK(answered_refused == kTasks * each && wrong_code == 0);
+            CHECK(refused.total == (uint32_t)(kTasks * each));                           /* none lost, none counted twice */
+            CHECK(said >= 1 && said <= 1 + (kTasks * each) / 10000);                     /* the clock runs 1000 us a call: a line each 10 s */
+            CHECK(core.not_connected() == 0 && core.handed() == 0 && port.got.empty() && port.seq == 0);
+        }
+    }
+
+    /* 5. no room for a message in this build: every call is a counted refusal, from every task */
+    {
+        TsanPort port; BusTextRefusals refused;
+        BusPublishCore<TsanPort, 0, 256> core(port, "composeio", refused);
+        const int each = 1500;
+        std::atomic<int> answered{0}, wrong{0};
+        std::vector<std::thread> ts;
+        for (int t = 0; t < kTasks; t++) {
+            ts.emplace_back([&] {
+                for (int i = 0; i < each; i++) {
+                    BusPublish m;
+                    m.ns = "t/x";
+                    const BusPublishResult r = core.publish(m);
+                    if (r.send == BusSend::Refused) ++answered;
+                    if (r.code != kBusPublishNoRoom) ++wrong;
+                }
+            });
+        }
+        for (auto& th : ts) th.join();
+        CHECK(answered == kTasks * each && wrong == 0 && refused.total == (uint32_t)(kTasks * each));
     }
     printf("%d checks, %d failed\n", (int)g_checks, (int)g_fail);
     return g_fail ? 1 : 0;

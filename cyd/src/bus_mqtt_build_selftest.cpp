@@ -1,16 +1,19 @@
 /*
  * bus_mqtt_build_selftest.cpp -- what a board publishes with BusTransport::publish, and the will (env native_bus_build).
  *
- * Four things are checked here.  (1) The message of each corpus case (cyd/test/bus_build_corpus_generated.h, written by
+ * What is checked here.  (1) The message of each corpus case (cyd/test/bus_build_corpus_generated.h, written by
  * python/scripts/gen_bus_build_corpus_header.py with Python's own json writer and reader) is built byte for byte, and
  * fits its buffer at the exact size and not one byte below.  (2) The JSON recogniser takes and refuses the texts Python's
  * json.loads takes and refuses, except the texts of the board's own rules, each held by a case.  (3) The rules of a
  * publish: each way to break one is refused with its own code, and publish answers Refused, NotConnected,
  * ClientDeclined or Handed.  (4) The will: a stand-in broker keeps the will and the retained state, and the caller's own
- * publish after a connect replaces what the will left.
+ * publish after a connect replaces what the will left; a refused will leaves the one before it alone.  (6) A broken
+ * message is refused and counted whether or not the client is started or connected.  (7) A will that does not fit the
+ * client's CONNECT message is refused, at its edge to the byte.  (8) The core counts as started once the client really
+ * started.  (9) A build with only the will setting refuses a publish and counts it.  (10) What the board writes is read
+ * by the board's reader, and what Python writes too (nested src, type, ns and scope in val and in data).
  *
  *   pio run -e native_bus_build && .pio/build/native_bus_build/program      Exit 0 = every check passed.
- * (5) What the board writes is read by the board's reader, and what Python writes too (nested src, type, ns and scope in val and data).
  * The two tasks of publish (the client's own task and the others) are in bus_publish_tsan_selftest.cpp.
  */
 #include "bus_mqtt_build.h"
@@ -176,7 +179,7 @@ static void rules() {
     /* every refusal has words */
     for (int c : {kBusPublishBadValue, kBusPublishBadData, kBusPublishBadType, kBusPublishBadName, kBusPublishBadEvt, kBusPublishRetainEvent,
                   kBusPublishMisplaced, kBusPublishExpiryUnretained, kBusPublishFromClientTask, kBusPublishWillShape, kBusPublishWillStarted,
-                  kBusPublishNoRoom, kBusJsonInvalidText, kBusTopicWildcard})
+                  kBusPublishNoRoom, kBusPublishWillTooBig, kBusJsonInvalidText, kBusTopicWildcard})
         CHECK(std::string(bus_publish_why(c)) != "refused");
 }
 
@@ -207,6 +210,10 @@ struct HostPort {
     unsigned long seq = 0;
     int64_t now = 1000000;
     int sends = 0, lock_calls = 0;
+    size_t user_len = 0, pass_len = 0;                 /* the login the client will connect with */
+    void count_lock() {}                               /* one task: nothing to guard (native_bus_build_tsan holds the guard to account) */
+    void count_unlock() {}
+    void login(size_t* user, size_t* pass) { *user = user_len; *pass = pass_len; }
     bool lock() { lock_calls++; if (!has_lock) return false; locked = true; return true; }
     void unlock() { locked = false; }
     bool on_client_task() { return on_task; }
@@ -357,8 +364,8 @@ static void the_will() {
     CHECK(w.msg && std::string(w.msg, (size_t)w.msg_len) == status_msg("{\"state\":\"offline\"}", 0, false));      /* built by the same builder: src is the client id, seq 0 */
     CHECK(w.msg_len == (int)strlen(w.msg));
     /* a will for another client id makes start refuse */
-    CHECK(!core.mark_started("another") );
-    CHECK(core.mark_started("iwbox"));
+    CHECK(!core.start_client("another", [] { return true; }) && !core.started());
+    CHECK(core.start_client("iwbox", [] { return true; }) && core.started());
     /* after start a will is refused and the one kept stays */
     CHECK(!core.set_will("iwbox", will_of("{\"state\":\"gone\"}"), &why) && why.code == kBusPublishWillStarted);
     CHECK(std::string(core.will().msg, (size_t)core.will().msg_len) == status_msg("{\"state\":\"offline\"}", 0, false));
@@ -472,13 +479,13 @@ static void a_refused_will_leaves_the_first_alone() {
         CHECK(first.same(after));
         CHECK(first.set && first.len == (int)strlen(core.will().msg));
         CHECK(refused.total == counted + (b.counted ? 1u : 0u));                   /* one refusal counts once */
-        CHECK(core.mark_started("iwbox") && !core.mark_started("another"));          /* the first client id still stands */
+        CHECK(core.may_start("iwbox") && !core.may_start("another"));          /* the first client id still stands */
     }
     /* a refusal as the very first call leaves no will, and start() takes any id */
     for (Bad& b : bad) {
         HostPort port; BusTextRefusals refused;
         Core core(port, "composeio", refused);
-        CHECK(!core.set_will(b.id, b.m) && core.will().topic == nullptr && core.mark_started("another"));
+        CHECK(!core.set_will(b.id, b.m) && core.will().topic == nullptr && core.may_start("another"));
     }
     /* a second good will replaces the first whole, with its id */
     HostPort port; BusTextRefusals refused;
@@ -490,12 +497,194 @@ static void a_refused_will_leaves_the_first_alone() {
     char want[512];
     bus_mqtt_publish_text(want, sizeof want, second, "second", 0);
     CHECK(v.topic && std::string(v.topic) == "composeio/global/other/place/status" && std::string(v.msg, (size_t)v.msg_len) == want);
-    CHECK(v.msg_len == (int)strlen(want) && !core.mark_started("iwbox") && core.mark_started("second"));
+    CHECK(v.msg_len == (int)strlen(want) && !core.may_start("iwbox") && core.may_start("second"));
     /* a client id of 31 bytes fits will_id_ and is kept whole */
     HostPort port2; BusTextRefusals refused2;
     Core core2(port2, "composeio", refused2);
     const std::string id31(31, 'k');
-    CHECK(core2.set_will(id31.c_str(), will_of("{\"state\":\"x\"}")) && core2.mark_started(id31.c_str()));
+    CHECK(core2.set_will(id31.c_str(), will_of("{\"state\":\"x\"}")) && core2.may_start(id31.c_str()));
+}
+
+/* ---- 6. a broken message is refused and counted whether or not the client is started or connected ---- */
+static void a_broken_message_is_refused_before_the_connection() {
+    const std::string too_big = "\"" + std::string(600, 'x') + "\"";            /* the message needs more than the 512 bytes of the buffer */
+    struct Broken { const char* what; BusPublish m; int code; };
+    BusPublish retained_event = ev("a/b"); retained_event.retain = true;
+    BusPublish wrong_age = st(); wrong_age.expiry_s = 90;
+    const std::vector<Broken> broken = {
+        {"broken value", st("a/b", "{\"a\":1,}"), kBusPublishBadValue},
+        {"name with #", st("a/#", "1"), kBusTopicWildcard},
+        {"name with +", st("a/+/b", "1"), kBusTopicWildcard},
+        {"no name", st(nullptr), kBusPublishBadName},
+        {"empty name", st("", "1"), kBusPublishBadName},
+        {"name not UTF-8", st("a/\xff", "1"), kBusJsonInvalidText},
+        {"event with retain", retained_event, kBusPublishRetainEvent},
+        {"age on a state that is not retained", wrong_age, kBusPublishExpiryUnretained},
+        {"message over the buffer", st("a/b", too_big.c_str()), kBusPublishNoRoom},
+    };
+    for (int started = 0; started < 2; started++) {
+        for (int connected = 0; connected < 2; connected++) {
+            HostPort port; BusTextRefusals refused;
+            port.has_lock = started != 0; port.is_connected = connected != 0;
+            Core core(port, "composeio", refused);
+            uint32_t n = 0;
+            for (const Broken& b : broken) {
+                const BusPublishResult r = core.publish(b.m);
+                n++;
+                const bool ok = r.send == BusSend::Refused && r.code == b.code && r.total == n && refused.total == n;
+                if (!ok) printf("  started %d connected %d: %s: send %d code %d total %u (want code %d total %u)\n", started, connected, b.what,
+                                (int)r.send, r.code, (unsigned)r.total, b.code, (unsigned)n);
+                CHECK(ok);
+                CHECK(port.sends == 0 && port.seq == 0 && core.not_connected() == 0 && core.handed() == 0 && !port.locked);
+            }
+            CHECK(refused.total == broken.size());
+            /* a good message: the connection decides, and it is not counted as a refusal */
+            const BusPublishResult g = core.publish(st());
+            CHECK(refused.total == broken.size());
+            if (started && connected) CHECK(g.send == BusSend::Handed && port.sends == 1);
+            else CHECK(g.send == BusSend::NotConnected && core.not_connected() == 1 && port.sends == 0);
+        }
+    }
+    /* the line is due for the first refusal, and again 10 s on, started or not */
+    for (int started = 0; started < 2; started++) {
+        HostPort port; BusTextRefusals refused;
+        port.has_lock = started != 0;
+        Core core(port, "composeio", refused);
+        CHECK(core.publish(st("a/b", "{")).say);
+        CHECK(!core.publish(st("a/b", "{")).say);
+        port.now += kBusRefusalLogIntervalUs;
+        CHECK(core.publish(st("a/b", "{")).say && refused.total == 3);
+    }
+    /* before start the size is measured with the id and the sequence number of the port: one byte over the room is refused too */
+    HostPort port; port.has_lock = false; BusTextRefusals refused;
+    typedef BusPublishCore<HostPort, 160, 0> Small;
+    Small core(port, "composeio", refused);
+    char out[512];
+    const int base = bus_mqtt_publish_text(out, sizeof out, st("a/b", "\"\""), "iwbox", 1);
+    const std::string fits = "\"" + std::string(159 - (size_t)base, 'x') + "\"", over = "\"" + std::string(160 - (size_t)base, 'x') + "\"";
+    CHECK(core.publish(st("a/b", fits.c_str())).send == BusSend::NotConnected && refused.total == 0);
+    const BusPublishResult r = core.publish(st("a/b", over.c_str()));
+    CHECK(r.send == BusSend::Refused && r.needed == 160 && r.room == 159 && refused.total == 1);
+}
+
+/* ---- 7. a will that does not fit the CONNECT message is refused ---- */
+static void a_will_that_does_not_fit_the_connect_message() {
+    /* the room is the client's buffer: this Core has 300 bytes of it, and 600 of will */
+    typedef BusPublishCore<HostPort, 512, 600, 300> Tight;
+    const std::string id = "iwbox";
+    const std::string topic = "composeio/global/print_services/imagewriter/status";
+    char out[1024];
+    const int base = bus_mqtt_publish_text(out, sizeof out, will_of("\"\""), id.c_str(), 0);       /* the message with an empty text */
+    struct Login { size_t user, pass; };
+    for (Login lg : {Login{0, 0}, Login{4, 0}, Login{0, 6}, Login{4, 6}}) {
+        /* the sum written out: 5 (fixed header) + 10 (variable header, 3.1.1) + 2 + the client id + 2 + the topic + 2 + the message,
+         * and 2 + the user name, and 2 + the password (and 2 more for an empty user name before a password) */
+        const size_t login = (lg.user ? 2 + lg.user : 0) + (lg.pass ? (lg.user ? 0 : 2) + 2 + lg.pass : 0);
+        const size_t fixed = 5 + 10 + 2 + id.size() + 2 + topic.size() + 2 + login;
+        for (size_t target : {(size_t)299, (size_t)300, (size_t)301}) {
+            const size_t msg_len = target - fixed;
+            const std::string val = "\"" + std::string(msg_len - (size_t)base, 'x') + "\"";
+            HostPort port; port.user_len = lg.user; port.pass_len = lg.pass;
+            BusTextRefusals refused;
+            Tight core(port, "composeio", refused);
+            BusPublishResult why;
+            const bool ok = core.set_will(id.c_str(), will_of(val.c_str()), &why);
+            if (ok != (target <= 300)) printf("  login %zu/%zu, connect message of %zu bytes: %s\n", lg.user, lg.pass, target, ok ? "accepted" : "refused");
+            CHECK(ok == (target <= 300));
+            if (ok) {
+                CHECK(core.will().msg_len == (int)msg_len && refused.total == 0);
+            } else {
+                CHECK(why.send == BusSend::Refused && why.code == kBusPublishWillTooBig && why.needed == 301 && why.room == 300);
+                CHECK(refused.total == 1 && why.total == 1 && why.say && core.will().topic == nullptr);
+            }
+            CHECK(bus_mqtt_connect_size(id.size(), topic.size(), msg_len, lg.user, lg.pass) == target);
+        }
+    }
+    /* a refused will leaves the will before it alone, and counts once */
+    {
+        HostPort port; BusTextRefusals refused;
+        Tight core(port, "composeio", refused);
+        CHECK(core.set_will(id.c_str(), will_of("{\"state\":\"offline\"}")));
+        const WillSnap first(core);
+        const std::string big = "\"" + std::string(400, 'x') + "\"";
+        BusPublishResult why;
+        CHECK(!core.set_will(id.c_str(), will_of(big.c_str()), &why) && why.code == kBusPublishWillTooBig);
+        CHECK(first.same(WillSnap(core)) && refused.total == 1);
+    }
+    /* the build's own buffer: a will of the biggest size that fits it, and one byte more (no number written here) */
+    typedef BusPublishCore<HostPort, 512, kBusMqttBuffer + 512> Wide;
+    const size_t fixed = 5 + 10 + 2 + id.size() + 2 + topic.size() + 2;
+    const std::string fits = "\"" + std::string(kBusMqttBuffer - fixed - (size_t)base, 'x') + "\"";
+    const std::string over = "\"" + std::string(kBusMqttBuffer + 1 - fixed - (size_t)base, 'x') + "\"";
+    HostPort port; BusTextRefusals refused;
+    Wide core(port, "composeio", refused);
+    BusPublishResult why;
+    CHECK(!core.set_will(id.c_str(), will_of(over.c_str()), &why) && why.code == kBusPublishWillTooBig && why.needed == (int)kBusMqttBuffer + 1 && why.room == kBusMqttBuffer);
+    CHECK(core.set_will(id.c_str(), will_of(fits.c_str()), &why) && refused.total == 1);
+    /* the room of a message in the will buffer is still its own limit, and counts before the connect message is looked at */
+    typedef BusPublishCore<HostPort, 512, 120, 4096> RoomyClient;
+    HostPort port3; BusTextRefusals refused3;
+    RoomyClient core3(port3, "composeio", refused3);
+    CHECK(!core3.set_will(id.c_str(), will_of(std::string("\"" + std::string(200, 'x') + "\"").c_str()), &why) && why.code == kBusPublishNoRoom && refused3.total == 1);
+    /* the login of a broker address: what esp-mqtt takes out of it (mqtt_client.c:1008-1016) */
+    size_t u = 9, pw = 9;
+    bus_mqtt_uri_login("mqtt://192.0.2.7:1883", &u, &pw); CHECK(u == 0 && pw == 0);
+    bus_mqtt_uri_login("mqtt://user:secret@192.0.2.7:1883", &u, &pw); CHECK(u == 4 && pw == 6);
+    bus_mqtt_uri_login("mqtt://user@192.0.2.7", &u, &pw); CHECK(u == 4 && pw == 0);
+    bus_mqtt_uri_login("mqtt://user@192.0.2.7:1883", &u, &pw); CHECK(u == 4 && pw == 0);                  /* the colon of a port is not a password's */
+    bus_mqtt_uri_login("mqtt://192.0.2.7:1883/x:y@z", &u, &pw); CHECK(u == 0 && pw == 0);
+    bus_mqtt_uri_login("mqtt://:pw@192.0.2.7", &u, &pw); CHECK(u == 0 && pw == 2);
+    bus_mqtt_uri_login("mqtt://192.0.2.7/path@x", &u, &pw); CHECK(u == 0 && pw == 0);          /* an @ past the authority is not a login */
+    bus_mqtt_uri_login("192.0.2.7", &u, &pw); CHECK(u == 0 && pw == 0);
+    bus_mqtt_uri_login(nullptr, &u, &pw); CHECK(u == 0 && pw == 0);
+}
+
+/* ---- 8. the core is started once the client really started ---- */
+static void the_core_is_started_when_the_client_is() {
+    HostPort port; BusTextRefusals refused;
+    Core core(port, "composeio", refused);
+    BusPublishResult why;
+    CHECK(core.set_will("iwbox", will_of("{\"state\":\"offline\"}")));
+    int calls = 0;
+    /* a start that fails: the core is not started, a will may still be set, and a second start tries again */
+    CHECK(!core.start_client("iwbox", [&] { calls++; return false; }) && calls == 1 && !core.started());
+    CHECK(core.set_will("iwbox", will_of("{\"state\":\"gone\"}"), &why));
+    CHECK(core.will().msg && std::string(core.will().msg).find("gone") != std::string::npos);
+    /* a start for another client id than the will's is refused before the client is made */
+    CHECK(!core.start_client("another", [&] { calls++; return true; }) && calls == 1 && !core.started());
+    /* the second start works */
+    CHECK(core.start_client("iwbox", [&] { calls++; return true; }) && calls == 2 && core.started());
+    /* from then on a will is refused and the one kept stays */
+    CHECK(!core.set_will("iwbox", will_of("{\"state\":\"late\"}"), &why) && why.code == kBusPublishWillStarted);
+    CHECK(std::string(core.will().msg).find("gone") != std::string::npos);
+    /* a second start after a good one answers true and does not bring the client up again */
+    CHECK(core.start_client("iwbox", [&] { calls++; return false; }) && calls == 2);
+    CHECK(core.start_client("another", [&] { calls++; return false; }) && calls == 2);
+    /* a core with no will starts and stays startable on failure the same way */
+    HostPort port2; BusTextRefusals refused2;
+    Core bare(port2, "composeio", refused2);
+    CHECK(!bare.start_client("x", [] { return false; }) && !bare.started() && bare.set_will("x", will_of("{\"state\":\"o\"}")));
+}
+
+/* ---- 9. a build with only the will setting: publish() has no room, and says so ---- */
+static void publish_with_only_the_will_setting() {
+    HostPort port; BusTextRefusals refused;
+    BusPublishCore<HostPort, 0, 256> core(port, "composeio", refused);
+    BusPublishResult r = core.publish(st());
+    CHECK(r.send == BusSend::Refused && r.code == kBusPublishNoRoom && r.say && r.total == 1 && refused.total == 1);
+    CHECK(port.lock_calls == 0 && port.sends == 0);
+    r = core.publish(st());
+    CHECK(r.send == BusSend::Refused && !r.say && r.total == 2 && refused.total == 2);        /* counted, the line once in 10 s */
+    port.now += kBusRefusalLogIntervalUs;
+    CHECK(core.publish(st()).say && refused.total == 3);
+    /* the will works beside it */
+    CHECK(core.set_will("iwbox", will_of("{\"state\":\"offline\"}")) && core.will().retain == 1 && core.will().qos == 1);
+    /* and the other way: no will setting, a refused will is counted and said too */
+    BusPublishCore<HostPort, 512, 0> nowill(port, "composeio", refused);
+    BusPublishResult why;
+    const uint32_t before = refused.total;
+    port.now += kBusRefusalLogIntervalUs;
+    CHECK(!nowill.set_will("iwbox", will_of("{\"state\":\"offline\"}"), &why) && why.code == kBusPublishNoRoom && why.say && refused.total == before + 1);
 }
 
 /* ---- 10. what the board writes, read by the board: the reader takes the message's own src, type, ns and scope ----
@@ -623,6 +812,10 @@ int main() {
     the_will();
     will_edge();
     a_refused_will_leaves_the_first_alone();
+    a_broken_message_is_refused_before_the_connection();
+    a_will_that_does_not_fit_the_connect_message();
+    the_core_is_started_when_the_client_is();
+    publish_with_only_the_will_setting();
     the_board_reads_what_the_board_writes();
     the_board_reads_what_python_writes();
     printf("%d checks, %d failed\n", g_checks, g_fail);
