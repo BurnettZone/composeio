@@ -11,9 +11,7 @@ GC9B72 panel init table (include/round_s3_gc9b72_init.h)
       says "MIT AND BSD-2-Clause"; the other sections of that file belong to code this repository does not use)
     - xboot/xstar, file LICENSE at that commit
 
-  The xstar file also gives an e-mail address of its author on the copyright line, and a telephone number and a
-  messaging account on two lines under it.  They are not part of the permission text and are left out here; the
-  author's name is kept.
+  The contact lines under the copyright line of the xboot/xstar licence file are not copied here; the rest of that text is.
 
 ------------------------------------------------------------------------------------------------------------------
 LovyanGFX (https://github.com/lovyan03/LovyanGFX, 1.3.1)
@@ -53,7 +51,7 @@ xboot/xstar (https://github.com/xboot/xstar, commit bd51ce0ce0e6350fdb76ccdaed36
 
 MIT License
 
-Copyright(c) Jianjun Jiang
+Copyright(c) Jianjun Jiang <8192542@qq.com>
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
