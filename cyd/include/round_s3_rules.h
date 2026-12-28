@@ -9,8 +9,8 @@
  *   - which bands are valid, where a frame starts and ends
  *   - the backlight limit and the duty it maps to
  *   - how a tearing-effect line is judged present
+ *   - when the panel may be pushed to at all, and how sent and finished transfers are counted
  *   - the Wi-Fi driver buffer counts for a chip with and without PSRAM
- *   - the access point to prefer when several carry the same network name
  *   - the settings a build may not leave empty
  *
  * What only the board can show (colours, clipping at the rim, tearing, the backlight itself) is in
@@ -126,6 +126,30 @@ constexpr bool init_table_ok(const uint8_t* t, size_t len, size_t max_args) {
     }
 }
 
+/* ---- when a push may happen, and the count of transfers -------------------------------------------------------------- */
+
+/* The board pushes pixels only when every step it relies on worked: the panel start-up (`ready`: pins set, SPI device added,
+ * init table sent), both bounce buffers (`buffers`), and the SPI queue (`link_ok`: no queue or result call has failed).  If
+ * any one is missing a band is dropped at once: nothing is copied, queued or waited for, and a frame start or end waits for
+ * nothing.  The firmware logs the first failure; the picture then does not update, but the device keeps running. */
+constexpr bool push_allowed(bool ready, bool buffers, bool link_ok) { return ready && buffers && link_ok; }
+
+/* Transfers handed to the SPI driver and transfers it has handed back.  A transfer counts as sent only when the driver
+ * accepted it, and as finished only when its result was returned; if a refused transfer were counted, the board would wait
+ * for ever for a result that never comes, and if an unreturned one were counted, a buffer could be reused while the DMA still
+ * reads it.  The counters may wrap round (about 2^32 transfers), so they are only ever compared as differences. */
+struct SendCount { uint32_t sent; uint32_t reaped; };
+
+constexpr SendCount after_queue(SendCount c, bool accepted) { return accepted ? SendCount{c.sent + 1, c.reaped} : c; }
+constexpr SendCount after_reap(SendCount c, bool returned) { return returned ? SendCount{c.sent, c.reaped + 1} : c; }
+constexpr uint32_t in_flight(SendCount c) { return c.sent - c.reaped; }
+constexpr bool all_done(SendCount c) { return c.sent == c.reaped; }
+/* A queue slot is free when fewer than `slots` transfers are in flight. */
+constexpr bool slot_free(SendCount c, uint32_t slots) { return in_flight(c) < slots; }
+/* A bounce buffer may be refilled once the transfer that last used it (its number in the sent count, 0 for never used) has
+ * been returned.  The difference is read as signed so that it still holds after the counters wrap. */
+constexpr bool buffer_free(SendCount c, uint32_t last_use) { return static_cast<int32_t>(c.reaped - last_use) >= 0; }
+
 /* ---- backlight ---------------------------------------------------------------------------------------------------- */
 
 /* The duty (0..255, 8 bit PWM) for a requested brightness: the request, but never above the limit. */
@@ -162,28 +186,6 @@ constexpr WifiBuffers wifi_buffers(bool psram) {
 
 /* The driver refuses a block-ack window larger than its dynamic receive buffers. */
 constexpr bool wifi_buffers_ok(const WifiBuffers& b) { return b.static_rx > 0 && b.rx_ba_win <= b.dynamic_rx; }
-
-/* ---- access point choice ------------------------------------------------------------------------------------------ */
-
-struct ApRecord { const char* ssid; int rssi_dbm; };
-
-constexpr bool same_text(const char* a, const char* b) {
-    while (*a && *a == *b) { ++a; ++b; }
-    return *a == *b;
-}
-
-/* Of the access points a scan found, the one to join: among those with the wanted network name, the strongest signal
- * (the highest dBm); the first listed wins a tie.  A reading of 0 dBm or more is no reading and is skipped.  Returns the
- * index, or -1 when none fits.  The firmware leaves the choice to the Wi-Fi driver, told to scan every channel and sort by
- * signal (wifi.cpp, CXC_WIFI_CONNECT_STRONGEST); this is the rule that setting has to follow. */
-constexpr int strongest_ap(const ApRecord* aps, size_t n, const char* ssid) {
-    int best = -1;
-    for (size_t i = 0; i < n; ++i) {
-        if (!same_text(aps[i].ssid, ssid) || aps[i].rssi_dbm >= 0) continue;
-        if (best < 0 || aps[i].rssi_dbm > aps[best].rssi_dbm) best = static_cast<int>(i);
-    }
-    return best;
-}
 
 /* ---- settings a build may not leave empty ------------------------------------------------------------------------- */
 

@@ -132,18 +132,43 @@ static void test_wifi_buffers() {
     CHECK(wifi_buffers_ok(WifiBuffers{4, 8, 8, 8}));
 }
 
-/* ---- the strongest access point of the wanted network ---- */
-static void test_strongest_ap() {
-    const ApRecord aps[] = {{"home", -80}, {"other", -30}, {"home", -45}, {"home", -45}, {"home", -60}, {"hom", -20}, {"home", 0}};
-    CHECK(strongest_ap(aps, 7, "home") == 2);                             /* -45 beats -80 and -60; first of a tie; "other" is another network */
-    CHECK(strongest_ap(aps, 7, "other") == 1);
-    CHECK(strongest_ap(aps, 7, "hom") == 5);                              /* the whole name must match */
-    CHECK(strongest_ap(aps, 7, "none") == -1 && strongest_ap(aps, 0, "home") == -1);
-    const ApRecord weak[] = {{"home", -91}, {"home", -89}};
-    CHECK(strongest_ap(weak, 2, "home") == 1);                            /* -89 is stronger than -91 */
-    const ApRecord nreading[] = {{"home", 0}, {"home", 12}};
-    CHECK(strongest_ap(nreading, 2, "home") == -1);                       /* 0 or positive is no reading */
-    CHECK(strongest_ap(aps, 7, "") == -1);
+/* ---- when a push may happen, and the count of transfers ---- */
+static void test_push_gate() {
+    for (int m = 0; m < 8; ++m) {
+        const bool r = m & 1, b = m & 2, l = m & 4;
+        CHECK(push_allowed(r, b, l) == (m == 7));                         /* any one missing: no push */
+    }
+    CHECK(push_allowed(true, true, true) && !push_allowed(true, false, true) && !push_allowed(false, true, true) &&
+          !push_allowed(true, true, false));
+}
+
+static void test_send_count() {
+    SendCount c = {0, 0};
+    CHECK(all_done(c) && in_flight(c) == 0 && slot_free(c, 16));
+    c = after_queue(c, true);
+    CHECK(c.sent == 1 && c.reaped == 0 && in_flight(c) == 1 && !all_done(c));
+    c = after_queue(c, false);                                            /* refused: not counted, so nothing waits for it */
+    CHECK(c.sent == 1 && in_flight(c) == 1);
+    c = after_reap(c, false);                                             /* a result that did not come back: not counted */
+    CHECK(c.reaped == 0 && in_flight(c) == 1);
+    c = after_reap(c, true);
+    CHECK(c.reaped == 1 && all_done(c));
+    SendCount only_refused = {0, 0};
+    for (int i = 0; i < 40; ++i) only_refused = after_queue(only_refused, false);
+    CHECK(all_done(only_refused) && slot_free(only_refused, 16));         /* a queue that refuses everything never fills up */
+    /* slots */
+    SendCount f = {16, 0};
+    CHECK(!slot_free(f, 16) && slot_free(after_reap(f, true), 16) && !slot_free(SendCount{17, 1}, 16) && slot_free(SendCount{17, 2}, 16));
+    /* a bounce buffer: free when the transfer that last used it has come back */
+    CHECK(buffer_free(SendCount{0, 0}, 0));                               /* never used */
+    CHECK(!buffer_free(SendCount{5, 4}, 5) && buffer_free(SendCount{5, 5}, 5) && buffer_free(SendCount{9, 6}, 5));
+    /* the counters wrap: the same answers just before and after 2^32 */
+    CHECK(!buffer_free(SendCount{3, 0xFFFFFFFEu}, 2));                    /* use number 2 (after the wrap) is still in flight */
+    CHECK(buffer_free(SendCount{3, 2}, 2) && buffer_free(SendCount{3, 3}, 2));
+    CHECK(buffer_free(SendCount{0xFFFFFFFFu, 0xFFFFFFFFu}, 0xFFFFFFFEu));
+    CHECK(in_flight(SendCount{2, 0xFFFFFFFEu}) == 4 && !slot_free(SendCount{2, 0xFFFFFFF2u}, 16) && slot_free(SendCount{2, 0xFFFFFFF3u}, 16));
+    CHECK(after_queue(SendCount{0xFFFFFFFFu, 0xFFFFFFF0u}, true).sent == 0 && in_flight(after_queue(SendCount{0xFFFFFFFFu, 0xFFFFFFF0u}, true)) == 16);
+    CHECK(after_reap(SendCount{1, 0xFFFFFFFFu}, true).reaped == 0 && all_done(SendCount{0, 0xFFFFFFFFu}) == false);
 }
 
 /* ---- settings ---- */
@@ -199,7 +224,7 @@ static void test_init_table() {
 
 int main() {
     test_row_spans(); test_band_windows(); test_bands(); test_copy_order(); test_backlight(); test_te();
-    test_wifi_buffers(); test_strongest_ap(); test_settings(); test_init_table();
+    test_wifi_buffers(); test_push_gate(); test_send_count(); test_settings(); test_init_table();
     printf(fails ? "round_s3_rules: %d FAILED\n" : "round_s3_rules: all pass\n", fails);
     return fails ? 1 : 0;
 }
