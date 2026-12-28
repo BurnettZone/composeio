@@ -504,8 +504,13 @@ static uint32_t measure_hatch_hold(void) {
  *    boot would read the same trial again, or (once the revert has begun) the previous binding.  It says so once and tries
  *    again every 30 seconds, on the binding it is running; a record that is gone altogether has nothing to store and
  *    restarts as before.  A revert that has begun to store finishes before a confirm that arrives meanwhile can take the flag.
- *    A stored revert ends the trial (s_trial_active) under the flag, before it is given back: a proof that arrives after it,
- *    before the answer or during the restart's delay, finds no trial. */
+ *    A stored revert ends the trial (s_trial_active) under the flag: a proof that arrives after it finds no trial.
+ *  - the flag is NOT given back when a restart follows (a revert that was stored, or whose record is gone): a command taken
+ *    between the answer and the restart (which waits 50 ms on a board) would start to store, and the restart could land inside
+ *    its store: the tier would have no `state` key, and the board, which said "reverted", would boot the compiled address
+ *    instead of the binding before.  With the flag held that command is answered `busy`, writes nothing, and the next boot is
+ *    what the answer said.  (The command path holds the flag over its own restart the same way.)  The flag is given back
+ *    on every way out that does not restart: no trial left (confirmed meanwhile), or a store that failed (tried again). */
 static void revert_callback(void*) {
     if (s_trial_proven.load()) return;   /* both planes held: the revert does nothing, whatever the store did */
     if (s_cmd_busy.exchange(true)) {
@@ -537,7 +542,7 @@ static void revert_callback(void*) {
          * then "confirmed", and the next boot would start the trial again.  Read and written under the flag. */
         if (stored) s_trial_active = false;
     }
-    s_cmd_busy.store(false);
+    if (!trial || !stored) s_cmd_busy.store(false);   /* held when a restart follows: see above */
     if (!trial) return;   /* confirmed after all: this call was already on its way */
     if (!stored) {
         ESP_LOGE(TAG, "the revert of '%s' could not be stored — NOT restarting, trying again", s_active.name);
@@ -555,6 +560,7 @@ static void revert_callback(void*) {
             s_publish(s_ns_status, msg);
     }
     s_reboot();
+    s_cmd_busy.store(false);   /* the restart does not return on a chip; on the host test it does, and the flag is the command path's */
 }
 
 void bus_binding_boot_init(const char* device_id, uint32_t confirm_window_s) {

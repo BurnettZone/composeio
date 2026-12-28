@@ -7,7 +7,7 @@
 // next boot (the store is read by the code itself, after a power cycle of everything in RAM).  A green run says nothing
 // about the real flash library, the real stack of the MQTT task, or a restart on a board.
 //
-// The whole run takes about 85 seconds (the generated orders, 716,656 runs, about 36 s; the gap runs, 1,147,280, about 50 s)
+// The whole run takes about 85 seconds (the generated orders, 716,656 runs, about 36 s; the gap runs, 1,190,288, about 50 s)
 // on one macOS machine, one part after another.  The parts can run at the same time, each in its own process (four at a
 // time: about 40 seconds):
 //   pio run -e native_bus_binding_nvs

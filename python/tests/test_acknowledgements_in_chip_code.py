@@ -67,6 +67,20 @@ def test_a_confirm_or_a_revert_that_was_not_stored_is_not_answered_as_done():
     assert "s_trial_proven.store(true)" in confirm and confirm.index("s_trial_proven.store(true)") < confirm.index("store_record(")
 
 
+def test_a_revert_that_restarts_keeps_the_flag_until_the_restart_has_been_asked():
+    """A command taken between the revert's answer and its restart could be cut by that restart, and the board that said
+    "reverted" would boot the compiled address.  So the flag is given back before the answer only when no restart follows
+    (a revert that was not stored, or no trial left); otherwise only after the restart.  The host test native_bus_binding_nvs
+    runs this (the command is answered busy); the chip file's order is read here."""
+    text = _text("bus_binding.cpp")
+    revert = text[text.index("static void revert_callback(void*)"):text.index("void bus_binding_boot_init(")]
+    given = "s_cmd_busy.store(false)"
+    first = revert.index(given)
+    assert revert[revert.rindex("\n", 0, first) + 1:first].strip() == "if (!trial || !stored)"
+    assert first < revert.index("binding_ack_reverted(")
+    assert revert.count(given) == 2 and revert.index(given, first + 1) > revert.rindex("s_reboot();")
+
+
 def test_an_answer_that_could_not_be_built_is_not_published():
     """The builders return 0 and write nothing when no form fits: the chip code publishes only a non-empty answer."""
     transport = _text("bus_transport_select.cpp")
