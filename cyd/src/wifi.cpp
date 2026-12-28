@@ -22,6 +22,10 @@
 // mDNS removed — requires IDF component registry in ESP-IDF v5.x
 // Device accessible via IP address (logged on connect)
 
+#ifdef CXC_WIFI_TUNING
+extern "C" void wifi_tune_init_config(wifi_init_config_t* cfg);   /* defined by the board profile that sets CXC_WIFI_TUNING */
+#endif
+
 /* NOT "wifi": that is the IDF driver's own tag, and wifi_init quiets it below.  This file's lines (the IP above all) must still print. */
 static const char* TAG = "wifi_link";
 
@@ -131,6 +135,11 @@ void wifi_init(void)
     cfg.dynamic_tx_buf_num = 8;
     cfg.rx_ba_win = 4;
     cfg.cache_tx_buf_num = 0;
+#ifdef CXC_WIFI_TUNING
+    /* A board that has the RAM for more throughput supplies the numbers (boards/round_s3_gc9b72.cpp); without the
+     * definition nothing is called and the numbers above stand. */
+    wifi_tune_init_config(&cfg);
+#endif
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
 
     /* Register event handlers */
@@ -148,6 +157,12 @@ void wifi_init(void)
     memcpy(wifi_config.sta.ssid, WIFI_SSID, sizeof(WIFI_SSID));
     memcpy(wifi_config.sta.password, WIFI_PASS, sizeof(WIFI_PASS));
     wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+#ifdef CXC_WIFI_CONNECT_STRONGEST
+    /* The default is a fast scan: the first access point found with this network name is taken, which in a house with
+     * several access points of one network can be a distant one.  Scan every channel and take the strongest. */
+    wifi_config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    wifi_config.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+#endif
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
