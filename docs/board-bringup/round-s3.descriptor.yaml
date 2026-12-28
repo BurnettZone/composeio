@@ -78,8 +78,8 @@ verify:
       note: "NOT YET SEEN ON A BOARD.  The capture is read from the same band buffer as the panel gets: it cannot show a wrong colour order or a wrong window on the glass."
   human: >
     NOT YET DONE.  Look at the glass: the boot splash; the round_status scene; colours (a red, a green and a blue
-    area read as red, green and blue, not swapped); nothing cut at the rim and no stripe at an edge; no tearing while
-    a value changes; the backlight at about half and never brighter.  The table in round-s3.md lists each check.
+    area read as red, green and blue, not swapped); nothing cut at the rim and no stripe at an edge; no tearing in a
+    whole-frame repaint (a partial repaint below row 0 gets no TE wait); the backlight at about half and never brighter.  The table in round-s3.md lists each check.
 
 quirks:
   - id: backlight-50-percent-max
@@ -96,7 +96,7 @@ quirks:
     note: "Strapping pins, the native USB, and the in-package flash and PSRAM.  None is used by the panel."
   - id: te-pacing-optional
     resolved: true
-    note: "The firmware looks for a tearing-effect signal for 300 ms at start.  With it, a frame start waits for the edge (up to 40 ms); without it frames are pushed at once."
+    note: "The firmware looks for a tearing-effect signal for 300 ms at start.  With it, a band that starts at row 0 waits for the edge (up to 40 ms); without it, or for a partial repaint that starts below row 0, the band is pushed at once."
   - id: led-pins-driven-low
     value: "48, 2"
     resolved: true
