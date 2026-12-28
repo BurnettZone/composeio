@@ -53,7 +53,7 @@ STATES = [
     ("a/b", "state", -17, "", None, False, 0, 1),
     ("a/b", "state", 87.5, "", None, False, 0, 2),
     ("a/b", "state", 1e-7, "", None, False, 0, 2),
-    ("a/b", "state", 123456789012, "", None, False, 0, 2),
+    ("a/b", "state", 12345678901, "", None, False, 0, 2),
     ("a/b", "state", True, "", None, True, 30, 3),
     ("a/b", "state", False, "", None, False, 0, 3),
     ("a/b", "state", None, "", None, False, 0, 3),

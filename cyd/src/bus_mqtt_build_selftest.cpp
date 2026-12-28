@@ -75,7 +75,7 @@ static void one_writer_of_the_envelope() {
         const int b = bus_mqtt_publish_text(new_form, sizeof new_form, m, kJsonCorpusSrc, kJsonCorpusSeq);
         CHECK(a > 0 && a == b && std::string(old_form) == new_form);
     }
-    for (double v : {0.0, -0.5, 87.3, 123456789012.0, 1e-7, 4294967295.0}) {
+    for (double v : {0.0, -0.5, 87.3, 12345678901.0, 1e-7, 4294967295.0}) {
         char old_form[256], new_form[256], num[40];
         snprintf(num, sizeof num, "%.10g", v);
         const int a = bus_mqtt_state_number(old_form, sizeof old_form, "n/m", v, "s", 9);

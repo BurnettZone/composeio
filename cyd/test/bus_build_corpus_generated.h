@@ -44,7 +44,7 @@ static const BusBuildCase kBusBuildCases[] = {
     {"a/b", 0, "-17", "", nullptr, 0, 0ul, 1ul, 1, "{\"ns\":\"a/b\",\"type\":\"state\",\"val\":-17,\"src\":\"iwbox\",\"scope\":\"global\",\"seq\":1}"},
     {"a/b", 0, "87.5", "", nullptr, 0, 0ul, 2ul, 1, "{\"ns\":\"a/b\",\"type\":\"state\",\"val\":87.5,\"src\":\"iwbox\",\"scope\":\"global\",\"seq\":2}"},
     {"a/b", 0, "1e-07", "", nullptr, 0, 0ul, 2ul, 1, "{\"ns\":\"a/b\",\"type\":\"state\",\"val\":1e-07,\"src\":\"iwbox\",\"scope\":\"global\",\"seq\":2}"},
-    {"a/b", 0, "123456789012", "", nullptr, 0, 0ul, 2ul, 1, "{\"ns\":\"a/b\",\"type\":\"state\",\"val\":123456789012,\"src\":\"iwbox\",\"scope\":\"global\",\"seq\":2}"},
+    {"a/b", 0, "12345678901", "", nullptr, 0, 0ul, 2ul, 1, "{\"ns\":\"a/b\",\"type\":\"state\",\"val\":12345678901,\"src\":\"iwbox\",\"scope\":\"global\",\"seq\":2}"},
     {"a/b", 0, "true", "", nullptr, 1, 30ul, 3ul, 1, "{\"ns\":\"a/b\",\"type\":\"state\",\"val\":true,\"src\":\"iwbox\",\"scope\":\"global\",\"seq\":3,\"exp\":30}"},
     {"a/b", 0, "false", "", nullptr, 0, 0ul, 3ul, 1, "{\"ns\":\"a/b\",\"type\":\"state\",\"val\":false,\"src\":\"iwbox\",\"scope\":\"global\",\"seq\":3}"},
     {"a/b", 0, "null", "", nullptr, 0, 0ul, 3ul, 1, "{\"ns\":\"a/b\",\"type\":\"state\",\"val\":null,\"src\":\"iwbox\",\"scope\":\"global\",\"seq\":3}"},
