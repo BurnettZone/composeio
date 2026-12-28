@@ -60,7 +60,7 @@ consumed by nothing. A module without an RTC does not have bus time; it has its 
 | Correlation ID | `cid` | uint16 | **NOT IMPLEMENTED at the core-message level** | Links a request to its response (e.g., `config_request` → `config_push`). Set by requester, echoed by responder |
 | Event tag | `evt` | string | Written by an event | The tag of what happened. A board writes 1 to 23 bytes, escaped as JSON asks. Python: `BusMessage.event_type` |
 | Event data | `data` | JSON object | Written by an event that has any | A board writes the object text its caller gives it, after checking it is one whole JSON object ([BP-MQTT-BOARD-PUBLISH]). Python: `BusMessage.data`; an empty or absent `data` reads as `{}` |
-| Age limit | `exp` | uint | Written on a retained state | Seconds a retained value may be trusted, as `composeio.transport_mqtt.EXPIRY_KEY`. Python writes it on every retained message; a board writes it when its caller gives an age limit, and leaves it out on a message that is not retained |
+| Age limit | `exp` | uint | Written on a retained state | Seconds a retained value may be trusted, as `composeio.transport_mqtt.EXPIRY_KEY`. Python writes it on every retained message; a board writes it when its caller gives an age limit, and leaves it out on a message that is not retained. A board speaks MQTT 3.1.1 and sends no Message Expiry Interval, so the Python reader gives a retained state of a board no age (`age_s` is `None`) whatever `exp` says, and the broker keeps it until something replaces it. `exp` of a board's message is read by nothing today ([BP-MQTT-QOS] §6.2.2) |
 
 ⛔ **`pri` is RETIRED, not merely unimplemented.** A 2-bit, application-set message-level priority
 is superseded by [BP-WIRE-PRIORITY]'s **3-bit, SERVER-COMPUTED** mechanism: `prio` is derived from
@@ -440,7 +440,7 @@ reclaimed**:
 The primary message type. Published when a module's state engine transitions to a new value.
 
 - **Value**: The new state as a semantic string (JSON) or enum index (CAN)
-- **Delivery**: At-least-once. MQTT QoS 1, retained ([BP-MQTT-QOS] §6.2.2). CAN standard frame (no retry beyond CAN's built-in arbitration)
+- **Delivery**: At-least-once. MQTT QoS 1 ([BP-MQTT-QOS] §6.2.2): the Python transport retains every state, and a board retains only a state its caller asks to retain through `publish`; a board's `publish_state` and `publish_number` send retain 0. CAN standard frame (no retry beyond CAN's built-in arbitration)
 - **Idempotent**: Yes. Receiving the same state value twice has no effect
 - **Retained**: Yes on MQTT: the Python transport passes `retain` from `RETAIN_BY_TYPE`
   (`python/tests/test_transport_mqtt_retain.py`), and a board retains a state when its caller asks
@@ -831,7 +831,7 @@ alternative.** This section is the namespace's registration only; it does not re
 - **Published by**: Any module on join and every 60s
 - **Message type**: `discovery`
 - **Value**: Module capabilities object (see section 2.6)
-- **Retained**: Yes (MQTT): the Python transport passes `retain` from `RETAIN_BY_TYPE` ([BP-MQTT-QOS] §6.2.2), so a new participant receives the last discovery message of each module on subscribe. Bus master aggregates into namespace registry
+- **Retained**: Yes (MQTT): the Python transport passes `retain` from `RETAIN_BY_TYPE` ([BP-MQTT-QOS] §6.2.2), so a new participant receives the last discovery message published to the topic on subscribe. Every module's discovery message is sent on the one name `_bus/discovery` (`python/composebus/composebus/plugins/discovery.py`), so the broker keeps one message there, the last publisher's, and not one for each module. Bus master aggregates into namespace registry
 - **Purpose**: Enables auto-resolution (bus runtime knows which namespaces have subscribers), system diagnostics, and config validation
 
 ### 5.4 `_bus/config/{module_id}` [BP-BUS-CONFIG]
@@ -943,10 +943,14 @@ The scope in the topic is the resolved scope (never `auto`). The bus runtime res
 > checks it row by row), except that a namespace declared as a command is never retained
 > ([CXC-CBK-COMMAND-NAMESPACE]). A retained message has no age of its own: the broker hands a late
 > subscriber the last value with no indication whether it is one second or three days old. So every
-> retained publish also carries the age limit `exp` in the envelope (seconds, `EXPIRY_KEY`) and, on
-> MQTT 5, a Message Expiry Interval; the receiver works out the age from them, and with neither the
-> age is unknown (`None`), not zero. A board's own publish follows the same table and the same
-> envelope: [BP-MQTT-BOARD-PUBLISH].
+> retained publish of the Python tier also carries the age limit `exp` in the envelope (seconds,
+> `EXPIRY_KEY`) and, on MQTT 5, a Message Expiry Interval; the receiver works out the age from the
+> two, and with either missing the age is unknown (`None`), not zero. A board's own publish follows
+> the same table and the same envelope ([BP-MQTT-BOARD-PUBLISH]) but not the age: a board speaks MQTT
+> 3.1.1 and sends no Message Expiry Interval, so its retained state carries `exp` only when its caller
+> gave an age limit (an age limit of 0 writes none), the Python reader gives it no age whatever `exp`
+> says, and the broker keeps it until something replaces it. Nothing reads the `exp` of a board's
+> message today.
 
 #### 6.2.3 MQTT Payload [BP-MQTT-PAYLOAD]
 
