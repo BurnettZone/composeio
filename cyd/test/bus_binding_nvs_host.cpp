@@ -1012,6 +1012,29 @@ static void case_a_command_cut_by_the_restart_of_a_revert() {
     printf("   %d runs, %d of them with a cut reached, %d with something written\n", runs, reached, wrote);
 }
 
+// --- the revert call and the flag, at each of its ends ---------------------------------------------------------------------------
+// A revert whose record is gone restarts too, so it keeps the flag over the restart like a stored one; a call that finds no trial
+// (the revert was stored already, and the call was on its way) restarts nothing and gives the flag back.
+static void case_the_flag_at_each_end_of_a_revert_call() {
+    printf("-- the revert call keeps the flag over a restart, and gives it back when none follows\n");
+    // the record is gone: the board restarts, and a command in the restart is answered busy
+    setup_trial(false);
+    nvs_sim_erase_key(TIER_NS, "bus.d.state");
+    std::string before = nvs_sim_dump(TIER_NS);
+    g_on_reboot = []() { command(NS_DEV, LINE_GAMMA); };
+    nvs_sim_timer_fire();
+    check(g_reboots == 1 && said("busy") && !said("trial (seq") && nvs_sim_dump(TIER_NS) == before, "a revert with no record: a command during its restart is answered busy and writes nothing");
+    // a call with no trial left (the revert was stored, the board went on running here): nothing restarts, and the flag is free
+    setup_trial(false);
+    nvs_sim_timer_fire();
+    clear_answers();
+    nvs_sim_timer_force_arm();
+    nvs_sim_timer_fire();
+    check(g_reboots == 0 && !said("REVERTED"), "a late revert call after a stored revert restarts nothing and answers nothing");
+    command(NS_DEV, LINE_GAMMA);
+    check(!said("busy") && said("trial (seq"), "and gave the flag back: the next command is taken");
+}
+
 // --- a stated limit: a global command after a revert of a first-ever per-device trial that stopped half way --------------------
 // The tier's first-ever trial was reverted and the revert stopped (a failed flash write) in its first writes, so the board runs
 // the trial and the tier reads as Empty (the revert has begun: the previous binding is nothing).  A command for the OTHER (global)
@@ -1772,6 +1795,7 @@ static void cases_one_by_one() {
     case_a_proof_after_a_stored_revert();
     case_command_after_a_half_revert();
     case_a_command_cut_by_the_restart_of_a_revert();
+    case_the_flag_at_each_end_of_a_revert_call();
     case_a_stated_limit_global_command_after_a_stopped_first_revert();
     case_first_trial_reverted();
     case_first_trial_revert_fails();
