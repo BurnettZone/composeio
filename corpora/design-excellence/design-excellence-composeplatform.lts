@@ -190,3 +190,16 @@ The Architect keeps this true as new edges are drawn (a proved pattern, a correc
 - decided-by: the operator, 2026-11-30: one contract, every transport; carrier pigeon as the no-ambiguity extreme; asymmetry must be expressly considered
 - see-also: [DX-INTERNAL-BUS-UPLINK], [DX-CONNECTOR-FORWARDS-NEVER-TRANSFORMS], [DX-COLLAPSE-TRANSPORT]
 - required-checks: a bridge spec must answer all five, per bridged namespace: (1) SIZE: does the payload fit the narrow side's frame (CAN 8 bytes, BLE about 20-244), and if not, fragment, compact or refuse; (2) RETAINED STATE: where one side has no retained values, how is "current value" rebuilt for a late joiner (periodic re-send or on request); (3) FRESHNESS: staleness and retained expiry rescaled to what the link can deliver, or a slow link makes every healthy value read stale; (4) DIRECTION: uplink and downlink capacity declared separately, and commands are never coalesced like state: a command crossing the bridge carries an expiry and an acknowledgement; (5) COMPOSITION: each bridge announces what it achieves, so a multi-hop path's delivery (weakest link), bandwidth (narrowest link) and latency (sum) are derived, not assumed. Never mask the asymmetry: each bridged value carries its path quality as state, so consumers bind to it (dim when degraded; an actuator goes safe on an expired command).
+
+## A copy of a value is known by where it came from, never by its content [DX-COPY-PROVENANCE]
+
+- edge-question: when two arrivals look the same, or an arrival looks late, what decides whether it is a copy, a stale leftover or a real new fact?
+- rule: a copy of a value is known by where it came from, never by its content
+- approved-by: the project owner, 2026-12-28, in his answer to the architect's decision document (item D9)
+- how-to: carry provenance in the message or its envelope (a run generation, a connection generation, a subscription identifier, a request id) and decide against it. Equal bytes, equal values and arrival order are never evidence of sameness or staleness: a real new fact can repeat old bytes (a button press after a restart), and a real copy can come late (a retained value delivered again on a new subscription).
+- tell: the fix compares payloads, keeps 'the last value seen', or relies on one callback arriving before another; and each review round finds the same race in a new place, because the point fix moved the window and left the shape.
+- instances: the media lane recorded a packet in flight after the disconnect had cleared it, leaving a variant stuck (cured by a connection generation, commit 1720826); the MQTT transport dropped duplicates by payload equality, which also dropped retained values delivered again and presses with equal bytes (cured by MQTT 5 subscription identifiers, commit 1f9d5ed).
+- wording-source: edge-question, how-to and tell are the architect's (composeux-architect) wording, not the project owner's; the rule is his approved sentence
+- re-derive-via: EMPTY (no dusk gift yet)
+- part-of: [DOC-DX]
+- see-also: [DX-A-NEW-FACT-IS-STATE-NEVER-A-HANDLER]
