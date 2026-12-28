@@ -6,12 +6,11 @@ GC9B72 panel init table (include/round_s3_gc9b72_init.h)
   https://github.com/xboot/xstar, file xstar/driver/framebuffer/fb-gc9b72.c at commit
   bd51ce0ce0e6350fdb76ccdaed3627d3b8ad84e8.
 
-  Two licences apply.  Both texts below are copied from the projects' own licence files:
+  Two licences apply.  Both texts below are copied from the projects' own licence files, except that the contact lines under
+  the copyright line of the xboot/xstar file are not copied:
     - LovyanGFX 1.3.1, license.txt, the section "LovyanGFX ORIGINAL LIBRARY LICENSE" (the library's library.json
       says "MIT AND BSD-2-Clause"; the other sections of that file belong to code this repository does not use)
     - xboot/xstar, file LICENSE at that commit
-
-  The contact lines under the copyright line of the xboot/xstar licence file are not copied here; the rest of that text is.
 
 ------------------------------------------------------------------------------------------------------------------
 LovyanGFX (https://github.com/lovyan03/LovyanGFX, 1.3.1)
