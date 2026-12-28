@@ -60,7 +60,7 @@ consumed by nothing. A module without an RTC does not have bus time; it has its 
 | Correlation ID | `cid` | uint16 | **NOT IMPLEMENTED at the core-message level** | Links a request to its response (e.g., `config_request` → `config_push`). Set by requester, echoed by responder |
 | Event tag | `evt` | string | Written by an event | The tag of what happened. A board writes 1 to 23 bytes, escaped as JSON asks. Python: `BusMessage.event_type` |
 | Event data | `data` | JSON object | Written by an event that has any | A board writes the object text its caller gives it, after checking it is one whole JSON object ([BP-MQTT-BOARD-PUBLISH]). Python: `BusMessage.data`; an empty or absent `data` reads as `{}` |
-| Age limit | `exp` | uint | Written on a retained state | Seconds a retained value may be trusted, as `composeio.transport_mqtt.EXPIRY_KEY`. Python writes it on every retained message; a board writes it when its caller gives an age limit, and leaves it out on a message that is not retained. A board speaks MQTT 3.1.1 and sends no Message Expiry Interval, so the Python reader gives a retained state of a board no age (`age_s` is `None`) whatever `exp` says, and the broker keeps it until something replaces it. `exp` of a board's message is read by nothing today ([BP-MQTT-QOS] §6.2.2) |
+| Age limit | `exp` | uint | Written on a retained state | Seconds a retained value may be trusted, as `composeio.transport_mqtt.EXPIRY_KEY`. Python writes it on every retained message; a board writes it when its caller gives an age limit, and leaves it out on a message that is not retained. A board speaks MQTT 3.1.1 and sends no Message Expiry Interval, so the Python reader gives a retained state of a board no age (`age_s` is `None`) whatever `exp` says, and the broker keeps it until something replaces it. The Python reader takes `exp` only together with that interval, so the `exp` of a board's message is used by nothing today ([BP-MQTT-QOS] §6.2.2) |
 
 ⛔ **`pri` is RETIRED, not merely unimplemented.** A 2-bit, application-set message-level priority
 is superseded by [BP-WIRE-PRIORITY]'s **3-bit, SERVER-COMPUTED** mechanism: `prio` is derived from
@@ -949,8 +949,8 @@ The scope in the topic is the resolved scope (never `auto`). The bus runtime res
 > the same table and the same envelope ([BP-MQTT-BOARD-PUBLISH]) but not the age: a board speaks MQTT
 > 3.1.1 and sends no Message Expiry Interval, so its retained state carries `exp` only when its caller
 > gave an age limit (an age limit of 0 writes none), the Python reader gives it no age whatever `exp`
-> says, and the broker keeps it until something replaces it. Nothing reads the `exp` of a board's
-> message today.
+> says, and the broker keeps it until something replaces it. The Python reader takes `exp` only
+> together with the interval, so the `exp` of a board's message is used by nothing today.
 
 #### 6.2.3 MQTT Payload [BP-MQTT-PAYLOAD]
 
