@@ -7,8 +7,8 @@
         --scoped-exceptions FILE     the same format, but only the rules whose name starts with --scoped-rule-prefix skip that content
         --scoped-rule-prefix TEXT    the name prefix of the rules a scoped exception is for (default: structural-)
         --line-exceptions FILE       exact path, SHA-256 of one exact line (its text without the line end) and reason: in THAT file, and only
-                                     in a line with exactly that text, the rules named by --scoped-rule-prefix skip the line; every other
-                                     line of the file and every other rule read it as before
+                                     in a line with exactly that text, no rule reads the line; every other line of the file, and the same
+                                     line in any other file, are read as before
         --report FILE                the result as JSON: counts, findings (place and rule, never text), refusals
         --text FILE                  a text that is published with the change (a title and a description), repeatable
         --held-paths-file NAME       a file at the top of each tree that lists paths which must not be published;
@@ -160,7 +160,7 @@ def load_exceptions(path):
 
 
 def load_line_exceptions(path):
-    """-> ({path bytes: {SHA-256 hex of one exact line: reason}}, problems)."""
+    """-> ({path bytes: {SHA-256 hex of one exact line: reason}}, problems).  A named line is read by no rule: whoever writes a row has read the line."""
     if path is None:
         return {}, []
     try:
@@ -218,9 +218,9 @@ def _say(*labels):
 class Content:
     """What one object's bytes hold: every reading of them and of what is packed in them, the kinds met, what was unreadable."""
 
-    def __init__(self, rules, budget, reduced=None, skip=frozenset()):
+    def __init__(self, rules, budget, skip=frozenset()):
         self.rules, self.budget = rules, budget
-        self.reduced, self.skip = reduced, skip      # `reduced`: the rules that still read a line whose SHA-256 is in `skip`
+        self.skip = skip                             # the SHA-256 of each line that no rule reads (a line exception)
         self.hits, self.kinds, self.problems = [], [], []
 
     def read(self, data, depth=0, label=""):
@@ -245,13 +245,13 @@ class Content:
         return {n for n, line in enumerate(lines, 1) if hashlib.sha256(line.encode("utf-8", errors="surrogatepass")).hexdigest() in self.skip}
 
     def _match(self, numbered, skipped, view):
-        """-> match(), except that a line a line exception names is read by the reduced rules only (the same for the line a view joins to it)."""
+        """-> match(), except that no rule reads a line that a line exception names (nor the text that a view joins to it)."""
         if not skipped:
             return match(self.rules, numbered)
         joined = view.startswith("joined")
         named = [(n, t) for n, t in numbered if n in skipped or (joined and n + 1 in skipped)]
         rest = [(n, t) for n, t in numbered if (n, t) not in named]
-        return match(self.rules, rest) + match(self.reduced, named)
+        return match(self.rules, rest)
 
     def _members(self, data, kind, depth, label):
         try:
@@ -460,7 +460,7 @@ class Scan:
             came.add(oid)
             if kind != "blob":
                 raise Refused(f"object {oid[:12]} is listed as a file and is not one")
-            content = Content(self.rules if oid in wanted or oid in lined else reduced, self.budget, reduced, skip.get(oid, frozenset()))
+            content = Content(self.rules if oid in wanted or oid in lined else reduced, self.budget, skip.get(oid, frozenset()))
             content.read(self._write(data, f"path #{first[oid]} {shown(self, first[oid])}"))
             self.kinds.update(content.kinds)
             self.found[("blob", oid)] = [(f"{n}" + (f" ({label})" if label else ""), rule) for n, rule, label in content.hits]

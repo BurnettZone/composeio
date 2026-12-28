@@ -1,9 +1,9 @@
-"""A line exception of the structural rules: one exact line of one exact file, named by the SHA-256 of its text.
+"""A line exception of the leak check: one exact line of one exact file, named by the SHA-256 of its text.
 
-tools/leakcheck_structural_line_exceptions.tsv lets the structural rules skip ONE line in ONE file (the copyright line of a licence text that
-has to be copied word for word). Everything else must still be found: another address in the same file, the same line in another file, a
-changed line, the rules that are not structural, and a blob that is also published under a path that has no exception. The first group of
-tests uses made-up terms; the last uses the real structural rules and the real exception file against the real cyd/NOTICE line.
+tools/leakcheck_structural_line_exceptions.tsv lets the scan skip ONE line in ONE file (the copyright line of a licence text that has to be
+copied word for word). Everything else must still be found: another address in the same file, the same line in another file, a changed line,
+and a blob that is also published under a path that has no exception. The first group of tests uses made-up terms; the last uses the real
+structural rules and the real exception file against the real cyd/NOTICE line.
 """
 from __future__ import annotations
 
@@ -74,7 +74,7 @@ def test_another_structural_hit_in_the_same_file_is_still_found(tmp_path):
 
 def test_the_same_line_in_another_file_is_still_found(tmp_path):
     rc, doc, out = run(tmp_path, {b"cyd/N": (LINE + "\n").encode(), b"cyd/M": (LINE + "\nmore\n").encode()}, [("cyd/N", LINE)])
-    assert rc != 0 and len(places(doc)) == 1 and "cyd/M" in places(doc)[0], (out, doc)
+    assert rc != 0 and places(doc) and all(p.startswith("cyd/M") for p in places(doc)), (out, doc)
 
 
 def test_the_same_blob_under_a_path_without_an_exception_is_read_in_full(tmp_path):
@@ -91,10 +91,14 @@ def test_a_changed_line_is_found(tmp_path):
         assert rc != 0 and places(doc) == ["cyd/N:1"], (changed, out, doc)
 
 
-def test_a_rule_that_is_not_structural_still_reads_the_named_line(tmp_path):
+def test_no_rule_reads_the_named_line_whatever_its_name(tmp_path):
     both = "Copyright zorblaxcorp quuxcorp"
     rc, doc, out = run(tmp_path, {b"cyd/N": (both + "\n").encode()}, [("cyd/N", both)])
-    assert rc != 0 and [f["rule"] for f in doc["findings"]] == ["made-up-term"], (out, doc)
+    assert rc == 0, (out, doc)                                  # a structural rule and a rule of another name: neither reads it
+    sub = tmp_path / "other"
+    sub.mkdir()
+    rc, doc, out = run(sub, {b"cyd/N": (both + "\nquuxcorp again\n").encode()}, [("cyd/N", both)])
+    assert rc != 0 and [f["rule"] for f in doc["findings"]] == ["made-up-term"] and places(doc) == ["cyd/N:2"], (out, doc)
 
 
 def test_a_line_that_wraps_into_the_named_one_is_not_a_way_round(tmp_path):

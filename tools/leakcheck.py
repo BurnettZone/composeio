@@ -47,8 +47,8 @@ blob id, reason, one a line, separated by tabs) and every mode loads it, but it 
 (the rules named structural-*): identities, messages, file names, held paths and every private term still read it. It is keyed by blob, so the
 next change of an exempted file reads red again until a person reads the new version and writes its row. There is no exemption by the shape
 of a line. The one narrower form is tools/leakcheck_structural_line_exceptions.tsv: exact path, the SHA-256 of ONE exact line and a reason. In that
-file, and only in a line with exactly that text, the structural rules skip the line; the rest of the file is read in full, so another address in the
-same file, the same line in another file, or a changed line is still found.
+file, and only in a line with exactly that text, no rule reads the line (a person has read it and the row names its hash); the rest of the file is
+read in full, so another address in the same file, the same line in another file, or a changed line is still found.
 
 THE GUARD'S OWN FILE. tools/disclosure_guard.py holds the control lines of its structural rules, so a version of it is red
 unless the exceptions file names that exact version. A change that touches it always prints that a person must read it.
@@ -513,7 +513,7 @@ def _notes(doc):
     for used in doc.get("exceptions_used", []):
         emit(f"[leakcheck] exception used (its content was not matched; the exceptions file names this exact version): {used}")
     for used in doc.get("line_exceptions_used", []):
-        emit(f"[leakcheck] public line exception in force (only the structural rules skip the one line it names; every other line of the file is read in full): {used}")
+        emit(f"[leakcheck] public line exception in force (no rule reads the one line it names; every other line of the file is read in full): {used}")
     for used in doc.get("scoped_exceptions_used", []):
         emit(f"[leakcheck] public exception used (only the structural rules skipped its content; the exceptions file names this exact version): {used}")
     for path, where in doc.get("noted_paths", {}).items():
