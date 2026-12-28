@@ -1,12 +1,14 @@
 /* Host test for the round-S3 board file (env native_round_s3_board): src/boards/round_s3_gc9b72.cpp is compiled whole and RUN against
  * stand-ins for the ESP-IDF calls it makes (test/round_s3_host/fake.h).  Not tested here: the chip, DMA, the clock, the real
- * driver's timing and error codes, and what the panel shows.
+ * driver's timing and error codes, and what the panel shows.  The test checks how many calls are made, their order after a failure
+ * and the buffers, not what is sent: the DC level on a command byte, the window, the row source offset and the TE wait are not
+ * shown (TE is never present here).  The stand-ins never call the transfer callback (dc_cb), so its gpio_set_level is not made or failed.
  *
  *   1. No fault: start-up reaches "ready", every band is queued and returned, no buffer or slot is reused while a transfer is pending.
- *   2. Every driver call, one kind at a time and each call of that kind in turn (and then that call and every later one), is made
+ *   2. Every driver call (that one excepted), one kind at a time and each call of that kind in turn (and then that call and every later one), is made
  *      to fail, during start-up and while frames are drawn.  Required each time: no hang, no transfer queued once a start-up call
  *      that must stop the panel has failed or once a queue or result call has failed, one error line for such a failure, and the
- *      calls that only warn (LED pins, TE pin, device removal, PWM, backlight duty) leave the panel running.
+ *      calls that only log (LED pins, TE pin, device removal, PWM set-up, backlight duty) leave the panel running.
  *   3. A failed result while a frame start waits ends the band before anything is copied or queued.
  *   4. A missing DMA buffer stops start-up: no "ready" line, nothing queued, nothing left allocated.
  *   5. A failing backlight duty call is logged once, however often the backlight is set.

@@ -1,6 +1,7 @@
 # Public line exceptions of the leak check: exact path, SHA-256 of ONE exact line (its text without the line end, as UTF-8) and reason, one a
-# line, separated by tabs. In that file, and only in a line with exactly that text, no rule reads the line (the structural rules and every term
-# of the private vocabulary): a person has read the line, and the row names it by its hash. Every other line of the file, the same text in any
+# line, separated by tabs. In that file, and only in a line with exactly that text, the scan reads the line with no rule (the structural rules and every term
+# of the private vocabulary): a person has read the line, and the row names it by its hash. A run with --neutrality-terms (off by default) gives the whole
+# file, that line included, to disclosure_guard.py, which reads it with the neutrality rules. Every other line of the file, the same text in any
 # other file, and a changed line are read as before, so another address in the same file is found.
 # No part of a line is written here, only its hash; the reason says what the line is.
 cyd/NOTICE	45eab4c4ba5a0eab777e747d972023c78cbd65957aa45d7421a6fee0d0919695	the copyright line of the xboot/xstar MIT licence, copied verbatim as the licence requires; the repository's owner approved keeping that line (2026-12-28)

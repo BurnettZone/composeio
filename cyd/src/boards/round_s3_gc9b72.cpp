@@ -21,14 +21,18 @@
  * Every number is in include/round_s3_panel.h; every decision that needs no
  * hardware is in include/round_s3_rules.h, with a host test.
  *
- * Every call that can fail is checked, and nothing relies on a call that failed.  What a failure does depends on the call:
+ * Every call that can fail is checked, and nothing relies on a call that failed, with one exception: the result of gpio_set_level in dc_cb,
+ * which the driver calls before each transfer, is not checked (the pin is a constant set up earlier, so a failure is not
+ * expected).  What a failure does depends on the call:
  *   - the reset line, the output pins, the SPI bus, either SPI device, a polling transfer of the init table, a missing bounce
  *     buffer: start-up stops, the panel stays dark and does not update (the error is logged, there is no "ready" line);
  *   - a refused queue entry or a failed result: the error is logged once and the panel stops updating from then on
  *     (push_allowed in round_s3_rules.h); a transfer the driver refused is not counted as sent;
- *   - an LED pin that cannot be set low, the TE pin, removing the init-clock SPI device, the backlight PWM set-up, a backlight
- *     duty call: a warning (the duty one only the first time) and the panel goes on; without the TE pin frames are sent at once,
- *     after a failed device removal the panel keeps the start-up clock, and a failed PWM set-up leaves the backlight off;
+ *   - an LED pin that cannot be set low, the TE pin, removing the init-clock SPI device, a backlight duty call: a warning is logged
+ *     (the duty one only the first time) and the panel goes on; without the TE pin frames are sent at once, and after a failed
+ *     device removal the panel keeps the start-up clock;
+ *   - the backlight PWM set-up: an ERROR is logged ("backlight PWM not set up"), the backlight stays off and the panel goes on
+ *     updating in the dark;
  *   - reading the actual SPI clock: not logged; only the "ready" line uses the number.
  * In every case the rest of the firmware keeps running.  Run on the host against stand-ins for the driver calls: env
  * native_round_s3_board (src/round_s3_board_selftest.cpp).

@@ -47,7 +47,8 @@ blob id, reason, one a line, separated by tabs) and every mode loads it, but it 
 (the rules named structural-*): identities, messages, file names, held paths and every private term still read it. It is keyed by blob, so the
 next change of an exempted file reads red again until a person reads the new version and writes its row. There is no exemption by the shape
 of a line. The one narrower form is tools/leakcheck_structural_line_exceptions.tsv: exact path, the SHA-256 of ONE exact line and a reason. In that
-file, and only in a line with exactly that text, no rule reads the line (a person has read it and the row names its hash); the rest of the file is
+file, and only in a line with exactly that text, the scan reads the line with no rule (a person has read it and the row names its hash); a run with
+--neutrality-terms (off by default) gives the whole file, that line included, to disclosure_guard.py, which reads it too.  The rest of the file is
 read in full, so another address in the same file, the same line in another file, or a changed line is still found.
 
 THE GUARD'S OWN FILE. tools/disclosure_guard.py holds the control lines of its structural rules, so a version of it is red
@@ -91,7 +92,7 @@ GUARD = HERE / "disclosure_guard.py"
 SCANNER = HERE / "publication_scan.py"
 VOCAB, DENY, EXCEPTIONS = "publish-vocabulary.tsv", "disclosure-denylist.tsv", "publication-exceptions.tsv"
 PUBLIC_RULES = HERE / "leakcheck_structural_rules.tsv"      # the structural rules (shapes, no term): one source for every mode
-PUBLIC_LINE_EXCEPTIONS = HERE / "leakcheck_structural_line_exceptions.tsv"      # exact path, SHA-256 of one exact line, reason: no rule reads that one line, the private vocabulary included; the rest is read in full
+PUBLIC_LINE_EXCEPTIONS = HERE / "leakcheck_structural_line_exceptions.tsv"      # exact path, SHA-256 of one exact line, reason: the scan reads that one line with no rule, the private vocabulary included, but a run with --neutrality-terms gives the whole file to disclosure_guard.py; the rest is read in full
 PUBLIC_EXCEPTIONS = HERE / "leakcheck_structural_exceptions.tsv"      # exact path, blob id, reason: for the structural rules only, every mode
 EXCLUDE = "PUBLISH-EXCLUDE"
 EXCLUDE_RULE = "publish-exclude-path"

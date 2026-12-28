@@ -42,7 +42,8 @@ static constexpr uint32_t kRoundS3InitHz  = 20000000;   /* the init table runs s
 static constexpr uint32_t kRoundS3PixelHz = 80000000;   /* working clock, IOMUX pins */
 
 /* Backlight: LEDC PWM, 8 bit.  The duty is limited to 128 of 255 (50 percent),
- * also when a scene or the bus asks for more (round_s3_rules.h).  The limit is
+ * for every value set_backlight is given (round_s3_rules.h); nothing in this
+ * firmware lets a scene or the bus set the backlight.  The limit is
  * a precaution: a small panel run at full backlight from USB power gets warm,
  * which shortens its life.  It is not a measured hard limit.  Raise
  * kRoundS3BlMax only for a panel and a supply you have checked. */
