@@ -117,7 +117,7 @@ def build_object(g: Gen) -> tuple[str, list]:
 
 
 def deep_object(g: Gen) -> tuple[str, list]:
-    n = g.rng.randrange(1100, 3000)
+    n = g.rng.randrange(1100, 30000)
     inner = ("[" * n) + ("]" * n)
     prefix = '{"val":'
     text = prefix + inner + ',"src":"top"}'
@@ -134,11 +134,12 @@ def expected(entries: list, key: str, cut: int | None) -> int:
     return at
 
 
-def oracle_ok(text: str, entries: list) -> bool:
-    """the construction agrees with Python for the whole text (when Python can read it)"""
+def oracle_ok(text: str, entries: list, classes: Counter) -> bool:
+    """the construction agrees with Python for the whole text; a text nested deeper than Python reads is counted and not held"""
     try:
         top = json.loads(text)
     except RecursionError:
+        classes["python_recursion"] += 1
         return True
     return all((key in top) == (expected(entries, key, None) >= 0) and
                (key not in top or top[key] == json.loads(next(e[5] for e in reversed(entries) if e[0] == key)))
@@ -202,7 +203,7 @@ def main(argv: list[str]) -> int:
     unexplained = []
     for (text, entries, kind, g), line in zip(batch, lines):
         classes[kind] += 1
-        if kind in ("whole", "deep") and not oracle_ok(text, entries):
+        if kind in ("whole", "deep") and not oracle_ok(text, entries, classes):
             unexplained.append(("the construction differs from json.loads", text))
         bad = judge((text, entries, kind, g), [int(x) for x in line.split()], classes)
         if bad:
