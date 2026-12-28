@@ -40,16 +40,15 @@ def sha(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def run(tmp, files, rows, terms=TERMS, terms_file=None, scoped_paths=()):
+def run(tmp, files, rows, terms=TERMS, scoped_paths=()):
     """-> (exit code, report) of one tree scan of `files` with the line exceptions `rows` ([(path, text, reason)] or raw text);
     `scoped_paths` are paths that also get a row in the scoped (structural-rules-only) exceptions file, by the blob they hold."""
     s = R.Scratch(tmp)
     a, _b = s.planted(files)
     exc = pathlib.Path(tmp) / "line-exceptions.tsv"
     exc.write_text(rows if isinstance(rows, str) else "".join(f"{p}\t{sha(t)}\tmade up\n" for p, t in rows), encoding="utf-8")
-    if terms_file is None:
-        terms_file = pathlib.Path(tmp) / "terms.tsv"
-        terms_file.write_text(terms, encoding="utf-8")
+    terms_file = pathlib.Path(tmp) / "terms.tsv"
+    terms_file.write_text(terms, encoding="utf-8")
     report = pathlib.Path(tmp) / "report.json"
     cmd = [sys.executable, "-I", str(SCAN), "--repo", str(s.path), "--report", str(report), "--tree", a, "--terms", str(terms_file),
            "--scoped-rule-prefix", "structural-", "--line-exceptions", str(exc)]
