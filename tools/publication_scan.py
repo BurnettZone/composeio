@@ -447,9 +447,10 @@ class Scan:
             else:
                 wanted.setdefault(oid, n)
         # a blob that any other entry reads in full is read by every rule: a scoped exception never narrows what that entry needs
-        narrow = {oid: ns for oid, ns in narrow.items() if oid not in wanted}
+        # (a path with a line exception needs every rule on every line but the named one, so it counts here too)
+        lined = {oid: items for oid, items in lined.items() if oid not in wanted}
+        narrow = {oid: ns for oid, ns in narrow.items() if oid not in wanted and oid not in lined}
         # a blob that is also at a path without a line exception is read in full; a blob at two listed paths skips only the lines both name
-        lined = {oid: items for oid, items in lined.items() if oid not in wanted and oid not in narrow}
         skip = {oid: frozenset.intersection(*(h for _n, h in items)) for oid, items in lined.items()}
         self.line_used = sorted((n, oid) for oid, items in lined.items() for n, _h in items)
         self.used, came = sorted(excepted), set()

@@ -40,8 +40,9 @@ def sha(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def run(tmp, files, rows, terms=TERMS, terms_file=None):
-    """-> (exit code, report) of one tree scan of `files` with the line exceptions `rows` ([(path, text, reason)] or raw text)."""
+def run(tmp, files, rows, terms=TERMS, terms_file=None, scoped_paths=()):
+    """-> (exit code, report) of one tree scan of `files` with the line exceptions `rows` ([(path, text, reason)] or raw text);
+    `scoped_paths` are paths that also get a row in the scoped (structural-rules-only) exceptions file, by the blob they hold."""
     s = R.Scratch(tmp)
     a, _b = s.planted(files)
     exc = pathlib.Path(tmp) / "line-exceptions.tsv"
@@ -52,6 +53,14 @@ def run(tmp, files, rows, terms=TERMS, terms_file=None):
     report = pathlib.Path(tmp) / "report.json"
     cmd = [sys.executable, "-I", str(SCAN), "--repo", str(s.path), "--report", str(report), "--tree", a, "--terms", str(terms_file),
            "--scoped-rule-prefix", "structural-", "--line-exceptions", str(exc)]
+    if scoped_paths:
+        rows_ = ""
+        for path in scoped_paths:
+            blob = subprocess.run(["git", "-C", str(s.path), "rev-parse", f"{a}:{path}"], capture_output=True, text=True, env=s.env).stdout.strip()
+            rows_ += f"{path}\t{blob}\tmade up\n"
+        scoped = pathlib.Path(tmp) / "scoped.tsv"
+        scoped.write_text(rows_, encoding="utf-8")
+        cmd += ["--scoped-exceptions", str(scoped)]
     proc = subprocess.run(cmd, capture_output=True, env=s.env, timeout=300)
     doc = json.loads(report.read_text(encoding="utf-8")) if report.exists() else {}
     return proc.returncode, doc, (proc.stdout + proc.stderr).decode("utf-8", errors="replace")
@@ -81,6 +90,18 @@ def test_the_same_blob_under_a_path_without_an_exception_is_read_in_full(tmp_pat
     same = (LINE + "\n").encode()
     rc, doc, out = run(tmp_path, {b"cyd/N": same, b"docs/copy": same}, [("cyd/N", LINE)])
     assert rc != 0 and places(doc), (out, doc)
+
+
+def test_a_blob_that_is_also_at_a_scoped_exception_path_is_still_read_by_the_structural_rules(tmp_path):
+    # the same bytes at the line-exception path and at a path that a person read (a scoped exception): the scoped exception
+    # must not reduce the rules for the line-exception path, so the second address on its own line is found there
+    same = f"{LINE}\n{OTHER}\n".encode()
+    control = tmp_path / "control"
+    control.mkdir()
+    rc, doc, out = run(control, {b"cyd/N": same}, [("cyd/N", LINE)])
+    assert rc != 0 and places(doc) == ["cyd/N:2"], (out, doc)                  # without the scoped row: found
+    rc, doc, out = run(tmp_path, {b"cyd/N": same, b"docs/read-by-a-person": same}, [("cyd/N", LINE)], scoped_paths=["docs/read-by-a-person"])
+    assert rc != 0 and "cyd/N:2" in places(doc), (out, doc)                     # with it: still found
 
 
 def test_a_changed_line_is_found(tmp_path):
@@ -141,6 +162,12 @@ def _real_run(tmp, files):
            "--scoped-rule-prefix", "structural-", "--line-exceptions", str(LINE_FILE)]
     proc = subprocess.run(cmd, capture_output=True, env=s.env, timeout=300)
     return proc.returncode, json.loads(report.read_text(encoding="utf-8")), (proc.stdout + proc.stderr).decode("utf-8", errors="replace")
+
+
+def test_the_exceptions_file_holds_exactly_one_row_for_the_notice_line():
+    rows = [r.split("\t") for r in LINE_FILE.read_text(encoding="utf-8").splitlines() if r.strip() and not r.startswith("#")]
+    assert len(rows) == 1, "a second row is a change to what the gate lets through: it needs its own owner decision and this test changed"
+    assert rows[0][0] == "cyd/NOTICE" and len(rows[0]) == 3
 
 
 def test_the_real_line_is_an_address_and_the_real_file_passes(tmp_path):
