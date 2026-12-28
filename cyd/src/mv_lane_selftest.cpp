@@ -394,7 +394,12 @@ static void test_run_loop() {
     Rig f;
     f.tr.open_ok_after = 1000000;
     f.keeper.on_bus(bus_description(5000).c_str());
+    std::vector<int> beats_at_sleep;
+    f.fh.on_sleep = [&](int) { beats_at_sleep.push_back(f.fh.beats); };
     run_for(f, 3000);
+    bool beat_between_sleeps = beats_at_sleep.size() > 100;      /* the task's heartbeat comes before every sleep of a wait, not only at the end of it */
+    for (size_t i = 1; i < beats_at_sleep.size(); ++i) beat_between_sleeps = beat_between_sleeps && beats_at_sleep[i] > beats_at_sleep[i - 1];
+    CHECK(beat_between_sleeps);
     uint32_t widest = 0;
     for (size_t i = 1; i < f.tr.open_times.size(); ++i) widest = f.tr.open_times[i] - f.tr.open_times[i - 1] > widest ? f.tr.open_times[i] - f.tr.open_times[i - 1] : widest;
     CHECK(f.tr.open_times.size() >= 10 && widest == 5000 && f.src.stats().last_delay_ms == 5000);
