@@ -852,6 +852,8 @@ static void case_first_trial_reverted() {
         nvs_sim_timer_fire();
         snprintf(w, sizeof(w), "%s: answered reverted once, one restart", r.what);
         check(said_n("REVERTED from") == 1 && g_reboots == 1, w);
+        snprintf(w, sizeof(w), "%s: writes: reverting, the counters, then Empty; the binding keys are left alone", r.what);
+        check(sets_logged() == "state reverts tfp why state ", w);
         snprintf(w, sizeof(w), "%s: the state key is Empty (0), not Confirmed", r.what);
         uint32_t v = 99;
         check(nvs_sim_get_num(TIER_NS, tkey(r.tier, "state").c_str(), &v) && v == 0, w);
