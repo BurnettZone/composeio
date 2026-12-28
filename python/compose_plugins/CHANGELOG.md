@@ -17,7 +17,7 @@
 - **A ComposeServer tenant manifest with a config the schema refuses** parks an installed plug-in with its
   `config:<field>` reasons, one per invalid field.
 - Needs `composebus==0.1.7` (was 0.1.6), as composeio does: a plug-in's `subscribe_receipts` needs it. composebus
-  0.1.7 is not released yet (it is the in-tree kernel). The version is unchanged: the released 0.6.1 needs
+  0.1.7 is released (2026-12-27, tag `composebus-v0.1.7`). The version is unchanged: the released 0.6.1 needs
   `composebus==0.1.6`.
 - A plug-in that calls `subscribe_receipts` on a composebus without it (PyPI's 0.1.6) gets `KernelTooOld`, naming
   composebus 0.1.7, at the call (`compose_plugins.kernel_calls`), not a bare `AttributeError`; nothing is recorded

@@ -1,5 +1,43 @@
 # composebus changelog
 
+## 0.1.8 (not yet released)
+
+A command whose namespace holds no value after a publish, for compose-plugins' request and reply (contract 0.7).
+compose-plugins and composeio pin `composebus==0.1.8`.
+
+**Added.**
+- **`declare_command(name, ..., keeps_value=False)`**: a command whose values are handed to its subscribers, after
+  which the namespace holds no value (`get_state` reads None) and a subscriber that comes later, exact or pattern, is
+  given none of them. The known exception: the bus's `message_log` (its last 1,000 messages, a public property) still
+  holds the values; on a compose-plugins host it holds each request with its payload, `stamped_by` and `reply_to`.
+  Only False can be declared, and like `command` it is never taken back; every other namespace is as before. For
+  compose-plugins' request and reply (contract 0.7), whose request and reply namespaces are commands that must never
+  be given to a subscriber that comes later. What the tests hold (`tests/test_command_keeps_no_value.py`), for
+  publishes made one after another, none from inside a subscriber and none from another thread during a publish, on a
+  namespace that `declare_command` creates (json engine): each value published, the same one twice included, is
+  handed to the exact, pattern and `on_message` subscribers, and after it the namespace holds no value (`get_state`
+  reads None) and an exact subscriber's `old` is the default (None) (`test_a_command_that_keeps_no_value`); a
+  subscriber that comes later, exact or pattern, is given nothing when it subscribes and None as `old` at the next
+  publish, a check that goes red on a name that keeps its value
+  (`test_a_subscriber_that_comes_later_is_given_none_of_them` and its control); when an exact subscriber raises, the
+  raise reaches the publisher and the rest of that publish is not run, as for any namespace, and the namespace still
+  holds no value (`test_an_exact_subscriber_that_raises_leaves_no_value`). Known exceptions, measured and not tested:
+  - publishing the value None, the engine's default, calls the pattern and `on_message` subscribers but no exact
+    subscriber (None equals the default it replaces);
+  - the value is held while the subscribers of its publish run. A subscriber that publishes another value on the same
+    name hands an exact subscriber the first value as `old`; one that publishes an equal value calls no exact
+    subscriber a second time;
+  - meanwhile a reader on another thread reads the value with `get_state`, and an equal value that another thread
+    publishes calls no exact subscriber;
+  - after `UNKNOWN` is published, `get_state` reads UNKNOWN until the next publish;
+  - a namespace registered first with another engine is reset to that engine's default, not None (`binary`: `'off'`);
+  - a critical write (`CriticalAckOrigin.publish_critical`, `stamp_and_send_critical`) is sent again at each retry, and
+    each send, retries included, reaches an exact subscriber as a new value, on the sender and on the receiver: an exact
+    subscriber that actuates acts once per send or retry. A name that drives an actuator should not be declared
+    `keeps_value=False`.
+
+  Other cases are not specified.
+
 ## 0.1.7 (December 2026)
 
 Instruction receipts and one delivery per subscription ([SPEC:CXC-INTENT-DELIVERY]). composeio and

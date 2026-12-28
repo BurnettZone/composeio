@@ -961,8 +961,16 @@ class ComposeIOBus:
         (`BusMessage.delivered_for`) and marks the one copy of a publish that
         is also the bus's (`BusMessage.for_bus`): the freshness receiver,
         events and the on_message monitors take that copy only. The
-        namespace's value is set from every copy; its change subscribers are
-        called on a change only, so a second copy of one value calls nobody."""
+        namespace's value is set from every copy. Its change subscribers are
+        called on a change only, so on a name that keeps its value a second
+        copy of one value calls nobody; on a name that keeps no value
+        (`declare_command(..., keeps_value=False)`), where the reset makes
+        every copy look new, only the copy for the exact name calls them
+        (`_apply_incoming_state`), so a pattern that overlaps the name does
+        not make one send call them twice. A copy with no mark
+        (`delivered_for` None: a transport that hands over one copy per
+        message, or a broker that offers no subscription identifiers) is for
+        every subscription, as before."""
         if self._is_own_return(msg, is_local):
             return
         # THE ARRIVAL STAMP, on a COPY: the delivering side may hand one
@@ -1004,18 +1012,33 @@ class ComposeIOBus:
     def _apply_incoming_state(self, ns: Namespace, msg: BusMessage) -> bool:
         """Set the namespace from an arrived STATE copy and call the pattern and
         receipt subscribers the copy is for. -> False when the namespace's
-        engine refused the value (logged; nothing else is called)."""
+        engine refused the value (logged; nothing else is called).
+
+        On a name that keeps no value the reset makes every copy look new, so
+        a copy that is for patterns only (`delivered_for` without the name)
+        calls no exact subscriber: they are called from the copy for the exact
+        name only. Its pattern subscribers are still given the value. A
+        connector attached after the exact subscription is not told the name
+        (`attach_connector` tells a new connector the patterns only), so over
+        such a connector, if its transport marks its copies, the exact
+        subscriber of a name that keeps no value is called by no copy."""
         old = ns.value
+        only = getattr(msg, "delivered_for", None)
         try:
-            ns.publish_state(msg.value, source=msg.source)
+            if ns.keeps_value or only is None or msg.namespace in only:
+                new = ns.publish_state(msg.value, source=msg.source)
+            else:
+                new = ns._set_calling_no_subscriber(msg.value)
         except ValueError as e:
             # a REGISTERED engine rejecting an external value is a
             # peer contract violation — log, don't crash dispatch
             logger.warning(
                 f"External value rejected on '{msg.namespace}': {e}")
             return False
-        only = getattr(msg, "delivered_for", None)
-        self._notify_pattern_subs(msg.namespace, ns.value, old, only=only)
+        # The value publish_state returned, as the local and forward paths
+        # pass: a name that keeps no value has already been reset, so
+        # re-reading `ns.value` here would hand the pattern subscribers None.
+        self._notify_pattern_subs(msg.namespace, new, old, only=only)
         if only is None or msg.namespace in only:
             self._notify_receipt_subs(msg)
         return True
@@ -1540,7 +1563,8 @@ class ComposeIOBus:
         return ns
 
     def declare_command(self, name: str, scope: Scope = Scope.AUTO,
-                        expiry_s: float | None = None) -> Namespace:
+                        expiry_s: float | None = None, *,
+                        keeps_value: bool | None = None) -> Namespace:
         """Declare `name` a COMMAND: an instruction to act, not a fact to know
         ([CXC-CBK-COMMAND-NAMESPACE]). Creates the namespace if need be (json
         engine; an explicit `scope` pins it like `ensure_namespace`).
@@ -1561,12 +1585,50 @@ class ComposeIOBus:
         the namespace then carries `ttl_ms = max(1, int(expiry_s * 1000 +
         0.5))` unless its publisher set one. None (the default) leaves an
         expiry already declared unchanged, and a command with none never
-        expires by age."""
+        expires by age.
+
+        `keeps_value=False` (request/reply, contract 0.7 of compose-plugins,
+        [REQ-REQREP-COMMAND-NAMESPACES]): for publishes made one after another,
+        none from inside a subscriber and none from another thread during a
+        publish, on a namespace this call creates (json engine), a value
+        published on the namespace is handed to its subscribers (exact, pattern
+        and on_message); afterwards the namespace holds no value (`get_state`
+        reads None), also when an exact subscriber raises (the raise reaches
+        the publisher, as for any namespace), and a subscriber that comes later,
+        exact or pattern, is given none of them: nothing when it subscribes and
+        None as `old` at the next publish (tests/test_command_keeps_no_value.py).
+        The known exception: `message_log` (the bus's last 1,000 messages, a
+        public property) still holds the values. Known exceptions of the
+        reset, measured: the value None (the engine's default) reaches the
+        pattern and on_message subscribers but no exact subscriber; the value is
+        held while the subscribers run, so a subscriber that publishes another
+        value on the same name hands an exact subscriber the first value as
+        `old`, an equal value published so is not handed to an exact subscriber
+        a second time, a reader on another thread reads the value with
+        `get_state` meanwhile, and an equal value that another thread publishes
+        meanwhile reaches no exact subscriber; after UNKNOWN is published
+        `get_state` reads UNKNOWN until the next publish; a namespace registered
+        first with another engine is reset to that engine's default, not None
+        (binary: 'off'); each send of a critical write
+        (`CriticalAckOrigin.publish_critical`), its retries included, reaches
+        an exact subscriber as a new value, so an exact subscriber that
+        actuates acts once per send or retry: a name that drives an actuator
+        should not be declared keeps_value=False. Other cases are not specified. The
+        declaration, like `command`, is never taken back. None (the default)
+        leaves the namespace as it is; True raises ValueError, as a value once
+        dropped can't be kept again."""
         if expiry_s is not None:
             from composebus.namespace import check_positive_seconds
             check_positive_seconds(expiry_s, "expiry_s")
+        if keeps_value is not None and keeps_value is not False:
+            raise ValueError(f"keeps_value {keeps_value!r}: only False can be declared, "
+                             "for a command whose namespace holds no value after a "
+                             "publish (get_state reads None)")
         ns = self.ensure_namespace(name, scope=scope)
         ns.command = True
+        if keeps_value is False:
+            ns.keeps_value = False
+            ns.state_engine.reset()
         if expiry_s is not None:
             ns.expiry_s = expiry_s
         self._tell_transports_not_to_retain((name,))

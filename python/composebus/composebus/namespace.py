@@ -207,6 +207,12 @@ class Namespace:
         #: The kernel's command publish stamps the first ttl_ms from it
         #: ([REQ-BRIDGE-DECLARE-COMMAND-EXPIRY]).
         self.expiry_s: float | None = None
+        #: (request/reply, contract 0.7) False: a command whose value is handed to its
+        #: subscribers, after which the namespace holds no value (`get_state` reads None)
+        #: and a later subscriber is given none of them; the bus's `message_log` still
+        #: holds them (`declare_command(..., keeps_value=False)`). True for every other
+        #: namespace, as before.
+        self.keeps_value = True
         #: composebus 0.1.6: the age limit, in seconds, of this namespace's
         #: events while they wait for a peer that is away (and, in a later
         #: version, in a bus bridge's queue, where a route can only tighten it)
@@ -464,9 +470,29 @@ class Namespace:
         self.state_engine.set(value)
         new = self.state_engine.current
         self.mark_received()
-        if new != old:
-            for cb in self._subscribers:
-                cb(self.name, new, old)
+        try:
+            if new != old:
+                for cb in self._subscribers:
+                    cb(self.name, new, old)
+        finally:
+            if not self.keeps_value:
+                self.state_engine.reset()     # handed on, never held, also when a subscriber raises
+        return new
+
+    def _set_calling_no_subscriber(self, value: Any) -> Any:
+        """Set `value` as `publish_state` does (through the engine, the receipt
+        stamped, the value reset afterwards on a name that keeps no value) and
+        call no change subscriber. -> the value `publish_state` returns. For
+        the bus's copy of a publish that a transport sent for a pattern only
+        (`ComposeIOBus._apply_incoming_state`)."""
+        if is_unknown(value):
+            self.mark_received(wire_unknown=True)
+            return UNKNOWN
+        self.state_engine.set(value)
+        new = self.state_engine.current
+        self.mark_received()
+        if not self.keeps_value:
+            self.state_engine.reset()
         return new
 
     def advance(self, source: str = "") -> Any:
@@ -576,4 +602,6 @@ class Namespace:
             d["hold"] = False
         if self.command:
             d["command"] = True
+        if not self.keeps_value:
+            d["keeps_value"] = False
         return d
