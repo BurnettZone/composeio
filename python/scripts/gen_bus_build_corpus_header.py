@@ -301,7 +301,8 @@ def main() -> int:
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     with open(OUT, "w", encoding="utf-8") as f:
         f.write("\n".join(L))
-    print("wrote %s (%d publish cases, %d json texts)" % (OUT, len(cases()), len(VALID_TEXTS) + len(INVALID_TEXTS) + len(RAW_BYTES)))
+    texts = len(VALID_TEXTS) + len(BOARD_ONLY_TEXTS) + len(INVALID_TEXTS) + len(RAW_BYTES)
+    print("wrote %s (%d publish cases, %d json texts)" % (OUT, len(cases()), texts))
     return 0
 
 

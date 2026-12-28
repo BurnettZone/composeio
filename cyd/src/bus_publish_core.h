@@ -1,0 +1,182 @@
+/*
+ * bus_publish_core.h -- publish() and set_will() of the MQTT transport, written against a Port so that a host test can
+ * run the same code with a stand-in client, threads and a stand-in broker (env native_bus_build, and the same test under
+ * the thread sanitizer, env native_bus_build_tsan).  bus_mqtt.cpp supplies the Port of the chip.
+ *
+ * Port (what the transport gives this code):
+ *   bool lock(); void unlock();         the publish lock; lock() is false when there is none yet (before start)
+ *   bool on_client_task();              true on the task that runs the MQTT client's event handler
+ *   bool connected();                   the broker connection is up
+ *   const char* client_id();            this board's id, the `src` of a message
+ *   unsigned long seq_next();           the number the next message takes; seq_commit() takes it
+ *   void seq_commit();
+ *   int client_send(topic, payload, qos, retain);   the client's publish: a message id, or a negative number
+ *   int64_t now_us();
+ *
+ * THREADS.  publish() is called from several tasks at once in native_bus_build_tsan, and from the client's own task there.  It holds the publish lock while it builds
+ * the message in the one buffer and hands it to the client, and the client's publish takes the client's own lock, which
+ * the client's task holds while it runs a handler.  A publish made from that handler would wait for the publish lock
+ * that another task holds while it waits for the client's lock: so publish() asks on_client_task() before it takes the
+ * lock, and a call from the client's task is refused and counted (the count is written by that task alone).  The client's
+ * publish may wait as long as the client waits on the network (its own documentation says up to 10 s), with the publish
+ * lock held.  set_will() is for the task that calls start(), before it: it takes no lock.
+ *
+ * The counters below are written under the publish lock, or by the client's task alone, and read from any task.
+ * Pure C++ (no ESP-IDF).
+ */
+#ifndef BUS_PUBLISH_CORE_H
+#define BUS_PUBLISH_CORE_H
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+#include "bus_mqtt_build.h"
+#include "bus_text_refusal.h"
+
+struct BusPublishResult {
+    BusSend send = BusSend::Refused;
+    int code = 0;              /* the refusal code (kBusPublish..., kBusJson..., or the size of a part in `needed`) when send is Refused */
+    int needed = 0;            /* a part that did not fit: the size it needed, or a negative code */
+    size_t room = 0;           /* and the room it had */
+    bool say = false;          /* the line for this refusal is due now (the first, then one in 10 s) */
+    uint32_t total = 0;        /* refusals counted so far */
+};
+
+struct BusWillView {
+    const char* topic = nullptr;
+    const char* msg = nullptr;
+    int msg_len = 0;
+    int qos = 1;
+    int retain = 1;
+};
+
+template <class Port, size_t kPayload, size_t kWill>
+class BusPublishCore {
+public:
+    BusPublishCore(Port& port, const char* prefix, BusTextRefusals& refused) : port_(port), prefix_(prefix), refused_(refused) {}
+
+    BusPublishResult publish(const BusPublish& m) {
+        BusPublishResult r;
+        if constexpr (kPayload == 0) {
+            r.code = kBusPublishNoRoom;
+            return r;
+        } else {
+            if (port_.on_client_task()) return refuse_on_client_task();
+            if (!port_.lock()) { r.send = BusSend::NotConnected; return r; }   /* before start: no lock, no client */
+            publish_locked(m, r);
+            port_.unlock();
+            return r;
+        }
+    }
+
+    /* The will: a retained state, built now with `client_id` as its source.  False when it is refused (r->code says why). */
+    bool set_will(const char* client_id, const BusPublish& m, BusPublishResult* why = nullptr) {
+        BusPublishResult r;
+        bool ok = false;
+        if constexpr (kWill == 0) {
+            r.code = kBusPublishNoRoom;
+        } else if (started_) {
+            r.code = kBusPublishWillStarted;
+        } else if (m.type != BusMessageType::State || !m.retain) {
+            r.code = kBusPublishWillShape;
+        } else {
+            ok = build(will_msg_, kWill, will_topic_, m, client_id ? client_id : "", 0, r);
+            if (ok) {
+                will_len_ = (int)strlen(will_msg_);
+                snprintf(will_id_, sizeof will_id_, "%s", client_id ? client_id : "");
+                will_set_ = true;
+            }
+        }
+        if (why) *why = r;
+        return ok;
+    }
+
+    /* start() asks: false when a will was set for another client id (start() then refuses); true marks the core started. */
+    bool mark_started(const char* client_id) {
+        if (will_set_ && strcmp(will_id_, client_id ? client_id : "") != 0) return false;
+        started_ = true;
+        return true;
+    }
+
+    BusWillView will() const {
+        BusWillView v;
+        if (!will_set_) return v;
+        v.topic = will_topic_; v.msg = will_msg_; v.msg_len = will_len_;
+        return v;
+    }
+
+    /* written by the client's task, once for each connect */
+    void note_connected() { connects_.store(connects_.load(std::memory_order_relaxed) + 1, std::memory_order_release); }
+    uint32_t connect_count() const { return connects_.load(std::memory_order_acquire); }
+
+    uint32_t handed() const { return handed_.load(std::memory_order_acquire); }
+    uint32_t not_connected() const { return not_connected_.load(std::memory_order_acquire); }
+    uint32_t declined() const { return declined_.load(std::memory_order_acquire); }
+    uint32_t refused_on_client_task() const { return task_refused_.load(std::memory_order_acquire); }
+
+private:
+    BusPublishResult refuse_on_client_task() {
+        BusPublishResult r;
+        r.code = kBusPublishFromClientTask;
+        const uint32_t n = task_refused_.load(std::memory_order_relaxed) + 1;
+        task_refused_.store(n, std::memory_order_release);
+        r.total = n;
+        const int64_t now = port_.now_us();
+        if (!task_logged_ || now - task_last_log_us_ >= kBusRefusalLogIntervalUs) {
+            task_logged_ = true;
+            task_last_log_us_ = now;
+            r.say = true;
+        }
+        return r;
+    }
+
+    /* the message and its topic into the buffers given; false (with r filled) when either is refused */
+    bool build(char* payload, size_t payload_cap, char* topic, const BusPublish& m, const char* src, unsigned long seq,
+               BusPublishResult& r) {
+        const int np = bus_mqtt_publish_text(payload, payload_cap, m, src, seq);
+        const int nt = np < 0 ? 0 : bus_mqtt_topic(topic, kBusTopicCap, prefix_, m.ns);
+        int needed = 0; size_t room = 0; bool say = false;
+        if (bus_mqtt_send_ok(refused_, port_.now_us(), np, payload_cap, nt, kBusTopicCap, &needed, &room, &say)) return true;
+        r.send = BusSend::Refused;
+        r.needed = needed; r.room = room; r.say = say; r.total = refused_.total;
+        r.code = needed < 0 ? needed : kBusPublishNoRoom;
+        return false;
+    }
+
+    void publish_locked(const BusPublish& m, BusPublishResult& r) {
+        if (!build(payload_, kPayload, topic_, m, port_.client_id(), port_.seq_next(), r)) return;
+        if (!port_.connected()) {
+            r.send = BusSend::NotConnected;
+            not_connected_.store(not_connected_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+            return;
+        }
+        const int id = port_.client_send(topic_, payload_, bus_publish_qos(m), m.retain ? 1 : 0);
+        if (id < 0) {
+            r.send = BusSend::ClientDeclined;
+            declined_.store(declined_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+            return;
+        }
+        port_.seq_commit();
+        r.send = BusSend::Handed;
+        handed_.store(handed_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+    }
+
+    Port& port_;
+    const char* prefix_;
+    BusTextRefusals& refused_;
+    char payload_[kPayload ? kPayload : 1];
+    char topic_[kBusTopicCap];
+    char will_msg_[kWill ? kWill : 1];
+    char will_topic_[kBusTopicCap];
+    char will_id_[32] = "";
+    int will_len_ = 0;
+    bool will_set_ = false;
+    bool started_ = false;
+    std::atomic<uint32_t> handed_{0}, not_connected_{0}, declined_{0}, task_refused_{0}, connects_{0};
+    int64_t task_last_log_us_ = 0;
+    bool task_logged_ = false;
+};
+
+#endif /* BUS_PUBLISH_CORE_H */

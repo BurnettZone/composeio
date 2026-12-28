@@ -1,15 +1,20 @@
 /*
  * bus_mqtt_build_selftest.cpp -- what a board publishes with BusTransport::publish, and the will (env native_bus_build).
  *
- * Three things are checked here.  (1) The message of each corpus case (cyd/test/bus_build_corpus_generated.h, written by
+ * Four things are checked here.  (1) The message of each corpus case (cyd/test/bus_build_corpus_generated.h, written by
  * python/scripts/gen_bus_build_corpus_header.py with Python's own json writer and reader) is built byte for byte, and
  * fits its buffer at the exact size and not one byte below.  (2) The JSON recogniser takes and refuses the texts Python's
  * json.loads takes and refuses, except the texts of the board's own rules, each held by a case.  (3) The rules of a
- * publish: each way to break one is refused with its own code.
+ * publish: each way to break one is refused with its own code, and publish answers Refused, NotConnected,
+ * ClientDeclined or Handed.  (4) The will: a stand-in broker keeps the will and the retained state, and the caller's own
+ * publish after a connect replaces what the will left.
  *
  *   pio run -e native_bus_build && .pio/build/native_bus_build/program      Exit 0 = every check passed.
+ * The two tasks of publish (the client's own task and the others) are in bus_publish_tsan_selftest.cpp.
  */
 #include "bus_mqtt_build.h"
+#include "bus_publish_core.h"
+#include "bus_transport.h"
 #include "bus_build_corpus_generated.h"
 #include "json_text_corpus_generated.h"
 
@@ -173,11 +178,254 @@ static void rules() {
         CHECK(std::string(bus_publish_why(c)) != "refused");
 }
 
+/* ---- the stand-in broker and client ---- */
+struct StandInBroker {
+    std::map<std::string, std::string> retained;
+    std::vector<std::string> live;                    /* messages that were not retained, in order */
+    struct Will { std::string topic, msg; int retain = 0, qos = 0; bool set = false; } will;
+    int connects = 0;
+    void connect(const BusWillView& w) {              /* the CONNECT packet, with the will the client was started with */
+        connects++;
+        will = Will();
+        if (w.topic) { will.topic = w.topic; will.msg = std::string(w.msg, (size_t)w.msg_len); will.retain = w.retain; will.qos = w.qos; will.set = true; }
+    }
+    void publish(const char* topic, const char* payload, int /*qos*/, int retain) {
+        if (retain) retained[topic] = payload; else live.push_back(std::string(topic) + " " + payload);
+    }
+    void dies_unclean() {                             /* the connection ends without a clean stop: the broker publishes the will */
+        if (will.set) publish(will.topic.c_str(), will.msg.c_str(), will.qos, will.retain);
+        will = Will();
+    }
+};
+
+struct HostPort {
+    StandInBroker* broker = nullptr;
+    bool has_lock = true, locked = false, on_task = false, is_connected = true, decline = false;
+    std::string id = "iwbox";
+    unsigned long seq = 0;
+    int64_t now = 1000000;
+    int sends = 0, lock_calls = 0;
+    bool lock() { lock_calls++; if (!has_lock) return false; locked = true; return true; }
+    void unlock() { locked = false; }
+    bool on_client_task() { return on_task; }
+    bool connected() { return is_connected; }
+    const char* client_id() { return id.c_str(); }
+    unsigned long seq_next() { return seq + 1; }
+    void seq_commit() { seq++; }
+    int client_send(const char* topic, const char* payload, int qos, int retain) {
+        if (decline) return -1;
+        sends++;
+        if (broker) broker->publish(topic, payload, qos, retain);
+        return 1;
+    }
+    int64_t now_us() { return now; }
+};
+
+typedef BusPublishCore<HostPort, 512, 256> Core;
+
+static std::string status_msg(const char* val, unsigned long seq, bool exp = true) {
+    char out[512];
+    BusPublish m = st("print_services/imagewriter/status", val);
+    m.retain = true; m.expiry_s = exp ? 90 : 0;
+    bus_mqtt_publish_text(out, sizeof out, m, "iwbox", seq);
+    return out;
+}
+static const char* kStatusTopic = "composeio/global/print_services/imagewriter/status";
+
+static void answers_and_counts() {
+    StandInBroker br; HostPort port; port.broker = &br;
+    BusTextRefusals refused;
+    Core core(port, "composeio", refused);
+    /* handed: the message is what the corpus case says, on the topic of its name, retained when asked */
+    BusPublish m = st("print_services/imagewriter/status", "{\"state\":\"ready\"}");
+    m.retain = true; m.expiry_s = 90;
+    BusPublishResult r = core.publish(m);
+    CHECK(r.send == BusSend::Handed && core.handed() == 1);
+    CHECK(br.retained.count(kStatusTopic) == 1 && br.retained[kStatusTopic] == status_msg("{\"state\":\"ready\"}", 1));
+    CHECK(port.seq == 1 && !port.locked);
+    /* an event is not retained and goes out at qos 0 */
+    r = core.publish(ev("print_services/imagewriter/result", "result", "{\"job_id\":\"j1\"}"));
+    CHECK(r.send == BusSend::Handed && br.live.size() == 1 && br.retained.size() == 1);
+    CHECK(br.live[0].find("\"evt\":\"result\",\"data\":{\"job_id\":\"j1\"}") != std::string::npos);
+    /* refused by us: nothing is sent, the sequence number is not used, the count and the first line are due */
+    const int sends = port.sends; const unsigned long seq = port.seq;
+    r = core.publish(st("a/b", "{\"a\":1,}"));
+    CHECK(r.send == BusSend::Refused && r.code == kBusPublishBadValue && r.say && r.total == 1 && refused.total == 1);
+    CHECK(port.sends == sends && port.seq == seq && !port.locked);
+    r = core.publish(st("a/b", "{\"a\":1,}"));
+    CHECK(r.send == BusSend::Refused && !r.say && r.total == 2);                  /* the second within 10 s is counted, not said */
+    port.now += kBusRefusalLogIntervalUs;
+    r = core.publish(st("a/b", "{\"a\":1,}"));
+    CHECK(r.say && r.total == 3);                                                  /* 10 s on, the line is due again */
+    r = core.publish(st("a/+/b"));
+    CHECK(r.send == BusSend::Refused && r.code == kBusTopicWildcard && refused.total == 4);
+    /* a name with a wildcard is refused by the topic, a bad name is refused before a topic is built */
+    r = core.publish(st(nullptr));
+    CHECK(r.send == BusSend::Refused && r.code == kBusPublishBadName);
+    /* not connected: well formed, and nothing sent */
+    port.is_connected = false;
+    r = core.publish(st());
+    CHECK(r.send == BusSend::NotConnected && core.not_connected() == 1 && port.sends == sends && port.seq == seq);
+    r = core.publish(st("a/b", "{"));
+    CHECK(r.send == BusSend::Refused);                                             /* a bad message is refused whether connected or not */
+    port.is_connected = true;
+    /* the client says no: its own answer, the sequence number is kept */
+    port.decline = true;
+    r = core.publish(st());
+    CHECK(r.send == BusSend::ClientDeclined && core.declined() == 1 && port.seq == seq);
+    port.decline = false;
+    /* before start there is no lock: not connected, and the lock was asked for */
+    port.has_lock = false;
+    r = core.publish(st());
+    CHECK(r.send == BusSend::NotConnected && port.sends == sends);
+    port.has_lock = true;
+    /* the four answers are four different values */
+    CHECK(BusSend::Refused != BusSend::NotConnected && BusSend::NotConnected != BusSend::ClientDeclined && BusSend::ClientDeclined != BusSend::Handed
+          && BusSend::Refused != BusSend::Handed);
+    /* the default of a transport that has no publish */
+    struct Bare : BusTransport {
+        const char* name() const override { return "bare"; } bool needs_network() const override { return false; }
+        bool start(const char*) override { return true; } void stop() override {} bool connected() const override { return false; }
+        void subscribe(const char*) override {} void set_subscriptions(const char* const*, size_t) override {}
+        bool poll(BusEvent*) override { return false; } size_t pending() const override { return 0; }
+        int64_t pending_since_us() const override { return 0; } void publish_state(const char*, const char*) override {}
+        void publish_number(const char*, double) override {}
+        bool publish_raw(const char*, BusMessageType, const uint8_t*, size_t) override { return false; }
+        size_t max_raw_value() const override { return 0; }
+    } bare;
+    CHECK(bare.publish(st()) == BusSend::Refused && !bare.set_will("x", st()) && bare.connect_count() == 0);
+}
+
+/* a message of exactly the room fits, one byte more is refused whole and counted */
+static void edge_of_the_buffer() {
+    HostPort port; BusTextRefusals refused;
+    typedef BusPublishCore<HostPort, 160, 0> Small;
+    Small core(port, "composeio", refused);
+    char out[512];
+    const int base = bus_mqtt_publish_text(out, sizeof out, st("a/b", "\"\""), "iwbox", 1);   /* the message with an empty text as value */
+    for (size_t target : {(size_t)159, (size_t)160}) {                                        /* the buffer holds 160 bytes with its terminator */
+        const std::string val = "\"" + std::string(target - (size_t)base, 'x') + "\"";
+        BusPublish m = st("a/b", val.c_str());
+        const int n = bus_mqtt_publish_text(out, sizeof out, m, "iwbox", 1);
+        CHECK((size_t)n == target);
+        const BusPublishResult r = core.publish(m);
+        if (target == 159) CHECK(r.send == BusSend::Handed);
+        else CHECK(r.send == BusSend::Refused && r.needed == 160 && r.room == 159);
+    }
+    CHECK(refused.total == 1);
+    /* a topic over its 128 bytes: a prefix that makes it long */
+    BusPublish m = st("a/b");
+    HostPort port2; BusTextRefusals refused2;
+    Small core2(port2, "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp", refused2);
+    const BusPublishResult r = core2.publish(m);
+    CHECK(r.send == BusSend::Refused && r.needed > 127 && r.room == 127 && refused2.total == 1);
+}
+
+/* the cap is zero: no message is built, the answer is Refused with its own code */
+static void cap_zero() {
+    HostPort port; BusTextRefusals refused;
+    BusPublishCore<HostPort, 0, 0> core(port, "composeio", refused);
+    const BusPublishResult r = core.publish(st());
+    CHECK(r.send == BusSend::Refused && r.code == kBusPublishNoRoom && port.lock_calls == 0 && port.sends == 0);
+    BusPublishResult why;
+    CHECK(!core.set_will("iwbox", st(), &why) && why.code == kBusPublishNoRoom);
+    CHECK(kBusPublishCap == 0 && kBusWillCap == 0);                                  /* the defaults of this build */
+}
+
+/* ---- 4. the will ---- */
+static BusPublish will_of(const char* val) {
+    BusPublish m = st("print_services/imagewriter/status", val);
+    m.retain = true;
+    return m;
+}
+
+static void the_will() {
+    StandInBroker br; HostPort port; port.broker = &br;
+    BusTextRefusals refused;
+    Core core(port, "composeio", refused);
+    /* shape: a will is a retained state */
+    BusPublishResult why;
+    { BusPublish m = will_of("{\"state\":\"offline\"}"); m.retain = false; CHECK(!core.set_will("iwbox", m, &why) && why.code == kBusPublishWillShape); }
+    { BusPublish m = ev("a/b"); m.retain = true; CHECK(!core.set_will("iwbox", m, &why)); }
+    { CHECK(!core.set_will("iwbox", will_of("{"), &why) && why.code == kBusPublishBadValue); }
+    CHECK(core.will().topic == nullptr);                                              /* nothing was kept by a refused will */
+    CHECK(core.set_will("iwbox", will_of("{\"state\":\"offline\"}"), &why));
+    const BusWillView w = core.will();
+    CHECK(w.topic && std::string(w.topic) == kStatusTopic && w.qos == 1 && w.retain == 1);
+    CHECK(w.msg && std::string(w.msg, (size_t)w.msg_len) == status_msg("{\"state\":\"offline\"}", 0, false));      /* built by the same builder: src is the client id, seq 0 */
+    CHECK(w.msg_len == (int)strlen(w.msg));
+    /* a will for another client id makes start refuse */
+    CHECK(!core.mark_started("another") );
+    CHECK(core.mark_started("iwbox"));
+    /* after start a will is refused and the one kept stays */
+    CHECK(!core.set_will("iwbox", will_of("{\"state\":\"gone\"}"), &why) && why.code == kBusPublishWillStarted);
+    CHECK(std::string(core.will().msg, (size_t)core.will().msg_len) == status_msg("{\"state\":\"offline\"}", 0, false));
+
+    /* the broker holds the will for the client's connection; the caller publishes its live state after each connect */
+    br.connect(core.will());
+    core.note_connected();
+    CHECK(core.connect_count() == 1 && br.will.set && br.will.retain == 1);
+    uint32_t seen = 0;
+    auto caller_loop = [&](bool republish) {            /* the caller's loop: a rising connect_count means publish the state again */
+        if (core.connect_count() != seen) {
+            seen = core.connect_count();
+            if (republish) {
+                BusPublish m = st("print_services/imagewriter/status", "{\"state\":\"ready\"}");
+                m.retain = true; m.expiry_s = 90;
+                core.publish(m);
+            }
+        }
+    };
+    caller_loop(true);
+    CHECK(br.retained[kStatusTopic] == status_msg("{\"state\":\"ready\"}", 1));        /* the live state replaced what was there */
+    br.dies_unclean();                                                                  /* the board loses power: the broker publishes the will */
+    CHECK(br.retained[kStatusTopic] == status_msg("{\"state\":\"offline\"}", 0, false));
+    /* it comes back: until its own publish the retained state is still the will's */
+    br.connect(core.will());
+    core.note_connected();
+    CHECK(core.connect_count() == 2);
+    CHECK(br.retained[kStatusTopic] == status_msg("{\"state\":\"offline\"}", 0, false));
+    caller_loop(true);
+    CHECK(br.retained[kStatusTopic] == status_msg("{\"state\":\"ready\"}", 2));
+    /* a caller that does not publish after a connect leaves the will's offline standing, whatever the board does next */
+    br.dies_unclean();
+    br.connect(core.will());
+    core.note_connected();
+    caller_loop(false);
+    CHECK(core.connect_count() == 3 && br.retained[kStatusTopic] == status_msg("{\"state\":\"offline\"}", 0, false));
+    /* a clean stop sends no will */
+    br.will = StandInBroker::Will();
+    br.connect(core.will());
+    const std::string before = br.retained[kStatusTopic];
+    br.will = StandInBroker::Will();     /* the client sent DISCONNECT: the broker drops the will */
+    br.dies_unclean();
+    CHECK(br.retained[kStatusTopic] == before);
+}
+
+static void will_edge() {
+    HostPort port; BusTextRefusals refused;
+    typedef BusPublishCore<HostPort, 512, 120> Core120;
+    Core120 core(port, "composeio", refused);
+    BusPublishResult why;
+    /* a will message of exactly the room, then one byte more */
+    char out[512];
+    const int base = bus_mqtt_publish_text(out, sizeof out, will_of("\"\""), "iwbox", 0);
+    CHECK(base > 0 && (size_t)base < 120 - 2);
+    std::string fits = "\"" + std::string(120 - 1 - (size_t)base, 'x') + "\"", over = "\"" + std::string(120 - (size_t)base, 'x') + "\"";
+    CHECK(!core.set_will("iwbox", will_of(over.c_str()), &why) && why.needed == 120 && why.room == 119);
+    CHECK(core.set_will("iwbox", will_of(fits.c_str()), &why) && core.will().msg_len == 119);
+}
+
 int main() {
     corpus_messages();
     one_writer_of_the_envelope();
     recogniser_against_python();
     rules();
+    answers_and_counts();
+    edge_of_the_buffer();
+    cap_zero();
+    the_will();
+    will_edge();
     printf("%d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }
