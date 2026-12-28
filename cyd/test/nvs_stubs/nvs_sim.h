@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string>
+#include "esp_err.h"
 struct NvsSimStats { int sets = 0, failed_sets = 0, commits = 0, erases = 0, failed_erases = 0, failed_commits = 0; };
 void nvs_sim_reset(int pages);            /* an empty partition of `pages` pages (24 KB = 6) */
 void nvs_sim_power_cycle(void);           /* what a restart does: open handles are gone, written keys stay */
@@ -34,4 +35,7 @@ void nvs_sim_timer_force_arm(void);       /* arm the timer as a late call from a
 bool nvs_sim_timer_fire(void);            /* runs the callback if the timer is armed (a one-shot disarms first); false if it was not armed */
 void nvs_sim_depth_mark(const void* base);  /* start a stack-depth measurement; base = the caller's __builtin_frame_address(0) */
 size_t nvs_sim_depth(void);               /* the deepest frame any nvs_* call ran in, below the mark, in bytes */
+void nvs_sim_init_error(esp_err_t e);     /* nvs_flash_init() returns this until an erase (which cures it) or until cleared with ESP_OK */
+int nvs_sim_erase_calls(void);            /* how many times nvs_flash_erase() was called since the last reset */
+int nvs_sim_type(const char* ns, const char* key);   /* 0 no key, 1 u8, 2 u32, 3 string: the type the key was written with */
 NvsSimStats nvs_sim_stats(void);

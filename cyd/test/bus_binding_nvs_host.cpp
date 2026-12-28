@@ -74,6 +74,9 @@ static void reboot_rec(void) {
     }
 }
 static void publish_rec(const char* ns, const char* v) {
+    // only the answers (`_device/<id>/status`) are recorded and give the hooks their turn: the tick's announce word and confirm
+    // echo are periodic traffic, not a writer's answer
+    if (!strstr(ns, "/status")) return;
     if (g_nstatus < 64) g_status[g_nstatus++] = std::string(ns) + " = " + v;
     if (!g_hooks.empty()) {
         std::function<void()> h = g_hooks.front();
@@ -113,6 +116,31 @@ static void fresh(size_t cache_bytes) {
 }
 static void clear_answers() { g_nstatus = 0; g_reboots = 0; g_hooks.clear(); g_on_reboot = nullptr; g_on_every_reboot = nullptr; }
 static bool command(const char* ns, const char* line) { return bus_binding_on_bus_value(ns, 2, 0, false, line); }
+
+// The two settings of the one glue file.  Default (env native_bus_binding_nvs): the display's, the timer's task reverts and
+// publishes.  BUS_BINDING_TEST_SEAM_ARDUINO (env native_bus_binding_nvs_arduino, which compiles the controllers' own shim,
+// firmware/reactive_core/src/bus_binding_glue_canonical.cpp): the elapsed window is taken by bus_binding_tick(), which publishes;
+// the timer's task takes it only if the tick has not, after 10 seconds, and then does not publish.
+#ifdef BUS_BINDING_TEST_SEAM_ARDUINO
+static const bool ARDUINO_SEAM = true;
+#else
+static const bool ARDUINO_SEAM = false;
+#endif
+static uint32_t g_now_ms = 1000;
+// The window ends, or a retry or a look-again comes: the timer fires.  Where the tick runs the revert, the next pass of loop()
+// (the tick) takes the elapsed window and does the work, on the loop task.
+static bool timer_fire() {
+    bool f = nvs_sim_timer_fire();
+    if (f && ARDUINO_SEAM) bus_binding_tick(g_now_ms += 1000);
+    return f;
+}
+// Another task gets in, with no pass of loop() in between: the timer's task alone.  In the Arduino setting its first call
+// offers the window to the tick and arms the grace, its second call (the tick never came) takes the window itself.
+static void timer_task_fire() {
+    if (!ARDUINO_SEAM) { nvs_sim_timer_fire(); return; }
+    nvs_sim_timer_fire();
+    if (nvs_sim_timer_armed()) nvs_sim_timer_fire();
+}
 
 // The state a tier's record would be read as, by the code itself: after a restart the active source is 1 (compiled
 // address), 2 (stored per-device), 3 (stored global).
@@ -354,7 +382,7 @@ static void setup_trial(bool history, const char* ns = NS_DEV) {
         for (int i = 0; i < 3; i++) {
             command(ns, LINE_GAMMA);      // armed: restart onto the trial
             boot();
-            nvs_sim_timer_fire();             // the window ends: reverted
+            timer_fire();             // the window ends: reverted
             boot();
         }
     }
@@ -517,7 +545,7 @@ static void case_confirm_needs_no_erase() {
     setup_trial(false);
     nvs_sim_fail_erase(true);
     before = nvs_sim_stats();
-    nvs_sim_timer_fire();
+    timer_fire();
     check(said("REVERTED") && g_reboots == 1 && nvs_sim_stats().erases == before.erases && nvs_sim_stats().failed_erases == before.failed_erases,
           "revert: reverted and restarted, no erase tried");
     nvs_sim_fail_erase(false);
@@ -546,14 +574,14 @@ static void expect_revert_not_stored(const char* what) {
 static void case_revert_writes_only_what_changes() {
     printf("-- a revert writes only the keys that change, the state key last\n");
     setup_trial(false);
-    nvs_sim_timer_fire();
+    timer_fire();
     check(said_n("REVERTED from beta") == 1 && g_reboots == 1, "answered reverted once, one restart");
     check(sets_logged() == "state name mqtt store docs reverts tfp why state ",
           "the state key says reverting first, then the four keys of the binding, the bookkeeping (deny did not change), the state key last");
     NextBoot b = next_boot();
     check(b.src == 2 && !b.trial && is_a(b) && !b.timer, "next boot: back on alpha, confirmed, no timer");
     setup_trial(true);
-    nvs_sim_timer_fire();
+    timer_fire();
     check(sets_logged() == "state name mqtt store docs reverts tfp why state ", "with history: the same keys (the counters of another target change, deny is the same)");
 }
 static void case_revert_store_fails(bool history) {
@@ -561,14 +589,14 @@ static void case_revert_store_fails(bool history) {
     setup_trial(history);
     uint32_t reverts_before = 99;
     nvs_sim_get_num(TIER_NS, "bus.d.reverts", &reverts_before);
-    nvs_sim_timer_fire();
+    timer_fire();
     int total = (int)nvs_sim_log_size();
     check(total == 9, "setup: the number of writes of a clean revert");
     for (int mode = 0; mode < 2; mode++) {
         for (int n = 0; n < total; n++) {
             setup_trial(history);
             if (mode == 0) nvs_sim_fail_after_sets(n); else nvs_sim_cut_after_sets(n);
-            nvs_sim_timer_fire();
+            timer_fire();
             char what[100];
             snprintf(what, sizeof(what), "%s at write %d", mode ? "cut" : "failing", n + 1);
             expect_revert_not_stored(what);
@@ -589,10 +617,10 @@ static void case_revert_store_fails(bool history) {
             if (mode == 0) {
                 setup_trial(history);
                 nvs_sim_fail_after_sets(n);
-                nvs_sim_timer_fire();
+                timer_fire();
                 nvs_sim_fail_after_sets(-1);
                 clear_answers();
-                nvs_sim_timer_fire();
+                timer_fire();
                 check(said("REVERTED") && g_reboots == 1, "the retry: the revert is completed and the board restarts");
                 b = next_boot();
                 check(b.src == 2 && !b.trial && is_a(b), "and the board is back on alpha, confirmed");
@@ -605,7 +633,7 @@ static void case_revert_commit_fails() {
     for (int history = 0; history < 2; history++) {
         setup_trial(history != 0);
         nvs_sim_fail_commit(true);
-        nvs_sim_timer_fire();
+        timer_fire();
         expect_revert_not_stored("commit fails");
         check(stored_state() == 1, "every write reached the store: the state key is confirmed");
         nvs_sim_fail_commit(false);
@@ -615,7 +643,7 @@ static void case_revert_commit_fails() {
         // the power cut at the commit: every write is in, the commit is not
         setup_trial(history != 0);
         nvs_sim_cut_at_commit();
-        nvs_sim_timer_fire();
+        timer_fire();
         expect_revert_not_stored("power cut at the commit");
         check(stored_state() == 1, "every write reached the store: the state key is confirmed");
         b = next_boot();
@@ -626,19 +654,20 @@ static void case_revert_is_tried_again() {
     printf("-- a revert that could not be stored is tried again, and ends as a clean revert\n");
     for (int history = 0; history < 2; history++) {
         setup_trial(history != 0);
-        nvs_sim_timer_fire();
+        timer_fire();
         std::string clean = nvs_sim_dump(TIER_NS);
         int total = (int)nvs_sim_log_size();
         for (int n = 0; n < total; n++) {
             setup_trial(history != 0);
             nvs_sim_fail_after_sets(n);
-            nvs_sim_timer_fire();
+            timer_fire();
             int starts = nvs_sim_timer_starts();
-            nvs_sim_timer_fire();                       // the retry, still failing
-            check(nvs_sim_timer_starts() == starts + 1 && nvs_sim_timer_armed(), "still failing: armed again");
+            timer_fire();                       // the retry, still failing
+            // (the Arduino setting starts the timer once more: the grace the tick gets before the timer's task takes the window)
+            check(nvs_sim_timer_starts() == starts + (ARDUINO_SEAM ? 2 : 1) && nvs_sim_timer_armed(), "still failing: armed again");
             check(said_n("bus REFUSED: revert not stored (nvs)") == 1 && g_reboots == 0, "said once, still no restart");
             nvs_sim_fail_after_sets(-1);
-            nvs_sim_timer_fire();                       // the retry that works
+            timer_fire();                       // the retry that works
             check(said_n("REVERTED from beta") == 1 && g_reboots == 1, "after the store works: answered reverted, one restart");
             check(nvs_sim_dump(TIER_NS) == clean,
                   "the tier ends exactly as after a revert that never failed (the count of reverts is not counted twice)");
@@ -649,13 +678,13 @@ static void case_revert_record_gone() {
     printf("-- a revert with no record: nothing to store, the board restarts as before\n");
     setup_trial(false);
     nvs_sim_erase_key(TIER_NS, "bus.d.state");
-    nvs_sim_timer_fire();
+    timer_fire();
     check(g_reboots == 1 && !said("not stored"), "restarted, not answered as a store failure");
     // and a proof that arrives before the restart finds the trial over: no store, no answer
     setup_trial(false);
     nvs_sim_erase_key(TIER_NS, "bus.d.state");
     g_on_reboot = []() { echo(); };
-    nvs_sim_timer_fire();
+    timer_fire();
     check(g_reboots == 1 && !said("not stored") && !said("confirmed"), "an echo before the restart does not try to confirm a trial that is over");
 }
 
@@ -668,14 +697,14 @@ static void case_a_proof_after_a_stored_revert() {
     // over a confirmed alpha, while the answer is published
     setup_trial(false);
     g_hooks.push_back([]() { echo(); });
-    nvs_sim_timer_fire();
+    timer_fire();
     check(said_n("REVERTED from beta") == 1 && !said("confirmed") && g_reboots == 1, "the echo during the answer: reverted, not confirmed, one restart");
     NextBoot nb = next_boot();
     check(is_a(nb) && !nb.trial, "and the next boot is alpha, confirmed");
     // the same, with a history of three reverts behind it
     setup_trial(true);
     g_hooks.push_back([]() { echo(); });
-    nvs_sim_timer_fire();
+    timer_fire();
     nb = next_boot();
     check(said_n("REVERTED from beta") == 1 && !said("confirmed") && is_a(nb) && !nb.trial, "the same with three reverts behind the tier");
     // first-ever trial: the revert makes the tier Empty; an echo during the restart delay
@@ -685,7 +714,7 @@ static void case_a_proof_after_a_stored_revert() {
     bus_binding_note_store_vacuous("bus");
     clear_answers();
     g_on_reboot = []() { echo(); };
-    nvs_sim_timer_fire();
+    timer_fire();
     nb = next_boot();
     check(said_n("REVERTED from alpha") == 1 && !said("confirmed") && nb.src == 1 && !nb.trial, "first-ever trial, echo during the restart: the next boot is the compiled address");
     // config:http (the store plane required): the echo held, the store's success note arrives during the restart
@@ -696,12 +725,12 @@ static void case_a_proof_after_a_stored_revert() {
     echo();
     clear_answers();
     g_on_reboot = []() { bus_binding_note_store_ok(); };
-    nvs_sim_timer_fire();
+    timer_fire();
     nb = next_boot();
     check(said_n("REVERTED from beta") == 1 && !said("confirmed") && is_a(nb) && !nb.trial, "config:http, the store's success note during the restart: reverted, not confirmed");
     // the answer says what is stored once, and a later echo of the retry is still ignored
     setup_trial(false);
-    nvs_sim_timer_fire();
+    timer_fire();
     echo(); echo();
     nb = next_boot();
     check(said_n("confirmed") == 0 && is_a(nb) && !nb.trial, "an echo after the restart was asked (a second one too) confirms nothing");
@@ -721,12 +750,12 @@ static void case_confirm_and_revert_wait_for_a_command() {
     check(said_n("confirmed") == 1, "the next echo confirms");
 
     setup_trial(false);
-    g_hooks.push_back([]() { nvs_sim_timer_fire(); });   // the window ends while the command answers
+    g_hooks.push_back([]() { timer_task_fire(); });   // the window ends while the command answers (the timer's task)
     sets = nvs_sim_stats().sets;
     command(NS_DEV, LINE_GAMMA);
     check(!said("REVERTED") && g_reboots == 0 && nvs_sim_stats().sets == sets, "the timer found the flag taken: no revert, no restart");
     check(nvs_sim_timer_armed() && nvs_sim_timer_delay_us() == LOOK_AGAIN_US, "it looks again after a second");
-    nvs_sim_timer_fire();
+    timer_fire();
     check(said_n("REVERTED from beta") == 1 && g_reboots == 1, "and then reverts");
 }
 static void case_a_late_revert_after_a_confirm_does_nothing() {
@@ -736,7 +765,7 @@ static void case_a_late_revert_after_a_confirm_does_nothing() {
     check(said_n("confirmed") == 1, "setup: confirmed");
     int sets = nvs_sim_stats().sets;
     nvs_sim_timer_force_arm();
-    nvs_sim_timer_fire();
+    timer_fire();
     check(!said("REVERTED") && g_reboots == 0 && nvs_sim_stats().sets == sets, "no revert, no restart, nothing written");
 }
 
@@ -833,7 +862,7 @@ static void case_confirm_after_a_half_revert() {
         for (int k = 0; k <= 9; k++) {                       // k = 9: the commit fails (every write reached the store)
             setup_trial(history != 0);
             if (k < 9) nvs_sim_fail_after_sets(k); else nvs_sim_fail_commit(true);
-            nvs_sim_timer_fire();
+            timer_fire();
             nvs_sim_fail_after_sets(-1);
             nvs_sim_fail_commit(false);
             clear_answers();
@@ -857,7 +886,7 @@ static void case_confirm_that_fails_after_a_half_revert() {
             for (int j = 0; j < 12; j++) {
                 setup_trial(true);
                 if (k < 9) nvs_sim_fail_after_sets(k); else nvs_sim_fail_commit(true);
-                nvs_sim_timer_fire();
+                timer_fire();
                 nvs_sim_fail_after_sets(-1);
                 nvs_sim_fail_commit(false);
                 clear_answers();
@@ -885,7 +914,7 @@ static void case_no_revert_once_both_planes_held() {
     int starts = nvs_sim_timer_starts();
     clear_answers();
     nvs_sim_timer_force_arm();
-    nvs_sim_timer_fire();
+    timer_fire();
     check(!said("REVERTED") && g_reboots == 0 && !said("revert not stored"), "a late call: no revert, no answer, no restart");
     check(nvs_sim_timer_starts() == starts && !nvs_sim_timer_armed(), "and the timer is not started again");
     // a call that finds the flag taken must not start the timer again after the confirm has stopped it
@@ -894,7 +923,7 @@ static void case_no_revert_once_both_planes_held() {
     echo();
     nvs_sim_fail_after_sets(-1);
     starts = nvs_sim_timer_starts();
-    g_hooks.push_back([]() { nvs_sim_timer_force_arm(); nvs_sim_timer_fire(); });
+    g_hooks.push_back([]() { nvs_sim_timer_force_arm(); timer_task_fire(); });
     command(NS_DEV, LINE_GAMMA);                 // refused (a trial is open); the late call arrives while it answers
     check(!said("REVERTED") && g_reboots == 0 && nvs_sim_timer_starts() == starts && !nvs_sim_timer_armed(),
           "a call that finds the flag taken after the planes held: no revert, and no timer started again");
@@ -924,7 +953,7 @@ static void case_command_after_a_half_revert() {
                 } else setup_trial(history, ns);
                 nvs_sim_fail_one_set(k);
                 int failed0 = nvs_sim_stats().failed_sets;
-                nvs_sim_timer_fire();
+                timer_fire();
                 nvs_sim_clear_faults();
                 if (nvs_sim_stats().failed_sets == failed0) break;   // the revert had fewer writes than k
                 uint32_t st = 9;
@@ -986,7 +1015,7 @@ static void case_a_command_cut_by_the_restart_of_a_revert() {
                                 ran = true;
                             };
                             if (gap == 0) g_hooks.push_back(cmd); else g_on_reboot = cmd;
-                            nvs_sim_timer_fire();
+                            timer_fire();
                             bool cut = store_failures() > f0;
                             std::string after = nvs_sim_dump(TIER_NS);
                             nvs_sim_clear_faults();
@@ -1022,17 +1051,17 @@ static void case_the_flag_at_each_end_of_a_revert_call() {
     nvs_sim_erase_key(TIER_NS, "bus.d.state");
     std::string before = nvs_sim_dump(TIER_NS);
     g_on_reboot = []() { command(NS_DEV, LINE_GAMMA); };
-    nvs_sim_timer_fire();
+    timer_fire();
     check(g_reboots == 1 && said("busy") && !said("trial (seq") && nvs_sim_dump(TIER_NS) == before, "a revert with no record: a command during its restart is answered busy and writes nothing");
     echo();
     echo();
     check(!said("confirm") && nvs_sim_dump(TIER_NS) == before, "and an echo after that restart was asked (a second one too) tries no confirm and says nothing: the trial is over");
     // a call with no trial left (the revert was stored, the board went on running here): nothing restarts, and the flag is free
     setup_trial(false);
-    nvs_sim_timer_fire();
+    timer_fire();
     clear_answers();
     nvs_sim_timer_force_arm();
-    nvs_sim_timer_fire();
+    timer_fire();
     check(g_reboots == 0 && !said("REVERTED"), "a late revert call after a stored revert restarts nothing and answers nothing");
     command(NS_DEV, LINE_GAMMA);
     check(!said("busy") && said("trial (seq"), "and gave the flag back: the next command is taken");
@@ -1053,7 +1082,7 @@ static void first_trial_then_a_stopped_revert(int k) {
     bus_binding_note_store_vacuous("bus");
     clear_answers();
     nvs_sim_fail_after_sets(k);
-    nvs_sim_timer_fire();
+    timer_fire();
     nvs_sim_clear_faults();
     clear_answers();
 }
@@ -1100,7 +1129,7 @@ static void case_a_stated_limit_global_command_after_a_stopped_first_revert() {
     boot();
     bus_binding_note_store_vacuous("bus");
     nvs_sim_fail_after_sets(1);
-    nvs_sim_timer_fire();
+    timer_fire();
     nvs_sim_clear_faults();
     clear_answers();
     nvs_sim_fail_after_sets(2);
@@ -1150,7 +1179,7 @@ static void case_first_trial_reverted() {
         first_trial(r.tier, r.line);
         unsigned want_src = r.tier == 'd' ? 2 : 3;
         check(bus_binding_active_source() == want_src && bus_binding_active_is_trial(), "setup: the trial runs");
-        nvs_sim_timer_fire();
+        timer_fire();
         snprintf(w, sizeof(w), "%s: answered reverted once, one restart", r.what);
         check(said_n("REVERTED from") == 1 && g_reboots == 1, w);
         snprintf(w, sizeof(w), "%s: writes: reverting, the counters, then Empty; the binding keys are left alone", r.what);
@@ -1171,7 +1200,7 @@ static void case_first_trial_reverted() {
             check(said("trial (seq") && g_reboots == 1, w);
             boot();
             bus_binding_note_store_vacuous("bus");
-            nvs_sim_timer_fire();
+            timer_fire();
             boot();
         }
         clear_answers();
@@ -1188,7 +1217,7 @@ static void case_first_trial_revert_fails() {
                 char t = tier ? 'g' : 'd';
                 first_trial(t, LINE_ALPHA);
                 if (mode == 0) nvs_sim_fail_after_sets(n); else nvs_sim_cut_after_sets(n);
-                nvs_sim_timer_fire();
+                timer_fire();
                 bool hit = nvs_sim_stats().failed_sets > 0;
                 nvs_sim_fail_after_sets(-1);
                 char w[140];
@@ -1388,8 +1417,8 @@ static void gap_fire() {
         case 'a': nested_command(NS_DEV, line_of_active(), 'd'); break;
         case 'o': nested_command(NS_ALL, LINE_DELTA, 'g'); break;
         case 'b': nested_command(NS_ALL, line_of_active(), 'g'); break;
-        case 'w': nvs_sim_timer_fire(); break;
-        case 'l': if (nvs_sim_timer_exists()) { nvs_sim_timer_force_arm(); nvs_sim_timer_fire(); } break;
+        case 'w': timer_task_fire(); break;
+        case 'l': if (nvs_sim_timer_exists()) { nvs_sim_timer_force_arm(); timer_task_fire(); } break;
         case 'n': bus_binding_note_reason("store-http-404"); break;
         case 'c': cut_command(NS_DEV, LINE_GAMMA, 'd'); break;
         case 'd': cut_command(NS_ALL, LINE_DELTA, 'g'); break;
@@ -1439,8 +1468,8 @@ static void apply_event(char e, int kind, int n) {
     if (e == 'S') command(NS_DEV, LINE_GAMMA);
     else if (e == 'O') command(NS_ALL, LINE_DELTA);
     else if (e == 'P') command(NS_DEV, LINE_PARTIAL);
-    else if (e == 'W') nvs_sim_timer_fire();
-    else if (e == 'L') { if (nvs_sim_timer_exists()) { nvs_sim_timer_force_arm(); nvs_sim_timer_fire(); } }
+    else if (e == 'W') timer_fire();
+    else if (e == 'L') { if (nvs_sim_timer_exists()) { nvs_sim_timer_force_arm(); timer_fire(); } }
     else if (e == 'C') { both_planes(); G.pl_echo = G.pl_store = true; if (G.was_trial) G.proven = true; }
     else if (e == 'E') { echo(); G.pl_echo = true; if (G.was_trial && (G.pl_store || !g_required)) G.proven = true; }
     else if (e == 'K') { bus_binding_note_store_ok(); G.pl_store = true; if (G.was_trial && G.pl_echo) G.proven = true; }
@@ -1511,7 +1540,11 @@ static bool restart_ok_revert(const TSnap& d, const TSnap& g, const std::string&
         if (q.state == 0) stored_revert = true;   // a revert to nothing: the tier is Empty
         if (q.state == -1) gone = true;
     }
-    return (stored_revert || gone) && said_all.find("REVERTED") != std::string::npos ? true : (gone && said_all.find("REVERTED") == std::string::npos);
+    // In the Arduino setting a revert that the timer's task runs (another task getting in) publishes nothing: the restart of such a
+    // revert has no "reverted" answer to match.  Every other revert of that setting does publish (the tick's).
+    bool silent_ok = ARDUINO_SEAM && (G.gap_ev == 'w' || G.gap_ev == 'l');
+    bool said_r = said_all.find("REVERTED") != std::string::npos;
+    return (stored_revert || gone) && (said_r || silent_ok) ? true : (gone && !said_r);
 }
 static void gen_check_rules() {
     std::string said_all = G.answers;
@@ -1761,6 +1794,386 @@ static void case_gaps(int s) {
                        g_gap_runs[w][k][e], g_gap_reached[w][k][e], g_gap_failed[w][k][e]);
 }
 
+
+// ===== The glue file shared by the displays and the Arduino controllers =====================================================
+
+// ---- records as the controllers' Arduino Preferences wrote them (boards in the field hold these) ------------------------
+// Preferences (arduino-esp32 2.0.14, libraries/Preferences/src/Preferences.cpp): begin(name, false) is nvs_open(name,
+// NVS_READWRITE); putUChar is nvs_set_u8 and then nvs_commit; putUInt is nvs_set_u32 and then nvs_commit; putString is
+// nvs_set_str and then nvs_commit; end() is nvs_close.  These four helpers do exactly those calls, with the stand-in's API.
+static nvs_handle_t g_pf = 0;
+static void pf_begin() { nvs_flash_init(); nvs_open(TIER_NS, NVS_READWRITE, &g_pf); }
+static void pf_u8(const std::string& k, uint8_t v) { nvs_set_u8(g_pf, k.c_str(), v); nvs_commit(g_pf); }
+static void pf_u32(const std::string& k, uint32_t v) { nvs_set_u32(g_pf, k.c_str(), v); nvs_commit(g_pf); }
+static void pf_str(const std::string& k, const char* v) { nvs_set_str(g_pf, k.c_str(), v); nvs_commit(g_pf); }
+static void pf_end() { nvs_close(g_pf); }
+struct PfRec {
+    int state;   // 0 Empty, 1 Confirmed, 2 Trial
+    const char *name, *mqtt, *store, *docs, *pname, *pmqtt, *pstore, *pdocs;
+    uint32_t seq, reverts, deny, tfp;
+    const char* why;
+};
+// the order of the controllers' own old store_record: `state` first, then the binding, the previous binding, the numbers, why
+static void pf_write_tier(char t, const PfRec& r) {
+    pf_begin();
+    pf_u8(tkey(t, "state"), (uint8_t)r.state);
+    pf_str(tkey(t, "name"), r.name); pf_str(tkey(t, "mqtt"), r.mqtt); pf_str(tkey(t, "store"), r.store); pf_str(tkey(t, "docs"), r.docs);
+    pf_str(tkey(t, "pname"), r.pname); pf_str(tkey(t, "pmqtt"), r.pmqtt); pf_str(tkey(t, "pstore"), r.pstore); pf_str(tkey(t, "pdocs"), r.pdocs);
+    pf_u32(tkey(t, "seq"), r.seq); pf_u32(tkey(t, "reverts"), r.reverts); pf_u32(tkey(t, "deny"), r.deny); pf_u32(tkey(t, "tfp"), r.tfp);
+    pf_str(tkey(t, "why"), r.why);
+    pf_end();
+}
+static const PfRec PF_ALPHA_CONFIRMED = {1, "alpha", "mqtt://192.0.2.20:1883", "http://192.0.2.20:8420", "http://192.0.2.20:8420",
+                                         "compiled", "mqtt://192.0.2.10:1883", "http://192.0.2.10:8420", "http://192.0.2.10:8420", 5, 0, 0, 0, ""};
+static const PfRec PF_BETA_TRIAL = {2, "beta", "mqtt://192.0.2.30:1883", "http://192.0.2.30:8420", "http://192.0.2.30:8420",
+                                    "alpha", "mqtt://192.0.2.20:1883", "http://192.0.2.20:8420", "http://192.0.2.20:8420", 7, 1, 0, 0, "timeout"};
+static const PfRec PF_DELTA_CONFIRMED = {1, "delta", "mqtt://192.0.2.50:1883", "http://192.0.2.50:8420", "http://192.0.2.50:8420",
+                                         "compiled", "mqtt://192.0.2.10:1883", "http://192.0.2.10:8420", "http://192.0.2.10:8420", 3, 0, 0, 0, ""};
+
+static void case_records_written_by_preferences() {
+    printf("-- a record written the way Arduino Preferences writes it is read as the same binding (Empty, Confirmed, Trial)\n");
+    // Empty: no `state` key (the tier was never set, or was erased); the counters a revert leaves are there
+    nvs_sim_reset(6);
+    pf_begin(); pf_u32("bus.d.reverts", 2); pf_u32("bus.d.tfp", 77); pf_end();
+    boot();
+    check(bus_binding_active_source() == 1 && !bus_binding_active_is_trial(), "Empty (no state key, counters only): the compiled address");
+    check(strcmp(bus_binding_active_mqtt(), "mqtt://192.0.2.10:1883") == 0, "Empty: the compiled broker");
+    nvs_sim_reset(6);
+    boot();
+    check(bus_binding_active_source() == 1, "Empty (nothing at all): the compiled address");
+    // Empty with counters, and a command: the tier is not populated, so a partial command merges onto the compiled floor, not onto
+    // whatever the stale keys hold
+    nvs_sim_reset(6);
+    pf_begin(); pf_u32("bus.d.reverts", 2); pf_u32("bus.d.tfp", 77); pf_u8("bus.d.state", 0);
+    pf_str("bus.d.name", "stale"); pf_str("bus.d.mqtt", "mqtt://192.0.2.77:1883"); pf_str("bus.d.store", "http://192.0.2.77:8420"); pf_end();
+    boot();
+    check(bus_binding_active_source() == 1, "Empty (state 0, stale addresses): the compiled address");
+    command(NS_DEV, LINE_PARTIAL);
+    check(said("trial") && !said("192.0.2.77"), "a partial command on that Empty tier is a trial on the compiled address, not on the stale one");
+    check(tstr('d', "mqtt") == "mqtt://192.0.2.10:1883" && tstr('d', "store") == "http://192.0.2.99:8420", "its stored broker is the compiled one");
+    // Confirmed, per-device
+    nvs_sim_reset(6);
+    pf_write_tier('d', PF_ALPHA_CONFIRMED);
+    boot();
+    check(bus_binding_active_source() == 2 && !bus_binding_active_is_trial(), "Confirmed per-device: source 2, no trial");
+    check(strcmp(bus_binding_active_name(), "alpha") == 0 && strcmp(bus_binding_active_mqtt(), A_MQTT) == 0 &&
+          strcmp(bus_binding_active_store(), A_STORE) == 0, "Confirmed per-device: the stored name, broker and store");
+    check(!nvs_sim_timer_exists(), "Confirmed: no revert timer");
+    // Confirmed, global only
+    nvs_sim_reset(6);
+    pf_write_tier('g', PF_DELTA_CONFIRMED);
+    boot();
+    check(bus_binding_active_source() == 3 && strcmp(bus_binding_active_name(), "delta") == 0, "Confirmed global (per-device Empty): source 3");
+    // Trial: read as a trial, with its seq; it arms the timer; its confirm is stored over it in the same types; its revert goes back to `prev`
+    nvs_sim_reset(6);
+    pf_write_tier('d', PF_BETA_TRIAL);
+    boot();
+    check(bus_binding_active_source() == 2 && bus_binding_active_is_trial(), "Trial: source 2, a trial");
+    check(strcmp(bus_binding_active_name(), "beta") == 0 && strcmp(bus_binding_active_mqtt(), B_MQTT) == 0, "Trial: the stored binding");
+    check(bus_binding_trial_seq() == 7, "Trial: its seq");
+    check(nvs_sim_timer_armed() && nvs_sim_timer_delay_us() == WINDOW_US, "Trial: the revert timer is armed for the window");
+    bus_binding_note_store_vacuous("bus");
+    echo();
+    check(said_n("confirmed") == 1, "Trial: the proof confirms it");
+    boot();
+    check(bus_binding_active_source() == 2 && !bus_binding_active_is_trial() && strcmp(bus_binding_active_name(), "beta") == 0,
+          "Trial confirmed: the next boot is beta, confirmed");
+    // the same Trial, reverted: back to the `prev` the old code stored
+    nvs_sim_reset(6);
+    pf_write_tier('d', PF_BETA_TRIAL);
+    boot();
+    bus_binding_note_store_vacuous("bus");
+    clear_answers();
+    timer_fire();
+    check(said_n("REVERTED from beta") == 1 && g_reboots == 1, "Trial: the window ends, reverted");
+    boot();
+    check(bus_binding_active_source() == 2 && !bus_binding_active_is_trial() && strcmp(bus_binding_active_name(), "alpha") == 0 &&
+          strcmp(bus_binding_active_mqtt(), A_MQTT) == 0, "Trial reverted: the next boot is the `prev` of the old record, alpha");
+    uint32_t rv = 0;
+    check(nvs_sim_get_num(TIER_NS, "bus.d.reverts", &rv) && rv == 1, "the revert counted (the old record's tfp is not the trial's fingerprint, so the count starts at 1)");
+}
+
+// The types of the keys the glue writes are the ones Preferences reads and writes: u8 for `state`, u32 for the numbers, strings
+// for the rest.  So a board can go back to the old controller firmware, and the old firmware's records read as above.
+static void case_types_are_those_of_preferences() {
+    printf("-- the keys the glue writes have the types Preferences uses (state u8, numbers u32, the rest strings)\n");
+    fresh(0);
+    command(NS_DEV, LINE_ALPHA);
+    static const char* strs[] = {"name", "mqtt", "store", "docs", "pname", "pmqtt", "pstore", "pdocs", "why"};
+    static const char* nums[] = {"seq", "reverts", "deny", "tfp"};
+    bool ok = nvs_sim_type(TIER_NS, "bus.d.state") == 1;
+    for (const char* k : strs) ok = ok && nvs_sim_type(TIER_NS, (std::string("bus.d.") + k).c_str()) == 3;
+    for (const char* k : nums) ok = ok && nvs_sim_type(TIER_NS, (std::string("bus.d.") + k).c_str()) == 2;
+    check(ok, "state is a u8, seq, reverts, deny and tfp are u32, the other nine are strings");
+    check(nvs_sim_has(TIER_NS, "bus.d.state") && nvs_sim_has(TIER_NS, "bus.d.why"), "and every one of the fourteen keys is there");
+}
+
+// ---- NVS start-up ------------------------------------------------------------------------------------------------------
+static void case_nvs_start_up_error() {
+    printf("-- NVS start-up: what the glue does when nvs_flash_init() returns an error\n");
+    // a stored binding, then a start in which NVS reports a version it does not know
+    fresh(0);
+    confirm_alpha();
+    check(nvs_sim_has(TIER_NS, "bus.d.state"), "setup: a confirmed binding is stored");
+    int erases = nvs_sim_erase_calls();
+    nvs_sim_power_cycle();
+    nvs_sim_init_error(ESP_ERR_NVS_NEW_VERSION_FOUND);
+    bus_binding_reset();
+    bus_binding_set_reboot(reboot_rec);
+    bus_binding_boot_init(ID, 120);
+    bus_binding_control_init(ID, publish_rec);
+#ifdef BUS_BINDING_TEST_SEAM_ARDUINO
+    // The Arduino core opens NVS (and erases it, on this error) before setup(); the glue never erases.
+    check(nvs_sim_erase_calls() == erases, "Arduino setting: nothing is erased");
+    check(nvs_sim_has(TIER_NS, "bus.d.state") && !nvs_sim_has(TIER_NS, "bus.d.nothing"), "Arduino setting: the stored binding is still there");
+    check(bus_binding_active_source() == 1, "Arduino setting: with the store unusable the board runs on the compiled address");
+    clear_answers();
+    command(NS_DEV, LINE_BETA);
+    check(said("not stored") && g_reboots == 0, "Arduino setting: a command is answered 'not stored' and does not restart");
+    nvs_sim_init_error(ESP_OK);
+    check(nvs_sim_erase_calls() == erases, "Arduino setting: still nothing erased once the error is gone");
+#else
+    // The display keeps its own rule: erase and start again.
+    check(nvs_sim_erase_calls() == erases + 1, "display setting: the store is erased once and started again (as before)");
+    check(!nvs_sim_has(TIER_NS, "bus.d.state"), "display setting: and the stored binding is gone with it");
+#endif
+    nvs_sim_init_error(ESP_OK);
+    // NO_FREE_PAGES is treated the same way
+    fresh(0);
+    confirm_alpha();
+    erases = nvs_sim_erase_calls();
+    nvs_sim_power_cycle();
+    nvs_sim_init_error(ESP_ERR_NVS_NO_FREE_PAGES);
+    bus_binding_reset();
+    bus_binding_set_reboot(reboot_rec);
+    bus_binding_boot_init(ID, 120);
+#ifdef BUS_BINDING_TEST_SEAM_ARDUINO
+    check(nvs_sim_erase_calls() == erases, "Arduino setting: no erase on no free pages either");
+#else
+    check(nvs_sim_erase_calls() == erases + 1, "display setting: erase on no free pages (as before)");
+#endif
+    nvs_sim_init_error(ESP_OK);
+}
+
+#ifdef BUS_BINDING_TEST_SEAM_ARDUINO
+// ---- the compiled floor of the controllers ---------------------------------------------------------------------------------
+static void case_floor_of_the_controllers() {
+    printf("-- the compiled floor: the host of the storage address plus the port, never MQTT_BROKER\n");
+    fresh(0);
+    check(bus_binding_active_source() == 1, "no stored binding: the compiled floor");
+    check(strcmp(bus_binding_active_mqtt(), "mqtt://192.0.2.10:1883") == 0, "its broker is mqtt://<host of BUS_STORAGE_URL>:<MQTT_PORT>");
+    check(strcmp(bus_binding_active_store(), "http://192.0.2.10:8420") == 0, "its store is BUS_STORAGE_URL");
+    check(strcmp(bus_binding_active_name(), "compiled") == 0, "named compiled");
+#ifdef MQTT_BROKER
+    check(strstr(bus_binding_active_mqtt(), "decoy") == nullptr, "the demo shell's MQTT_BROKER (set to a decoy in this build) is not read");
+#endif
+}
+
+// ---- the revert on the tick, and the timer's task as the fallback --------------------------------------------------------------
+static const uint64_t GRACE_US = 10ULL * 1000000ULL;   // the timer's task takes the window itself if the tick has not within this
+static uint32_t reverts_stored() { uint32_t v = 0; nvs_sim_get_num(TIER_NS, "bus.d.reverts", &v); return v; }
+static void expect_back_on_alpha(const char* what) {
+    boot();
+    check(bus_binding_active_source() == 2 && !bus_binding_active_is_trial() && strcmp(bus_binding_active_name(), "alpha") == 0, what);
+}
+
+static void case_the_tick_takes_the_window() {
+    printf("-- the window elapses: the timer's task only offers it; the tick takes it, answers, restarts\n");
+    setup_trial(false);
+    check(nvs_sim_timer_armed() && nvs_sim_timer_delay_us() == WINDOW_US, "setup: the timer is armed for the window");
+    int sets = nvs_sim_stats().sets;
+    nvs_sim_timer_fire();
+    check(g_reboots == 0 && g_nstatus == 0 && nvs_sim_stats().sets == sets,
+          "the timer's task at the window: no restart, no answer, nothing written (the publish is the loop task's)");
+    check(nvs_sim_timer_armed() && nvs_sim_timer_delay_us() == GRACE_US, "it comes back after ten seconds");
+    bus_binding_tick(5000);
+    check(said_n("REVERTED from beta") == 1 && g_reboots == 1, "the tick reverts: one answer, one restart");
+    check(!nvs_sim_timer_armed(), "the timer is stopped");
+    expect_back_on_alpha("the next boot is the binding before");
+    check(reverts_stored() == 1, "counted once");
+    // a stale call of the timer after that does nothing
+    setup_trial(false);
+    nvs_sim_timer_fire();
+    bus_binding_tick(5000);
+    clear_answers();
+    nvs_sim_timer_force_arm();
+    nvs_sim_timer_fire();
+    nvs_sim_timer_force_arm();
+    nvs_sim_timer_fire();
+    bus_binding_tick(6000);
+    bus_binding_tick(7000);
+    check(g_reboots == 0 && !said("REVERTED"), "calls of the timer and ticks after the revert do nothing: no second revert, no second restart");
+}
+
+static void case_the_tick_never_comes() {
+    printf("-- loop() hangs: the tick never comes, and the timer's task stores the revert and restarts, saying nothing\n");
+    setup_trial(false);
+    nvs_sim_timer_fire();                 // the window
+    check(g_reboots == 0, "setup: nothing yet after the window");
+    nvs_sim_timer_fire();                 // ten seconds later, the tick has not come
+    check(g_reboots == 1, "the timer's task restarts after the grace");
+    check(g_nstatus == 0, "and published nothing at all");
+    uint32_t v;
+    check(nvs_sim_get_num(TIER_NS, "bus.d.state", &v) && v == 1, "the store holds the confirmed record of the binding before");
+    check(reverts_stored() == 1, "counted once");
+    expect_back_on_alpha("the next boot is the binding before");
+    // the flag stays taken over the restart: a command that comes in between the answer and the restart is refused, as on the tick's way
+    setup_trial(false);
+    nvs_sim_timer_fire();
+    g_on_reboot = []() { command(NS_DEV, LINE_GAMMA); };
+    nvs_sim_timer_fire();
+    check(g_reboots == 1 && said("busy") && !said("trial (seq"), "a command at the restart is refused (busy), nothing is stored by it");
+    expect_back_on_alpha("and the next boot is the binding before, not gamma");
+    // the tick that comes after it (the loop was only slow): nothing
+    setup_trial(false);
+    nvs_sim_timer_fire();
+    nvs_sim_timer_fire();
+    check(g_reboots == 1, "setup: restarted");
+    bus_binding_tick(9000);
+    check(g_reboots == 1 && !said("REVERTED"), "a tick after that: no second revert, no answer");
+}
+
+static void case_events_between_the_window_and_the_tick() {
+    printf("-- an echo, a store note or a command between the elapsed window and the tick\n");
+    // the echo (the store plane vacuous): both planes hold, the tick finds a proven trial and does nothing
+    setup_trial(false);
+    nvs_sim_timer_fire();
+    echo();
+    check(said_n("confirmed") == 1 && g_reboots == 0, "the echo after the window confirms (the proof came first)");
+    bus_binding_tick(5000);
+    check(g_reboots == 0 && !said("REVERTED"), "and the tick that comes after it reverts nothing");
+    boot();
+    check(bus_binding_active_source() == 2 && !bus_binding_active_is_trial() && strcmp(bus_binding_active_name(), "beta") == 0, "the next boot is beta, confirmed");
+    // the store plane is required (config:http): the store note alone is not a proof; the echo is still missing at the tick
+    fresh(0);
+    confirm_alpha();
+    command(NS_DEV, LINE_BETA);
+    boot();
+    clear_answers();
+    nvs_sim_timer_fire();
+    bus_binding_note_store_ok();
+    check(!said("confirmed"), "the store note after the window is not a proof by itself");
+    bus_binding_tick(5000);
+    check(said_n("REVERTED from beta") == 1 && g_reboots == 1, "the tick then reverts");
+    check(said("no-echo") || said("echo"), "and says what was missing (the broker echo)");
+    expect_back_on_alpha("the next boot is the binding before");
+    // the store note and then the echo, both after the window and before the tick
+    fresh(0);
+    confirm_alpha();
+    command(NS_DEV, LINE_BETA);
+    boot();
+    clear_answers();
+    nvs_sim_timer_fire();
+    bus_binding_note_store_ok();
+    echo();
+    bus_binding_tick(5000);
+    check(said_n("confirmed") == 1 && g_reboots == 0 && !said("REVERTED"), "the store note and the echo before the tick confirm it, and the tick reverts nothing");
+    // a command for the same tier: refused, the trial is open; and one for the other tier: cached
+    setup_trial(false);
+    nvs_sim_timer_fire();
+    int sets = nvs_sim_stats().sets;
+    command(NS_DEV, LINE_GAMMA);
+    check(said("trial in progress") && nvs_sim_stats().sets == sets, "a command for the tier in trial is refused, nothing written");
+    command(NS_ALL, LINE_DELTA);
+    check(said("cached") && tstr('g', "name") == "delta", "a command for the other tier is cached");
+    bus_binding_tick(5000);
+    check(said_n("REVERTED from beta") == 1 && g_reboots == 1, "the tick then reverts the trial");
+    boot();
+    check(bus_binding_active_source() == 2 && strcmp(bus_binding_active_name(), "alpha") == 0 && tstr('g', "name") == "delta" &&
+          read_tier('g').state == 1, "the next boot is alpha, and the cached global binding is still stored");
+}
+
+static void case_the_tick_and_the_timers_task_together() {
+    printf("-- the tick and the timer's task at the same moment: one of them runs the revert, once\n");
+    // 1. the tick runs it; the timer's task arrives, twice, while it answers and while it restarts
+    setup_trial(false);
+    nvs_sim_timer_fire();
+    g_hooks.push_back([]() { nvs_sim_timer_force_arm(); nvs_sim_timer_fire(); nvs_sim_timer_fire(); });   // at the answer
+    g_on_reboot = []() { nvs_sim_timer_force_arm(); nvs_sim_timer_fire(); nvs_sim_timer_fire(); };         // at the restart
+    bus_binding_tick(5000);
+    check(g_reboots == 1 && said_n("REVERTED from beta") == 1, "the tick ran it: one restart, one answer, whatever the timer's task did meanwhile");
+    check(reverts_stored() == 1, "counted once");
+    expect_back_on_alpha("and the next boot is the binding before");
+    // 2. the timer's task runs it (the tick has not come); the tick arrives at its restart
+    setup_trial(false);
+    nvs_sim_timer_fire();
+    g_on_reboot = []() { bus_binding_tick(6000); bus_binding_tick(6100); };
+    nvs_sim_timer_fire();
+    check(g_reboots == 1 && !said("REVERTED"), "the timer's task ran it: one restart, no answer, and the ticks that came during it did nothing");
+    check(reverts_stored() == 1, "counted once");
+    expect_back_on_alpha("and the next boot is the binding before");
+    // 3. each takes the window only if the other has not: the window flag swaps once
+    setup_trial(false);
+    nvs_sim_timer_fire();                 // offered
+    bus_binding_tick(5000);               // the tick takes it
+    nvs_sim_timer_force_arm();
+    nvs_sim_timer_fire();                 // a late call offers again; there is no trial left
+    bus_binding_tick(5100);
+    check(g_reboots == 1, "offered, taken by the tick, offered again late: one restart");
+    // 4. the revert has to wait for a command that is storing (the flag is taken): it looks again, and does not give up
+    setup_trial(false);
+    g_hooks.push_back([]() { nvs_sim_timer_fire(); nvs_sim_timer_fire(); });   // the timer's task takes the window while the command answers
+    command(NS_DEV, LINE_GAMMA);
+    check(g_reboots == 0 && !said("REVERTED"), "a revert that finds a command storing waits");
+    check(nvs_sim_timer_armed() && nvs_sim_timer_delay_us() == LOOK_AGAIN_US, "and looks again after a second");
+    nvs_sim_timer_fire();
+    bus_binding_tick(5000);
+    check(g_reboots == 1 && said_n("REVERTED from beta") == 1, "and then reverts, on the tick");
+}
+
+static bool g_tick_way = true;
+static void run_the_revert_one_way(bool tick_way) {
+    nvs_sim_timer_fire();
+    if (tick_way) bus_binding_tick(5000); else nvs_sim_timer_fire();
+}
+static void case_a_store_that_fails_at_each_put(bool tick_way) {
+    printf("-- the revert's store fails at each put, %s\n", tick_way ? "the tick's way" : "the timer's task's way (no publishing)");
+    g_tick_way = tick_way;
+    int hits = 0;
+    for (int n = 0; n < 40; n++) {
+        setup_trial(false);
+        nvs_sim_fail_after_sets(n);
+        run_the_revert_one_way(tick_way);
+        if (store_failures() == 0) break;
+        hits++;
+        char w[96];
+        snprintf(w, sizeof(w), "put %d fails: no restart", n + 1);
+        check(g_reboots == 0, w);
+        snprintf(w, sizeof(w), "put %d fails: no 'reverted' answer", n + 1);
+        check(!said("REVERTED"), w);
+        if (tick_way) {
+            snprintf(w, sizeof(w), "put %d fails: 'revert not stored' said once", n + 1);
+            check(said_n("revert not stored") == 1, w);
+        } else {
+            snprintf(w, sizeof(w), "put %d fails: nothing published at all", n + 1);
+            check(g_nstatus == 0, w);
+        }
+        snprintf(w, sizeof(w), "put %d fails: tried again after 30 seconds", n + 1);
+        check(nvs_sim_timer_armed() && nvs_sim_timer_delay_us() == RETRY_US, w);
+        // the retry works: on the same way
+        nvs_sim_clear_faults();
+        clear_answers();
+        nvs_sim_timer_fire();
+        if (tick_way) bus_binding_tick(6000); else nvs_sim_timer_fire();
+        snprintf(w, sizeof(w), "put %d fails: the retry restarts once", n + 1);
+        check(g_reboots == 1, w);
+        snprintf(w, sizeof(w), "put %d fails: the retry says %s", n + 1, tick_way ? "reverted" : "nothing");
+        check(tick_way ? said_n("REVERTED from beta") == 1 : !said("REVERTED"), w);
+        snprintf(w, sizeof(w), "put %d fails: the revert counted once", n + 1);
+        check(reverts_stored() == 1, w);
+        expect_back_on_alpha("the retry's next boot is the binding before");
+    }
+    check(hits >= 8, "the revert has at least eight puts, and each was made to fail");
+    // the commit fails
+    setup_trial(false);
+    nvs_sim_fail_commit(true);
+    run_the_revert_one_way(tick_way);
+    check(g_reboots == 0 && !said("REVERTED"), "the commit fails: no restart, no 'reverted'");
+    check(tick_way ? said_n("revert not stored") == 1 : g_nstatus == 0, tick_way ? "the commit fails: 'revert not stored' said" : "the commit fails: nothing published");
+    nvs_sim_fail_commit(false);
+}
+#endif
+
 static void cases_one_by_one() {
     case_adopt_with_room();
     case_store_full();
@@ -1805,6 +2218,18 @@ static void cases_one_by_one() {
     case_first_trial_reverted();
     case_first_trial_revert_fails();
     case_empty_record_from_an_older_version();
+    case_records_written_by_preferences();
+    case_types_are_those_of_preferences();
+    case_nvs_start_up_error();
+#ifdef BUS_BINDING_TEST_SEAM_ARDUINO
+    case_floor_of_the_controllers();
+    case_the_tick_takes_the_window();
+    case_the_tick_never_comes();
+    case_events_between_the_window_and_the_tick();
+    case_the_tick_and_the_timers_task_together();
+    case_a_store_that_fails_at_each_put(true);
+    case_a_store_that_fails_at_each_put(false);
+#endif
 }
 
 // No argument: everything, one part after another.  The parts can also run at the same time, each in its own process:
