@@ -15,7 +15,8 @@ a comment).  The path is always given by you: this tool reads no file of its own
 
 What it will not do:
   * print a value, on success or on any error: messages carry key names and macro names only;
-  * run with a key missing, empty, repeated or holding a line break: it names the key and stops;
+  * run with a key missing, empty, repeated or holding a line break: it names the key (for a repeat, the number of the repeating
+    line, and the key only when it is one of the known ones) and stops;
   * write a path that git does not ignore (the header holds a login and must not be committed);
   * replace a file it did not write itself, unless you pass --force.
 
@@ -46,21 +47,22 @@ def unquote(value):
     return value
 
 
-def read_settings(path):
-    """key -> value of the file; a key that appears twice is refused by name."""
+def read_settings(path, known):
+    """key -> value of the file.  A key that appears twice is refused by the number of the repeating line; the key is named only when
+    it is one of `known`: the text of any other line, even the text before its first colon, is never printed."""
     try:
         with open(path, encoding="utf-8") as f:
             lines = f.read().splitlines()
     except (OSError, UnicodeDecodeError) as exc:
         raise Refused("cannot read the settings file (%s)" % type(exc).__name__)
     found = {}
-    for line in lines:
+    for number, line in enumerate(lines, 1):
         if not line.strip() or line.lstrip().startswith("#") or ":" not in line:
             continue
         key, _, value = line.partition(":")
         key = key.strip()
         if key in found:
-            raise Refused("key '%s' appears twice in the settings file" % key)
+            raise Refused("line %d repeats %s" % (number, "the key '%s'" % key if key in known else "an earlier key"))
         found[key] = unquote(value)
     return found
 
@@ -126,7 +128,7 @@ def write_private(out, text):
 
 def generate(settings_path, out, keys, force):
     """Returns the macro names written."""
-    text = build_header(read_settings(settings_path), keys)
+    text = build_header(read_settings(settings_path, set(keys.values())), keys)
     if not is_git_ignored(out):
         raise Refused("%s is not ignored by git; refusing to write a login there" % os.path.basename(out))
     may_replace(out, force)

@@ -103,6 +103,23 @@ def test_repeated_key_and_control_character_are_refused(tool, work, capsys):
     assert "'wifi_password'" in _no_value_printed(capsys)
 
 
+def test_a_repeated_line_is_named_by_its_number_and_no_text_of_it_is_printed(tool, work, capsys):
+    out = work / "wifi_config.h"
+    cases = {
+        "an unknown key": "stray-qq-key: first-zz\nstray-qq-key: second-zz\n",
+        "two bare addresses": "https://host-qq.example/a\nhttps://host-qq.example/b\n",
+        "a known key": "wifi_ssid: another-zz\n",
+    }
+    for n, (name, extra) in enumerate(cases.items()):
+        s = _settings(work / f"s{n}.yaml")
+        s.write_text(s.read_text() + extra)
+        assert _run(tool, s, out) == 2 and not out.exists(), name
+        text = _no_value_printed(capsys)
+        assert f"line {len(s.read_text().splitlines())}" in text, (name, text)     # the repeating line is the last one
+        assert not [w for w in ("stray", "https", "host-qq", "-zz") if w in text], (name, text)
+        assert ("'wifi_ssid'" in text) == (name == "a known key"), (name, text)     # a key is named only when it is a known one
+
+
 def test_no_value_is_printed_when_the_file_is_unreadable_or_the_path_is_not_ignored(tool, work, capsys):
     assert _run(tool, work / "none.yaml", work / "wifi_config.h") == 2
     _no_value_printed(capsys)
