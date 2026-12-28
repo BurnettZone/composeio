@@ -153,14 +153,27 @@ to every computer that can reach it, and a warning in the log says so. Do that o
   a minute most of that memory is free again, though `ps` may go on showing the higher number. The hub can go on running.
   When the edge connects again it finds the values of that moment. The events that waited are lost.
 
-## What changed since 0.1.5
+## What changed in 0.1.7
 
-- New: `composebus.peer` links programs, and `composebus.tick` runs a function at an interval. Both are above.
-- Two transports of the same kind on one bus each need an id of their own.
-- The numbers of the messages (`BusMessage.sequence`) count on their own for each source and name, no longer for the whole
-  bus.
-- The messages have fields for a bridge between buses, and the bus has a place to register one. The bridge itself comes in a
-  later version.
+- `ComposeIOBus.subscribe_receipts(name, callback)` calls `callback(message)` for a state receipt on the exact name, also
+  when the value equals the last one. `subscribe_receipts` hears a STATE in these cases, each covered by a test:
+  - a local `ComposeIOBus.publish_state` (`tests/test_subscribe_receipts.py::test_every_receipt_local_and_delivered_and_subscribe_stays_on_change`);
+  - a transport delivery that carries no `delivered_for` mark, to a connector attached before the subscription (the same test, and
+    `tests/test_delivered_for.py::test_a_copy_with_no_marks_goes_to_everyone_as_before`);
+  - a transport delivery for the exact name from a transport that marks its copies, to a connector attached before the
+    subscription (`tests/test_delivered_for.py::test_one_copy_per_subscription_reaches_each_subscriber_once`).
+
+  It is known not to hear: `ComposeIOBus.forward()`; the `composebus.peer` module's `CriticalAckOrigin.publish_critical`
+  and its retries; a copy that a marking transport sends for a pattern when the connector was attached after the
+  subscription; a STATE for a name whose change subscriber raises.
+
+  Other paths are not specified in 0.1.7; a later release delivers receipts from one place.
+- A pattern subscriber is called once for each publish meant for it, where the transport says which subscriptions a copy is
+  for, and is given the value it last saw as `old`, so a change reaches it as (new, old), never as (new, new).
+- `subscribe`, `subscribe_receipts` and `subscribe_pattern` return False: a subscriber that joins a name the bus already
+  subscribes is handed no value at the join; read `get_state` for the current one.
+- The kernel half of the media lane is new: `composebus.media` (the frame header, the lane and its in-process form) and
+  a `media_bytes_per_s` field on `LinkDeclaration`.
 
 **Before you upgrade,** read "What can break you" in the
 [changelog](https://github.com/BurnettZone/composeio/blob/main/python/composebus/CHANGELOG.md). Each version has its part

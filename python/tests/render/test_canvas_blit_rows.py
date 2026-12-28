@@ -550,3 +550,35 @@ def test_the_golden_picture_has_the_pixels_the_cpp_canvases_produce():
     for byte in rgb_of(c).tobytes():
         h = ((h ^ byte) * 1099511628211) & (2 ** 64 - 1)
     assert h == GOLDEN_HASH
+
+
+# ---- the generic default and the paint: the stated limit of a backend whose save() does not cover it ------------------
+
+def _paint_after_the_default(canvas_class):
+    """Set a fill colour and a shadow, call the GENERIC default (not a backend's own override), then draw a
+    square with whatever paint is left: (the square's colour, the colour at the shadow's place)."""
+    c = make_canvas(canvas_class=canvas_class)
+    c.set_fill_color(9, 80, 200, 255)
+    c.set_shadow(6, 6, 0, (255, 0, 0, 255))
+    px = np.zeros((6, 8, 3), dtype=np.uint8)
+    px[:] = (200, 0, 100)                                       # one colour: what a run leaves as the fill colour
+    assert Canvas.blit_rows_default(c, 2, 2, rows565(px)) is True
+    c.fill_rect(30, 20, 10, 10)
+    shot = rgb_of(c)
+    return tuple(int(v) for v in shot[25, 35]), tuple(int(v) for v in shot[28, 44])
+
+
+def test_the_default_on_a_canvas_whose_save_covers_the_paint_gives_it_back():
+    square, shadow = _paint_after_the_default(PaintSaving)
+    assert square == (9, 80, 200)                  # the caller's fill colour, not the picture's
+    assert shadow == (255, 0, 0)                   # and the caller's shadow
+
+
+def test_the_default_on_a_canvas_whose_save_does_not_cover_the_paint_leaves_the_pictures_paint():
+    """The stated limit of the default: with a backend whose save()/restore() keep only transform and clip, the fill
+    colour is the picture's last colour and the shadow is cleared.  (The Skia canvas's own blit_rows keeps the
+    paint; only the generic default shows this.)"""
+    square, shadow = _paint_after_the_default(SkiaCanvas)
+    assert square == tuple(int(v) for v in expand(np.array([[[200, 0, 100]]], dtype=np.uint8))[0, 0])
+    assert square != (9, 80, 200)
+    assert shadow == (0, 0, 0)

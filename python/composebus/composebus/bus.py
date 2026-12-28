@@ -1859,9 +1859,18 @@ class ComposeIOBus:
 
     def subscribe_receipts(self, name: str,
                            callback: Callable[[BusMessage], None]) -> bool:
-        """Call ``callback(message)`` with the ``BusMessage`` of EVERY STATE receipt on
-        the exact name ``name``, also when the value equals the last one, for a local
-        publish and for a transport delivery ([REQ-BUS-RECEIPT-SUBSCRIPTION]).
+        """Call ``callback(message)`` with the ``BusMessage`` of a STATE receipt on
+        the exact name ``name``, also when the value equals the last one
+        ([REQ-BUS-RECEIPT-SUBSCRIPTION]).
+
+        Heard, each covered by a test: a local ``publish_state``; a transport
+        delivery with no ``delivered_for`` mark, and one for the exact name from a
+        transport that marks its copies, both to a connector attached before this
+        call. Known not to be heard: ``forward()``; the peer module's
+        ``publish_critical`` and its retries; a copy a marking transport sends for
+        a pattern when the connector was attached after this call; a STATE for a
+        name whose change subscriber raises. Other paths are not specified in
+        0.1.7.
 
         For an INSTRUCTION, which acts each time it is sent: ``subscribe`` stays on
         change only and ``subscribe_pattern`` keeps its contract ([CXC-PS-DELIVERY]).
