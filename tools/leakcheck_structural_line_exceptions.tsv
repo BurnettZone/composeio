@@ -1,0 +1,6 @@
+# Public line exceptions of the structural rules (tools/leakcheck_structural_rules.tsv): exact path, SHA-256 of ONE exact line (its text without the
+# line end, as UTF-8) and reason, one a line, separated by tabs. In that file, and only in a line with exactly that text, the structural rules
+# (the rules named structural-*) skip the line; every other line of the file, the same text in any other file, and every other rule (identities,
+# messages, file names, held paths, every private term) read it as before. A changed line, or another address in the same file, is found.
+# No part of a line is written here, only its hash; the reason says what the line is.
+cyd/NOTICE	45eab4c4ba5a0eab777e747d972023c78cbd65957aa45d7421a6fee0d0919695	the copyright line of the xboot/xstar MIT licence, copied verbatim as the licence requires
