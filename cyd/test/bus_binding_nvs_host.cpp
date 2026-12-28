@@ -7,13 +7,21 @@
 // next boot (the store is read by the code itself, after a power cycle of everything in RAM).  A green run says nothing
 // about the real flash library, the real stack of the MQTT task, or a restart on a board.
 //
-// The run takes about 36 seconds (most of it the generated orders, 716,656 runs), on one macOS machine.
-//   pio run -e native_bus_binding_nvs && .pio/build/native_bus_binding_nvs/program
-// Must print "0 failed" and exit 0.
+// The whole run takes about 85 seconds (the generated orders, 716,656 runs, about 36 s; the gap runs, 1,147,280, about 50 s)
+// on one macOS machine, one part after another.  The parts can run at the same time, each in its own process (four at a
+// time: about 40 seconds):
+//   pio run -e native_bus_binding_nvs
+//   .pio/build/native_bus_binding_nvs/program              everything
+//   .pio/build/native_bus_binding_nvs/program cases        the checks that are not generated
+//   .pio/build/native_bus_binding_nvs/program orders       the orders of up to four events
+//   .pio/build/native_bus_binding_nvs/program gaps N       the gap runs from start N (0 to 7)
+// Each must print "0 failed" and exit 0.  In a build with address or undefined-behaviour checks the stack-depth check skips
+// itself and says so (its frames are larger there).
 #include <cstdio>
 #include <unistd.h>
 #include <fcntl.h>
 #include <cstring>
+#include <cstdlib>
 #include <functional>
 #include <string>
 #include <vector>
@@ -53,8 +61,10 @@ static std::vector<std::function<void()>> g_hooks;   // each answer published ru
 static bool g_nested_handled = false;
 
 static std::function<void()> g_on_reboot;   // runs once, at the restart (a second task getting in after the answer)
+static std::function<void()> g_on_every_reboot;   // runs at every restart, before g_on_reboot (the store as it was when it was asked)
 static void reboot_rec(void) {
     g_reboots++;
+    if (g_on_every_reboot) g_on_every_reboot();
     if (g_on_reboot) {
         std::function<void()> h = g_on_reboot;
         g_on_reboot = nullptr;
@@ -95,10 +105,10 @@ static void fresh(size_t cache_bytes) {
     nvs_sim_reset(6);
     nvs_flash_init();
     if (cache_bytes) nvs_sim_fill_blob(TIER_NS, "config.text", cache_bytes);
-    g_reboots = 0; g_nstatus = 0; g_hooks.clear(); g_on_reboot = nullptr; g_nested_handled = false;
+    g_reboots = 0; g_nstatus = 0; g_hooks.clear(); g_on_reboot = nullptr; g_on_every_reboot = nullptr; g_nested_handled = false;
     boot();
 }
-static void clear_answers() { g_nstatus = 0; g_reboots = 0; g_hooks.clear(); g_on_reboot = nullptr; }
+static void clear_answers() { g_nstatus = 0; g_reboots = 0; g_hooks.clear(); g_on_reboot = nullptr; g_on_every_reboot = nullptr; }
 static bool command(const char* ns, const char* line) { return bus_binding_on_bus_value(ns, 2, 0, false, line); }
 
 // The state a tier's record would be read as, by the code itself: after a restart the active source is 1 (compiled
@@ -109,8 +119,8 @@ static void restart_and_report(unsigned* source, bool* trial) {
     *trial = bus_binding_active_is_trial();
 }
 // Take a trial through its confirmation, so the tier holds a confirmed record.
-static void confirm_alpha() {
-    command(NS_DEV, LINE_ALPHA);
+static void confirm_alpha(const char* ns = NS_DEV) {
+    command(ns, LINE_ALPHA);
     boot();                                          // the restart onto the trial
     bus_binding_note_store_vacuous("bus");
     bus_binding_note_echo(bus_binding_trial_seq());
@@ -334,18 +344,18 @@ static void case_scratch_is_cleared() {
 
 // The board is running a trial of beta over a confirmed alpha (the store plane not required: the echo alone confirms).
 // With history, the tier has three reverts of gamma behind it, so that confirm and revert have more keys to change.
-static void setup_trial(bool history) {
+static void setup_trial(bool history, const char* ns = NS_DEV) {
     fresh(0);
-    confirm_alpha();
+    confirm_alpha(ns);
     if (history) {
         for (int i = 0; i < 3; i++) {
-            command(NS_DEV, LINE_GAMMA);      // armed: restart onto the trial
+            command(ns, LINE_GAMMA);      // armed: restart onto the trial
             boot();
             nvs_sim_timer_fire();             // the window ends: reverted
             boot();
         }
     }
-    command(NS_DEV, LINE_BETA);
+    command(ns, LINE_BETA);
     boot();
     bus_binding_note_store_vacuous("bus");
     clear_answers();
@@ -638,6 +648,60 @@ static void case_revert_record_gone() {
     nvs_sim_erase_key(TIER_NS, "bus.d.state");
     nvs_sim_timer_fire();
     check(g_reboots == 1 && !said("not stored"), "restarted, not answered as a store failure");
+    // and a proof that arrives before the restart finds the trial over: no store, no answer
+    setup_trial(false);
+    nvs_sim_erase_key(TIER_NS, "bus.d.state");
+    g_on_reboot = []() { echo(); };
+    nvs_sim_timer_fire();
+    check(g_reboots == 1 && !said("not stored") && !said("confirmed"), "an echo before the restart does not try to confirm a trial that is over");
+}
+
+// --- a proof that arrives after the revert was stored, before the answer and the restart --------------------------------------
+// The revert is stored, the flag is free, the answer is published and the restart is asked (it waits 50 ms on a board).  An
+// echo or a store note in that stretch must not confirm the trial: the answer was "reverted", and the next boot is the binding
+// before.  (The generated orders below put such events into the gaps of every writer.)
+static void case_a_proof_after_a_stored_revert() {
+    printf("-- a proof that arrives after a stored revert, before the restart\n");
+    // over a confirmed alpha, while the answer is published
+    setup_trial(false);
+    g_hooks.push_back([]() { echo(); });
+    nvs_sim_timer_fire();
+    check(said_n("REVERTED from beta") == 1 && !said("confirmed") && g_reboots == 1, "the echo during the answer: reverted, not confirmed, one restart");
+    NextBoot nb = next_boot();
+    check(is_a(nb) && !nb.trial, "and the next boot is alpha, confirmed");
+    // the same, with a history of three reverts behind it
+    setup_trial(true);
+    g_hooks.push_back([]() { echo(); });
+    nvs_sim_timer_fire();
+    nb = next_boot();
+    check(said_n("REVERTED from beta") == 1 && !said("confirmed") && is_a(nb) && !nb.trial, "the same with three reverts behind the tier");
+    // first-ever trial: the revert makes the tier Empty; an echo during the restart delay
+    fresh(0);
+    command(NS_DEV, LINE_ALPHA);
+    boot();
+    bus_binding_note_store_vacuous("bus");
+    clear_answers();
+    g_on_reboot = []() { echo(); };
+    nvs_sim_timer_fire();
+    nb = next_boot();
+    check(said_n("REVERTED from alpha") == 1 && !said("confirmed") && nb.src == 1 && !nb.trial, "first-ever trial, echo during the restart: the next boot is the compiled address");
+    // config:http (the store plane required): the echo held, the store's success note arrives during the restart
+    fresh(0);
+    confirm_alpha();
+    command(NS_DEV, LINE_BETA);
+    boot();                                  // no note_store_vacuous: the store plane is required
+    echo();
+    clear_answers();
+    g_on_reboot = []() { bus_binding_note_store_ok(); };
+    nvs_sim_timer_fire();
+    nb = next_boot();
+    check(said_n("REVERTED from beta") == 1 && !said("confirmed") && is_a(nb) && !nb.trial, "config:http, the store's success note during the restart: reverted, not confirmed");
+    // the answer says what is stored once, and a later echo of the retry is still ignored
+    setup_trial(false);
+    nvs_sim_timer_fire();
+    echo(); echo();
+    nb = next_boot();
+    check(said_n("confirmed") == 0 && is_a(nb) && !nb.trial, "an echo after the restart was asked (a second one too) confirms nothing");
 }
 
 // --- the confirm, the revert timer and a command share one flag ----------------------------------------------------
@@ -731,8 +795,21 @@ __attribute__((noinline)) static size_t deepest_frame() {
     command(NS_DEV, LINE_BETA);
     return nvs_sim_depth();
 }
+// A build with address or undefined-behaviour checks (-fsanitize=...) puts its own variables into every frame.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_UNDEFINED__)
+#define NVS_HOST_CHECKS_ON 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(undefined_behavior_sanitizer)
+#define NVS_HOST_CHECKS_ON 1
+#endif
+#endif
 static void case_stack_depth() {
     printf("-- how deep the command goes on the stack, to its deepest store call\n");
+#ifdef NVS_HOST_CHECKS_ON
+    // the checks put their own variables into every frame (4704 bytes against the limit of 1536 here): the figure means nothing
+    printf("   SKIPPED: this build has address or undefined-behaviour checks; the stack figure is only for the size the firmware is built at\n");
+    return;
+#endif
     fresh(0);
     confirm_alpha();
     size_t d = deepest_frame();
@@ -820,6 +897,53 @@ static void case_no_revert_once_both_planes_held() {
           "a call that finds the flag taken after the planes held: no revert, and no timer started again");
     echo();
     check(said_n("confirmed") == 1, "the next echo stores the confirm");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// A command after a revert that stopped half way.  The board still runs the trial (it was not restarted), and the store may
+// already read as the previous binding, confirmed.  The command is judged against the binding the board RUNS, as the confirm
+// and the revert are: a second change is refused as during any trial, whatever the store holds.
+// ---------------------------------------------------------------------------------------------------------------------
+static void case_command_after_a_half_revert() {
+    printf("-- a command after a revert that stopped half way is refused as during any trial\n");
+    int reached_state3 = 0, runs = 0;
+    for (int tier = 0; tier < 2; tier++) {
+        const char* ns = tier ? NS_ALL : NS_DEV;
+        const char* skey = tier ? "bus.g.state" : "bus.d.state";
+        for (int history = 0; history < 3; history++) {   // 0: a trial over a confirmed alpha, 1: with three reverts behind it, 2: the tier's first-ever trial
+            for (int k = 0; k < 24; k++) {
+                if (history == 2) {
+                    fresh(0);
+                    command(ns, LINE_BETA);
+                    boot();
+                    bus_binding_note_store_vacuous("bus");
+                    clear_answers();
+                } else setup_trial(history, ns);
+                nvs_sim_fail_one_set(k);
+                int failed0 = nvs_sim_stats().failed_sets;
+                nvs_sim_timer_fire();
+                nvs_sim_clear_faults();
+                if (nvs_sim_stats().failed_sets == failed0) break;   // the revert had fewer writes than k
+                uint32_t st = 9;
+                nvs_sim_get_num(TIER_NS, skey, &st);
+                if (st == 3) reached_state3++;
+                static const char* lines[4] = {LINE_ALPHA, LINE_GAMMA, LINE_BETA, LINE_PARTIAL};
+                for (int c = 0; c < 4; c++) {
+                    clear_answers();
+                    std::string before = nvs_sim_dump(TIER_NS);
+                    command(ns, lines[c]);
+                    runs++;
+                    bool ok = said("trial in progress") && !said("unchanged") && !said("trial (seq") && g_reboots == 0 && nvs_sim_dump(TIER_NS) == before;
+                    if (!ok) { printf("   tier %d history %d set %d command %d: said '%s', restarts %d\n", tier, history, k, c, last_answer().c_str(), g_reboots); }
+                    check(ok, "the command is refused (a trial in progress), nothing is written, no restart");
+                }
+                NextBoot nb = next_boot();
+                check(st != 3 ? true : history == 2 ? (nb.src == 1 && !nb.trial) : (is_a(nb) && !nb.trial), "and the next boot is the binding before the trial, whole (the compiled address after a first-ever trial)");
+            }
+        }
+    }
+    printf("   %d runs, in %d of them the store read as the previous binding (state 3)\n", runs, reached_state3);
+    check(reached_state3 > 0, "the half-stored revert was reached");
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -934,6 +1058,7 @@ static void case_empty_record_from_an_older_version() {
 //   P  a partial command on the per-device tier (`bus= store=`)      W  the window ends: the revert timer's call
 //   L  a revert call that was already on its way (the timer is armed by hand, as a late call from the timer task)
 //   C  the broker's echo: both planes have held (a second C is the retry of a confirm)    N  note_reason
+//   E  the echo alone    K  the store plane's success alone (events of the gap runs only; under config:http the confirm needs both)
 //
 // Rules:
 //  1  an answer "confirmed X": the next boot is X whole, not a trial
@@ -942,6 +1067,17 @@ static void case_empty_record_from_an_older_version() {
 //  4  a next boot is one whole binding, never a mix of two, and never an empty address (a trial too)
 //  5  the board restarts only for a stored trial, a stored revert (the tier Empty when it had nothing before), or a record that is gone
 //  6  after both planes held in this boot, a revert call does nothing: no answer, no restart, whatever the store did
+//  7  once "REVERTED from X" was said, no later answer says "X confirmed" for the same trial (a new trial of X in between
+//     is a new trial), and the next boot is what the LAST answer said (a confirmed X: X whole; a revert: the binding before;
+//     a trial of Y: Y as a trial)
+//
+// The orders above put no event between the answer and the restart.  The gap runs further down do: the last event of an
+// order is a writer (S, O, P: a command; C: the confirm; W, L: the revert) and a second event gets in during ITS ANSWER (the
+// publish callback) or during ITS RESTART (the reboot callback):
+//   e  the broker's echo      k  the store plane's success note      v  the store plane noted vacuous
+//   g  a command on the per-device tier for another binding (gamma)  a  the same, for the binding the board runs
+//   o  a command on the global tier for another binding (delta)      b  the same, for the binding the board runs
+//   w  the window ends (the timer's call)    l  a revert call already on its way    n  a reason noted
 // ---------------------------------------------------------------------------------------------------------------------
 static const char* LINE_DELTA =
     "bus=delta mqtt=mqtt://192.0.2.50:1883 store=http://192.0.2.50:8420 docs=http://192.0.2.50:8420 confirm=120";
@@ -990,6 +1126,10 @@ static std::string boot_view() {
 }
 
 struct Gen {
+    std::vector<std::pair<TSnap, TSnap>> snaps;   // the store at EVERY restart of the last event
+    int gap_at = -1;               // how many answers were said when the second event got in
+    bool gap_fired = false;        // the second event got in (the gap was reached)
+    char gap_kind = 0, gap_ev = 0; // the gap of the last event: A answer, R restart; and the event that gets in
     std::string start, order, fault;
     std::string before;            // store_view() just before the trial now running (or last armed) was armed
     std::string bf[2];             // per tier (d, g): the same, for the trial of that tier
@@ -997,6 +1137,7 @@ struct Gen {
     char trial_tier = 'd';
     bool expect_trial = false;     // ... and that tier is itself a trial (the single-trial rule is per tier: a command on the other tier may have been taken)
     std::string expect_revert;     // what the next boot must be after a revert in the last event, worked out before it ran
+    bool pl_echo = false, pl_store = false;   // the echo, and the success of the store plane, were noted in this boot (E, K, C)
     bool proven = false;           // both planes held in this boot
     std::vector<std::string> known;   // whole bindings
     std::string answers;           // the answers of the last event, joined
@@ -1013,19 +1154,69 @@ struct Gen {
 };
 static Gen G;
 static int g_gen_runs = 0, g_gen_failed = 0;
-static int g_rule_checked[7], g_rule_failed[7];
+static int g_rule_checked[8], g_rule_failed[8];
+static bool g_required = false;   // the store plane must be genuinely exercised (config:http): the echo alone does not confirm
 static std::vector<std::string> g_gen_failures;
 
 static bool is_known(const std::string& t) { for (auto& k : G.known) if (k == t) return true; return false; }
 static void learn(const std::string& t) { if (!is_known(t)) G.known.push_back(t); }
-static void after_boot() { bus_binding_note_store_vacuous("bus"); G.proven = false; }
+static void after_boot() { if (!g_required) bus_binding_note_store_vacuous("bus"); G.proven = false; G.pl_echo = G.pl_store = false; }
+// both planes held: the broker's echo, and under config:http the store's success first
+static void both_planes() { if (g_required) bus_binding_note_store_ok(); echo(); }
+
+static std::string line_of_active() {
+    std::string n = bus_binding_active_name();
+    return n == "beta" ? LINE_BETA : n == "gamma" ? LINE_GAMMA : n == "delta" ? LINE_DELTA : LINE_ALPHA;
+}
+// a command that gets in during another writer's gap: what it stored is whole from now on, and the binding before its trial is known
+static void nested_command(const char* ns, const std::string& line, char tier) {
+    std::string vb = store_view();
+    int n0 = g_nstatus;
+    command(ns, line.c_str());
+    bool trial = false, cached = false;
+    for (int i = n0; i < g_nstatus; i++) {
+        if (g_status[i].find("trial (seq") != std::string::npos) trial = true;
+        if (g_status[i].find("cached") != std::string::npos) cached = true;
+    }
+    TSnap t = read_tier(tier);
+    if ((trial || cached) && t.state > 0) learn(tup_of(t));
+    if (trial) {
+        int ti = tier == 'g';
+        G.bf[ti] = vb;
+        G.bfe[ti] = vb.compare(0, 2, tier == 'd' ? "2:" : "3:") != 0;
+    }
+}
+static void gap_fire() {
+    G.gap_fired = true;
+    G.gap_at = g_nstatus;     // the answers up to here are the writer's own
+    nvs_sim_clear_faults();   // the writer's fault is over: the second event finds the store working
+    switch (G.gap_ev) {
+        case 'e': echo(); break;
+        case 'k': bus_binding_note_store_ok(); break;
+        case 'v': bus_binding_note_store_vacuous("bus"); break;
+        case 'g': nested_command(NS_DEV, LINE_GAMMA, 'd'); break;
+        case 'a': nested_command(NS_DEV, line_of_active(), 'd'); break;
+        case 'o': nested_command(NS_ALL, LINE_DELTA, 'g'); break;
+        case 'b': nested_command(NS_ALL, line_of_active(), 'g'); break;
+        case 'w': nvs_sim_timer_fire(); break;
+        case 'l': if (nvs_sim_timer_exists()) { nvs_sim_timer_force_arm(); nvs_sim_timer_fire(); } break;
+        case 'n': bus_binding_note_reason("store-http-404"); break;
+    }
+}
 
 static void gen_boot() { boot(); after_boot(); }
 
 static void apply_event(char e, int kind, int n) {
     G.ev = e; G.snapped = false; G.hit = false; G.why_not.clear();
     clear_answers();
-    g_on_reboot = []() { G.snap_d = read_tier('d'); G.snap_g = read_tier('g'); G.snapped = true; };
+    G.snaps.clear(); G.gap_fired = false; G.gap_at = -1;
+    g_on_every_reboot = []() {
+        TSnap d = read_tier('d'), g = read_tier('g');
+        if (!G.snapped) { G.snap_d = d; G.snap_g = g; G.snapped = true; }
+        G.snaps.push_back(std::make_pair(d, g));
+    };
+    if (G.gap_kind == 'A') g_hooks.push_back(gap_fire);
+    if (G.gap_kind == 'R') g_on_reboot = gap_fire;
     NvsSimStats b = nvs_sim_stats();
     std::string vb = store_view();
     G.was_trial = bus_binding_active_is_trial();
@@ -1055,7 +1246,9 @@ static void apply_event(char e, int kind, int n) {
     else if (e == 'P') command(NS_DEV, LINE_PARTIAL);
     else if (e == 'W') nvs_sim_timer_fire();
     else if (e == 'L') { if (nvs_sim_timer_exists()) { nvs_sim_timer_force_arm(); nvs_sim_timer_fire(); } }
-    else if (e == 'C') { echo(); if (G.was_trial) G.proven = true; }
+    else if (e == 'C') { both_planes(); G.pl_echo = G.pl_store = true; if (G.was_trial) G.proven = true; }
+    else if (e == 'E') { echo(); G.pl_echo = true; if (G.was_trial && (G.pl_store || !g_required)) G.proven = true; }
+    else if (e == 'K') { bus_binding_note_store_ok(); G.pl_store = true; if (G.was_trial && G.pl_echo) G.proven = true; }
     else if (e == 'N') bus_binding_note_reason("store-http-404");
     NvsSimStats a = nvs_sim_stats();
     G.hit = (a.failed_sets + a.failed_erases + a.failed_commits) > (b.failed_sets + b.failed_erases + b.failed_commits);
@@ -1065,11 +1258,12 @@ static void apply_event(char e, int kind, int n) {
     bool cut = (kind == 2 || kind == 4) && G.hit;
     nvs_sim_clear_faults();
     // what a command stored is a whole binding from now on
-    if (said("trial (seq") || said("cached")) {
+    bool is_cmd = e == 'S' || e == 'O' || e == 'P';   // (a command that got in during another writer's gap was noted by nested_command)
+    if (is_cmd && (said("trial (seq") || said("cached"))) {
         TSnap t = read_tier(G.target);
         if (t.state > 0) learn(tup_of(t));
     }
-    if (said("trial (seq")) {
+    if (is_cmd && said("trial (seq")) {
         int ti = G.target == 'g';
         G.bf[ti] = vb;
         G.bfe[ti] = vb.compare(0, 2, G.target == 'd' ? "2:" : "3:") != 0;
@@ -1081,36 +1275,88 @@ static void apply_event(char e, int kind, int n) {
         if (t.state > 0) learn(tup_of(t));
         if (t.state == 2) { int ti = G.target == 'g'; G.bf[ti] = vb; G.bfe[ti] = vb.compare(0, 2, G.target == 'd' ? "2:" : "3:") != 0; }
     }
+    g_hooks.clear(); g_on_reboot = nullptr; g_on_every_reboot = nullptr;
     if (G.reboots > 0 || cut) gen_boot();
 }
 
 static void gen_fail(int rule, const char* msg) {
     g_rule_failed[rule]++;
     g_gen_failed++;
-    if (g_gen_failures.size() < 14)
+    if (g_rule_failed[rule] <= 3)   // the first three of each rule
         g_gen_failures.push_back(std::string("rule ") + std::to_string(rule) + " " + msg + " | start " + G.start + " order " + G.order +
-                                 " fault " + G.fault + " | said: " + G.answers);
+                                 " fault " + G.fault + (G.gap_kind ? std::string(" gap ") + G.gap_kind + G.gap_ev : std::string()) + " | said: " + G.answers);
+}
+// The answers of the last event that say what was stored, in order: C "bus=X confirmed", R "bus REVERTED from X: ...", T "bus=X trial (seq n)".
+struct Said { char kind; std::string name; };
+static std::vector<Said> decisive_answers() {
+    std::vector<Said> out;
+    for (int i = 0; i < g_nstatus; i++) {
+        const std::string& a = g_status[i];
+        size_t r = a.find("REVERTED from ");
+        size_t c = a.find(" confirmed");
+        size_t t = a.find(" trial (seq");
+        size_t b = a.find("bus=");
+        if (r != std::string::npos) {
+            size_t e = a.find(':', r);
+            out.push_back({'R', a.substr(r + 14, e == std::string::npos ? std::string::npos : e - r - 14)});
+        } else if (c != std::string::npos && b != std::string::npos && b < c) out.push_back({'C', a.substr(b + 4, c - b - 4)});
+        else if (t != std::string::npos && b != std::string::npos && b < t) out.push_back({'T', a.substr(b + 4, t - b - 4)});
+    }
+    return out;
+}
+static bool restart_ok_command(const TSnap& tier, const std::string& said_all) {
+    return said_all.find("trial (seq") != std::string::npos && tier.state == 2 && !tier.mqtt.empty() && !tier.store.empty();
+}
+// a revert's restart: the store holds the previous binding whole (state 1 with cur == prev, or the tier Empty), or the record is gone
+static bool restart_ok_revert(const TSnap& d, const TSnap& g, const std::string& said_all) {
+    bool stored_revert = false, gone = false;
+    for (int i = 0; i < 2; i++) {
+        const TSnap& q = i ? g : d;
+        if (q.state == 1 && tup(q.name, q.mqtt, q.store, q.docs) == tup(q.pname, q.pmqtt, q.pstore, q.pdocs)) stored_revert = true;
+        if (q.state == 0) stored_revert = true;   // a revert to nothing: the tier is Empty
+        if (q.state == -1) gone = true;
+    }
+    return (stored_revert || gone) && said_all.find("REVERTED") != std::string::npos ? true : (gone && said_all.find("REVERTED") == std::string::npos);
 }
 static void gen_check_rules() {
     std::string said_all = G.answers;
     NextBoot nb = next_boot();
     std::string view = boot_view();
     char t = G.target;
-    // rule 1
-    size_t pc = said_all.find(" confirmed");
-    if (said_all.find("bus=") != std::string::npos && pc != std::string::npos) {
+    std::vector<Said> dec = decisive_answers();
+    char last = dec.empty() ? 0 : dec.back().kind;
+    // a trial armed on the other tier before this confirm, in the same event: the per-device tier wins at the next boot, so the
+    // board may start on that trial and the confirmed X is the stored record of the tier it does not run on
+    bool shadowed = false;
+    for (size_t i = 0; i + 1 < dec.size(); i++)
+        if (dec[i].kind == 'T' && nb.trial && nb.name == dec[i].name) shadowed = true;
+    // rule 1 (on the LAST answer that says what was stored: a later answer may say something else, rule 7 reads that)
+    if (last == 'C') {
         g_rule_checked[1]++;
-        size_t b = said_all.rfind("bus=", pc);
-        std::string x = said_all.substr(b + 4, pc - b - 4);
-        if (nb.trial || nb.name != x || !is_known(view.substr(2))) gen_fail(1, ("confirmed " + x + " but the next boot is " + view + (nb.trial ? " (a trial)" : "")).c_str());
+        const std::string& x = dec.back().name;
+        if (!shadowed && (nb.trial || nb.name != x || !is_known(view.substr(2)))) gen_fail(1, ("confirmed " + x + " but the next boot is " + view + (nb.trial ? " (a trial)" : "")).c_str());
     }
     // rule 2
-    if (said_all.find("REVERTED from") != std::string::npos) {
+    if (last == 'R') {
         g_rule_checked[2]++;
         if ((nb.trial && !G.expect_trial) || view != G.expect_revert) gen_fail(2, ("reverted but the next boot is " + view + (nb.trial ? " (a trial)" : "") + " and it should be " + G.expect_revert).c_str());
     }
-    // rule 3
-    if (G.hit && (said_all.find(" confirmed") != std::string::npos || said_all.find("REVERTED") != std::string::npos)) {
+    // rule 7: after "reverted from X", no later "X confirmed" of the same trial; and the next boot is what the last answer said
+    if (!dec.empty()) {
+        g_rule_checked[7]++;
+        for (size_t i = 0; i < dec.size(); i++) {
+            if (dec[i].kind != 'R') continue;
+            for (size_t j = i + 1; j < dec.size() && dec[j].kind != 'T'; j++)
+                if (dec[j].kind == 'C' && dec[j].name == dec[i].name) { gen_fail(7, ("reverted from " + dec[i].name + " and then confirmed it").c_str()); i = dec.size(); break; }
+        }
+        if (last == 'T' && (!nb.trial || nb.name != dec.back().name)) gen_fail(7, ("the last answer was a trial of " + dec.back().name + " but the next boot is " + view + (nb.trial ? " (a trial)" : "")).c_str());
+        if (last == 'C' && !shadowed && (nb.trial || nb.name != dec.back().name)) gen_fail(7, ("the last answer was confirmed " + dec.back().name + " but the next boot is " + view + (nb.trial ? " (a trial)" : "")).c_str());
+        if (last == 'R' && ((nb.trial && !G.expect_trial) || view != G.expect_revert)) gen_fail(7, ("the last answer was a revert but the next boot is " + view + (nb.trial ? " (a trial)" : "")).c_str());
+    }
+    // rule 3 (the writer's own answers: a second event that got in after its failure may retry and succeed)
+    std::string said_w;
+    for (int i = 0; i < g_nstatus && (G.gap_at < 0 || i < G.gap_at); i++) said_w += g_status[i] + " ; ";
+    if (G.hit && (said_w.find(" confirmed") != std::string::npos || said_w.find("REVERTED") != std::string::npos)) {
         g_rule_checked[3]++;
         gen_fail(3, "answered confirmed or reverted although a store step failed in that event");
     } else if (G.hit) g_rule_checked[3]++;
@@ -1124,23 +1370,15 @@ static void gen_check_rules() {
     if (G.reboots > 0) {
         g_rule_checked[5]++;
         bool ok = false;
-        if (G.snapped) {
-            TSnap tier = (G.ev == 'S' || G.ev == 'P') ? G.snap_d : G.ev == 'O' ? G.snap_g : TSnap();
-            if (G.ev == 'S' || G.ev == 'P' || G.ev == 'O') {
-                ok = said_all.find("trial (seq") != std::string::npos && tier.state == 2 && !tier.mqtt.empty() && !tier.store.empty();
-            } else {
-                // a revert: the tier the board ran on
-                TSnap& s = G.before.compare(0, 2, "3:") == 0 || nb.src == 3 ? G.snap_g : G.snap_d;
-                (void)s;
-                bool stored_revert = false, gone = false;
-                for (int i = 0; i < 2; i++) {
-                    TSnap& q = i ? G.snap_g : G.snap_d;
-                    if (q.state == 1 && tup(q.name, q.mqtt, q.store, q.docs) == tup(q.pname, q.pmqtt, q.pstore, q.pdocs)) stored_revert = true;
-                    if (q.state == 0) stored_revert = true;   // a revert to nothing: the tier is Empty
-                    if (q.state == -1) gone = true;
-                }
-                ok = (stored_revert || gone) && said_all.find("REVERTED") != std::string::npos ? true : (gone && said_all.find("REVERTED") == std::string::npos);
-            }
+        if (G.snapped && G.gap_fired) {
+            // a second event got in: it may have stored a trial or a revert of its own; every restart must be for one of them
+            ok = !G.snaps.empty();
+            for (auto& sn : G.snaps)
+                if (!(restart_ok_command(sn.first, said_all) || restart_ok_command(sn.second, said_all) || restart_ok_revert(sn.first, sn.second, said_all))) ok = false;
+        } else if (G.snapped) {
+            if (G.ev == 'S' || G.ev == 'P') ok = restart_ok_command(G.snap_d, said_all);
+            else if (G.ev == 'O') ok = restart_ok_command(G.snap_g, said_all);
+            else ok = restart_ok_revert(G.snap_d, G.snap_g, said_all);
         }
         if (!ok) gen_fail(5, "a restart that is not for a stored trial, a stored revert or a record that is gone");
     }
@@ -1165,8 +1403,8 @@ static void gen_start(int s) {
     after_boot();
     clear_answers();
     if (s == 0) return;
-    if (s == 2 || s == 7) { command(NS_ALL, LINE_ALPHA); boot(); after_boot(); echo(); }
-    if (s == 1) { command(NS_DEV, LINE_ALPHA); boot(); after_boot(); echo(); }
+    if (s == 2 || s == 7) { command(NS_ALL, LINE_ALPHA); boot(); after_boot(); both_planes(); }
+    if (s == 1) { command(NS_DEV, LINE_ALPHA); boot(); after_boot(); both_planes(); }
     if (s == 7) { G.bf[1] = store_view(); command(NS_ALL, LINE_BETA); boot(); after_boot(); }
     if (s == 3) { G.bf[0] = store_view(); G.bfe[0] = true; command(NS_DEV, LINE_ALPHA); boot(); after_boot(); }
     if (s == 4) { G.bf[1] = store_view(); G.bfe[1] = true; command(NS_ALL, LINE_ALPHA); boot(); after_boot(); }
@@ -1175,18 +1413,36 @@ static void gen_start(int s) {
     if (s == 2) G.bf[1] = store_view();
 }
 
-static void run_order(int s, const std::string& order, int pos, int kind, int n, bool* hit) {
+static const char* rn[] = {"", "an answer confirmed X means the next boot is X, not a trial",
+        "an answer reverted means the next boot is the binding before", "no confirmed or reverted answer after a failed store",
+        "a next boot is one whole binding, with addresses (a trial too)", "a restart only for a stored trial, a stored revert, or a record that is gone",
+        "after both planes held, a revert call does nothing",
+        "once reverted was said, no later confirmed for the same trial, and the next boot is what the last answer said"};
+static int g_gap_runs[6][2][10], g_gap_reached[6][2][10], g_gap_failed[6][2][10];
+static const char kWriters[] = "SOPCWL";
+static const char kGapKinds[] = "AR";
+static const char kGapEvents[] = "ekvgaobwln";
+static void run_order(int s, const std::string& order, int pos, int kind, int n, bool* hit, char gk = 0, char ge = 0) {
     gen_start(s);
+    int failed_before = g_gen_failed;
     char fb[40];
     snprintf(fb, sizeof(fb), kind == 0 ? "none" : kind == 1 ? "fail@%d(%d)" : kind == 2 ? "cut@%d(%d)" : kind == 3 ? "commit-fail@%d" : "commit-cut@%d", kind == 1 || kind == 2 ? n : pos, pos);
     G.order = order; G.fault = fb;
     for (int i = 0; i < (int)order.size(); i++) {
         bool last = i + 1 == (int)order.size();
+        G.gap_kind = last ? gk : 0; G.gap_ev = last ? ge : 0;
         apply_event(order[i], i == pos ? kind : 0, n);
         if (i == pos && hit) *hit = G.hit;
         if (last) gen_check_rules();
     }
     g_gen_runs++;
+    if (gk) {
+        int w = (int)(strchr(kWriters, order.back()) - kWriters), k = (int)(strchr(kGapKinds, gk) - kGapKinds), e = (int)(strchr(kGapEvents, ge) - kGapEvents);
+        g_gap_runs[w][k][e]++;
+        if (G.gap_fired) g_gap_reached[w][k][e]++;
+        if (g_gen_failed > failed_before) g_gap_failed[w][k][e]++;
+    }
+    G.gap_kind = 0; G.gap_ev = 0;
 }
 
 static void case_every_order_of_events() {
@@ -1233,17 +1489,72 @@ static void case_every_order_of_events() {
     close(saved_out);
     printf("   %d runs\n", g_gen_runs);
     for (auto& f : g_gen_failures) printf("   %s\n", f.c_str());
-    static const char* rn[] = {"", "an answer confirmed X means the next boot is X, not a trial",
-        "an answer reverted means the next boot is the binding before", "no confirmed or reverted answer after a failed store",
-        "a next boot is one whole binding, with addresses (a trial too)", "a restart only for a stored trial, a stored revert, or a record that is gone",
-        "after both planes held, a revert call does nothing"};
-    for (int r = 1; r <= 6; r++) {
+    for (int r = 1; r <= 7; r++) {
         printf("   rule %d: %d runs checked, %d failed\n", r, g_rule_checked[r], g_rule_failed[r]);
         check(g_rule_failed[r] == 0 && g_rule_checked[r] > 0, rn[r]);
     }
 }
 
-int main() {
+// The gap runs: an order of up to two events, then a writer (S O P C W L), with a second event getting in during the writer's
+// answer (A) or its restart (R), for each of the ten events above.  The store plane is not required (the echo alone confirms)
+// or required (config:http: the success note is needed too).  The store works, or fails or is cut at each write and at the
+// commit of the writer (the fault is on until the order ends, so it can reach the second event too).  A confirm has no
+// restart: the R gap of C is never reached, and the table says so.
+static void case_gaps(int s) {
+    printf("-- gap runs, start %d: a second event during a writer's answer or restart\n", s);
+    fflush(stdout);
+    int saved_out = dup(1);
+    int devnull = open("/dev/null", O_WRONLY);
+    dup2(devnull, 1);
+    close(devnull);
+    static const char ev[] = "SOPWLCNEK";
+    const int nev = 9;
+    std::vector<std::string> prefixes = {""};
+    for (int a = 0; a < nev; a++) { prefixes.push_back(std::string(1, ev[a])); for (int b = 0; b < nev; b++) prefixes.push_back(std::string(1, ev[a]) + ev[b]); }
+    for (int mode = 0; mode < 2; mode++) {
+        g_required = mode == 1;
+        for (auto& pre : prefixes) {
+            for (const char* w = kWriters; *w; w++) {
+                std::string o = pre + *w;
+                bool skip = false;
+                for (size_t i = 0; i < o.size(); i++)
+                    if (o[i] == 'N' && !(i + 1 < o.size() && (o[i + 1] == 'W' || o[i + 1] == 'L'))) skip = true;
+                if (skip) continue;
+                int last = (int)o.size() - 1;
+                for (const char* gk = kGapKinds; *gk; gk++) {
+                    for (const char* ge = kGapEvents; *ge; ge++) {
+                        run_order(s, o, -1, 0, 0, nullptr, *gk, *ge);
+                        for (int n = 0; n < 24; n++) {   // the writer's store fails at its write n (a cut is a power loss: no second event comes)
+                            bool hit = false;
+                            run_order(s, o, last, 1, n, &hit, *gk, *ge);
+                            if (!hit) break;
+                        }
+                        run_order(s, o, last, 3, 0, nullptr, *gk, *ge);   // or at its commit
+                    }
+                }
+            }
+        }
+    }
+    g_required = false;
+    fflush(stdout);
+    dup2(saved_out, 1);
+    close(saved_out);
+    printf("   %d runs\n", g_gen_runs);
+    for (auto& f : g_gen_failures) printf("   %s\n", f.c_str());
+    for (int r = 1; r <= 7; r++) {
+        printf("   rule %d: %d runs checked, %d failed\n", r, g_rule_checked[r], g_rule_failed[r]);
+        check(g_rule_failed[r] == 0, rn[r]);
+    }
+    check(g_rule_checked[7] > 0, "rule 7 was checked");
+    // for every pair of a writer and the event that gets in: how many runs, in how many the gap was reached, in how many a rule failed
+    for (int w = 0; w < 6; w++)
+        for (int k = 0; k < 2; k++)
+            for (int e = 0; e < 10; e++)
+                printf("   GAP start %d writer %c gap %c event %c: %d runs, %d reached, %d failed\n", s, kWriters[w], kGapKinds[k], kGapEvents[e],
+                       g_gap_runs[w][k][e], g_gap_reached[w][k][e], g_gap_failed[w][k][e]);
+}
+
+static void cases_one_by_one() {
     case_adopt_with_room();
     case_store_full();
     case_store_nearly_full();
@@ -1279,10 +1590,27 @@ int main() {
     case_confirm_after_a_half_revert();
     case_confirm_that_fails_after_a_half_revert();
     case_no_revert_once_both_planes_held();
+    case_a_proof_after_a_stored_revert();
+    case_command_after_a_half_revert();
     case_first_trial_reverted();
     case_first_trial_revert_fails();
     case_empty_record_from_an_older_version();
-    case_every_order_of_events();
+}
+
+// No argument: everything, one part after another.  The parts can also run at the same time, each in its own process:
+//   program cases      the checks that are not generated
+//   program orders     the orders of up to four events
+//   program gaps N     the gap runs from start N (0 to 7)
+int main(int argc, char** argv) {
+    std::string part = argc > 1 ? argv[1] : "all";
+    int gs = argc > 2 ? atoi(argv[2]) : -1;
+    bool all = part == "all";
+    if (!all && part != "cases" && part != "orders" && part != "gaps") { printf("unknown part %s\n", part.c_str()); return 2; }
+    if (part == "gaps" && (gs < 0 || gs > 7)) { printf("gaps needs a start from 0 to 7\n"); return 2; }
+    if (all || part == "cases") cases_one_by_one();
+    if (all || part == "orders") case_every_order_of_events();
+    if (all) for (int s = 0; s < 8; s++) case_gaps(s);
+    if (part == "gaps") case_gaps(gs);
     printf("\n%d checks, %d failed\n", g_pass + g_fail, g_fail);
     return g_fail ? 1 : 0;
 }
