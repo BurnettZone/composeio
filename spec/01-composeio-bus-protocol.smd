@@ -519,7 +519,7 @@ Bus storage compares the checksum:
 Periodic liveness signal. Published by bus master and by individual modules.
 
 - **Value**: Module status string. One of: `"alive"`, `"degraded"`, `"shutting_down"`
-- **Retained**: Yes (MQTT) — ⚠ **specified but NOT IMPLEMENTED** ([BP-MQTT-QOS] §6.2.2), so the last heartbeat status is NOT queryable by a late subscriber
+- **Retained**: Yes (MQTT): the Python transport passes `retain` from `RETAIN_BY_TYPE` ([BP-MQTT-QOS] §6.2.2), so a late subscriber receives the last heartbeat status, with the age limit `exp` in the message
 - **Rate**: Bus master: every 10 seconds. Modules: every 30 seconds. Configurable per-module
 
 ```json
@@ -807,7 +807,7 @@ alternative.** This section is the namespace's registration only; it does not re
 - **Value**: Unix timestamp, `int(time.time())` — **one-second granularity, no delay compensation**
 - **Rate**: **once, at `Bus.start()`** (suppressible via `announce_time=False`). There is no
   periodic tick; the "every 60 seconds" this section previously specified was never implemented
-- **QoS**: MQTT QoS 0, **NOT retained** — `MQTTTransport` never passes `retain=True` ([BP-MQTT-QOS])
+- **QoS**: MQTT QoS 0, retained: `MQTTTransport` passes `retain` from `RETAIN_BY_TYPE`, which holds `time_sync` as retained ([BP-MQTT-QOS] §6.2.2)
 - **Consumed by**: **nothing.** `peer/frame.py`, `peer/hub.py` and `peer/canbridge.py` each exclude
   it explicitly
 - **Purpose**: an announcement that a bus master has come up. It does **not** deliver authoritative
@@ -831,7 +831,7 @@ alternative.** This section is the namespace's registration only; it does not re
 - **Published by**: Any module on join and every 60s
 - **Message type**: `discovery`
 - **Value**: Module capabilities object (see section 2.6)
-- **Retained**: Yes (MQTT) — ⚠ **specified but NOT IMPLEMENTED** ([BP-MQTT-QOS] §6.2.2), so a new participant does NOT receive the existing registry on subscribe. Bus master aggregates into namespace registry
+- **Retained**: Yes (MQTT): the Python transport passes `retain` from `RETAIN_BY_TYPE` ([BP-MQTT-QOS] §6.2.2), so a new participant receives the last discovery message of each module on subscribe. Bus master aggregates into namespace registry
 - **Purpose**: Enables auto-resolution (bus runtime knows which namespaces have subscribers), system diagnostics, and config validation
 
 ### 5.4 `_bus/config/{module_id}` [BP-BUS-CONFIG]
