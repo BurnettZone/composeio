@@ -567,6 +567,49 @@ static void a_broken_message_is_refused_before_the_connection() {
     CHECK(r.send == BusSend::Refused && r.needed == 160 && r.room == 159 && refused.total == 1);
 }
 
+/* ---- 6b. before start, the size is measured with the id the board will use, when a will has told it ---- */
+/* Before start() the port's id is still the board's default (the real id is set by start()).  A will is built for one client
+ * id and start() refuses another, so the will's id is the id the board will have: publish measures with it.  With no will the
+ * id is not known, and the default is used: a message at the very edge of the room can be answered differently before and
+ * after start (the limit the header of bus_publish_core.h and spec 01 state). */
+static void before_start_the_size_is_measured_with_the_id_of_the_will() {
+    typedef BusPublishCore<HostPort, 200, 200> Edge;
+    const std::string fallback = "cyd-display";
+    for (const std::string id : {std::string("cyd-a1b2c3d4e5f6a7b8c9d0"), std::string("c3")}) {
+        int edge_cases = 0;
+        for (size_t n = 1; n < 220; n++) {
+            const std::string val = "\"" + std::string(n, 'a') + "\"";
+            HostPort before; before.has_lock = false; before.id = fallback;           /* what the port says before start() */
+            BusTextRefusals r1;
+            Edge unstarted(before, "composeio", r1);
+            CHECK(unstarted.set_will(id.c_str(), will_of("\"up\"")));
+            const BusPublishResult a = unstarted.publish(st("x", val.c_str()));
+            HostPort after; after.id = id;                                              /* start() has set the id */
+            BusTextRefusals r2;
+            Edge started(after, "composeio", r2);
+            CHECK(started.set_will(id.c_str(), will_of("\"up\"")));
+            const BusPublishResult b = started.publish(st("x", val.c_str()));
+            const bool same = (a.send == BusSend::Refused) == (b.send == BusSend::Refused) && r1.total == r2.total;
+            if (!same) printf("  id %s, value of %zu bytes: before start %d, after %d\n", id.c_str(), val.size(), (int)a.send, (int)b.send);
+            CHECK(same);
+            if (b.send == BusSend::Refused && b.needed == 200) edge_cases++;          /* the room is passed by one byte */
+        }
+        CHECK(edge_cases == 1);
+    }
+    /* no will: the id is not known before start, the default is used, and the edge moves with the real id (the stated limit) */
+    const std::string id = "cyd-a1b2c3d4e5f6a7b8c9d0";
+    int differ = 0;
+    for (size_t n = 1; n < 220; n++) {
+        const std::string val = "\"" + std::string(n, 'a') + "\"";
+        HostPort before; before.has_lock = false; before.id = fallback;
+        BusTextRefusals r1; Edge unstarted(before, "composeio", r1);
+        HostPort after; after.id = id;
+        BusTextRefusals r2; Edge started(after, "composeio", r2);
+        if ((unstarted.publish(st("x", val.c_str())).send == BusSend::Refused) != (started.publish(st("x", val.c_str())).send == BusSend::Refused)) differ++;
+    }
+    CHECK(differ == (int)(id.size() - fallback.size()));
+}
+
 /* ---- 7. a will that does not fit the CONNECT message is refused ---- */
 static void a_will_that_does_not_fit_the_connect_message() {
     /* the room is the client's buffer: this Core has 300 bytes of it, and 600 of will */
@@ -626,7 +669,7 @@ static void a_will_that_does_not_fit_the_connect_message() {
     HostPort port3; BusTextRefusals refused3;
     RoomyClient core3(port3, "composeio", refused3);
     CHECK(!core3.set_will(id.c_str(), will_of(std::string("\"" + std::string(200, 'x') + "\"").c_str()), &why) && why.code == kBusPublishNoRoom && refused3.total == 1);
-    /* the login of a broker address: what esp-mqtt takes out of it (mqtt_client.c:1008-1016) */
+    /* the login of a broker address: what esp-mqtt takes out of it (esp_mqtt_client_set_uri in mqtt_client.c) */
     size_t u = 9, pw = 9;
     bus_mqtt_uri_login("mqtt://192.0.2.7:1883", &u, &pw); CHECK(u == 0 && pw == 0);
     bus_mqtt_uri_login("mqtt://user:secret@192.0.2.7:1883", &u, &pw); CHECK(u == 4 && pw == 6);
@@ -813,6 +856,7 @@ int main() {
     will_edge();
     a_refused_will_leaves_the_first_alone();
     a_broken_message_is_refused_before_the_connection();
+    before_start_the_size_is_measured_with_the_id_of_the_will();
     a_will_that_does_not_fit_the_connect_message();
     the_core_is_started_when_the_client_is();
     publish_with_only_the_will_setting();

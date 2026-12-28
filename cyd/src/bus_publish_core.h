@@ -31,6 +31,16 @@
  * no buffer at all, from the id and the sequence number as they stand (nothing writes either before start).  The refusal counter
  * is shared by every task that publishes, with or without the publish lock, so it is changed under count_lock() alone.
  *
+ * LIMIT, BEFORE start().  The message carries the board's id as its `src`, and before start() the port still has the board's
+ * default id ("cyd-display" on the chip), not the id start() will set.  When set_will() was called, its client id is the one
+ * start() accepts, and publish() measures with it.  When no will was set the id is not known yet: the default is used, so a
+ * message within a few bytes of the room (the difference of the two ids' lengths) can be found to fit before start and be
+ * refused after it, or the other way round.
+ *
+ * REFUSALS FROM THE CLIENT'S OWN TASK are counted apart (refused_on_client_task()), by that task alone, and are not in the
+ * shared refusal counter.  The string and number publishers of bus_mqtt.cpp (publish_state, publish_number) are not part of
+ * this core: they change the shared counter without count_lock(), as the one task that publishes with them.
+ *
  * The counters below are written under the publish lock, under count_lock(), or by the client's task alone, and read from any
  * task.  Pure C++ (no ESP-IDF).
  */
@@ -220,9 +230,12 @@ private:
     }
 
     /* Before start: there is no lock and no buffer to share, so the message is measured and not built; a message that breaks
-     * a rule is refused and counted as it is after start, and a good one is told NotConnected. */
+     * a rule is refused and counted as it is after start, and a good one is told NotConnected.  The id in the message is the
+     * id of the will when one was set (start() accepts no other), else the port's id, which before start is still the
+     * board's default: the size is then measured with that id, and a message within (real id length - default id length)
+     * bytes of the room can be answered differently after start. */
     void publish_unstarted(const BusPublish& m, BusPublishResult& r) {
-        const int np = bus_mqtt_publish_text(nullptr, 0, m, port_.client_id(), port_.seq_next());
+        const int np = bus_mqtt_publish_text(nullptr, 0, m, will_set_ ? will_id_ : port_.client_id(), port_.seq_next());
         const int nt = np < 0 ? 0 : bus_mqtt_topic(nullptr, 0, prefix_, m.ns);
         if (!send_ok(np, kPayload, nt, r)) return;
         r.send = BusSend::NotConnected;

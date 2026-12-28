@@ -109,7 +109,7 @@ def test_the_core_is_started_only_when_the_client_really_started():
 def test_the_client_buffer_is_one_number_for_the_board_and_for_the_will():
     up = _method(MQTT, "static bool mqtt_client_up(")
     assert "cfg.buffer.size = (int)kBusMqttBuffer;" in up
-    assert "buffer.out_size" not in MQTT          # esp-mqtt builds the CONNECT in out_size when it is set (mqtt_client.c:419)
+    assert "buffer.out_size" not in MQTT          # esp-mqtt builds the CONNECT in out_size when it is set (esp_mqtt_set_config in mqtt_client.c)
     assert "bool set_will_whole(" in CORE and "bus_mqtt_connect_size(" in _method(CORE, "bool set_will_whole(")
     assert "kClientBuf = kBusMqttBuffer" in CORE
     assert 'username' not in MQTT and "credentials.authentication" not in MQTT   # a login comes from the address, and the port measures it

@@ -87,18 +87,18 @@ inline const char* bus_publish_why(int code) {
  *
  * A last will is part of the CONNECT message the client sends when it connects, and the client builds that message in its
  * one buffer, whole, never in parts.  If the message does not fit, the client cannot make it and every connect fails
- * ("Connect message cannot be created", esp-mqtt mqtt_client.c:754), so the board never comes up on the broker.  What the
+ * ("Connect message cannot be created", esp-mqtt, esp_mqtt_connect in mqtt_client.c), so the board never comes up on the broker.  What the
  * message holds and what it takes in the buffer, from the esp-mqtt this tree builds with (ESP-IDF 5.5.2, the files under
  * components/mqtt/esp-mqtt/):
- *   - the fixed header's room, 5 bytes: MQTT_MAX_FIXED_HEADER_SIZE, lib/mqtt_msg.c:37, taken at :343 (set_message_header_size);
- *   - the variable header of MQTT 3.1.1, 10 bytes: MQTT_3_1_1_VARIABLE_HEADER_SIZE, :39, checked at :352 (this client sets
- *     no protocol_ver, so it speaks 3.1.1);
- *   - each text that follows is its bytes and 2 for its length: append_string, :51 (the check is
- *     `length + len + 2 > buffer_length`, so a message that fills the buffer exactly is made): the client id (:384), then
- *     the will topic (:394) and the will message (:398, its length is the `msg_len` the board gives), then a user name
- *     (:409-410, when it is not empty) and a password (:417 and :429, when it is not empty; with no user name an empty one,
- *     2 bytes, goes first, :419-424);
- *   - the buffer is `buffer.out_size` when that is above 0, else `buffer.size`: mqtt_client.c:419, and this board sets only
+ *   - the fixed header's room, 5 bytes: MQTT_MAX_FIXED_HEADER_SIZE in lib/mqtt_msg.c, taken at the start of mqtt_msg_connect
+ *     (set_message_header_size);
+ *   - the variable header of MQTT 3.1.1, 10 bytes: MQTT_3_1_1_VARIABLE_HEADER_SIZE, checked in mqtt_msg_connect (this client
+ *     sets no protocol_ver, so it speaks 3.1.1);
+ *   - each text that follows is its bytes and 2 for its length: append_string (the check is
+ *     `length + len + 2 > buffer_length`, so a message that fills the buffer exactly is made): in mqtt_msg_connect, the client
+ *     id, then the will topic and the will message (its length is the `msg_len` the board gives), then a user name (when it
+ *     is not empty) and a password (when it is not empty; with no user name an empty one, 2 bytes, goes first);
+ *   - the buffer is `buffer.out_size` when that is above 0, else `buffer.size`: esp_mqtt_set_config in mqtt_client.c, and this board sets only
  *     `buffer.size`, from kBusMqttBuffer below, so it is the same number the board's configuration uses.
  * bus_mqtt_connect_size is that sum; a test in python/tests/test_bus_publish_in_chip_code.py reads the
  * numbers out of the esp-mqtt source when it is installed, and cyd/src/bus_mqtt_build_selftest.cpp holds the sum at its
@@ -124,7 +124,7 @@ inline size_t bus_mqtt_connect_size(size_t id_len, size_t will_topic_len, size_t
     return n;
 }
 
-/* The login esp-mqtt takes out of a broker URI (mqtt_client.c:1008-1016): the text between "//" and the first '@' of the
+/* The login esp-mqtt takes out of a broker URI (esp_mqtt_client_set_uri in mqtt_client.c): the text between "//" and the first '@' of the
  * authority, split at its first ':' into a user name and a password.  *user and *pass are their lengths (0 when there is none). */
 inline void bus_mqtt_uri_login(const char* uri, size_t* user, size_t* pass) {
     *user = 0; *pass = 0;
