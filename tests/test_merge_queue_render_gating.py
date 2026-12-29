@@ -221,29 +221,80 @@ def others(start, at):
     return itertools.product(*(FIELDS[k] if k in at else [start[k]] for k in range(len(FIELDS))))
 
 
-# What differs from an allowed combination in at most two places, and, on both events, every one or two results that are not
-# `success` with all the others `success`.
-STARTS = [a for a in ALLOWED if a[MODE_AT] in ("hosted", "self-hosted")]
-STARTS += [(e, *["success"] * (JOBS + 1), "true", m) for e in ("pull_request", "merge_group") for m in ("hosted", "self-hosted")]
-GRID = {c for a in STARTS for at in itertools.combinations(range(len(FIELDS)), 2) for c in others(a, at)}
-# every mode against every one other place, from the allowed combinations that have the other modes too
-GRID |= {c for a in ALLOWED for k in range(MODE_AT) for c in others(a, (k, MODE_AT))}
+# Each combination runs in a subshell of its own, and the whole grid again for every planted fault that changes the step, so the
+# grid is what the verdict can tell apart, not every pair of fields. `decide` reads `MACOS_RUNNER` in one place (the value `macos`
+# must have on a pull request), `TEXT_SAME` on a merge group only, and `EVENT` in a `case` whose other arm reads nothing. So:
+#   a. on both events, in BOTH modes, every one or two results that are not `success`, all the others `success`;
+#   b. every one place changed, any value, from each of the three combinations next to the allowed ones (the allowed one of
+#      a pull request, the same with `leakcheck` at `success`, and the allowed one of a merge group), in both modes;
+#   c. two places changed, one of them the event, the text or a result, in `hosted` mode, and in `self-hosted` mode when one of the
+#      two is `macos` or the event (the only places the mode makes a difference to): the event only to the other gate event (any
+#      other event reaches the arm that reads nothing, which one place changed already shows), the text on a merge group only
+#      (a pull request does not read it, which one place changed shows);
+#   d. every value of the mode against every one other place, from each of those three in both modes (the allowed combinations
+#      of a pull request with another spelling of `self-hosted` are among them).
+MAIN = ("hosted", "self-hosted")
+GATE_EVENTS = ("pull_request", "merge_group")
+TEXT_AT, MACOS_AT = MODE_AT - 1, 1 + list(HOSTED).index("macos")
+RESULT_AT = range(1, TEXT_AT)
+STARTS = [a for m in MAIN for a in (("pull_request", *pr_results(m), "skipped", "true", m),
+                                   ("pull_request", *["success"] * (JOBS + 1), "true", m),
+                                   ("merge_group", *["success"] * (JOBS + 1), "true", m))]
+
+
+def near(starts, at, event_only=False, text_on_group_only=False):
+    for a in starts:
+        for c in others(a, at):
+            if (event_only and c[0] not in GATE_EVENTS) or (text_on_group_only and a[0] != "merge_group"):
+                continue
+            yield c
+
+
+GRID = {c for a in STARTS for k in range(len(FIELDS)) for c in others(a, (k,))}  # b
+for m in MAIN:
+    for k in RESULT_AT:  # c
+        if m == "hosted" or k == MACOS_AT:
+            GRID.update(near([a for a in STARTS if a[MODE_AT] == m], (0, k), event_only=True))
+        if m == "hosted":
+            GRID.update(near([a for a in STARTS if a[MODE_AT] == m], (TEXT_AT, k), text_on_group_only=True))
+    GRID.update(near([a for a in STARTS if a[MODE_AT] == m], (0, TEXT_AT), event_only=True, text_on_group_only=False))
+GRID |= {c for a in STARTS for k in range(MODE_AT) for c in others(a, (k, MODE_AT))
+         if k != 0 or c[0] in GATE_EVENTS}  # d
+GRID |= {(e, *r, "true", m) for e in GATE_EVENTS for r in itertools.product(RESULTS, repeat=JOBS + 1)
+         if 1 <= len(r) - r.count("success") <= 2 for m in MAIN}  # a
 GRID = tuple(sorted(GRID))
 
 
-@functools.lru_cache(maxsize=None)
-def passing(decide):
-    """-> the set of combinations of GRID for which the `decide` step exits 0. Each runs in its own `set -e` subshell of one bash."""
+SLICES = 20  # GRID is run in this many interleaved slices (every SLICES-th combination), so that each slice samples all of it
+
+
+def run_decide(decide, combinations):
+    """-> the codes of the `decide` step, one per combination, each in its own `set -e` subshell of one bash."""
     driver = (f"while IFS='|' read -r EVENT {' '.join(GATE_VAR.values())} LEAK TEXT_SAME MACOS_RUNNER; do\n"
               '  ( set -e; . "$STEP" ) >/dev/null 2>&1\n  echo $?\ndone\n')
     with tempfile.TemporaryDirectory() as d:
         f = pathlib.Path(d, "decide.sh")
         f.write_text(decide, encoding="utf-8")
-        r = subprocess.run([BASH, "-c", driver], input="".join("|".join(c) + "\n" for c in GRID), cwd=d,
+        r = subprocess.run([BASH, "-c", driver], input="".join("|".join(c) + "\n" for c in combinations), cwd=d,
                            env=clean_env(d, STEP=str(f)), capture_output=True, text=True, timeout=300)
     codes = r.stdout.split()
-    assert len(codes) == len(GRID), r.stderr
-    return frozenset(c for c, rc in zip(GRID, codes) if rc == "0")
+    assert len(codes) == len(combinations), r.stderr
+    return codes
+
+
+@functools.lru_cache(maxsize=None)
+def passing(decide):
+    """-> the set of combinations of GRID for which the `decide` step exits 0. It stops after the first slice that holds a
+    combination whose verdict is not ALLOWED's: that is a violation already, and the set it returns shows it (the combinations of
+    the slices not run are taken as allowed's, so they add no difference). A step that does what ALLOWED says runs all of GRID."""
+    got, judged = set(), set()
+    for k in range(SLICES):
+        part = GRID[k::SLICES]
+        got |= {c for c, rc in zip(part, run_decide(decide, part)) if rc == "0"}
+        judged.update(part)
+        if any((c in got) != (c in ALLOWED) for c in part):
+            return frozenset(got | (ALLOWED - judged))
+    return frozenset(got)
 
 
 # ---- the hosted test jobs -----------------------------------------------------------------------------------------------
@@ -571,7 +622,7 @@ def violations(text, origin):
 
     got = passing(step(gate, "decide").get("run", "exit 1"))
     rule(got == ALLOWED, f"merge-gate's decision: {len(got - ALLOWED)} combination(s) wrongly green, e.g. {sorted(got - ALLOWED)[:2]}; "
-                         f"{len(ALLOWED - got)} wrongly red")
+                         f"{len(ALLOWED - got)} wrongly red (counted over the slices of GRID that were run)")
     out += group_step_faults(step(leak, "group").get("run", "exit 1"))
     out += once(origin, base_step_faults, step(leak, "base").get("run", "exit 1"))
     out += once(origin, fetch_step_faults, step(leak, "fetch").get("run", "exit 1"))
@@ -606,6 +657,16 @@ def test_NEG_a_fault_in_another_workflow_file_is_caught(old, new, must_say):
     assert other_file_violations("z.yml", OTHER) == []
     found = other_file_violations("z.yml", plant(OTHER, old, new))
     assert len(found) == 1 and must_say in found[0], found
+
+
+@pytest.mark.parametrize("decide,wrongly_green,wrongly_red", [("exit 0", len(GRID) - len(ALLOWED), 0), ("exit 1", 0, len(ALLOWED))])
+def test_passing_judges_a_step_that_is_always_green_or_always_red_by_the_whole_of_its_slice(decide, wrongly_green, wrongly_red):
+    """A step that differs from ALLOWED is shown by the first slice, and the combinations of the slices not run count as allowed's."""
+    got = passing(decide)
+    part = GRID[0::SLICES]
+    assert len(got - ALLOWED) == (len([c for c in part if c not in ALLOWED]) if wrongly_green else 0)
+    assert len(ALLOWED - got) == (len([c for c in part if c in ALLOWED]) if wrongly_red else 0)
+    assert got != ALLOWED
 
 
 def test_the_grid_has_every_one_or_two_results_that_are_not_success():
