@@ -110,6 +110,10 @@ SUBSCRIPTIONS: dict[tuple[str, str], tuple] = {
                  "subscription identifier: a namespace's, a pattern's, and the bus's infrastructure topics "
                  "(`_bus/#`: `_bus/time`, liveness, states, never a command); the bus's dispatch drops a "
                  "retained command it delivers"),
+    (f"{_PC}/bus_contract/mqtt.py", "composeio/local/_device/*/_subscribed"): (
+        "state", "spec 109's reassert barrier: a SUBSCRIBE of a topic no one publishes on, whose "
+                 "SUBACK the broker writes after the retained copies of the earlier SUBSCRIBEs; it "
+                 "delivers nothing and is unsubscribed at its SUBACK"),
     ("services/can_mqtt_bridge/bridge.py", "*/#"): (
         "state", "OPEN ITEM, not a claim of safety: a bus-less bridge hands a broker-retained copy of a wired "
                  "namespace to the CAN side as a fresh frame ([CXC-CBK-COMMAND-NAMESPACE] open items)"),

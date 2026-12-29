@@ -42,7 +42,45 @@ def test_scen_bcc_client_id_derivation():
     assert surface.derive_client_id("cyd", "00:00:5E:00:53:2A") == "cyd-00532a"
 
 
-def test_scen_bcc_src_field(wire):
+def run_forward_is_own_publish(rig):
+    """A forwarded message is the forwarder's publish: its own `src` and `seq`, the origin kept as
+    provenance (`arrived_via`, `origin_src`); and a receiver never counts a forwarded beat as
+    the node's, so the node's own beats still keep it alive."""
+    from ._rig import beat
+    names = ["fw/s", "_device/n1/heartbeat"]
+    c, t, k = rig.started("fwd-1", export=names, **{"import": names})
+    got = []
+    for name in names:
+        surface.internal_subscribe(c, name, got.append)
+    for i in range(5):
+        c.publish_state("fw/filler", i)
+    t.deliver(state("fw/s", 5, src="other"))
+    t.deliver(beat("n1", 1))
+    for message in got[:2]:
+        assert surface.accepted(surface.forward(c, message))
+    out_s, out_b = t.named("fw/s")[-1].env, t.named("_device/n1/heartbeat")[-1].env
+    assert (out_s["src"], out_s["origin_src"], out_s["arrived_via"]) == ("fwd-1", "other", "fake:0")
+    assert (out_b["src"], out_b["origin_src"]) == ("fwd-1", "n1")
+    seqs = [s.env["seq"] for s in t.sent]
+    assert seqs == sorted(set(seqs)), "a forward reused a number"
+
+    rx, rt, rk = rig.started("rx-fwd")
+    rx.declare_node("fw/v", "n1")
+    rx.declare_interval("fw/v", 1000)
+    rx.subscribe("fw/v", lambda m: None)
+    rt.deliver(state("fw/v", 1, src="n1"))
+    for seq in (1, 2, 3):
+        rt.deliver(beat("n1", seq))
+        rk.advance(5)
+    rt.deliver(dict(out_b))                     # the forwarder's copy reaches this receiver too
+    for seq in range(4, 10):
+        rt.deliver(beat("n1", seq))
+        rk.advance(5)
+    assert surface.verdict_of(rx, "fw/v")[0] == "fresh"
+
+
+def test_scen_bcc_src_field(wire, rig):
+    run_forward_is_own_publish(rig)
     monitor = wire.peer(listen="composeio/#")
     one, two = wire.started("app-1"), wire.started("app-2")
     surface.publish_state_from_module(one, "panel", "src/state", 1)
@@ -54,6 +92,43 @@ def test_scen_bcc_src_field(wire):
     assert monitor.on("src/control")[0][0]["src"] == "app-2"
     sources = {json.loads(p).get("src") for _, p, _, _ in monitor.got}
     assert not sources & {"panel", "relay"}
+
+
+def _composebus_sources(module):
+    """What the Python tier (composebus's ComposeIOBus, client id `app-1`) writes as the source of
+    a state and an event that a module publishes."""
+    import time
+    from composebus.bus import ComposeIOBus
+    from composebus.transport_local import LocalTransport
+    seen = []
+    transport = LocalTransport()
+    transport.subscribe_all(seen.append)
+    bus = ComposeIOBus(bus_id="app-1", global_transport=transport)
+    bus.start()
+    try:
+        bus.publish_state("srcpy/state", 1, source=module)
+        bus.publish_event("srcpy/event", "go", {}, source=module) if hasattr(bus, "publish_event") \
+            else None
+        time.sleep(0.1)
+    finally:
+        bus.stop()
+    return {m.namespace: m.source for m in seen if m.namespace.startswith("srcpy/")}
+
+
+NOT_YET_SRC = ("not met in substance (ruling 9): composebus's ComposeIOBus writes the module's "
+               "source as `src`, not its client id; the publisher half of the migration is a later "
+               "change")
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=NOT_YET_SRC)
+def test_scen_bcc_src_field__python_tier():
+    sources = _composebus_sources("panel")
+    assert sources and set(sources.values()) == {"app-1"}, sources
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=NOT_YET_SRC)
+def test_scen_bcc_src_migration__publisher_half():
+    assert _composebus_sources("countdown").get("srcpy/state") == "app-1"
 
 
 #: x-publishers-of-source of REQ-BCC-SRC-MIGRATION (Gnomon's tree; not scanned from here).
@@ -189,16 +264,65 @@ def run_held_queue(rig):
                 if b.t > down_at and 4.5 <= b.env["val"]["uptime_s"] <= 5.5], "the due beat was held"
 
 
-def test_scen_bcc_held_queue(rig):
+def run_slow_handler_never_blocks(rig):
+    """A handler that takes long runs outside the client: a publish from another thread returns
+    at once meanwhile, and so does the heartbeat timer."""
+    import threading
+    import time
+    c, t, k = rig.started("slow-1")
+    entered, release = threading.Event(), threading.Event()
+
+    def slow(message):
+        entered.set()
+        release.wait(5)
+
+    c.subscribe("sl/x", slow)
+    worker = threading.Thread(target=t.deliver, args=(state("sl/x", 1),), daemon=True)
+    worker.start()
+    try:
+        assert entered.wait(5), "the handler never ran"
+        started = time.monotonic()
+        assert surface.accepted(c.publish_state("sl/y", 1))
+        k.advance(5)                        # the beat due meanwhile
+        took = time.monotonic() - started
+    finally:
+        release.set()
+        worker.join(5)
+    assert took < 0.5, f"a publish waited {took:.2f} s on a handler"
+    assert len(t.named("_device/slow-1/heartbeat")) == 2
+
+
+def wire_slow_handler_keeps_beating(wire):
+    """On MQTT, a 3 s handler holds up neither the heartbeat nor the network loop."""
+    import time
+    c = wire.started("slow-2", heartbeat_interval_s=1)
+    beats = []
+    monitor = wire.peer(listen="composeio/+/_device/slow-2/heartbeat")
+    monitor.client.on_message = lambda cl, u, m: beats.append(time.monotonic())
+    handled = []
+    c.subscribe("sl/w", lambda m: (time.sleep(3), handled.append(1)))
+    time.sleep(1.5)
+    wire.peer().publish("sl/w", state("sl/w", 1, src="other"))
+    time.sleep(4.5)
+    gaps = [round(b - a, 2) for a, b in zip(beats, beats[1:])]
+    assert handled, "the slow handler never ran: the check observed nothing"
+    assert len(beats) >= 5 and max(gaps) < 1.8, gaps
+
+
+def test_scen_bcc_held_queue(rig, request):
     run_held_queue(rig)
+    run_slow_handler_never_blocks(rig)
+    wire_slow_handler_keeps_beating(request.getfixturevalue("wire"))
 
 
 def test_scen_bcc_retained_reassert(wire):
     c = wire.started("app-1")
     got = []
     c.subscribe("ra/b", lambda m: got.append(surface.field(m, "val")))
+    c.subscribe("ra/c", lambda m: got.append(surface.field(m, "val")))
     c.publish_state("ra/a", "mine-a")
     c.publish_state("ra/b", "mine-b")
+    c.publish_state("ra/c", "mine-c")
     other = wire.peer()
     other.publish("ra/b", state("ra/b", "theirs", src="other"), retain=True)
     wait_until(lambda: "theirs" in got, what="the other client's live message")
@@ -208,10 +332,19 @@ def test_scen_bcc_retained_reassert(wire):
     wire.peers.remove(other)
     wire.broker.stop()
     wire.broker.start()
+    # Meanwhile, while app-1 is away: a second client publishes `ra/c` (ruling 11).
+    meanwhile = wire.peer()
+    meanwhile.publish("ra/c", state("ra/c", "theirs-c", src="other-2"), retain=True)
     wire.proxy.refuse = False
     wait_until(lambda: c.counters()["connects"] == 2, timeout=40, what="the second connection")
 
     import time
+    second = wire.proxy.connections[-1]
+    # The reassert waits for the resubscription's retained copies: let it reach the broker before
+    # the probe asks the broker what it holds (a probe there first sees the live copy, retain 0).
+    wait_until(lambda: [f for n, f in second.packets if n == "PUBLISH" and f["topic"].endswith("/ra/a")],
+               what="the reassert of ra/a to pass the proxy")
+    time.sleep(0.3)
     probe = wire.peer(listen="composeio/#")
     wait_until(lambda: probe.on("ra/a"), what="ra/a to be reasserted")
     time.sleep(0.5)
@@ -220,12 +353,20 @@ def test_scen_bcc_retained_reassert(wire):
     assert probe.on("_device/app-1/health")[-1][0]["val"]["online"] is True
     assert probe.on("ra/b") == []
     assert c.counters()["connects"] == 2
+    # The value published meanwhile is the broker's still, and app-1 never sent `ra/c` again.
+    assert [(v["val"], r) for v, r in probe.on("ra/c")] == [("theirs-c", True)]
+    assert not [f for n, f in second.packets if n == "PUBLISH" and f["topic"].endswith("/ra/c")]
 
 
 def test_scen_bcc_lwt(wire):
     monitor = wire.peer(listen="composeio/#")
     node = wire.started("app-1")
-    receiver = wire.started("watch-1")
+    # The receiver is on its own link, straight to the broker, which the cut does not touch: only
+    # the will can tell it that the node died (ruling 7).
+    receiver = surface.make_client("watch-1", broker=f"127.0.0.1:{wire.broker.port}")
+    wire.clients.append(receiver)
+    receiver.start()
+    wait_until(lambda: receiver.link_state() == "ok", what="the receiver to connect")
     receiver.declare_node("lwt/value", "app-1")
     receiver.declare_interval("lwt/value", 1000)
     receiver.subscribe("lwt/value", lambda m: None)
@@ -238,6 +379,7 @@ def test_scen_bcc_lwt(wire):
     assert (will["retain"], will["qos"], will["delay"], connect["level"]) == (True, 1, 0, 5)
     body = json.loads(will["payload"])
     assert (body["type"], body["val"]["online"], body["seq"], body["src"]) == ("state", False, 0, "app-1")
+    assert "exp" not in body, "the health state carries no expiry (NS-DEVICE-ID-HEALTH)"
 
     wire.proxy.refuse = True
     conn = wire.proxy.connections[0]
@@ -246,6 +388,8 @@ def test_scen_bcc_lwt(wire):
     wait_until(lambda: any(v["val"]["online"] is False for v, _ in monitor.on("_device/app-1/health")))
     wait_until(lambda: surface.verdict_of(receiver, "lwt/value")[0] == "node_silent", timeout=3,
                what="the receiver to read the node dead at once")
+    assert surface.verdict_of(receiver, "lwt/value") == ("node_silent", "death-notice")
+    assert receiver.link_state() == "ok", "the receiver's own link was cut: the will showed nothing"
 
     wire.proxy.refuse = False
     control = wire.client("bad-will", will_override={"type": "heartbeat"})
@@ -253,7 +397,50 @@ def test_scen_bcc_lwt(wire):
         control.start()
 
 
-def test_scen_bcc_clean_stop(wire):
+def run_nothing_after_stop(rig):
+    """After a stop nothing is sent: a publish then is refused and is not sent at the next start;
+    a stop with the link down drops what is held and counts each one in `send_dropped_down`."""
+    c, t, k = rig.started("stop-1")
+    c.stop()
+    before = c.counters()
+    assert not surface.accepted(c.publish_state("st/late", 1))
+    assert c.counters()["send_dropped_down"] - before["send_dropped_down"] == 1
+    c.start()
+    k.advance(0)
+    assert not t.named("st/late")
+
+    d, dt, dk = rig.started("stop-2")
+    dt.refuse_all = True
+    dt.set_link(False)
+    for i in range(3):
+        d.publish_state(f"st/held{i}", i)
+    before = d.counters()
+    d.stop()
+    assert d.counters()["send_dropped_down"] - before["send_dropped_down"] == 3
+    assert not [s for s in dt.sent if s.env["ns"].startswith("st/held")]
+
+
+def wire_stop_from_a_handler(wire):
+    """A handler may stop its own client: the stop runs off the network loop and is prompt."""
+    import time
+    c = wire.started("stop-3")
+    took = []
+
+    def handler(message):
+        started = time.monotonic()
+        c.stop()
+        took.append(time.monotonic() - started)
+
+    c.subscribe("st/x", handler)
+    time.sleep(0.3)
+    wire.peer().publish("st/x", state("st/x", 1, src="other"))
+    wait_until(lambda: took, timeout=15, what="the stop from the handler")
+    assert took[0] < 2.0, f"a stop from a handler took {took[0]:.1f} s"
+    assert c.link_state() == "stopped"
+
+
+def test_scen_bcc_clean_stop(wire, rig):
+    run_nothing_after_stop(rig)
     monitor = wire.peer(listen="composeio/+/_device/+/health")
     stopped = wire.started("app-1")
     stopped.stop()
@@ -275,6 +462,8 @@ def test_scen_bcc_clean_stop(wire):
     wire.proxy.cut()
     wait_until(lambda: any(v["seq"] == 0 for v, _ in monitor.on("_device/app-2/health")),
                what="the control's will")
+    wire.proxy.refuse = False
+    wire_stop_from_a_handler(wire)
 
 
 def test_scen_bcc_broker_port_default(monkeypatch):

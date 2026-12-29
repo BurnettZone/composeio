@@ -4,6 +4,7 @@ A key outside this table is refused at construction, naming it, so a misspelt ke
 silent default. The control spec's keys are hooks: read and kept, with no behaviour here."""
 from __future__ import annotations
 
+import math
 import uuid
 
 from .constants import LIMITS
@@ -54,9 +55,11 @@ def _at_least(cfg, key, floor):
 
 
 def _positive(cfg, key):
+    """A finite number above 0, whose three-fold (the bound a receiver judges it by) is finite."""
     value = cfg[key]
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
-        raise ValueError(f"{key} is a number above 0, not {value!r}")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0 or \
+            not math.isfinite(value * LIMITS["L-LIVENESS-MULT"]):
+        raise ValueError(f"{key} is a finite number above 0, not {value!r}")
 
 
 def check_uplink_name(name) -> str:

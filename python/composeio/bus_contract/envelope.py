@@ -43,12 +43,21 @@ class Delivered:
     def __repr__(self):
         return f"Delivered({self.ns!r}, {self.type!r}, val={self.val!r}, src={self.src!r})"
 
+    def stored_copy(self, age_s):
+        """This message as a late subscriber is handed it: a stored copy, marked retained."""
+        fields = {key: getattr(self, key) for key in self.__slots__[2:]}
+        fields.update(retained=True, age_s=age_s)
+        return Delivered(self.ns, self.type, **fields)
+
 
 # -- what a client writes ------------------------------------------------------------------------
 def form_problem(value, depth=0) -> tuple | None:
-    """-> None, or (counter, reason) for a value that is not one JSON value nested at most 8 deep."""
-    if isinstance(value, bool) or value is None or isinstance(value, str):
+    """-> None, or (counter, reason) for a value that is not one JSON value nested at most 8 deep.
+    A text must be well-formed UTF-8 (a lone surrogate is not): it is refused, never raised."""
+    if isinstance(value, bool) or value is None:
         return None
+    if isinstance(value, str):
+        return None if is_utf8(value) else ("send_refused_type", "a text that is not well-formed UTF-8")
     if isinstance(value, (int, float)):
         if isinstance(value, float) and not math.isfinite(value):
             return "send_refused_nonfinite", f"the non-finite number {value!r}"
@@ -62,8 +71,8 @@ def form_problem(value, depth=0) -> tuple | None:
 
 def _members_problem(value, depth):
     if isinstance(value, dict):
-        if not all(isinstance(k, str) for k in value):
-            return "send_refused_type", "an object with a key that is not a text"
+        if not all(isinstance(k, str) and is_utf8(k) for k in value):
+            return "send_refused_type", "an object with a key that is not a well-formed text"
         value = value.values()
     for member in value:
         problem = form_problem(member, depth)
@@ -72,8 +81,17 @@ def _members_problem(value, depth):
     return None
 
 
+def is_utf8(text: str) -> bool:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def event_problem(tag, data) -> tuple | None:
-    if not isinstance(tag, str) or not 1 <= len(tag.encode("utf-8", "replace")) <= LIMITS["L-EVT-TAG-MAX"]:
+    if not isinstance(tag, str) or not is_utf8(tag) or \
+            not 1 <= len(tag.encode("utf-8")) <= LIMITS["L-EVT-TAG-MAX"]:
         return "send_refused_type", f"an event tag of 1 to {LIMITS['L-EVT-TAG-MAX']} bytes is required"
     if not isinstance(data, dict):
         return "send_refused_type", "event data that is not an object"
@@ -113,12 +131,26 @@ class Unreadable(Exception):
         self.counter = counter
 
 
+def _no_constant(token):
+    raise ValueError(f"the token {token} is not JSON")
+
+
+def parse(payload: bytes):
+    """The JSON value of a payload, or Unreadable (recv_dropped_malformed) for a text the client
+    refuses: not UTF-8, not JSON, nested past what the parser holds, a NaN or Infinity token, a
+    number too large to be finite, or a bad escape (a lone surrogate)."""
+    try:
+        body = json.loads(bytes(payload).decode("utf-8"), parse_constant=_no_constant)
+        json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (UnicodeError, ValueError, RecursionError) as exc:
+        raise Unreadable("recv_dropped_malformed",
+                         f"an unreadable payload ({type(exc).__name__}: {str(exc)[:80]})") from None
+    return body
+
+
 def read(topic: str, payload: bytes) -> dict:
     """IF-BCC-ENVELOPE-READER over one payload: top-level keys only, the last of a twice-given key."""
-    try:
-        body = json.loads(bytes(payload).decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise Unreadable("recv_dropped_malformed", f"an unreadable payload ({exc})") from None
+    body = parse(payload)
     if not isinstance(body, dict):
         raise Unreadable("recv_dropped_malformed", "a payload that is not an object")
     topic_scope, topic_name = split_topic(topic)

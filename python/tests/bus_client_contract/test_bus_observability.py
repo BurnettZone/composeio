@@ -32,8 +32,23 @@ def run_internal_bus(rig):
     assert t.sent == [] and t.attempts == []
 
 
+def run_internal_bus_connected(rig):
+    """With a transport connected, nothing published on the internal bus (and not exported)
+    reaches it: neither a state nor an event."""
+    c, t, k = rig.started("ib-2")
+    got = []
+    surface.internal_subscribe(c, "ib/s2", got.append)
+    surface.internal_subscribe(c, "ib/e2", got.append)
+    surface.internal_publish(c, "ib/s2", 1)
+    surface.internal_publish_event(c, "ib/e2", "go", {"n": 1})
+    k.advance(5)
+    assert len(got) == 2
+    assert not [s for s in t.sent if s.env["ns"].startswith("ib/")]
+
+
 def test_scen_bcc_internal_bus(rig):
     run_internal_bus(rig)
+    run_internal_bus_connected(rig)
 
 
 def run_uplink_export(rig):
@@ -228,6 +243,7 @@ def run_health_state(rig):
     assert [h.t for h in healths] == pytest.approx([0, regained, regained + 60], abs=0.5)
     for h in healths:
         assert h.retain and h.env["type"] == "state" and h.env["val"]["online"] is True
+        assert "exp" not in h.env, "the health state carries no expiry (NS-DEVICE-ID-HEALTH)"
         assert {"link_state", "publish_limit_bytes", "receive_limit_bytes", "subscription_capacity",
                 "held_queue_max", "pattern_subscriptions", "counters"} <= set(h.env["val"])
     assert healths[1].env["val"]["link_state"] == "ok"
@@ -352,3 +368,17 @@ def test_scen_bcc_link_declaration():
         assert refusal and "carried-kinds" in refusal and "max-payload-bytes" in refusal
     assert surface.carry_over_link(both, "CK-STATE") is None
     assert surface.carry_over_link(both, "CK-EVENT")
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason="not met in substance: composeio's MQTTTransport and UARTTransport "
+                   "declare no carried kinds, and UARTTransport no size by default (spec line "
+                   "2208: a shipped link with an undeclared field fails the duty)")
+def test_scen_bcc_link_declaration__shipped_transports():
+    from composeio.transport_mqtt import MQTTTransport
+    from composeio.transport_uart import UARTTransport
+    links = {"mqtt": MQTTTransport(broker="127.0.0.1", port=1).profile.link,
+             "uart": UARTTransport(port="/dev/null-not-opened").profile.link}
+    undeclared = {kind: [f for f in ("max_payload_bytes", "carried_kinds")
+                         if getattr(link, f) is None] for kind, link in links.items()}
+    assert undeclared == {"mqtt": [], "uart": []}, undeclared

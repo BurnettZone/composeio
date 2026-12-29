@@ -78,7 +78,23 @@ def test_scen_bcc_qos_by_type(wire):
     assert (s["qos"], e["qos"], h["qos"]) == (1, 0, 0)
 
 
-def test_scen_bcc_value_forms(wire):
+def run_text_not_utf8(rig):
+    """A text that is not well-formed UTF-8 (a lone surrogate), as a value, a key or a tag, is
+    refused and counted in `send_refused_type`; nothing raises and nothing is sent."""
+    c, t, k = rig.started("vf-utf8")
+    before = c.counters()["send_refused_type"]
+    for publish in (lambda: c.publish_state("vf/s", "\ud800"),
+                    lambda: c.publish_state("vf/k", {"\udfff": 1}),
+                    lambda: c.publish_state("vf/n", [["ok", "\ud83d"]]),
+                    lambda: c.publish_event("vf/e", "\ud800", {}),
+                    lambda: c.publish_event("vf/d", "go", {"a": "\ud800"})):
+        assert not surface.accepted(publish())
+    assert c.counters()["send_refused_type"] - before == 5
+    assert not [s for s in t.sent if s.env["ns"].startswith("vf/")]
+
+
+def test_scen_bcc_value_forms(wire, rig):
+    run_text_not_utf8(rig)
     c = wire.started("app-1")
     values = [1.5, "on", True, None, {"a": [1, 2]}]
     before = c.counters()["send_refused_type"]
@@ -186,8 +202,30 @@ def run_seq(rig):
     run()
 
 
+def run_seq_restart_of_one_client(rig):
+    """The same client stopped and started again numbers from 1 again; a message published
+    before the first start keeps its number, and no number is used twice in a run."""
+    c, t, k = rig.client("seq-1")
+    c.publish_state("sq/early", 1)
+    c.start()
+    k.advance(0)
+    c.publish_state("sq/late", 1)
+    first = [s.env["seq"] for s in t.sent]
+    assert sorted(first) == list(range(1, len(first) + 1)), first
+    assert t.named("sq/early")[0].env["seq"] == 1
+    c.stop()
+    mark = len(t.sent)
+    c.start()
+    k.advance(0)
+    c.publish_state("sq/again", 1)
+    second = [s.env["seq"] for s in t.sent[mark:]]
+    assert sorted(second) == list(range(1, len(second) + 1)), second
+    assert 0 not in first + second
+
+
 def test_scen_bcc_seq(rig):
     run_seq(rig)
+    run_seq_restart_of_one_client(rig)
 
 
 def run_ts(rig):
@@ -201,8 +239,17 @@ def run_ts(rig):
     assert all(s.env.get("ts", 1_800_000_000) >= 1_000_000_000 for s in t.sent)
 
 
+def run_ts_never_since_boot(rig):
+    """A clock that reads seconds since boot is not a known clock: no `ts` is written."""
+    clock = FakeClock(wall=12_345.0)
+    c, t, k = rig.started("ts-boot", clock=clock)
+    c.publish_state("ts/boot", 1)
+    assert t.sent and not [s for s in t.sent if "ts" in s.env]
+
+
 def test_scen_bcc_ts(rig):
     run_ts(rig)
+    run_ts_never_since_boot(rig)
 
 
 def test_scen_bcc_retained_expiry(rig):

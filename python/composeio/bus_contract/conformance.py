@@ -124,23 +124,44 @@ def _status(req, covered, results, as_of) -> dict:
 
 
 def merge(run_rows, table_path) -> dict:
-    """Join one run's rows into the table at `table_path`; report every row changed by hand."""
+    """Join one run's rows into the table at `table_path`; report every row changed by hand.
+
+    Changed by hand is any of: a row whose content differs from what its run wrote; a row that
+    no run wrote (its implementation has no digest), which is also dropped, since the table holds
+    only what runs wrote; and a row a run wrote that is no longer in the table (deleted). The
+    report gives (requirement, implementation) for each in `edited`, and the deleted ones again
+    in `deleted` and the unwritten ones in `unwritten`."""
     path = Path(table_path)
     digest_path = path.with_name(path.name + ".digest.json")
     existing = read_table(path)
     digests = json.loads(digest_path.read_text()) if digest_path.exists() else {}
-    edited = [(row["requirement"], row["implementation"]) for row in existing
-              if row["implementation"] in digests
-              and digests[row["implementation"]]["rows"].get(row["requirement"]) != _row_hash(row)]
+    changed, unwritten, deleted = _hand_edits(existing, digests)
     ran = {row["implementation"] for row in run_rows}
-    rows = [row for row in existing if row["implementation"] not in ran] + list(run_rows)
+    rows = [row for row in existing if row["implementation"] not in ran
+            and row["implementation"] in digests] + list(run_rows)
     write_table(path, rows)
     for implementation in ran:
         mine = [row for row in run_rows if row["implementation"] == implementation]
         digests[implementation] = {"run": _rows_hash(mine),
                                    "rows": {row["requirement"]: _row_hash(row) for row in mine}}
     digest_path.write_text(json.dumps(digests, indent=1, sort_keys=True) + "\n")
-    return {"edited": edited, "rows": len(rows)}
+    return {"edited": changed + unwritten + deleted, "deleted": deleted, "unwritten": unwritten,
+            "rows": len(rows)}
+
+
+def _hand_edits(existing, digests):
+    changed, unwritten = [], []
+    for row in existing:
+        key = (row["requirement"], row["implementation"])
+        digest = digests.get(row["implementation"])
+        if digest is None:
+            unwritten.append(key)
+        elif digest["rows"].get(row["requirement"]) != _row_hash(row):
+            changed.append(key)
+    present = {(row["requirement"], row["implementation"]) for row in existing}
+    deleted = [(requirement, implementation) for implementation, digest in sorted(digests.items())
+               for requirement in digest["rows"] if (requirement, implementation) not in present]
+    return changed, unwritten, deleted
 
 
 def read_table(path) -> list:

@@ -36,7 +36,19 @@ def test_scen_bcc_subscribe_exact(wire):
     assert not [f for f in filters() if "n/yyy" in f or "/a/" in f]
 
 
-def test_scen_bcc_subscribe_pattern(wire):
+def run_pattern_matched_by_the_client(rig):
+    """The client matches a pattern itself: what the transport hands it outside the pattern
+    reaches no pattern subscriber, whatever filter the broker held."""
+    c, t, k = rig.started("pat-1")
+    got = []
+    assert surface.accepted(c.subscribe_pattern("p/*", _collect(got)))
+    for name in ("q/a", "p/a", "pq/a", "p/b/c"):
+        t.deliver(state(name, 1))
+    assert sorted(surface.field(m, "ns") for m in got) == ["p/a", "p/b/c"]
+
+
+def test_scen_bcc_subscribe_pattern(wire, rig):
+    run_pattern_matched_by_the_client(rig)
     c = wire.started("app-1")
     got = []
     assert surface.accepted(c.subscribe_pattern("p/*", _collect(got)))
@@ -134,11 +146,68 @@ def run_delivery_state(rig):
     assert sorted(_vals(got)) == ["a", "b"]
 
 
+def run_never_older_after_newer(rig):
+    """A handler that publishes the name it was handed puts the new value after every delivery
+    already waiting: no subscriber is handed a value older than one it was handed."""
+    c, t, k = rig.client("ds-2")
+    one, two = [], []
+
+    def first(message):
+        one.append(surface.field(message, "val"))
+        if surface.field(message, "val") == 1:
+            surface.internal_publish(c, "ds/x", 2)
+
+    surface.internal_subscribe(c, "ds/x", first)
+    surface.internal_subscribe(c, "ds/x", lambda m: two.append(surface.field(m, "val")))
+    surface.internal_publish(c, "ds/x", 1)
+    assert one == [1, 2] and two == [1, 2], (one, two)
+
+
 def test_scen_bcc_delivery_state(rig):
     run_delivery_state(rig)
+    run_never_older_after_newer(rig)
 
 
-def test_scen_bcc_delivery_event(rig):
+def run_one_delivery_per_message(rig):
+    """A message the transport hands over twice (the broker sends one copy per matching filter)
+    is delivered once to each subscription and counted once; the client holds no two broker
+    filters that overlap."""
+    c, t, k = rig.started("once-1")
+    exact, pattern = [], []
+    c.subscribe("p/a", _collect(exact))
+    c.subscribe_pattern("p/*", _collect(pattern))
+    assert "composeio/+/p/#" in t.filters and "composeio/+/p/a" not in t.filters, t.filters
+    before = c.counters()["received"]
+    copy = event("p/a", "go", {"n": 1})
+    t.deliver(copy)
+    t.deliver(copy)
+    t.deliver(copy, retained=True)
+    assert (len(exact), len(pattern)) == (1, 1)
+    assert c.counters()["received"] - before == 1
+    t.deliver(event("p/a", "go", {"n": 2}))
+    assert (len(exact), len(pattern)) == (2, 2)
+
+
+def wire_one_delivery_per_message(wire):
+    import collections
+    import time
+    c = wire.started("once-2")
+    calls = []
+    c.subscribe("po/a", lambda m: calls.append("exact"))
+    c.subscribe_pattern("po/*", lambda m: calls.append("pattern"))
+    c.subscribe("po/b", lambda m: calls.append("exact-b"))
+    time.sleep(0.5)
+    before = c.counters()["received"]
+    wire.peer().publish("po/a", event("po/a", "go", {}, src="other"))
+    wait_until(lambda: len(calls) >= 2, what="the event")
+    time.sleep(0.5)
+    assert collections.Counter(calls) == {"exact": 1, "pattern": 1}, calls
+    assert c.counters()["received"] - before == 1
+
+
+def test_scen_bcc_delivery_event(rig, request):
+    run_one_delivery_per_message(rig)
+    wire_one_delivery_per_message(request.getfixturevalue("wire"))
     for index, size in enumerate((16, 4)):
         c, t, k = rig.started(f"app-{index}", manual_delivery=True, event_buffer=size)
         got = []
@@ -154,6 +223,7 @@ def test_scen_bcc_delivery_event(rig):
         else:
             assert seen == sorted(set(seen)) and seen and seen[-1] == 10
             assert dropped == 10 - len(seen) and dropped > 0
+            assert seen == [7, 8, 9, 10], "an overflow sheds the OLDEST (REQ-BCC-DELIVERY-EVENT)"
 
 
 def run_envelope_read(rig):
@@ -174,8 +244,64 @@ def run_envelope_read(rig):
     assert len(got) == 3 and surface.field(got[-1], "val") is None
 
 
-def test_scen_bcc_envelope_read(rig):
+#: Received texts the client refuses (IF-BCC-ENVELOPE-READER, the last row): each is dropped whole
+#: and counted once in `recv_dropped_malformed`, and nothing raises.
+MALFORMED = (
+    b'{"ns":"\\ud800","val":1}',                                     # a bad escape in the name
+    b'{"ns":"mx/v","type":"event","evt":"\\ud800","data":{}}',       # ... in the tag
+    b'{"ns":"mx/v","val":"\\udfff"}',                                # ... in the value
+    b'{"ns":"mx/v","val":' + b"[" * 30000 + b"]" * 30000 + b"}",      # past what a parser holds
+    b'{"ns":"mx/v","val":NaN}', b'{"ns":"mx/v","val":Infinity}',      # not JSON
+    b'{"ns":"mx/v","val":1e999}',                                     # not finite
+    b'{"ns":"_device/z/heartbeat","type":"heartbeat","src":"z","seq":1,'
+    b'"val":{"node":["z"],"interval_s":5}}',                          # a node that is no id
+    b'{"ns":"_device/z/heartbeat","type":"heartbeat","src":"z","seq":2,'
+    b'"val":{"node":"z","interval_s":5,"online":"yes"}}',             # online not a boolean
+)
+
+
+def run_malformed_dropped(rig):
+    c, t, k = rig.started("mx-1")
+    got = []
+    for name in ("mx/v", "_device/z/heartbeat"):
+        c.subscribe(name, _collect(got))
+    for payload in MALFORMED:
+        before = c.counters()["recv_dropped_malformed"]
+        t.deliver(ns="mx/v", raw=payload)
+        assert c.counters()["recv_dropped_malformed"] - before == 1, payload[:60]
+    assert got == []
+    t.deliver(state("mx/v", "good"))
+    assert _vals(got) == ["good"]
+
+
+def wire_malformed_never_takes_the_link(wire):
+    """Retained on a real broker, a message of each kind stays harmless: the client stays
+    connected, counts it, and goes on delivering (it never reconnects in a loop)."""
+    import time
+    peer = wire.peer()
+    poisons = {"mw/surrogate": MALFORMED[0], "mw/deep": MALFORMED[3],
+               "mw/src": json.dumps(state("mw/src", 1, src="bad#")).encode()}
+    for name, payload in poisons.items():
+        peer.publish(name, payload, retain=True)
+    c = wire.started("mx-2")
+    got = []
+    for name in list(poisons) + ["mw/good"]:
+        c.subscribe(name, _collect(got))
+    c.declare_interval("mw/src", 5)
+    time.sleep(2)
+    peer.publish("mw/good", state("mw/good", "after"))
+    wait_until(lambda: "after" in _vals(got), what="a message after the bad ones")
+    assert c.link_state() == "ok" and c.counters()["connects"] == 1
+    assert c.counters()["recv_dropped_malformed"] == 2
+    assert [surface.field(m, "src") for m in got if surface.field(m, "ns") == "mw/src"] == ["bad#"]
+    for name in poisons:
+        peer.publish(name, b"", retain=True)
+
+
+def test_scen_bcc_envelope_read(rig, request):
     run_envelope_read(rig)
+    run_malformed_dropped(rig)
+    wire_malformed_never_takes_the_link(request.getfixturevalue("wire"))
 
 
 def _late_subscriber(wire):
@@ -190,9 +316,42 @@ def _late_subscriber(wire):
     return got
 
 
-def test_scen_bcc_retained_on_receive(wire):
+def run_late_subscriber_in_one_client(rig):
+    """A second subscription to a name the client already holds, made after the value arrived,
+    is handed the current value first, marked retained, with its age; so is a late subscriber
+    of the internal bus."""
+    c, t, k = rig.started("late-in")
+    first, second = [], []
+    c.subscribe("lt/x", _collect(first))
+    t.deliver(state("lt/x", 7), retained=True, age_s=5)
+    k.advance(10)
+    c.subscribe("lt/x", _collect(second))
+    assert _vals(second) == [7] and surface.field(second[0], "retained") is True
+    assert surface.field(second[0], "age_s") == pytest.approx(15)
+    t.deliver(state("lt/x", 8))
+    assert _vals(first) == [7, 8] and _vals(second) == [7, 8]
+    surface.internal_publish(c, "lt/i", 3)
+    inner = []
+    surface.internal_subscribe(c, "lt/i", _collect(inner))
+    assert _vals(inner) == [3] and surface.field(inner[0], "retained") is True
+
+
+def wire_late_subscriber_in_one_client(wire):
+    wire.peer().publish("ret/one", state("ret/one", 9, exp=100), retain=True, expiry=100)
+    c = wire.started("late-one")
+    first, second = [], []
+    c.subscribe("ret/one", _collect(first))
+    wait_until(lambda: first, what="the retained value")
+    c.subscribe("ret/one", _collect(second))
+    wait_until(lambda: second, what="the current value for the second subscription")
+    assert _vals(second) == [9] and surface.field(second[0], "retained") is True
+
+
+def test_scen_bcc_retained_on_receive(wire, rig):
     got = _late_subscriber(wire)
     assert [surface.field(got[n], "retained") for n in ("ret/new", "ret/old")] == [True, True]
+    run_late_subscriber_in_one_client(rig)
+    wire_late_subscriber_in_one_client(wire)
 
 
 def test_scen_bcc_retained_age_on_receive(wire):

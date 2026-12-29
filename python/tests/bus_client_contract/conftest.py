@@ -4,6 +4,13 @@ The run writes the generated conformance table (CFG-BCC-CONFORMANCE-TABLE): ever
 `test_scen_bcc_*` test is kept, and at the end of the session the rows of the Python implementation
 are derived and merged into `conformance.generated.tsv` beside these tests (or the path in
 COMPOSEIO_BCC_TABLE), with the digest of the run beside it. A test with no result is `not-run`.
+
+A requirement's result is that of its scenario test `test_scen_bcc_<name>` together with every
+`test_scen_bcc_<name>__<what>` beside it: it passes only when all of them passed. A test marked
+`xfail(strict=True)` that failed as expected is a FAIL of its requirement: it ran, and the build
+does not meet it (the row reads `not-yet`); were it to pass, strict makes the run fail. A
+`--collect-only` run runs nothing and writes nothing. Every hand edit the merge finds is reported
+at the end of the run.
 """
 from __future__ import annotations
 
@@ -112,10 +119,10 @@ _RESULTS: dict = {}
 
 
 def pytest_runtest_logreport(report):
-    name = report.nodeid.rsplit("::", 1)[-1].split("[", 1)[0]
+    name = report.nodeid.rsplit("::", 1)[-1].split("[", 1)[0].split("__", 1)[0]
     if not name.startswith("test_scen_bcc_"):
         return
-    if report.failed:
+    if report.failed or (report.skipped and hasattr(report, "wasxfail")):
         _RESULTS[name] = "fail"
     elif report.when == "call" and report.passed:
         _RESULTS.setdefault(name, "pass")
@@ -138,5 +145,20 @@ def _as_of() -> str:
 def pytest_sessionfinish(session, exitstatus):
     if hasattr(session.config, "workerinput"):
         return                                  # a worker of a distributed run: the controller writes
+    if session.config.getoption("collectonly", False):
+        return                                  # nothing ran: the table is left as it is
     from composeio.bus_contract import conformance
-    conformance.write_run(dict(_RESULTS), os.environ.get(TABLE_ENV) or DEFAULT_TABLE, _as_of())
+    table = os.environ.get(TABLE_ENV) or DEFAULT_TABLE
+    report = conformance.write_run(dict(_RESULTS), table, _as_of())
+    if report["edited"]:
+        _say(session, f"bus_client_contract: HAND EDIT of the conformance table {table}: "
+             + ", ".join(f"{req} ({impl})" for req, impl in report["edited"])
+             + " (changed, deleted, or written by no run); this run overwrote them")
+
+
+def _say(session, line):
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is not None:
+        reporter.write_line(line, red=True)
+    else:
+        print(line)

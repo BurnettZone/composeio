@@ -16,10 +16,20 @@ Where the spec leaves a choice, the choice is made once, here:
 * A name whose node was learned from `src` and has never beaten is judged by its own staleness alone.
 * The receiver's own link lost (or a link probe that fails): a believed name is no longer believed,
   at once, with the cause `link-down` (`receiver_impaired` when a probe says so); silence then says
-  nothing about the node. The way back to `fresh` after it has the cause `link-up`.
+  nothing about the node. The way back to `fresh` after it has the cause `link-up`. A receiver whose
+  link never came up reads a name that its first wait ends without a value as `node_silent` (a
+  name with a node) or `stale` (one without), with the cause `link-down`, never `never_received`:
+  it heard nothing because it could not hear.
+* A name declared or subscribed after the start has its own first wait from that moment.
+* A RESTARTED node: the last counted `seq` of a node is forgotten when its will (or any health or
+  beat saying `online` false) is heard, when a health state of it saying `online` true arrives, and
+  when a beat's `uptime_s` is lower than the last one's; the next beat then counts. A node that
+  restarts numbers its messages from 1 again (REQ-BCC-SEQ), and is otherwise dead for good.
+* Every number that bounds a wait is finite: an interval or a suspension that is not is refused.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from .constants import LIMITS
@@ -57,6 +67,7 @@ class _Name:
     learned: str | None = None
     value_t: float | None = None
     age: float | None = None
+    since: float | None = None
     verdict: str = NOT_YET
     cause: str | None = STARTUP
     bad_cause: str | None = None
@@ -65,6 +76,7 @@ class _Name:
 @dataclass
 class _Node:
     last_seq: int | None = None
+    uptime: float | None = None
     beat_t: float | None = None
     interval: float = LIMITS["L-HEARTBEAT-INTERVAL"]
     heard: bool = False
@@ -89,8 +101,8 @@ class Liveness:
 
     # -- declarations ------------------------------------------------------------------------
     def declare_interval(self, name: str, seconds) -> None:
-        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not seconds > 0:
-            raise ValueError(f"an interval is a number of seconds above 0, not {seconds!r}")
+        if not finite_interval(seconds):
+            raise ValueError(f"an interval is a finite number of seconds above 0, not {seconds!r}")
         self._entry(name).interval = float(seconds)
         self._judge()
 
@@ -108,7 +120,8 @@ class Liveness:
         if entry is None:
             entry = self._names[name] = _Name()
             if self.running:
-                self._set(name, entry, self._rule(entry, self._now()), force=True)
+                entry.since = self._now()           # its own first wait, from now
+                self._set(name, entry, self._rule(entry, entry.since), force=True)
         return entry
 
     def nodes_watched(self) -> set:
@@ -127,6 +140,7 @@ class Liveness:
         self._link_up = self._was_up = False
         for name, entry in self._names.items():
             entry.value_t = entry.age = entry.learned = entry.bad_cause = None
+            entry.since = self._started
             self._set(name, entry, self._rule(entry, self._started), force=True)
         if self._tick_s:
             self._schedule(self._tick_s, self._tick)
@@ -152,13 +166,18 @@ class Liveness:
         entry.learned = src or None
         self._judge()
 
-    def on_beat(self, node: str, seq, interval, online=True) -> None:
-        """A heartbeat that is not retained. Counted only when its seq advances."""
+    def on_beat(self, node: str, seq, interval, online=True, uptime=None) -> None:
+        """A heartbeat that is not retained. Counted only when its seq advances; a fall of its
+        uptime is a restart, after which the next beat counts."""
         if not self.running:
             return
         state = self._nodes.setdefault(node, _Node())
+        if uptime is not None:
+            if state.uptime is not None and uptime < state.uptime:
+                state.last_seq = None               # the node restarted
+            state.uptime = uptime
         if online is False:
-            state.dead, state.online_seen = True, False
+            state.dead, state.online_seen, state.last_seq = True, False, None
         elif seq_after(seq, state.last_seq):
             state.last_seq = seq
             if not state.dead or state.online_seen:
@@ -170,6 +189,7 @@ class Liveness:
         if not self.running:
             return
         state = self._nodes.setdefault(node, _Node())
+        state.last_seq = state.uptime = None        # a will or an online health: a new run's beats
         if online is False:
             state.dead, state.online_seen = True, False
         elif state.dead:
@@ -179,8 +199,8 @@ class Liveness:
     def suspend(self, node: str, seconds) -> None:
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
             raise TypeError(f"a suspension needs a duration in seconds, not {seconds!r}")
-        if not seconds > 0:
-            raise ValueError(f"a suspension lasts more than 0 s, not {seconds!r}")
+        if not seconds > 0 or not math.isfinite(seconds):
+            raise ValueError(f"a suspension lasts a finite number of seconds above 0, not {seconds!r}")
         self._suspended[node] = self._now() + seconds
         self._judge()
 
@@ -217,7 +237,8 @@ class Liveness:
         node = self._nodes.get(entry.node or "")
         basis = node.interval if node and node.heard else (
             entry.interval or LIMITS["L-HEARTBEAT-INTERVAL"])
-        return self._started + LIMITS["L-LIVENESS-FIRST-MULT"] * basis
+        since = entry.since if entry.since is not None else self._started
+        return since + LIMITS["L-LIVENESS-FIRST-MULT"] * basis
 
     def _own(self, entry: _Name, now: float, waiting: bool):
         """The name's own judgement from its value: None (no value), or a (verdict, cause)."""
@@ -246,6 +267,10 @@ class Liveness:
         """The receiver's own link: while it is lost, or a probe fails, nothing is believed."""
         impaired = self._probe is not None and not self._probe()
         lost = self._was_up and not self._link_up
+        if verdict[0] == NEVER and not self._was_up and not self._link_up:
+            if impaired:
+                return IMPAIRED, LINK_DOWN
+            return (SILENT if self._node_of(entry) or entry.node else STALE), LINK_DOWN
         if not (impaired or lost) or verdict[0] in (NOT_YET, NEVER):
             return verdict
         if impaired:
@@ -317,3 +342,9 @@ class Liveness:
         if self._timer is not None:
             self._timer.cancel()
         self._timer = self._timer_due = None
+
+
+def finite_interval(seconds) -> bool:
+    """A number of seconds above 0 whose staleness timeout is finite too."""
+    return (not isinstance(seconds, bool) and isinstance(seconds, (int, float)) and seconds > 0
+            and math.isfinite(staleness_timeout(seconds)))

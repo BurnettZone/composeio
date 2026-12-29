@@ -113,6 +113,56 @@ def test_scen_bcc_conformance_table_generated(tmp_path):
     _, rows = run({})
     for name in ("REQ-PASS", "REQ-FAULT", "REQ-OPEN", "REQ-GUARD-SOME"):
         assert rows[name]["status"] == "not-run", name
+    run_other_hand_edits(tool, table, run)
+    run_the_run_hooks(tmp_path)
+
+
+def run_other_hand_edits(tool, table, run):
+    """A row added by hand for an implementation no run wrote, and a row deleted by hand, are
+    reported too; the added row is not kept."""
+    header, *body = table.read_text().splitlines()
+    forged = "\t".join(["REQ-PASS", "all", "made up", "supported", "EMPTY", "test_scen_pass",
+                        "pass", "2026-12-29 abc1234"])
+    kept = [line for line in body if not line.startswith("REQ-FAULT\t")]
+    table.write_text("\n".join([header, *kept, forged]) + "\n")
+    report, rows = run({})
+    edited = [tuple(x) for x in report["edited"]]
+    assert ("REQ-PASS", "made up") in edited and ("REQ-FAULT", "python") in edited, edited
+    assert "made up" not in table.read_text()
+
+
+def run_the_run_hooks(tmp_path):
+    """The suite's own run: a hand edit of its table is reported at the end of the run, and a
+    collect-only run leaves the table exactly as it was."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    here = Path(__file__).resolve().parent
+    table = tmp_path / "suite.tsv"
+    env = dict(os.environ, COMPOSEIO_BCC_TABLE=str(table), PYTHONDONTWRITEBYTECODE="1")
+
+    def pytest(*args):
+        return subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                               *args], cwd=here.parents[1], env=env, capture_output=True,
+                              text=True, timeout=300)
+
+    one = "tests/bus_client_contract/test_identity_session.py::test_scen_bcc_client_id_derivation"
+    first = pytest(one)
+    assert first.returncode == 0, first.stdout[-2000:]
+    rows = _table(table)
+    assert rows["REQ-BCC-CLIENT-ID-DERIVATION"]["status"] == "supported"
+    text = table.read_text().replace("REQ-BCC-SEQ\tall\tPython: composebus and composeio\tnot-run",
+                                     "REQ-BCC-SEQ\tall\tPython: composebus and composeio\tsupported")
+    assert text != table.read_text(), "the hand edit changed nothing: the check is blind"
+    table.write_text(text)
+    edited = pytest(one)
+    assert "HAND EDIT" in edited.stdout and "REQ-BCC-SEQ (Python" in edited.stdout, edited.stdout[-2000:]
+    assert _table(table)["REQ-BCC-SEQ"]["status"] == "not-run"
+    good = table.read_bytes()
+    collected = pytest("--collect-only", "tests/bus_client_contract")
+    assert collected.returncode == 0, collected.stdout[-2000:]
+    assert table.read_bytes() == good, "a collect-only run rewrote the table"
 
 
 def test_scen_bcc_exception_documented(tmp_path):

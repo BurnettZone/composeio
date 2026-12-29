@@ -8,11 +8,18 @@ result is told through `on_link` exactly once each way, and the loop of a link t
 so it never reconnects. A broker that refuses protocol 5 is logged once, as 3.1.1 only, and is never
 spoken to as 3.1.1 (REQ-BCC-MQTT-VERSION). A clean `disconnect()` waits, at most L-STOP-FLUSH s,
 for the broker to acknowledge every QoS 1 publish, then sends DISCONNECT (reason 0x00).
+
+Nothing a received message holds reaches paho's loop as an exception: the client's callback is
+guarded here too, so one message can never end the loop (and so the link). `after_subscribed(fn)`
+calls `fn` once every message the broker sent for the SUBSCRIBEs made so far (their retained
+copies) has been handed on: a SUBSCRIBE of a filter no one publishes on is sent after them, and
+its SUBACK, which the broker writes after the retained copies of the earlier ones, calls `fn`.
 """
 from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 
 import paho.mqtt.client as paho
@@ -44,6 +51,7 @@ class _Attempt:
         self.owner, self.client = owner, client
         self.up = self.down = self.closing = False
         self.lock = threading.Lock()
+        self.barriers: dict = {}
 
     def report(self, up: bool) -> None:
         with self.lock:
@@ -86,6 +94,7 @@ class MqttTransport:
         attempt = _Attempt(self, client)
         client.on_connect = lambda c, u, f, rc, p=None: self._connected(attempt, rc)
         client.on_message = lambda c, u, m: self._arrived(m)
+        client.on_subscribe = lambda c, u, mid, *rest: self._subacked(attempt, mid)
         client.on_disconnect = lambda c, u, rc, p=None: self._ended(attempt)
         with self._lock:
             self._attempt = attempt
@@ -122,6 +131,18 @@ class MqttTransport:
         attempt = self._attempt
         if attempt is not None and attempt.up:
             attempt.client.unsubscribe(filter)
+
+    def after_subscribed(self, fn) -> None:
+        """Call `fn` (on paho's loop thread) once the broker has answered every SUBSCRIBE made so
+        far and the messages it sent for them have been handed on; never if the link ends first."""
+        attempt = self._attempt
+        if attempt is None or not attempt.up:
+            return
+        barrier = f"composeio/local/_device/{self._name}/_subscribed"
+        with attempt.lock:
+            result, mid = attempt.client.subscribe(barrier, options=SubscribeOptions(qos=0))
+            if result == paho.MQTT_ERR_SUCCESS:
+                attempt.barriers[mid] = (fn, barrier)
 
     # -- paho's side -----------------------------------------------------------------------
     def _open(self, attempt: _Attempt, params: dict) -> None:
@@ -164,12 +185,27 @@ class MqttTransport:
         if attempt is self._attempt and self._on_link is not None:
             self._on_link(up)
 
+    def _subacked(self, attempt: _Attempt, mid) -> None:
+        with attempt.lock:
+            fn, barrier = attempt.barriers.pop(mid, (None, None))
+        if fn is None:
+            return
+        try:
+            attempt.client.unsubscribe(barrier)
+            fn()
+        except Exception:  # noqa: BLE001 - never into paho's loop
+            logger.exception("bus_contract %s: the after-subscribed call raised", self._name)
+
     def _arrived(self, message) -> None:
         if self._on_message is None:
             return
-        remaining = getattr(getattr(message, "properties", None), "MessageExpiryInterval", None)
-        age = _age(message.payload, remaining) if message.retain else None
-        self._on_message(message.topic, message.payload, bool(message.retain), age)
+        try:
+            remaining = getattr(getattr(message, "properties", None), "MessageExpiryInterval", None)
+            age = _age(message.payload, remaining) if message.retain else None
+            self._on_message(message.topic, message.payload, bool(message.retain), age)
+        except Exception:  # noqa: BLE001 - a received message never ends paho's loop
+            logger.exception("bus_contract %s: a message on %r raised in the client", self._name,
+                             getattr(message, "topic", None))
 
 
 def _expiry(packet_type, exp):
@@ -186,8 +222,8 @@ def _age(payload: bytes, remaining):
         return None
     try:
         exp = json.loads(payload).get("exp")
-    except (ValueError, AttributeError, UnicodeDecodeError):
+    except (ValueError, AttributeError, UnicodeError, RecursionError):
         return None
-    if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)) or not math.isfinite(exp):
         return None
     return max(0.0, float(exp) - float(remaining))

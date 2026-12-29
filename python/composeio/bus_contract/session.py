@@ -4,7 +4,20 @@ REQ-BCC-RECONNECT-BACKOFF, REQ-BCC-RESUBSCRIBE, REQ-BCC-HELD-QUEUE, REQ-BCC-RETA
 REQ-BCC-LWT, REQ-BCC-CLEAN-STOP, REQ-BCC-HEARTBEAT-PUBLISH, REQ-BCC-HEARTBEAT-BODY,
 REQ-BCC-HEALTH-STATE; FLOW-BCC-CONNECT-* and FLOW-BCC-CLEAN-STOP-*).
 
-`Session` is a mixin of `Client`: every method here runs with the client's lock held."""
+`Session` is a mixin of `Client`: every method here runs inside the client's critical section
+(`_critical`: its lock held; the handlers it gave work to run after the lock is released).
+
+As built, where the spec leaves the reading open:
+* The seq restarts at 1 for each run: it is reset at the stop, never at the start, so a message
+  published before the first start keeps the number it was given and nothing after it repeats it.
+* A publish after `stop()` and before the next `start()` is refused (`send_dropped_down`): after a
+  stop no further message is sent. A stop with the link down drops what the held queue holds and
+  counts each one in `send_dropped_down`.
+* The health state (and the will) carries no expiry (NS-DEVICE-ID-HEALTH: expiry-s none).
+* Reassert waits, when the transport can say so (`after_subscribed`), until every retained
+  message that the resubscription brought has been read; a name on which such a message from
+  another client arrived (it was published while this client was away) is not reasserted.
+  A name sent again since the link came up is not reasserted either."""
 from __future__ import annotations
 
 import logging
@@ -40,6 +53,10 @@ class Session:
         self._reassert: "OrderedDict[str, dict]" = OrderedDict()
         self._timers: dict = {}
         self._seq = 0
+        self._stopped = False
+        self._reassert_pending = False
+        self._link_epoch = 0
+        self._sent_this_link: set = set()
         self._wait_i = 0
         self._lost = self._beating = False
         self._run_id = 0
@@ -51,7 +68,7 @@ class Session:
         run_id = self._run_id
 
         def run():
-            with self._lock:
+            with self._critical():
                 if run_id == self._run_id and self._state != "stopped":
                     fn()
         return self._clock.call_later(delay_s, run)
@@ -78,7 +95,7 @@ class Session:
         if ts is not None:
             env["ts"] = ts
         exp = None
-        if env["type"] == "state":
+        if env["type"] == "state" and env["ns"] != self.health_name:
             exp = env["exp"] = expiry_for(self._intervals.get(env["ns"]))
         return serialise(env, exp=exp)
 
@@ -100,7 +117,7 @@ class Session:
         self._set_timer("retry", wait, self._attempt)
 
     def _on_link(self, up: bool) -> None:
-        with self._lock:
+        with self._critical():
             if self._state == "stopped":
                 return
             if up and self._state != "ok":
@@ -110,13 +127,15 @@ class Session:
 
     def _link_up(self) -> None:
         self._state, self._wait_i = "ok", 0
+        self._link_epoch += 1
+        self._sent_this_link = set()
         self._counters.bump("connects")
         self._subscribed = set()
         self._sync_filters()
         self._publish_health()
-        if self._lost:
-            self._reassert_all()
         self._flush_held()
+        if self._lost:
+            self._reassert_when_subscribed()
         self._live.set_link(True)
         if not self._beating:
             self._beating = True
@@ -136,6 +155,7 @@ class Session:
             if retain and frame.ns != self.health_name:
                 self._reassert[frame.ns] = base
                 self._reassert.move_to_end(frame.ns)
+                self._sent_this_link.add(frame.ns)
             return
         if not holdable:
             self._counters.bump("send_dropped_down", reason=f"{frame.ns!r} while the link is down")
@@ -171,16 +191,38 @@ class Session:
             if item.retain:
                 self._reassert[item.frame.ns] = item.base
                 self._reassert.move_to_end(item.frame.ns)
+                self._sent_this_link.add(item.frame.ns)
+
+    def _reassert_when_subscribed(self) -> None:
+        """Reassert once the resubscription's retained messages have been read (a transport
+        without `after_subscribed` delivers none in between, and reasserts at once)."""
+        barrier = getattr(self._transport, "after_subscribed", None)
+        if barrier is None:
+            self._reassert_all()
+            return
+        self._reassert_pending = True
+        epoch, run_id = self._link_epoch, self._run_id
+
+        def reassert():
+            with self._critical():
+                if (epoch, run_id) == (self._link_epoch, self._run_id) and self._state == "ok":
+                    self._reassert_all()
+        barrier(reassert)
 
     def _reassert_all(self) -> None:
-        waiting = {item.frame.ns for item in self._held}
+        self._reassert_pending = False
+        waiting = {item.frame.ns for item in self._held} | self._sent_this_link
         for name, base in list(self._reassert.items()):
             if name not in waiting:
                 self._send_own(base, 1, True, holdable=True)
 
     def _superseded(self, message) -> None:
-        """Another client's live message on a name stops this client reasserting it."""
+        """Another client's live message on a name stops this client reasserting it; so does its
+        retained message that the resubscription brought before the reassert (published while
+        this client was away)."""
         if not message.retained and message.ns in self._reassert:
+            del self._reassert[message.ns]
+        elif self._reassert_pending and message.ns in self._reassert:
             del self._reassert[message.ns]
 
     # -- heartbeat and health ------------------------------------------------------------------
@@ -207,13 +249,12 @@ class Session:
 
     def _build_will(self):
         base = {"ns": self.health_name, "type": "state", "val": {"online": False},
-                "src": self._cid, "scope": "global", "seq": 0,
-                "exp": LIMITS["L-RETAINED-EXPIRY-DEFAULT"]}
+                "src": self._cid, "scope": "global", "seq": 0}
         base.update(self._cfg["will_override"] or {})
         problem = _will_problem(base, self.health_name, self._cid)
         if problem:
             raise ValueError(f"the last will is refused: {problem}")
-        frame = serialise(base, exp=base["exp"])
+        frame = serialise(base, exp=base.get("exp"))
         if len(frame) > self._link_max():
             raise ValueError(f"the last will of {len(frame)} bytes does not fit the connect")
         return frame
@@ -221,12 +262,13 @@ class Session:
     # -- start and stop ------------------------------------------------------------------------
     def start(self) -> None:
         """Open the session (REQ-BCC-CONNECT-PARAMETERS); returns at once."""
-        with self._lock:
+        with self._critical():
             if self._state != "stopped":
                 return
             self._will = self._build_will()
             self._run_id += 1
-            self._seq, self._wait_i = 0, 0
+            self._wait_i = 0
+            self._stopped = False
             self._lost = self._beating = False
             self._started_at = self._clock.now()
             self._state = "down"
@@ -234,8 +276,9 @@ class Session:
             self._attempt()
 
     def stop(self) -> None:
-        """The clean stop (REQ-BCC-CLEAN-STOP): health online false, the flush, then DISCONNECT."""
-        with self._lock:
+        """The clean stop (REQ-BCC-CLEAN-STOP): health online false, the flush, then DISCONNECT.
+        May be called from a handler: handlers never run on the transport's network loop."""
+        with self._critical():
             if self._state == "stopped":
                 return
             was_up = self._state == "ok"
@@ -244,13 +287,21 @@ class Session:
             if was_up:
                 self._publish_health(online=False)
                 self._cancel_timers()
+            if self._held:
+                self._counters.bump("send_dropped_down", len(self._held),
+                                    reason=f"{len(self._held)} held message(s) at a stop with the "
+                                    "link down")
             self._state = "stopped"
+            self._stopped = True
+            self._reassert_pending = False
             self._live.stop()
             self._held.clear()
+            self._seq = 0                       # the next run numbers from 1 (REQ-BCC-SEQ)
         flush = getattr(self._transport, "flush", None)
         if was_up and flush is not None:
             flush(LIMITS["L-STOP-FLUSH"])
         self._transport.disconnect()
+        self._outbox.close()
         if self._owns_clock:
             self._clock.close()
 
@@ -261,5 +312,6 @@ def _will_problem(env, health_name, client_id):
               (isinstance(env.get("val"), dict) and env["val"].get("online") is False,
                "a will says online false"),
               (env.get("seq") == 0, "a will carries seq 0"),
-              (env.get("src") == client_id, "a will carries the client id as src"))
+              (env.get("src") == client_id, "a will carries the client id as src"),
+              ("exp" not in env, "a will, as the health state, carries no expiry"))
     return next((why for ok, why in checks if not ok), None)

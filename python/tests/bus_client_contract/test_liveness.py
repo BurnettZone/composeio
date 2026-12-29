@@ -135,8 +135,41 @@ def run_beat_sequence(rig):
     assert (_verdict(c, "bs/a"), _verdict(c, "bs/c")) == ("fresh", "fresh")
 
 
+def run_restarted_node(rig):
+    """A node that restarts numbers from 1 again (REQ-BCC-SEQ): its last counted seq is forgotten
+    on its will, on an online health state and on a fall of its uptime, and the next beat counts.
+    The control: without any of the three, a lower seq is still not counted."""
+    c, t, k = rig.client("rx-restart")
+    _quiet_name(c, "rn/a", "n1")
+    _quiet_name(c, "rn/b", "n2")
+    _quiet_name(c, "rn/c", "n3")
+    c.start()
+    k.advance(0)
+    for name, node in (("rn/a", "n1"), ("rn/b", "n2"), ("rn/c", "n3")):
+        t.deliver(state(name, 1, src=node))
+    for seq in range(40, 44):
+        for node in ("n1", "n2", "n3"):
+            t.deliver(beat(node, seq))
+        k.advance(5)
+    assert [_verdict(c, n) for n in ("rn/a", "rn/b", "rn/c")] == ["fresh"] * 3
+    t.deliver(health("n1", False))                      # n1 crashed: its will
+    t.deliver(health("n1", True))                       # restarted: online, seq from 1 again
+    k.advance(0)
+    restarted = {"node": "n2", "interval_s": 5, "uptime_s": 0.5}
+    for seq in range(1, 6):
+        t.deliver(beat("n1", seq))
+        t.deliver({**beat("n2", seq), "val": dict(restarted, uptime_s=0.5 + seq)} if seq > 1
+                  else {**beat("n2", seq), "val": restarted})
+        t.deliver({**beat("n3", seq), "val": {"node": "n3", "interval_s": 5, "uptime_s": 1000 + seq}})
+        k.advance(5)
+    assert surface.verdict_of(c, "rn/a") == ("fresh", "online")
+    assert _verdict(c, "rn/b") == "fresh"               # its uptime fell: a restart
+    assert _verdict(c, "rn/c") == NOT_ALIVE             # neither: a lower seq is not counted
+
+
 def test_scen_bcc_liveness_beat_sequence(rig):
     run_beat_sequence(rig)
+    run_restarted_node(rig)
 
 
 def run_death_notice(rig):
@@ -161,8 +194,29 @@ def run_death_notice(rig):
     assert _verdict(c, "dn/a") == "fresh"
 
 
+def run_online_alone_does_not_revive(rig):
+    """The node stays not alive until a beat arrives AFTER an online health state: the online
+    health state alone, and a beat before it, revive nothing."""
+    c, t, k = rig.client("rx-online")
+    _quiet_name(c, "dn/b", "n1")
+    c.start()
+    k.advance(0)
+    t.deliver(state("dn/b", 1, src="n1"))
+    t.deliver(beat("n1", 1))
+    k.advance(1)
+    t.deliver(health("n1", False))
+    k.advance(1)
+    t.deliver(health("n1", True))
+    k.advance(1)
+    assert surface.verdict_of(c, "dn/b") == (NOT_ALIVE, "death-notice")
+    t.deliver(beat("n1", 1))
+    k.advance(0)
+    assert surface.verdict_of(c, "dn/b") == ("fresh", "online")
+
+
 def test_scen_bcc_death_notice(rig):
     run_death_notice(rig)
+    run_online_alone_does_not_revive(rig)
 
 
 def run_unheard_node(rig):
@@ -215,8 +269,25 @@ def run_unheard_node(rig):
     assert seen and "never_received" not in seen
 
 
+def run_declared_late(rig):
+    """A name declared, or subscribed, after the start has its own first wait from that moment."""
+    c, t, k = rig.started("rx-late")
+    k.advance(3600)
+    c.declare_interval("late/v", 5)
+    c.subscribe("late/w", lambda m: None)
+    fresh = _watch(c, "late/v", "_fresh")
+    assert surface.verdict_of(c, "late/v") == ("not_yet_judged", "startup")
+    assert surface.verdict_of(c, "late/w") == ("not_yet_judged", "startup")
+    k.advance(29)
+    assert surface.verdict_of(c, "late/v") == ("not_yet_judged", "startup") and fresh == [1.0]
+    k.advance(2)
+    assert surface.verdict_of(c, "late/v") == ("never_received", "never-heard")
+    assert surface.verdict_of(c, "late/w") == ("never_received", "never-heard")
+
+
 def test_scen_bcc_unheard_node(rig):
     run_unheard_node(rig)
+    run_declared_late(rig)
 
 
 def run_liveness_cause(rig):
@@ -273,8 +344,30 @@ def run_liveness_cause(rig):
     assert not [s for s in t.sent if s.env["ns"].endswith(("/_cause", "/_fresh", "/_verdict"))]
 
 
+def run_link_never_up(rig):
+    """A receiver whose own link never came up says so: its names read the cause `link-down`
+    when their first wait ends, never `never_received`; when the link comes up it judges again."""
+    c, t, k = rig.client("rx-never-up")
+    t.refuse_all = True
+    c.declare_interval("nu/v", 5)
+    c.declare_node("nu/n", "n1")
+    causes = _watch(c, "nu/v", "_cause")
+    c.start()
+    k.advance(29)
+    assert surface.verdict_of(c, "nu/v") == ("not_yet_judged", "startup")
+    k.advance(2)
+    assert c.link_state() != "ok"
+    assert surface.verdict_of(c, "nu/v") == ("stale", "link-down")
+    assert surface.verdict_of(c, "nu/n") == (NOT_ALIVE, "link-down")
+    assert "never-heard" not in causes
+    t.refuse_all = False
+    k.advance(31)
+    assert t.up and surface.verdict_of(c, "nu/v") == ("never_received", "never-heard")
+
+
 def test_scen_bcc_liveness_cause(rig):
     run_liveness_cause(rig)
+    run_link_never_up(rig)
 
 
 def run_suspension(rig):
@@ -321,8 +414,29 @@ def run_suspension(rig):
     assert surface.suspended_until(c, "su/b") is None
 
 
+def run_no_open_ended_suspension(rig):
+    """No suspension, interval or beat is open-ended: an infinite duration is refused with an
+    error, and a beat declaring an infinite interval is dropped and counted, so it keeps nothing
+    alive."""
+    import math
+    c, t, k = rig.started("rx-inf")
+    for duration in (math.inf, float("nan")):
+        with pytest.raises((ValueError, TypeError)):
+            c.suspend("n1", duration)
+    assert not c.health().get("suspended")
+    _quiet_name(c, "inf/v", "n1")
+    t.deliver(state("inf/v", 1, src="n1"))
+    before = c.counters()["recv_dropped_malformed"]
+    t.deliver(ns="_device/n1/heartbeat", raw=b'{"ns":"_device/n1/heartbeat","type":"heartbeat",'
+              b'"src":"n1","seq":1,"val":{"node":"n1","interval_s":1e999,"uptime_s":1}}')
+    assert c.counters()["recv_dropped_malformed"] - before == 1
+    k.advance(100000)
+    assert _verdict(c, "inf/v") == "never_received"
+
+
 def test_scen_bcc_liveness_suspension(rig):
     run_suspension(rig)
+    run_no_open_ended_suspension(rig)
 
 
 def run_verdict_state(rig):
@@ -350,8 +464,23 @@ def run_verdict_state(rig):
     assert not [s for s in t.sent if s.env["ns"].endswith(("/_fresh", "/_verdict", "/_cause"))]
 
 
+def run_late_verdict_subscriber(rig):
+    """A binding that subscribes to `<ns>/_fresh` after the verdict was emitted is handed the
+    current value at once: it never reads an unset 0.0 for a name that is believed."""
+    c, t, k = rig.started("rx-late-fresh")
+    c.declare_interval("lv/v", 5)
+    k.advance(1)
+    late = _watch(c, "lv/v", "_fresh")
+    verdicts = _watch(c, "lv/v", "_verdict")
+    assert late == [1.0] and verdicts == ["not_yet_judged"]
+    t.deliver(state("lv/v", 1, src=""))
+    k.advance(0)
+    assert 0.0 not in late and verdicts == ["not_yet_judged", "fresh"]
+
+
 def test_scen_bcc_verdict_state(rig):
     run_verdict_state(rig)
+    run_late_verdict_subscriber(rig)
 
 
 def run_verdict_set(rig):
@@ -424,6 +553,33 @@ def test_scen_bcc_staleness_timeout(rig):
     tk.advance(0.15)        # the first tick after 0.11 s is at 0.25 s
     assert seen[-1] == "stale"
     assert tick.health()["tick_ms"] == 250
+    run_judged_at_ticks_only(rig)
+    run_interval_is_finite(rig)
+
+
+def run_judged_at_ticks_only(rig):
+    """A tick client reports a time-driven change at its first tick after the timeout, never
+    between two ticks."""
+    tick, tt, tk = rig.client("tick-2", tick_ms=250)
+    tick.declare_interval("st/fast", 0.01)
+    seen = _watch(tick, "st/fast", "_verdict")
+    tick.start()
+    tk.advance(0)
+    tt.deliver(state("st/fast", 1, src=""))
+    tk.advance(0.12)        # past the 0.11 s timeout, before the tick at 0.25 s
+    assert seen[-1] == "fresh"
+    tk.advance(0.14)
+    assert seen[-1] == "stale"
+
+
+def run_interval_is_finite(rig):
+    import math
+    c, t, k = rig.started("st-inf")
+    for interval in (math.inf, float("nan"), 1e308):
+        with pytest.raises(ValueError):
+            c.declare_interval("st/inf", interval)
+    assert surface.accepted(c.publish_state("st/inf", 1))
+    assert t.named("st/inf")[-1].env["exp"] == 86400
 
 
 def run_legacy_beat_read(rig):
@@ -494,3 +650,25 @@ def run_name_node(rig):
 
 def test_scen_bcc_name_node(rig):
     run_name_node(rig)
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason="not met in substance: a publisher on the earlier form (composebus's "
+                   "ComposeIOBus) publishes `_bus/heartbeat` only, not also the new beat on "
+                   "`_device/<id>/heartbeat`")
+def test_scen_bcc_legacy_beat_read__earlier_publisher_also_beats_new_form():
+    import time
+    from composebus.bus import ComposeIOBus
+    from composebus.transport_local import LocalTransport
+    seen = []
+    transport = LocalTransport()
+    transport.subscribe_all(seen.append)
+    bus = ComposeIOBus(bus_id="oldpy", global_transport=transport)
+    bus.start()
+    try:
+        time.sleep(0.3)
+    finally:
+        bus.stop()
+    names = {m.namespace for m in seen}
+    assert "_bus/heartbeat" in names, "the earlier beat was not seen: the check observed nothing"
+    assert "_device/oldpy/heartbeat" in names, sorted(names)
