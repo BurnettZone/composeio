@@ -168,9 +168,27 @@ def run_restarted_node(rig):
     assert _verdict(c, "rn/c") == NOT_ALIVE             # neither: a lower seq is not counted
 
 
+def run_repeat_in_new_bytes(rig):
+    """A repeated seq is not counted even when the message is not a byte copy of the last one
+    (here its uptime rose): the seq decides, not the bytes."""
+    c, t, k = rig.client("rx-repeat")
+    _quiet_name(c, "rb/a", "n1")
+    c.start()
+    k.advance(0)
+    t.deliver(state("rb/a", 1, src="n1"))
+    for seq, at in ((10, 0), (11, 5), (12, 10)):
+        k.advance_to(at)
+        t.deliver(beat("n1", seq))
+    k.advance_to(24)
+    t.deliver({**beat("n1", 12), "val": {"node": "n1", "interval_s": 5, "uptime_s": 24}})
+    k.advance_to(26)
+    assert _verdict(c, "rb/a") == NOT_ALIVE
+
+
 def test_scen_bcc_liveness_beat_sequence(rig):
     run_beat_sequence(rig)
     run_restarted_node(rig)
+    run_repeat_in_new_bytes(rig)
 
 
 def run_death_notice(rig):

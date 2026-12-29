@@ -483,7 +483,7 @@ def beat_problem(message: Delivered):
     """Why a heartbeat's body is malformed, or None (IF-BCC-HEARTBEAT-BODY). Only the forms read
     during the migration are judged (REQ-BCC-LEGACY-BEAT-READ)."""
     device = _device_id(message.ns, "heartbeat")
-    if message.type == "state" and device:
+    if device and message.type == "state":
         return None if _number(message.val) else "an uptime that is not a number"
     if message.type != "heartbeat" or not (device or message.ns == "_bus/heartbeat"):
         return None
