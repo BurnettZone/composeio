@@ -94,6 +94,10 @@ For a range: every commit reachable from the head and not from the base. For eac
   The fields that are read are matched one by one and joined, so that a term split over two of them is found. A signature that
   does not parse is read whole. The scan checks the length and the shape of a field, not that its bytes are random: a term as
   short as such a field, laid into one at its exact length, is not found.
+  Some values have no fixed size, and are left out at whatever length their own encoding says: the numbers of an RSA, DSA or
+  ECDSA OpenPGP signature value (any bit count that fits the packet), the value of an SSH `ssh-rsa` or `rsa-sha2-*` signature
+  (any length), and the numbers of an `ssh-rsa` or `ssh-dss` public key (only the count of their parts is checked). Text that
+  someone crafted into one of those is not found.
 - **Link targets** and the paths of submodules are read; a submodule's commit id is not a text.
 
 ## What is refused (never passed)
@@ -168,6 +172,8 @@ Text:
 - bytes of a proven signature that stand where its structure puts random bytes, at the exact length of their kind (the signature
   value, the hash prefix, a salt, a time, a flag, an issuer key id or fingerprint, an SSH key's numbers): see the commit object;
   a term that is as short as such a field and was laid in one is not found there;
+- text crafted into a value that has no fixed size and is left out at the length it declares: the numbers of an RSA, DSA or
+  ECDSA OpenPGP signature value, an SSH `ssh-rsa` or `rsa-sha2-*` signature value, the numbers of an `ssh-rsa` or `ssh-dss` key;
 - the signature of a merged tag (`mergetag`), the signature of an annotated tag object, and an armor in a message body: they are
   read as text and never decoded, so base64 that spells a term inside them is not seen.
 
