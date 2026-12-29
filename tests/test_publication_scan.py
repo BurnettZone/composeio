@@ -15,6 +15,7 @@ import json
 import os
 import pathlib
 import random
+import re
 import shutil
 import struct
 import subprocess
@@ -857,7 +858,7 @@ SSH_KEY_TYPES = {
                                + _string(b"ssh:")),
 }
 SSH_VALUE_TYPES = {"rsa-sha2-512": _string(b"rsa-sha2-512") + _string(_NOISE), "ssh-rsa": _string(b"ssh-rsa") + _string(_NOISE),
-                   "ecdsa-sha2-nistp256": _string(b"ecdsa-sha2-nistp256") + _string(_string(_NOISE) + _string(b"\x5a" * 20))}
+                   "ecdsa-sha2-nistp256": _string(b"ecdsa-sha2-nistp256") + _string(_string(b"\x5a" * 11 + T + b"\x5a" * 11) + _string(b"\x5a" * 32))}
 
 
 @pytest.mark.parametrize("name", sorted(SSH_KEY_TYPES))
@@ -879,3 +880,174 @@ def test_an_ecdsa_point_of_the_wrong_length_is_read(tmp_path):
     fields = [key, b"git", b"", b"sha512", SSH_VALUE_TYPES["rsa-sha2-512"]]
     assert READ._proven("SSH SIGNATURE", _ssh_lines(fields)[1:-1])
     assert _refused_by_scan(tmp_path, _signed(_ssh_lines(fields)))
+
+
+# ---- values that the structure does not prove random at their length are read (kind 37, legacy EdDSA, SSH ECDSA) -----------------
+
+@pytest.mark.parametrize("size", [32, 64, 128])
+@pytest.mark.parametrize("kind", ["a hashed subpacket", "an unhashed subpacket"])
+def test_an_attested_certifications_subpacket_is_read_at_any_length(tmp_path, size, kind):
+    """Kind 37 is rare; it is read as text, at its digest size too (32 bytes for SHA-256), so a term laid across its slots is found."""
+    content = (b"\x5a" * 10 + T + b"\x5a" * 120)[:size]
+    assert len(content) == size
+    assert T in content
+    sub = _subpacket(37, content)
+    body = _v4(hashed=sub) if kind.startswith("a hashed") else _v4(unhashed=sub)
+    assert _refused_by_scan(tmp_path, _signed(_armor_lines(_packet(body))))
+
+
+def _eddsa(r, s_, version=4):
+    if version == 3:
+        return _packet(b"\x03\x05\x00" + b"\x01\x02\x03\x04" + b"\x07" * 8 + b"\x16\x08\xab\xcd" + _mpi(r) + _mpi(s_))
+    return _packet(_v4(tail=_mpi(r) + _mpi(s_), algo=22))
+
+
+@pytest.mark.parametrize("name,r,s_,version", [
+    ("a long text as r", b"Release plan: " + T + b" ships to the internal fleet first. " * 4, b"\x6b" * 32, 4),
+    ("a term as a 40-byte r", b"\x5a" * 10 + T + b"\x5a" * 19, b"\x6b" * 32, 4),
+    ("a term in a 33-byte s", b"\x5a" * 32, b"\x5a" * 11 + T + b"\x5a" * 11, 4),
+    ("a long text in a version 3 packet", b"Release plan: " + T + b" ships to the internal fleet first. " * 4, b"\x6b" * 32, 3),
+])
+def test_a_legacy_eddsa_value_longer_than_its_curve_is_read(tmp_path, name, r, s_, version):
+    raw = _eddsa(r, s_, version)
+    assert T in raw and READ._proven("PGP SIGNATURE", _armor_lines(raw)[2:-1])
+    assert _refused_by_scan(tmp_path, _signed(_armor_lines(raw))), name
+
+
+@pytest.mark.parametrize("bits", [253, 254, 255, 256])
+@pytest.mark.parametrize("version", [3, 4])
+def test_a_legacy_eddsa_value_of_the_size_of_its_curve_is_left_out(tmp_path, bits, version):
+    """Real gpg writes two MPIs of 253 to 256 bits for an ed25519 key."""
+    mpi = lambda data: struct.pack(">H", bits) + data
+    r, s_ = b"\x5a" * 10 + T + b"\x5a" * 11, b"\x6b" * 32
+    packet = (_packet(b"\x03\x05\x00" + b"\x01\x02\x03\x04" + b"\x07" * 8 + b"\x16\x08\xab\xcd" + mpi(r) + mpi(s_)) if version == 3
+              else _packet(_v4(tail=mpi(r) + mpi(s_), algo=22)))
+    assert T in packet and READ._proven("PGP SIGNATURE", _armor_lines(packet)[2:-1])
+    assert not _refused_by_scan(tmp_path, _signed(_armor_lines(packet)))
+
+
+def _ssh_with_value(value):
+    return [_ed25519_blob(b"\x11" * 32), b"git", b"", b"sha512", value]
+
+
+def _ecdsa_value(curve, r, s_, name=None):
+    return _string(name or b"ecdsa-sha2-" + curve) + _string(_string(r) + _string(s_))
+
+
+@pytest.mark.parametrize("name,value", [
+    ("a long r on nistp256", _ecdsa_value(b"nistp256", b"Release plan: " + T + b" ships first. " * 8, b"\x5a" * 32)),
+    ("r of 34 bytes on nistp256", _ecdsa_value(b"nistp256", b"\x5a" * 11 + T + b"\x5a" * 12, b"\x5a" * 32)),
+    ("r of 50 bytes on nistp384", _ecdsa_value(b"nistp384", b"\x5a" * 20 + T + b"\x5a" * 19, b"\x5a" * 48)),
+    ("s of 68 bytes on nistp521", _ecdsa_value(b"nistp521", b"\x5a" * 66, b"\x5a" * 28 + T + b"\x5a" * 29)),
+    ("a curve that is not known", _ecdsa_value(b"x", b"\x5a" * 8 + T + b"\x5a" * 8, b"\x5a" * 32)),
+    ("a name that does not name a curve", _ecdsa_value(b"nistp256", b"\x5a" * 8 + T + b"\x5a" * 8, b"\x5a" * 32, name=b"ecdsa-sha2-nistp257")),
+    ("an ecdsa name for ed25519 keys", _ecdsa_value(b"x", b"\x5a" * 32, b"Signed by " + T + b" ops")),
+])
+def test_an_ssh_ecdsa_value_that_is_not_of_a_known_curve_and_its_size_is_read(tmp_path, name, value):
+    fields = _ssh_with_value(value)
+    assert T in value and READ._proven("SSH SIGNATURE", _ssh_lines(fields)[1:-1])
+    assert _refused_by_scan(tmp_path, _signed(_ssh_lines(fields))), name
+
+
+@pytest.mark.parametrize("curve,rs", [(b"nistp256", (33, 33)), (b"nistp256", (32, 32)), (b"nistp384", (49, 48)), (b"nistp521", (67, 66))])
+def test_an_ssh_ecdsa_value_of_a_known_curve_and_its_size_is_left_out(tmp_path, curve, rs):
+    r = b"\x5a" * 10 + T + b"\x5a" * (rs[0] - 10 - len(T))
+    value = _ecdsa_value(curve, r, b"\x6b" * rs[1])
+    fields = _ssh_with_value(value)
+    assert T in value and READ._proven("SSH SIGNATURE", _ssh_lines(fields)[1:-1])
+    assert not _refused_by_scan(tmp_path, _signed(_ssh_lines(fields)))
+
+
+def _armor_of_commit(s, head):
+    raw = subprocess.run(["git", "cat-file", "commit", head], cwd=s.path, capture_output=True, env=s.env, check=True).stdout
+    headers, _message = READ.split_object(raw)
+    lines = next(v for n, v in headers if n == b"gpgsig").decode().split("\n")
+    start = next((k + 1 for k in range(1, len(lines)) if not lines[k].strip()), 1) if "PGP" in lines[0] else 1
+    return raw, lines, start
+
+
+def _a_term_found_only_in_the_value(raw, blob, value):
+    """-> a short literal that the signature value holds, and that no other byte of the signature and no byte of the rest of the
+    commit object holds: the term of a leak that only the value could carry. None when there is none. `blob` is the decoded
+    signature, `value` the part of it that is the signature value (found by the caller from the format, not by the scan's own rule)."""
+    outside = (blob.replace(value, b"") + raw.replace(blob, b"")).decode("latin-1").lower()
+    best = None
+    for run in re.findall(r"[A-Za-z0-9]{3,}", value.decode("latin-1")):
+        for width in (4, 3):
+            for i in range(len(run) - width + 1):
+                cand = run[i:i + width].lower()
+                if cand not in outside and (best is None or len(cand) > len(best)):
+                    best = cand
+    return best
+
+
+def _gpg_value(blob):
+    """-> the signature value of a version 4 OpenPGP signature packet (after both subpacket areas and the hash prefix)."""
+    _tag, start, end = READ._pgp_packet(blob, 0)
+    body = blob[start:end]
+    pos = 4 + 2 + int.from_bytes(body[4:6], "big")
+    pos += 2 + int.from_bytes(body[pos:pos + 2], "big")
+    return body[pos + 2:]
+
+
+def _ssh_value(blob):
+    """-> the two numbers of the signature of an SSH signature (the last field: an algorithm name, then the value)."""
+    fields, pos = [], 10
+    for _n in range(5):
+        size = int.from_bytes(blob[pos:pos + 4], "big")
+        fields.append(blob[pos + 4:pos + 4 + size])
+        pos += 4 + size
+    return READ._strings(fields[4])[1]
+
+
+def _real_value_is_not_read(tmp_path, make_commit, value_of, attempts=12):
+    """Sign a commit for real until its signature value holds a literal that nothing else holds; scan it with that literal as the term."""
+    for n in range(attempts):
+        (tmp_path / f"t{n}").mkdir()
+        s = R.Scratch(tmp_path / f"t{n}")
+        head, env = make_commit(s)
+        raw, lines, start = _armor_of_commit(s, head)
+        blob = READ._decoded(lines[start:-1])
+        term = _a_term_found_only_in_the_value(raw, blob, value_of(blob))
+        if term:
+            path = _terms_file(tmp_path / f"t{n}", term)
+            run = scan(s, "--base", s.base, "--head", head, terms=[path])
+            assert "Traceback" not in run.out, run.out
+            return run.rc == 0, term
+    pytest.fail("no real signature held a literal that only its value holds")
+
+
+def _gpg_ed25519_commit(s):
+    with tempfile.TemporaryDirectory(prefix="g", dir="/tmp") as home:      # a short path: gpg-agent's socket has a length limit
+        os.chmod(home, 0o700)
+        env = {**s.env, "GNUPGHOME": home, "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": R.NOREPLY, "GIT_COMMITTER_NAME": "a",
+               "GIT_COMMITTER_EMAIL": R.NOREPLY}
+        try:
+            base = ["gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase", ""]
+            subprocess.run(base + ["--quick-generate-key", "Plain <plain@example.org>", "ed25519", "sign", "never"], env=env,
+                           capture_output=True, timeout=120, check=True)
+            colons = subprocess.run(base + ["--with-colons", "--list-secret-keys"], env=env, capture_output=True, timeout=60, check=True).stdout
+            fingerprint = [ln.split(b":")[9] for ln in colons.splitlines() if ln.startswith(b"fpr")][0].decode()
+            return _real_signed_commit(s, ["user.signingkey=" + fingerprint], env), env
+        finally:
+            subprocess.run(["gpgconf", "--kill", "all"], env=env, capture_output=True, timeout=60)
+
+
+def test_a_real_gpg_ed25519_signature_value_is_left_out(tmp_path):
+    _need("gpg")
+    ok, term = _real_value_is_not_read(tmp_path, _gpg_ed25519_commit, _gpg_value)
+    assert ok, f"a literal found only in the value ({term!r}) was refused"
+
+
+@pytest.mark.parametrize("bits", ["256", "521"])
+def test_a_real_ssh_ecdsa_signature_value_is_left_out(tmp_path, bits):
+    _need("ssh-keygen")
+    keys = tmp_path / "keys"
+    keys.mkdir()
+    subprocess.run(["ssh-keygen", "-q", "-t", "ecdsa", "-b", bits, "-N", "", "-f", str(keys / "k"), "-C", "k"], check=True, capture_output=True, timeout=60)
+
+    def make(s):
+        env = {**s.env, "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": R.NOREPLY, "GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": R.NOREPLY}
+        return _real_signed_commit(s, ["gpg.format=ssh", "user.signingkey=" + str(keys / "k.pub")], env), env
+    ok, term = _real_value_is_not_read(tmp_path, make, _ssh_value)
+    assert ok, f"a literal found only in the value ({term!r}) was refused"

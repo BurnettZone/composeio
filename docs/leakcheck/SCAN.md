@@ -87,7 +87,8 @@ For a range: every commit reachable from the head and not from the base. For eac
   salt of a version 6 packet, and in a subpacket a time (4 bytes), a one-byte flag, a list of assigned algorithm numbers, an
   issuer key id (8 bytes), an issuer or intended-recipient fingerprint (a version byte and 20 or 32 bytes) and a digest of the
   size of its hash. A subpacket of any other kind (a notation, a user id, a policy URI, a key server, a key block with the user ids
-  in it, a signature inside a signature, a kind that is not known), or of a known kind but not of its length, is read, as are bytes
+  in it, a signature inside a signature, a kind that is not known, the attested certifications of kind 37 at any length), or of a
+  known kind but not of its length, is read, as are bytes
   after the signature value, a signature value that does not parse exactly, and a version 3 packet unless it parses exactly. In an
   SSH signature the key is left out (its numbers only) when it is a plain public key of a known type that parses exactly, never a
   certificate (its key id and principals are read), and the signature blob when it parses exactly as one of a known algorithm.
@@ -97,7 +98,10 @@ For a range: every commit reachable from the head and not from the base. For eac
   Some values have no fixed size, and are left out at whatever length their own encoding says: the numbers of an RSA, DSA or
   ECDSA OpenPGP signature value (any bit count that fits the packet), the value of an SSH `ssh-rsa` or `rsa-sha2-*` signature
   (any length), and the numbers of an `ssh-rsa` or `ssh-dss` public key (only the count of their parts is checked). Text that
-  someone crafted into one of those is not found.
+  someone crafted into one of those is not found. Two values have a size that the scan checks: the two numbers of a legacy EdDSA
+  OpenPGP signature value (the curve is Ed25519) are left out only when each is at most 32 bytes, and the value of an SSH
+  `ecdsa-sha2-nistp256`, `-nistp384` or `-nistp521` signature only when r and s are each at most 33, 49 or 67 bytes; a longer
+  one, and an ECDSA name of any other curve, is read whole.
 - **Link targets** and the paths of submodules are read; a submodule's commit id is not a text.
 
 ## What is refused (never passed)

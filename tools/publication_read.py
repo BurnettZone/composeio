@@ -34,9 +34,9 @@ that does not answer in time, answers two ways, or gives fewer objects than it w
 WHAT GIT IS TOLD: GIT_NO_REPLACE_OBJECTS=1, no configuration of the machine or the user, no GIT_* variable of the caller. No
 textconv, external diff or filter can act, because no difference of contents is asked for and cat-file reads raw.
 WHAT IS NOT READ is listed where the scan is documented for people; a reading that is given up here belongs into that list. Of a
-proven OpenPGP or SSH signature that is: the base64 letters, the signature value, the hash prefix, a salt, and a time, flag, key id or
-fingerprint of the exact length of its kind, and an SSH key's numbers when the key parses exactly as a plain public key. Everything
-else is read, and so is the joined text of the fields that are (see signature_lines).
+proven OpenPGP or SSH signature that is: the base64 letters, the signature value (a legacy EdDSA number only up to 32 bytes, an SSH
+ECDSA value only for a known curve and up to its size), the hash prefix, a salt, and a time, flag, key id or fingerprint of the exact
+length of its kind, and an SSH key's numbers when the key parses exactly as a plain public key. Everything else is read, and so is the joined text of the fields that are (see signature_lines).
 """
 from __future__ import annotations
 
@@ -866,6 +866,7 @@ SUBPACKET_SIZE = {2: 4, 3: 4, 9: 4, 4: 1, 7: 1, 23: 1, 25: 1, 27: 1, 30: 1, 5: 2
 # lists of algorithm numbers: a byte of the list must be a number that is assigned (the private ones, 100 to 110, are letters)
 SUBPACKET_LIST = {11: frozenset(range(0, 14)), 21: frozenset(range(0, 16)), 22: frozenset(range(0, 4)), 34: frozenset(range(0, 4))}
 MPI_COUNT = {1: 1, 2: 1, 3: 1, 17: 2, 19: 2, 22: 2}                                          # RSA, DSA, ECDSA, EdDSA (legacy): MPIs
+MPI_MAX_BYTES = {22: 32}                                                                     # EdDSA (legacy) is Ed25519: each MPI at most 32 bytes
 FIXED_VALUE = {27: 64, 28: 114}                                                              # Ed25519 and Ed448: bytes of the value
 
 
@@ -887,21 +888,18 @@ def _random_subpacket(kind, content, hash_algo):
         return len(content) in (22, 34) and bool(content[0] & 0x80)
     if kind == 31:                                                  # public key algorithm, hash algorithm, digest
         return len(content) > 2 and OPENPGP_HASH_SIZE.get(content[1]) == len(content) - 2
-    if kind == 37:                                                  # digests, as long as the digest of the signature's hash
-        size = OPENPGP_HASH_SIZE.get(hash_algo)
-        return bool(size) and len(content) % size == 0 and len(content) > 0
-    return False
+    return False                                                    # a kind not listed (37, attested certifications, too) is read
 
 
-def _mpis(data, count):
-    """True when `data` is exactly `count` MPIs: a bit count, then the bytes that it needs, and nothing after."""
+def _mpis(data, count, most=None):
+    """True when `data` is exactly `count` MPIs: a bit count, then the bytes that it needs (at most `most`), and nothing after."""
     pos = 0
     for _ in range(count):
         if pos + 2 > len(data):
             return False
         bits = int.from_bytes(data[pos:pos + 2], "big")
         size = (bits + 7) // 8
-        if bits == 0 or pos + 2 + size > len(data):
+        if bits == 0 or pos + 2 + size > len(data) or (most is not None and size > most):
             return False
         pos += 2 + size
     return pos == len(data)
@@ -932,7 +930,7 @@ def _value_is_random(body, pos, version):
     layouts = [rest] if version in (4, 5) else []
     if version in (5, 6) and rest and rest[0] == OPENPGP_SALT_SIZE.get(hash_algo) and len(rest) >= 1 + rest[0]:
         layouts.append(rest[1 + rest[0]:])
-    return any((algo in FIXED_VALUE and len(value) == FIXED_VALUE[algo]) or (algo in MPI_COUNT and _mpis(value, MPI_COUNT[algo]))
+    return any((algo in FIXED_VALUE and len(value) == FIXED_VALUE[algo]) or (algo in MPI_COUNT and _mpis(value, MPI_COUNT[algo], MPI_MAX_BYTES.get(algo)))
                for value in layouts)
 
 
@@ -946,7 +944,7 @@ def _signature_text(body):
     version = body[0] if body else 0
     if version == 3:
         # version, 5, type, time (4), key id (8), algorithm, hash algorithm, hash prefix (2), then the MPIs of the value: nothing else
-        if len(body) < 19 or body[1] != 5 or body[15] not in MPI_COUNT or not _mpis(body[19:], MPI_COUNT[body[15]]):
+        if len(body) < 19 or body[1] != 5 or body[15] not in MPI_COUNT or not _mpis(body[19:], MPI_COUNT[body[15]], MPI_MAX_BYTES.get(body[15])):
             raise ValueError("a version 3 packet that does not parse")
         return []
     if version not in (4, 5, 6):
@@ -1003,6 +1001,7 @@ def _strings(data, count=None):
 
 OPENSSH = b"@".join((b"", b"openssh.com"))               # the ending of the names of the key types of a security key (written in parts: it is no address)
 CURVE_POINT = {b"nistp256": 65, b"nistp384": 97, b"nistp521": 133}
+CURVE_SCALAR = {b"nistp256": 33, b"nistp384": 49, b"nistp521": 67}      # the most bytes of r or s of a signature (a leading zero byte included)
 
 
 def _ssh_key_text(blob):
@@ -1037,8 +1036,10 @@ def _ssh_signature_text(blob):
         return [name]
     if name in (b"rsa-sha2-256", b"rsa-sha2-512", b"ssh-rsa") and value:
         return [name]
-    if name.startswith(b"ecdsa-sha2-") and _strings(value, 2):
-        return [name]
+    if name.startswith(b"ecdsa-sha2-") and name[11:] in CURVE_SCALAR:
+        numbers = _strings(value, 2)
+        if numbers and all(len(x) <= CURVE_SCALAR[name[11:]] for x in numbers):
+            return [name]
     return None
 
 

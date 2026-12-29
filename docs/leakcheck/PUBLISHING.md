@@ -44,9 +44,10 @@ commit adds and a later commit removes is not in the net difference, and once it
   A commit with no parent is read whole. No patch is parsed: the entries come from `git diff-tree --raw -z`, the two
   trees' own listings must agree with it, and each file is read by its object id;
 - the whole commit object: every header (author and committer names and addresses, a merged tag's text, a signature's
-  comment lines and the bytes its base64 holds, but not the bytes that a proven signature has as random material at their exact
-  length: its value, hash prefix, salt, times, key ids and fingerprints; see SCAN.md; the `encoding` header, headers git does not know) and the message,
-  decoded by the commit's own `encoding` and also without it;
+  comment lines and the bytes its base64 holds, the `encoding` header and headers git does not know) and the message,
+  decoded by the commit's own `encoding` and also without it. Of a signature that is proven to be one, the reading leaves out
+  only the random material that its structure proves, at the exact length of its kind (the signature value, hash prefix, salt,
+  times, flags, key ids and fingerprints); SCAN.md has the whole list, and what is not left out is read;
 - annotated tags that point into the range.
 
 `leakcheck.py diff` reads the difference between the merge base and `HEAD` the same way (whole new files), the same
