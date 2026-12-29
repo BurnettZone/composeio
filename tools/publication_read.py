@@ -17,7 +17,8 @@ against each parent, and the objects themselves by their ids. No patch is parsed
 `git ls-tree` of both trees must give the same answer, `git cat-file --batch` gives the bytes and `--batch-check` their sizes.
 
 THE RULE: NOTHING TAKES THE PLACE OF WHAT STANDS THERE. Every reading, form and join is matched beside the text itself. There
-is one exception, the letters of a proven signature (signature_lines). Bytes that can be read two ways are read both ways, and
+is one exception, the random bytes of a proven signature (signature_lines): only what its structure proves random at its exact
+length. Bytes that can be read two ways are read both ways, and
 packed content is unpacked to its last byte or refused.
 WHAT IS READ. Text: UTF-8 with replacement, always; UTF-16 and UTF-32 with a byte-order mark; latin-1 when the bytes are not UTF-8.
 Content with a zero byte also: its runs of characters as latin-1, and as UTF-16 and UTF-32 at any offset (letters below U+0600 and
@@ -32,7 +33,10 @@ not know; a shallow or partial clone, a grafts file; an empty folder; an entry n
 that does not answer in time, answers two ways, or gives fewer objects than it was asked for.
 WHAT GIT IS TOLD: GIT_NO_REPLACE_OBJECTS=1, no configuration of the machine or the user, no GIT_* variable of the caller. No
 textconv, external diff or filter can act, because no difference of contents is asked for and cat-file reads raw.
-WHAT IS NOT READ is listed where the scan is documented for people; a reading that is given up here belongs into that list.
+WHAT IS NOT READ is listed where the scan is documented for people; a reading that is given up here belongs into that list. Of a
+proven OpenPGP or SSH signature that is: the base64 letters, the signature value, the hash prefix, a salt, and a time, flag, key id or
+fingerprint of the exact length of its kind, and an SSH key's numbers when the key parses exactly as a plain public key. Everything
+else is read, and so is the joined text of the fields that are (see signature_lines).
 """
 from __future__ import annotations
 
@@ -853,7 +857,54 @@ def _proven(label, body):
     return SIGNATURES[label](raw)
 
 
-NOT_TEXT_SUBPACKETS = frozenset((2, 3, 4, 5, 7, 9, 11, 12, 16, 21, 22, 23, 25, 27, 30, 31, 33, 34, 35, 37, 38, 39))   # times, flags, ids, hashes
+# What a proven signature holds that is random, and that is left out of the reading: only what its structure proves, at the exact
+# length of its kind. Whatever does not parse exactly is read as text (see `signature_lines`). The shape and the length of a field
+# are checked; that its bytes are random cannot be: a term that is as short as such a field, laid in one, is not found.
+OPENPGP_HASH_SIZE = {1: 16, 2: 20, 3: 20, 8: 32, 9: 48, 10: 64, 11: 28, 12: 32, 14: 64}      # the digest sizes of the hash algorithms
+OPENPGP_SALT_SIZE = {8: 16, 9: 24, 10: 32, 11: 16, 12: 16, 14: 32}                          # the salt of a version 6 signature, by hash
+SUBPACKET_SIZE = {2: 4, 3: 4, 9: 4, 4: 1, 7: 1, 23: 1, 25: 1, 27: 1, 30: 1, 5: 2, 16: 8}      # times, flags and the issuer's key id
+# lists of algorithm numbers: a byte of the list must be a number that is assigned (the private ones, 100 to 110, are letters)
+SUBPACKET_LIST = {11: frozenset(range(0, 14)), 21: frozenset(range(0, 16)), 22: frozenset(range(0, 4)), 34: frozenset(range(0, 4))}
+MPI_COUNT = {1: 1, 2: 1, 3: 1, 17: 2, 19: 2, 22: 2}                                          # RSA, DSA, ECDSA, EdDSA (legacy): MPIs
+FIXED_VALUE = {27: 64, 28: 114}                                                              # Ed25519 and Ed448: bytes of the value
+
+
+def _fingerprint_ok(content):
+    return (len(content) == 21 and content[0] == 4) or (len(content) == 33 and content[0] in (5, 6))
+
+
+def _random_subpacket(kind, content, hash_algo):
+    """True when a subpacket's content is of the exact length (and shape) of a kind whose bytes are random, a time or a flag."""
+    if kind in SUBPACKET_SIZE:
+        return len(content) == SUBPACKET_SIZE[kind]
+    if kind in SUBPACKET_LIST:
+        return 0 < len(content) <= 16 and all(b in SUBPACKET_LIST[kind] for b in content)
+    if kind == 39:                                                  # pairs of (cipher, AEAD mode)
+        return 0 < len(content) <= 32 and len(content) % 2 == 0 and all(c < 14 and a < 4 for c, a in zip(content[::2], content[1::2]))
+    if kind in (33, 35):
+        return _fingerprint_ok(content)
+    if kind == 12:                                                  # class (high bit set), algorithm, fingerprint
+        return len(content) in (22, 34) and bool(content[0] & 0x80)
+    if kind == 31:                                                  # public key algorithm, hash algorithm, digest
+        return len(content) > 2 and OPENPGP_HASH_SIZE.get(content[1]) == len(content) - 2
+    if kind == 37:                                                  # digests, as long as the digest of the signature's hash
+        size = OPENPGP_HASH_SIZE.get(hash_algo)
+        return bool(size) and len(content) % size == 0 and len(content) > 0
+    return False
+
+
+def _mpis(data, count):
+    """True when `data` is exactly `count` MPIs: a bit count, then the bytes that it needs, and nothing after."""
+    pos = 0
+    for _ in range(count):
+        if pos + 2 > len(data):
+            return False
+        bits = int.from_bytes(data[pos:pos + 2], "big")
+        size = (bits + 7) // 8
+        if bits == 0 or pos + 2 + size > len(data):
+            return False
+        pos += 2 + size
+    return pos == len(data)
 
 
 def _subpackets(area):
@@ -874,15 +925,34 @@ def _subpackets(area):
     return found
 
 
+def _value_is_random(body, pos, version):
+    """True when `body[pos + 2:]` (after the two bytes of the hash prefix) is, exactly, the signature value of the algorithm that the
+    body names; for a version 6 packet, a salt of the size of its hash comes first (a version 5 packet is tried both ways)."""
+    algo, hash_algo, rest = body[2], body[3], body[pos + 2:]
+    layouts = [rest] if version in (4, 5) else []
+    if version in (5, 6) and rest and rest[0] == OPENPGP_SALT_SIZE.get(hash_algo) and len(rest) >= 1 + rest[0]:
+        layouts.append(rest[1 + rest[0]:])
+    return any((algo in FIXED_VALUE and len(value) == FIXED_VALUE[algo]) or (algo in MPI_COUNT and _mpis(value, MPI_COUNT[algo]))
+               for value in layouts)
+
+
 def _signature_text(body):
-    """-> the fields of one OpenPGP signature that are text (RFC 9580): notations, the signer's user id, the policy URI, a key server, a
-    regular expression, the reason for a revocation, a signature inside a signature, and a kind that is not known. The times, the
-    key ids and fingerprints, the flags and the signature value are not. Raises ValueError for a body that is no signature."""
+    """-> the fields of one OpenPGP signature that are read as text. Left out are only the bytes that its structure proves random, at
+    their exact length: the times, flags, key id and fingerprints of subpackets of those kinds, the hash prefix, a version 6 salt and
+    the signature value. A notation, user id, policy URI, key server, regular expression, reason, key block, a signature inside a
+    signature and a kind not known are read, and so is every subpacket that is not of the length of its kind and whatever stands after
+    or in place of the signature value. A version 3 packet is read whole (ValueError) unless it parses exactly. Raises ValueError for a
+    body that is no signature, or has a part that does not fit."""
     version = body[0] if body else 0
     if version == 3:
+        # version, 5, type, time (4), key id (8), algorithm, hash algorithm, hash prefix (2), then the MPIs of the value: nothing else
+        if len(body) < 19 or body[1] != 5 or body[15] not in MPI_COUNT or not _mpis(body[19:], MPI_COUNT[body[15]]):
+            raise ValueError("a version 3 packet that does not parse")
         return []
     if version not in (4, 5, 6):
         raise ValueError("no known version")
+    if len(body) < 4:
+        raise ValueError("no signature")
     width, pos, fields = (2 if version == 4 else 4), 4, []
     for _area in ("hashed", "unhashed"):
         size = int.from_bytes(body[pos:pos + width], "big")
@@ -898,11 +968,13 @@ def _signature_text(body):
                 fields += _signature_text(content)
             elif kind == 29:
                 fields.append(content[1:])
-            elif kind not in NOT_TEXT_SUBPACKETS:
+            elif not _random_subpacket(kind, content, body[3]):
                 fields.append(content)
         pos += width + size
     if len(body) < pos + 2:
         raise ValueError("no signature value")
+    if not _value_is_random(body, pos, version):
+        fields.append(body[pos:])                      # no exact value of a known algorithm: all that stands there is read
     return fields
 
 
@@ -915,12 +987,74 @@ def _pgp_text(raw):
     return fields
 
 
+def _strings(data, count=None):
+    """-> the SSH strings (four bytes of size, then the bytes) that `data` is, exactly; None when it is not that."""
+    found, pos = [], 0
+    while pos < len(data):
+        if pos + 4 > len(data):
+            return None
+        size = int.from_bytes(data[pos:pos + 4], "big")
+        if pos + 4 + size > len(data):
+            return None
+        found.append(data[pos + 4:pos + 4 + size])
+        pos += 4 + size
+    return found if count is None or len(found) == count else None
+
+
+OPENSSH = b"@".join((b"", b"openssh.com"))               # the ending of the names of the key types of a security key (written in parts: it is no address)
+CURVE_POINT = {b"nistp256": 65, b"nistp384": 97, b"nistp521": 133}
+
+
+def _ssh_key_text(blob):
+    """-> the fields of an SSH public key that are text, when it is a plain public key of a known type that parses exactly (its numbers
+    are left out); None for a certificate, an unknown type or bytes that do not parse: those are read whole."""
+    parts = _strings(blob)
+    if not parts:
+        return None
+    kind, rest = parts[0], parts[1:]
+    if kind == b"ssh-ed25519" and len(rest) == 1 and len(rest[0]) == 32:
+        return [kind]
+    if kind == b"ssh-rsa" and len(rest) == 2:
+        return [kind]
+    if kind == b"ssh-dss" and len(rest) == 4:
+        return [kind]
+    if kind.startswith(b"ecdsa-sha2-") and len(rest) == 2 and rest[0] == kind[11:] and len(rest[1]) == CURVE_POINT.get(rest[0], -1):
+        return [kind, rest[0]]
+    if kind == b"sk-ssh-ed25519" + OPENSSH and len(rest) == 2 and len(rest[0]) == 32:
+        return [kind, rest[1]]
+    if kind == b"sk-ecdsa-sha2-nistp256" + OPENSSH and len(rest) == 3 and rest[0] == b"nistp256" and len(rest[1]) == 65:
+        return [kind, rest[0], rest[2]]
+    return None
+
+
+def _ssh_signature_text(blob):
+    """-> the fields of an SSH signature blob that are text (the name of its algorithm) when its value parses exactly; None else."""
+    parts = _strings(blob, 2)
+    if not parts:
+        return None
+    name, value = parts
+    if name == b"ssh-ed25519" and len(value) == 64:
+        return [name]
+    if name in (b"rsa-sha2-256", b"rsa-sha2-512", b"ssh-rsa") and value:
+        return [name]
+    if name.startswith(b"ecdsa-sha2-") and _strings(value, 2):
+        return [name]
+    return None
+
+
 def _ssh_text(raw):
-    """-> the fields of an SSH signature that are text: the namespace, the reserved field and the name of the hash. Not the key and not the value."""
+    """-> the fields of an SSH signature that are text: the namespace, the reserved field and the name of the hash; the key too and the
+    signature blob unless they parse exactly (a plain public key of a known type, a signature of a known algorithm), and then only
+    their names. A certificate is read whole. Not the numbers of the key and not the value."""
     fields, pos = [], 10
     for number in range(5):
         size = int.from_bytes(raw[pos:pos + 4], "big")
-        fields.append(raw[pos + 4:pos + 4 + size] if number in (1, 2, 3) else b"")
+        field = raw[pos + 4:pos + 4 + size]
+        if number in (1, 2, 3):
+            fields.append(field)
+        elif number in (0, 4):
+            kept = (_ssh_key_text if number == 0 else _ssh_signature_text)(field)
+            fields += [field] if kept is None else kept
         pos += 4 + size
     return [f for f in fields if f]
 
@@ -931,9 +1065,12 @@ SIGNATURE_TEXT = {"PGP SIGNATURE": _pgp_text, "PGP MESSAGE": _pgp_text, "SSH SIG
 def signature_lines(lines):
     """-> the lines that stand for a signature header's value. Every line as it stands, and the bytes that its base64 holds. Only the
     base64 lines and the checksum of a PROVEN signature are left out as they stand: random letters match a short rule by chance,
-    and nobody wrote them. Of a proven OpenPGP or SSH signature only the fields that are text are read besides (see `_signature_text`):
-    its key ids, times and signature value are random bytes, and a term in them is nobody's. A signature whose fields do not parse is
-    read whole, as before. Whatever is not proven is matched both ways."""
+    and nobody wrote them. Of a proven OpenPGP or SSH signature the bytes are read as text except those that the structure proves
+    random at their exact length (see `_signature_text` and `_ssh_text`): the signature value, the hash prefix, a salt, and a time, a
+    flag, a key id or a fingerprint of the length of its kind. Whatever does not parse exactly, or is not of that length, is read.
+    The fields that are read are matched one by one, and joined (also with a zero byte after them, which makes them read as wide
+    characters too), so that a term split over two fields is found. A signature whose fields do not parse is read whole, as before.
+    Whatever is not proven is matched both ways."""
     m = ARMOR.fullmatch(lines[0]) if lines else None
     end = lines.index(f"-----END {m.group(1)}-----") if m and f"-----END {m.group(1)}-----" in lines else 0
     start = 1
@@ -947,6 +1084,8 @@ def signature_lines(lines):
         except (ValueError, IndexError):
             pass                                  # fields that do not parse: the whole of the bytes is read as text, as before
     kept = lines[:start] + lines[end:] if proven else lines
+    if proven and pieces and m.group(1) in SIGNATURE_TEXT:
+        pieces = pieces + [b"".join(pieces), b"".join(pieces) + b"\0"]       # a term may stand over two fields; a wide one without a zero byte
     held = [t for piece in pieces for _label, text in texts(piece) for t in text.splitlines()]
     return kept + [""] + held
 

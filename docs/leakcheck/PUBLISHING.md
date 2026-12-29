@@ -44,7 +44,8 @@ commit adds and a later commit removes is not in the net difference, and once it
   A commit with no parent is read whole. No patch is parsed: the entries come from `git diff-tree --raw -z`, the two
   trees' own listings must agree with it, and each file is read by its object id;
 - the whole commit object: every header (author and committer names and addresses, a merged tag's text, a signature's
-  comment lines and the bytes its base64 holds, the `encoding` header, headers git does not know) and the message,
+  comment lines and the bytes its base64 holds, but not the bytes that a proven signature has as random material at their exact
+  length: its value, hash prefix, salt, times, key ids and fingerprints; see SCAN.md; the `encoding` header, headers git does not know) and the message,
   decoded by the commit's own `encoding` and also without it;
 - annotated tags that point into the range.
 
