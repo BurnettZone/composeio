@@ -41,6 +41,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "bus_publish.h"
 #include "bus_wire_codes.h"
 
 /* One decoded arrival (mirrors R1's CoreValue kinds).  A JSON array/object
@@ -280,6 +281,22 @@ public:
      * serves UART's 252 bytes and classic CAN's 8 without either number being
      * baked into the format ([CXC-CONFIG-BUS-BUDGET]). */
     virtual size_t max_raw_value() const = 0;
+
+    /* Publish one State or Event as the caller describes it (bus_publish.h): an object or any JSON value in `val`,
+     * an event with `evt` and `data`, a retained state with an age limit.  The answer is one of Refused,
+     * NotConnected, ClientDeclined, Handed.  This default is a transport that has no such publish: Refused.  The MQTT
+     * transport answers it when the build sets CXC_BUS_PUBLISH_CAP above zero (bus_mqtt.cpp); the UART and CAN transports do not
+     * define it (python/tests/test_bus_publish_in_chip_code.py). */
+    virtual BusSend publish(const BusPublish&) { return BusSend::Refused; }
+
+    /* The message the broker publishes when this client's connection ends without a clean stop: a retained State,
+     * built now with `client_id` as its source.  Set it before start(), and start() with the same client id, or
+     * start() refuses.  The default is a transport with no will: false. */
+    virtual bool set_will(const char* /*client_id*/, const BusPublish&) { return false; }
+
+    /* How many times the broker connection has been made since start().  A caller that holds retained state
+     * publishes it again when this number rises: after a connect the broker may still hold the will. The default is 0. */
+    virtual uint32_t connect_count() const { return 0; }
 
     /* The longest text, in bytes, that publish_state() carries on this substrate.  A text over it is refused, never
      * cut, so a sender that has a choice of forms asks first: the build and health words of the announcement are 8

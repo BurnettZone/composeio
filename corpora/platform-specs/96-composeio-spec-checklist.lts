@@ -2,14 +2,14 @@
 scope: "ComposeIO's spec checklist: the standing rules a ComposeIO spec change must satisfy, starting with spec 95's rule that a host-side change cites the contract version it implements, then the candidate rules the 2026-11-26 audit of spec 95 derived from the extension points that spec creates."
 audience: "composeux-architect (creates and owns this checklist, ratifies each proposed rule); composeio-expert and gnomon-architect (apply it to host-side changes); the spec-auditor (the list of product checklists, where this checklist is registered by the approver of development procedures)."
 boundary: "IN: one rule per node, each a single checkable sentence with its verify-machine. OUT: the contents of any rule's subject (spec 95 owns them); Gnomon's own checklist, which is not edited here; registering this checklist in the spec-audit procedure, which is not done by this file."
-not-this: "Not all ratified. As of 2026-12-02 (recounted from the `status` line of each node), of the 34 rule nodes (CXC-SCL-* with a rule, excluding the placement note CXC-SCL-PLACEMENT): 1 is decided (CXC-SCL-HOST-CITES-VERSION), 12 are ratified by composeux-architect (CXC-SCL-VOCAB-COPIES-PINNED, CXC-SCL-VOCAB-CLASSES, CXC-SCL-SPLIT-KEEPS-ORIGINALS, CXC-SCL-EDGES-WITH-MULTIPLICITY, CXC-SCL-ID-COLLISION-ACROSS-ROOTS, CXC-SCL-COMMIT-CLAIMS-TRUE, CXC-SCL-SELF-SAFE-PROCESS-PATTERNS, CXC-SCL-PUSHED-RANGE-SECRET-GATE, CXC-SCL-RELEASE-GATE-STOP-ON-QUEUE-EVIDENCE, CXC-SCL-COMPOSEBUS-GNOMON-REQUIRED-CONSUMER, and on 2026-12-02 the two CXC-SCL-NEUTRALITY-* rules) and 21 are still proposed (the CXC-SCL-* rules of sections 3 up to CXC-SCL-COMPOSEBUS-PIN-MATCHES-TREE, none of them yet ratified). Not a claim that any rule has been applied or run: every verify-machine is a check to write, not a result, and each ratified rule still carries evidence: EMPTY."
+not-this: "Not all ratified. As of 2026-12-28 (recounted from the `status` line of each node), of the 37 rule nodes (counted by script on 2026-12-28) (CXC-SCL-* with a rule, excluding the placement note CXC-SCL-PLACEMENT): 2 are decided (CXC-SCL-HOST-CITES-VERSION and CXC-SCL-DELIVERY-SEMANTICS-PRIOR-ART), 12 are ratified by composeux-architect (CXC-SCL-VOCAB-COPIES-PINNED, CXC-SCL-VOCAB-CLASSES, CXC-SCL-SPLIT-KEEPS-ORIGINALS, CXC-SCL-EDGES-WITH-MULTIPLICITY, CXC-SCL-ID-COLLISION-ACROSS-ROOTS, CXC-SCL-COMMIT-CLAIMS-TRUE, CXC-SCL-SELF-SAFE-PROCESS-PATTERNS, CXC-SCL-PUSHED-RANGE-SECRET-GATE, CXC-SCL-RELEASE-GATE-STOP-ON-QUEUE-EVIDENCE, CXC-SCL-COMPOSEBUS-GNOMON-REQUIRED-CONSUMER, and on 2026-12-02 the two CXC-SCL-NEUTRALITY-* rules) and 23 are still proposed (the CXC-SCL-* rules of sections 3 up to CXC-SCL-COMPOSEBUS-PIN-MATCHES-TREE, CXC-SCL-COMMAND-NAMESPACE-DECLARED and CXC-SCL-DELIVERY-PRIOR-ART-USE, none of them yet ratified). Not a claim that any rule has been applied or run: every verify-machine is a check to write, not a result, and each ratified rule still carries evidence: EMPTY."
 depends-on: [95-plugin-contract.lts]
 domain: plt.cux
 confidentiality: public
 artifact-readiness: design-review
 status: draft
 created: 2026-11-26
-updated: 2026-12-02
+updated: 2026-12-28
 ---
 # ComposeIO Spec Checklist — standing rules for ComposeIO spec changes [SPEC:CXC-SPEC-CHECKLIST]
 
@@ -444,6 +444,29 @@ updated: 2026-12-02
 - part-of: [SPEC:CXC-SPEC-CHECKLIST]
 - see-also: [CXC-SCL-NEUTRALITY-OFF-UNLESS-ASKED]
 
+## Rule: A spec that sets delivery semantics carries a short prior-art node on how CAN, DDS and MQTT handle the same question [CXC-SCL-DELIVERY-SEMANTICS-PRIOR-ART]
+
+- rule: A spec that sets delivery semantics (anything that fixes what a subscriber, receiver or late joiner receives: its ordering, duplicates, retention, replay or acknowledgement) carries a short prior-art node on how CAN, DDS and MQTT handle the same question.
+- source: the project owner's instruction of 2026-12-28 to add this item to the spec checklist.
+- verify-machine: a reviewer checks that the spec has a prior-art node and that it covers CAN, DDS and MQTT; a spec that sets delivery semantics with no such node, or with a node that leaves one of the three out, fails the review.
+- status: decided
+- status-detail: decided: the project owner's instruction of 2026-12-28
+- provenance: david-ruling: the project owner's instruction of 2026-12-28; rule text composed by factlattice-editor (Sonnet) from composeux-architect's brief
+- part-of: [SPEC:CXC-SPEC-CHECKLIST]
+
+## Rule: The delivery prior-art node is written before the design, names its sources, is compared with the design and is cited by the delivery requirement [CXC-SCL-DELIVERY-PRIOR-ART-USE]
+
+- rule: The prior-art node that CXC-SCL-DELIVERY-SEMANTICS-PRIOR-ART requires is written before the design; it names a source for each of CAN, DDS and MQTT; the design states where it follows or departs from each, and why; and the delivery requirement cites the node.
+- guidance: CAN: plain CAN has no subscription, so frames are broadcast and receivers filter by identifier; its own request is the remote frame (RTR); sending state periodically is a convention of the higher layers; J1939 adds a request PGN and CANopen adds SDO reads, and of the CANopen PDO transmission types only 252 and 253 are request-driven. DDS: durability (volatile, transient-local, transient, persistent) is set on the writer and the reader, and a topic can carry it too, but a topic's setting takes effect on a writer or reader only when the application copies it (Fast DDS, Creating a DataWriter: the default writer settings come from the publisher, and the topic's settings apply only when asked for); a late reader receives kept samples only when it also asks for durability; for transient and persistent a durability service keeps them, not the writer; the history setting (keep the last n, or keep all) says how many. MQTT: a stored copy is delivered to a new subscriber with the retained flag, and the broker keeps at most one per topic.
+- tell: Two delivery requirements collide, for example one delivery per publish against a later subscriber handed the current value inside the same subscription, and the collision is found only late (spec 106, delivery to a later subscriber). Of the three prior systems only CAN keeps reading the current state (an explicit request) apart from receiving changes; MQTT hands a late joiner the retained value inside the subscription, and DDS does so only when writer and reader both ask for a durability above its default, volatile (OpenDDS developer guide, Quality of Service, which cites the DDS 1.4 section numbers); the model that landed there reads with get_state and streams with subscribe.
+- source: the project owner's instruction of 2026-12-28 to add the prior-art item to the spec checklist, and the spec 106 example above.
+- verify-machine: a reviewer checks that the prior-art node names a source for each of CAN, DDS and MQTT, that the design states where it follows or departs from each, and that the delivery requirement cites the node; a delivery spec missing any of these fails the review. That the node was written before the design is checked from the order of the commits that add them.
+- status: proposed
+- status-detail: proposed by composeux-architect, awaiting ratification
+- provenance: architect-synthesis
+- see-also: [CXC-SCL-DELIVERY-SEMANTICS-PRIOR-ART]
+- part-of: [SPEC:CXC-SPEC-CHECKLIST]
+
 ## Relationships
 
 ### Semantic
@@ -508,8 +531,14 @@ updated: 2026-12-02
 - [SPEC:CXC-SPEC-CHECKLIST] CONTAINS [CXC-SCL-RELEASE-GATE-STOP-ON-QUEUE-EVIDENCE]
 - [SPEC:CXC-SPEC-CHECKLIST] CONTAINS [CXC-SCL-NEUTRALITY-OFF-UNLESS-ASKED]
 - [SPEC:CXC-SPEC-CHECKLIST] CONTAINS [CXC-SCL-NEUTRALITY-OPT-IN-STAYS-HONEST]
+- [CXC-SCL-DELIVERY-SEMANTICS-PRIOR-ART] PART_OF [SPEC:CXC-SPEC-CHECKLIST]
+- [SPEC:CXC-SPEC-CHECKLIST] CONTAINS [CXC-SCL-DELIVERY-SEMANTICS-PRIOR-ART]
+- [CXC-SCL-DELIVERY-PRIOR-ART-USE] PART_OF [SPEC:CXC-SPEC-CHECKLIST]
+- [SPEC:CXC-SPEC-CHECKLIST] CONTAINS [CXC-SCL-DELIVERY-PRIOR-ART-USE]
 
 ---
+
+**Version**: 0.6 — 2026-12-28, one rule decided (CXC-SCL-DELIVERY-SEMANTICS-PRIOR-ART), the project owner's instruction of 2026-12-28, and one rule proposed (CXC-SCL-DELIVERY-PRIOR-ART-USE) for how that node is written, sourced, compared and cited; the rule counts were recounted by script over the status lines on 2026-12-28: 37 rule nodes, 2 decided, 12 ratified, 23 proposed.
 
 **Version**: 0.5 — 2026-12-02, the two neutrality rules ratified by composeux-architect after two independent reviews; counts now 34 rule nodes: 1 decided, 12 ratified, 21 proposed.
 
@@ -517,4 +546,4 @@ updated: 2026-12-02
 **Version**: 0.3 — 2026-12-02, two rules proposed (CXC-SCL-NEUTRALITY-OFF-UNLESS-ASKED, CXC-SCL-NEUTRALITY-OPT-IN-STAYS-HONEST) by defect-investigator from the g14 neutrality-gate investigation; awaiting ratification by composeux-architect. 
 **Version**: 0.2 — 2026-11-27, nine rules added (composed by factlattice-editor from composeux-architect's narrative of the 2026-11-27 specs move) and ratified by composeux-architect the same day; evidence EMPTY for each until a tool enforces it: vocabulary copies pinned, vocabulary classes, split keeps originals, edges with multiplicity, id collision across roots, commit claims true, self-safe process patterns, pushed range as the secret gate, release gate stops on queue evidence.
 **Version**: 0.1 — 2026-11-26, created by factlattice-editor at the composeux-architect's request, because spec 95's `CXC-PC-STANDING-HOST-CITES-VERSION` says the architect creates ComposeIO's spec checklist before the build.
-**Status**: Draft. As of 2026-12-02: 1 rule decided (CXC-SCL-HOST-CITES-VERSION), 12 rules ratified (the nine added in version 0.2, CXC-SCL-VOCAB-COPIES-PINNED through CXC-SCL-RELEASE-GATE-STOP-ON-QUEUE-EVIDENCE, CXC-SCL-COMPOSEBUS-GNOMON-REQUIRED-CONSUMER, and the two CXC-SCL-NEUTRALITY-* rules, ratified 2026-12-02) and 21 rules proposed until composeux-architect ratifies them (the other CXC-SCL-* rules). Registering this checklist in the spec-audit procedure is NOT done by this file.
+**Status**: Draft. As of 2026-12-28: 2 rules decided (CXC-SCL-HOST-CITES-VERSION and CXC-SCL-DELIVERY-SEMANTICS-PRIOR-ART, the latter the project owner's instruction of 2026-12-28), 12 rules ratified (the nine added in version 0.2, CXC-SCL-VOCAB-COPIES-PINNED through CXC-SCL-RELEASE-GATE-STOP-ON-QUEUE-EVIDENCE, CXC-SCL-COMPOSEBUS-GNOMON-REQUIRED-CONSUMER, and the two CXC-SCL-NEUTRALITY-* rules, ratified 2026-12-02) and 23 rules proposed until composeux-architect ratifies them (the other CXC-SCL-* rules, including CXC-SCL-DELIVERY-PRIOR-ART-USE). Registering this checklist in the spec-audit procedure is NOT done by this file.

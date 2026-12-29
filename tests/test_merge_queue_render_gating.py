@@ -41,6 +41,13 @@ pytestmark = pytest.mark.skipif(not (BASH and GIT), reason="bash and git are nee
 
 RUNNER = ["self-hosted", "macOS", "composeio-private-vocab"]
 ON_GROUP = "github.event_name == 'merge_group'"
+# The required `macos` job: GitHub's macos-15 unless the repository variable QUEUE_MACOS_RUNNER is `self-hosted`, and then, on a
+# merge group only, a self-hosted runner (the labels python/tests/test_queue_mac_runner_is_guarded.py guards). On a pull request
+# with the variable at `self-hosted` the job does not run.
+MAC_ON = "github.event_name == 'merge_group' && vars.QUEUE_MACOS_RUNNER == 'self-hosted'"
+MAC_RUNS_ON = "${{ " + MAC_ON + """ && fromJSON('["self-hosted", "macOS", "ARM64", "composeio-queue-mac"]') || 'macos-15' }}"""
+MAC_IF = "github.event_name == 'merge_group' || vars.QUEUE_MACOS_RUNNER != 'self-hosted'"
+MAC_CONCURRENCY = {"group": "${{ " + MAC_ON + " && 'composeio-queue-mac' || format('macos-{0}', github.run_id) }}", "cancel-in-progress": False}
 ON_PR = "github.event_name == 'pull_request'"
 EVENT_HEAD = "${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}"
 BASE = "${{ github.event.merge_group.base_sha }}"
@@ -141,7 +148,7 @@ HOSTED = {
         "sudo apt-get update", f"{APT} lsof libegl1 libgl1 libexpat1 zlib1g mosquitto", "sudo systemctl disable --now mosquitto",
         *RENDER_INSTALL, suite("python", "tests --ignore=tests/render"), "RT/venv/bin/pip install --quiet aiohttp>=3.9",
         "RT/venv/bin/python -m pytest -q -rfEs -p no:cacheprovider tests/test_listen_on_this_machine.py"]},
-    "macos": {"runs-on": "macos-15", "env": {**NO_BYTECODE, **HEADLESS},
+    "macos": {"runs-on": MAC_RUNS_ON, "env": {**NO_BYTECODE, **HEADLESS},
               "logs": {**some_passed("python", "macos"), **some_passed("plugins", "macos")}, "commands": [
         "brew install --quiet python@3.13 mosquitto", "python3.13 -m venv RT/venv", *RENDER_INSTALL[1:],
         "RT/venv/bin/pip install --quiet -r python/compose_plugins/tests/requirements.txt psutil", "RT/venv/bin/pip install --quiet paho-mqtt==1.6.1",
@@ -161,6 +168,7 @@ MINUTES = {"macos": 90}
 NO_HISTORY = {"merge-gate", "plugins", "composebus-pythons"}  # these check out one commit; the others take the whole history
 GATE_VAR = {k: k.split("-")[0].upper() for k in HOSTED}  # the variable the gate's `decide` step reads for each test job
 STEP_ENV["merge-gate", "decide"] = {"EVENT": "${{ github.event_name }}", **{GATE_VAR[k]: f"${{{{ needs.{k}.result }}}}" for k in HOSTED},
+                                    "MACOS_RUNNER": "${{ vars.QUEUE_MACOS_RUNNER }}",
                                     "LEAK": "${{ needs.leakcheck.result }}", "TEXT_SAME": "${{ steps.text.outputs.same }}"}
 
 
@@ -195,8 +203,17 @@ EVENTS = ["pull_request", "merge_group", "pull_request_target", "push", "workflo
 RESULTS = ["success", "failure", "cancelled", "skipped", ""]
 TEXTS = ["true", "false", "unreadable", "not-scanned", ""]
 JOBS = len(HOSTED)
-FIELDS = [EVENTS, *[RESULTS] * (JOBS + 1), TEXTS]  # event; the test jobs and leakcheck; text
-ALLOWED = ({("pull_request", *["success"] * JOBS, "skipped", t) for t in TEXTS} | {("merge_group", *["success"] * (JOBS + 1), "true")})
+MODES = ["", "hosted", "self-hosted", "Self-Hosted", "other"]  # QUEUE_MACOS_RUNNER: only `self-hosted` (any case) is self-hosted
+FIELDS = [EVENTS, *[RESULTS] * (JOBS + 1), TEXTS, MODES]  # event; the test jobs and leakcheck; text; the variable
+MODE_AT = len(FIELDS) - 1
+# `leakcheck` is skipped by design on a pull request. `macos` must succeed there too, unless the variable says `self-hosted`:
+# then the job does not run on a pull request and the gate wants exactly `skipped`. On a merge group both modes want `success`.
+def pr_results(mode):
+    return tuple("skipped" if k == "macos" and mode.lower() == "self-hosted" else "success" for k in HOSTED)
+
+
+ALLOWED = ({("pull_request", *pr_results(m), "skipped", t, m) for t in TEXTS for m in MODES}
+           | {("merge_group", *["success"] * (JOBS + 1), "true", m) for m in MODES})
 
 
 def others(start, at):
@@ -204,25 +221,80 @@ def others(start, at):
     return itertools.product(*(FIELDS[k] if k in at else [start[k]] for k in range(len(FIELDS))))
 
 
-# What differs from an allowed combination in at most two places, and, on both events, every one or two results that are not
-# `success` with all the others `success`.
-STARTS = [*ALLOWED, *((e, *["success"] * (JOBS + 1), "true") for e in ("pull_request", "merge_group"))]
-GRID = tuple(sorted({c for a in STARTS for at in itertools.combinations(range(len(FIELDS)), 2) for c in others(a, at)}))
+# Each combination runs in a subshell of its own, and the whole grid again for every planted fault that changes the step, so the
+# grid is what the verdict can tell apart, not every pair of fields. `decide` reads `MACOS_RUNNER` in one place (the value `macos`
+# must have on a pull request), `TEXT_SAME` on a merge group only, and `EVENT` in a `case` whose other arm reads nothing. So:
+#   a. on both events, in BOTH modes, every one or two results that are not `success`, all the others `success`;
+#   b. every one place changed, any value, from each of the three combinations next to the allowed ones (the allowed one of
+#      a pull request, the same with `leakcheck` at `success`, and the allowed one of a merge group), in both modes;
+#   c. two places changed, one of them the event, the text or a result, in `hosted` mode, and in `self-hosted` mode when one of the
+#      two is `macos` or the event (the only places the mode makes a difference to): the event only to the other gate event (any
+#      other event reaches the arm that reads nothing, which one place changed already shows), the text on a merge group only
+#      (a pull request does not read it, which one place changed shows);
+#   d. every value of the mode against every one other place, from each of those three in both modes (the allowed combinations
+#      of a pull request with another spelling of `self-hosted` are among them).
+MAIN = ("hosted", "self-hosted")
+GATE_EVENTS = ("pull_request", "merge_group")
+TEXT_AT, MACOS_AT = MODE_AT - 1, 1 + list(HOSTED).index("macos")
+RESULT_AT = range(1, TEXT_AT)
+STARTS = [a for m in MAIN for a in (("pull_request", *pr_results(m), "skipped", "true", m),
+                                   ("pull_request", *["success"] * (JOBS + 1), "true", m),
+                                   ("merge_group", *["success"] * (JOBS + 1), "true", m))]
 
 
-@functools.lru_cache(maxsize=None)
-def passing(decide):
-    """-> the set of combinations of GRID for which the `decide` step exits 0. Each runs in its own `set -e` subshell of one bash."""
-    driver = (f"while IFS='|' read -r EVENT {' '.join(GATE_VAR.values())} LEAK TEXT_SAME; do\n"
+def near(starts, at, event_only=False, text_on_group_only=False):
+    for a in starts:
+        for c in others(a, at):
+            if (event_only and c[0] not in GATE_EVENTS) or (text_on_group_only and a[0] != "merge_group"):
+                continue
+            yield c
+
+
+GRID = {c for a in STARTS for k in range(len(FIELDS)) for c in others(a, (k,))}  # b
+for m in MAIN:
+    for k in RESULT_AT:  # c
+        if m == "hosted" or k == MACOS_AT:
+            GRID.update(near([a for a in STARTS if a[MODE_AT] == m], (0, k), event_only=True))
+        if m == "hosted":
+            GRID.update(near([a for a in STARTS if a[MODE_AT] == m], (TEXT_AT, k), text_on_group_only=True))
+    GRID.update(near([a for a in STARTS if a[MODE_AT] == m], (0, TEXT_AT), event_only=True, text_on_group_only=False))
+GRID |= {c for a in STARTS for k in range(MODE_AT) for c in others(a, (k, MODE_AT))
+         if k != 0 or c[0] in GATE_EVENTS}  # d
+GRID |= {(e, *r, "true", m) for e in GATE_EVENTS for r in itertools.product(RESULTS, repeat=JOBS + 1)
+         if 1 <= len(r) - r.count("success") <= 2 for m in MAIN}  # a
+GRID = tuple(sorted(GRID))
+
+
+SLICES = 20  # GRID is run in this many interleaved slices (every SLICES-th combination), so that each slice samples all of it
+
+
+def run_decide(decide, combinations):
+    """-> the codes of the `decide` step, one per combination, each in its own `set -e` subshell of one bash."""
+    driver = (f"while IFS='|' read -r EVENT {' '.join(GATE_VAR.values())} LEAK TEXT_SAME MACOS_RUNNER; do\n"
               '  ( set -e; . "$STEP" ) >/dev/null 2>&1\n  echo $?\ndone\n')
     with tempfile.TemporaryDirectory() as d:
         f = pathlib.Path(d, "decide.sh")
         f.write_text(decide, encoding="utf-8")
-        r = subprocess.run([BASH, "-c", driver], input="".join("|".join(c) + "\n" for c in GRID), cwd=d,
+        r = subprocess.run([BASH, "-c", driver], input="".join("|".join(c) + "\n" for c in combinations), cwd=d,
                            env=clean_env(d, STEP=str(f)), capture_output=True, text=True, timeout=300)
     codes = r.stdout.split()
-    assert len(codes) == len(GRID), r.stderr
-    return frozenset(c for c, rc in zip(GRID, codes) if rc == "0")
+    assert len(codes) == len(combinations), r.stderr
+    return codes
+
+
+@functools.lru_cache(maxsize=None)
+def passing(decide):
+    """-> the set of combinations of GRID for which the `decide` step exits 0. It stops after the first slice that holds a
+    combination whose verdict is not ALLOWED's: that is a violation already, and the set it returns shows it (the combinations of
+    the slices not run are taken as allowed's, so they add no difference). A step that does what ALLOWED says runs all of GRID."""
+    got, judged = set(), set()
+    for k in range(SLICES):
+        part = GRID[k::SLICES]
+        got |= {c for c, rc in zip(part, run_decide(decide, part)) if rc == "0"}
+        judged.update(part)
+        if any((c in got) != (c in ALLOWED) for c in part):
+            return frozenset(got | (ALLOWED - judged))
+    return frozenset(got)
 
 
 # ---- the hosted test jobs -----------------------------------------------------------------------------------------------
@@ -456,8 +528,9 @@ def shape_violations(wf):
     rule(set(wf) <= WORKFLOW_KEYS, f"the workflow sets {sorted(map(str, set(wf) - WORKFLOW_KEYS))}")
     rule(wf.get("concurrency") == CONCURRENCY, f"concurrency is {wf.get('concurrency')}")
     for k, j in wf["jobs"].items():
-        extra = set(j) - JOB_KEYS - ({"continue-on-error"} if k == ADVISORY else set())
+        extra = set(j) - JOB_KEYS - ({"continue-on-error"} if k == ADVISORY else set()) - ({"concurrency"} if k == "macos" else set())
         rule(not extra, f"job {k} sets {sorted(extra)}")
+        rule(j.get("concurrency") == (MAC_CONCURRENCY if k == "macos" else None), f"job {k} concurrency is {j.get('concurrency')}")
         rule(j.get("name") == ("render (x86_64, advisory)" if k == ADVISORY else k), f"job {k} is named {j.get('name')!r}")
         rule(j.get("runs-on") == RUNS_ON.get(k), f"job {k} runs on {j.get('runs-on')}")
         perms = {"contents": "read", **({"pull-requests": "read"} if k == "merge-gate" else {})}
@@ -524,7 +597,8 @@ def violations(text, origin):
     secrets = re.findall(r"secrets\s*[.\[]\s*['\"]?(\w*)", text)
     rule(secrets == ["GITHUB_TOKEN"] and "github.token" not in text, f"secrets read: {secrets}")
     for k in (k for k in HOSTED if k in jobs):  # a job that is missing is reported by the list of jobs above
-        rule("if" not in jobs[k] and not needs(jobs[k]), f"job {k} does not run on both events")
+        rule(jobs[k].get("if") == (MAC_IF if k == "macos" else None) and not needs(jobs[k]),
+             f"job {k} runs if {jobs[k].get('if')!r}" if k == "macos" else f"job {k} does not run on both events")
         out += hosted_job_faults(k, jobs[k])
     out += own_step_faults(jobs)
     pythons = [s.get("with") for s in jobs.get("composebus-pythons", {"steps": []})["steps"] if s.get("uses") == SETUP_PYTHON]
@@ -548,7 +622,7 @@ def violations(text, origin):
 
     got = passing(step(gate, "decide").get("run", "exit 1"))
     rule(got == ALLOWED, f"merge-gate's decision: {len(got - ALLOWED)} combination(s) wrongly green, e.g. {sorted(got - ALLOWED)[:2]}; "
-                         f"{len(ALLOWED - got)} wrongly red")
+                         f"{len(ALLOWED - got)} wrongly red (counted over the slices of GRID that were run)")
     out += group_step_faults(step(leak, "group").get("run", "exit 1"))
     out += once(origin, base_step_faults, step(leak, "base").get("run", "exit 1"))
     out += once(origin, fetch_step_faults, step(leak, "fetch").get("run", "exit 1"))
@@ -585,11 +659,21 @@ def test_NEG_a_fault_in_another_workflow_file_is_caught(old, new, must_say):
     assert len(found) == 1 and must_say in found[0], found
 
 
+@pytest.mark.parametrize("decide,wrongly_green,wrongly_red", [("exit 0", len(GRID) - len(ALLOWED), 0), ("exit 1", 0, len(ALLOWED))])
+def test_passing_judges_a_step_that_is_always_green_or_always_red_by_the_whole_of_its_slice(decide, wrongly_green, wrongly_red):
+    """A step that differs from ALLOWED is shown by the first slice, and the combinations of the slices not run count as allowed's."""
+    got = passing(decide)
+    part = GRID[0::SLICES]
+    assert len(got - ALLOWED) == (len([c for c in part if c not in ALLOWED]) if wrongly_green else 0)
+    assert len(ALLOWED - got) == (len([c for c in part if c in ALLOWED]) if wrongly_red else 0)
+    assert got != ALLOWED
+
+
 def test_the_grid_has_every_one_or_two_results_that_are_not_success():
     for event in ("pull_request", "merge_group"):
         results = [r for r in itertools.product(RESULTS, repeat=JOBS + 1) if 1 <= len(r) - r.count("success") <= 2]
         assert len(results) == 4 * (JOBS + 1) + 16 * (JOBS + 1) * JOBS // 2
-        assert {(event, *r, "true") for r in results} <= set(GRID)
+        assert {(event, *r, "true", mode) for r in results for mode in ("hosted", "self-hosted")} <= set(GRID)
 
 
 # (name, text to replace, replacement, what the caught violation must say)
@@ -610,9 +694,15 @@ FAULTS = [
     ("a cancelled limits accepted", '[ "$LIMITS" = success ]', '[[ "$LIMITS" = success || "$LIMITS" = cancelled ]]', "wrongly green"),
     ("a failed limits accepted", '[ "$LIMITS" = success ]', '[ "$LIMITS" != skipped ]', "wrongly green"),
     ("a skipped plugins accepted", '[ "$PLUGINS" = success ]', '[ "$PLUGINS" != failure ]', "wrongly green"),
-    ("macos not read", ' && [ "$MACOS" = success ]', "", "wrongly green"),
-    ("a skipped macos accepted", '[ "$MACOS" = success ]', '[ "$MACOS" != failure ]', "wrongly green"),
-    ("the test jobs not read on merge_group", '[ "$tests" = GREEN ] && [ "$LEAK" = success ]', '[ "$LEAK" = success ]', "wrongly green"),
+    ("macos not read on a pull request", '[ "$MACOS" = "$macos_on_pr" ] && ', "", "wrongly green"),
+    ("macos not read on merge_group", '[ "$MACOS" = success ] && ', "", "wrongly green"),
+    ("a skipped macos accepted on merge_group", '[ "$MACOS" = success ]', '[ "$MACOS" != failure ]', "wrongly green"),
+    ("a macos that ran accepted on a pull request when self-hosted", "macos_on_pr=skipped", "macos_on_pr=success", "wrongly green"),
+    ("a skipped macos accepted on a pull request when hosted", "macos_on_pr=success\n", "macos_on_pr=skipped\n", "wrongly green"),
+    ("any value of the variable reads as self-hosted", '= self-hosted ]; then macos_on_pr', '!= hosted ]; then macos_on_pr', "wrongly green"),
+    ("the variable is read case-sensitively", '| tr A-Z a-z)', ')', "wrongly green"),
+    ("the gate reads another variable", "MACOS_RUNNER: ${{ vars.QUEUE_MACOS_RUNNER }}", "MACOS_RUNNER: ${{ vars.OTHER }}", "merge-gate/decide env"),
+    ("the test jobs not read on merge_group", '[ "$tests" = GREEN ] && [ "$MACOS" = success ] && [ "$LEAK" = success ]', '[ "$MACOS" = success ] && [ "$LEAK" = success ]', "wrongly green"),
     ("any event judged as pull_request", "            pull_request)\n", "            *)\n", "wrongly green"),
     ("the verdict is printed, not returned", '          test "$verdict" = GREEN\n', "", "wrongly green"),
     ("leakcheck dropped from needs", ", leakcheck]", "]", "merge-gate needs"),
@@ -727,9 +817,17 @@ JOB_FAULTS = [
     ("plugins", "it runs one file", "compose_plugins/tests \\\n", "compose_plugins/tests/test_version.py \\\n", "job plugins runs"),
     ("plugins", "its failure reads as success", "    name: plugins\n", "    name: plugins\n    continue-on-error: true\n", "continue-on-error"),
     ("macos", "advisory only", "    name: macos\n", "    name: macos\n    continue-on-error: true\n", "continue-on-error"),
-    ("macos", "it does not run on a merge group", "    name: macos\n", f"    name: macos\n    if: {ON_PR}\n", "job macos does not run on both events"),
-    ("macos", "a label that moves", "runs-on: macos-15", "runs-on: macos-latest", "job macos runs on macos-latest"),
-    ("macos", "a larger runner, which costs money", "runs-on: macos-15", "runs-on: macos-15-xlarge", "job macos runs on macos-15-xlarge"),
+    ("macos", "it does not run on a merge group", f"    if: {MAC_IF}\n", f"    if: {ON_PR}\n", "job macos runs if"),
+    ("macos", "it runs on a pull request in self-hosted mode", f"    if: {MAC_IF}\n", "", "job macos runs if"),
+    ("macos", "it is skipped when hosted", f"    if: {MAC_IF}\n", f"    if: {ON_GROUP}\n", "job macos runs if"),
+    ("macos", "the default is self-hosted", "vars.QUEUE_MACOS_RUNNER != 'self-hosted'\n", "vars.QUEUE_MACOS_RUNNER == 'hosted'\n", "job macos runs if"),
+    ("macos", "a label that moves", "|| 'macos-15' }}", "|| 'macos-latest' }}", "job macos runs on"),
+    ("macos", "a larger runner, which costs money", "|| 'macos-15' }}", "|| 'macos-15-xlarge' }}", "job macos runs on"),
+    ("macos", "the default is self-hosted: unset reads as self-hosted", "vars.QUEUE_MACOS_RUNNER == 'self-hosted' && fromJSON", "vars.QUEUE_MACOS_RUNNER != 'hosted' && fromJSON", "job macos runs on"),
+    ("macos", "a pull request reaches the self-hosted runner", "${{ github.event_name == 'merge_group' && vars.QUEUE_MACOS_RUNNER == 'self-hosted' && fromJSON", "${{ vars.QUEUE_MACOS_RUNNER == 'self-hosted' && fromJSON", "job macos runs on"),
+    ("macos", "no limit to one job at a time on the self-hosted runner", "      group: ${{ github.event_name == 'merge_group' && vars.QUEUE_MACOS_RUNNER == 'self-hosted' && 'composeio-queue-mac' || format('macos-{0}', github.run_id) }}\n", "      group: ${{ format('macos-{0}', github.run_id) }}\n", "job macos concurrency is"),
+    ("macos", "every macos job shares one group, so hosted runs queue behind each other", "|| format('macos-{0}', github.run_id) }}", "|| 'composeio-queue-mac' }}", "job macos concurrency is"),
+    ("macos", "a running queue job is cancelled by the next", "      cancel-in-progress: false\n", "      cancel-in-progress: true\n", "job macos concurrency is"),
     ("macos", "another Python", "python3.13 -m venv", "python3 -m venv", "job macos runs"),
     ("macos", "the newest paho-mqtt", 'install --quiet "paho-mqtt==1.6.1"', 'install --quiet "paho-mqtt"', "job macos runs"),
     ("macos", "the versions are printed, not checked", "raise SystemExit(got != ", "print(got != ", "job macos runs"),

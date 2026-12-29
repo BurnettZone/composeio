@@ -1096,6 +1096,146 @@ if(WAVESHARE_C6)
     return()
 endif()
 
+# The round-S3 board (env:round_s3, cache var ROUND_S3=1): an ESP32-S3 SuperMini class
+# board (4 MB flash, optional PSRAM) with a GC9B72 360x360 ROUND panel over SPI, no touch.
+# A band-tier board like the classic CYD, so it keeps the default 16-scanline kBandHeight.
+#
+# MUST sit ABOVE the "not esp32 -> DSL only" early-return below: this is an esp32s3
+# target that DOES drive glass.
+#
+# Board seam substitutions vs the CYD set:
+#   boards/classic_cyd.cpp + ili9341.cpp -> boards/round_s3_gc9b72.cpp
+#   touch_xpt2046.cpp                    -> (none; this panel has no touch)
+if(ROUND_S3)
+    idf_component_register(
+        SRCS
+            "main.cpp"
+            "asset_reload.cpp"       # [CXC-DEVICE-BASELINE] cap 1: change-notify consumer
+            "asset_reload_bus.cpp"   # [CXC-DEVICE-BASELINE] cap 1: header-based self-select glue
+            "boards/round_s3_gc9b72.cpp"
+            "canvas_esp32.cpp"
+            "led.cpp"
+            "gauge.cpp"
+            "label.cpp"
+            "rectangle.cpp"
+            "circle.cpp"
+            "button.cpp"
+            "placeholder.cpp"
+            "image.cpp"
+            "sprite.cpp"
+            "relay.cpp"
+            "checkbox.cpp"
+            "callout.cpp"
+            "emit_button.cpp"
+            "tab.cpp"
+            "checklist.cpp"
+            "master_detail.cpp"
+            "chat_thread.cpp"
+            "bus_monitor.cpp"
+            "text_wrap.cpp"
+            "scroll_list.cpp"
+            "overlay.cpp"
+            "dialog.cpp"
+            "keyboard.cpp"
+            "coordinate.cpp"
+            "text_input.cpp"
+            "capture_http.cpp"
+            "wifi.cpp"
+            "touch_dispatch.cpp"
+            "yaml_min.cpp"
+            "config_fetch.cpp"
+            "compose_scene.cpp"
+            "dsl.cpp"
+            "dsl_selftest.cpp"
+            "reactive_core_canonical.cpp"
+            # The ComposeBus TRANSPORT SEAM (DP-CIO-6): the app shell
+            # depends on bus_transport.h, never on a substrate.  One
+            # transport is SELECTED per boot (NVS, else the compile-time
+            # default "mqtt") — bus_transport_select.cpp.
+            "bus_mqtt.cpp"
+            "bus_frame.cpp"
+            "bus_uart.cpp"
+            "bus_can.cpp"
+            "bus_transport_select.cpp"
+            # [SPEC:CXC-CONFIG-BUS] config delivered over ComposeBus itself,
+            # so a board with NO IP can be configured.  config_chunk is the
+            # substrate-independent format (sized for classic CAN's 8 bytes,
+            # host-parity-tested by env:native_config_chunk); config_bus is
+            # the leaf's request/reassemble/ack/announce contract;
+            # config_source is the bus/http/cached strategy registry that
+            # makes wifi_init() conditional.
+            "config_chunk.cpp"
+            "config_bus.cpp"
+            "config_source.cpp"
+            # [SPEC:CXC-REPOINT] the repoint binding — bus_binding_core.cpp is PURE
+            # (host-tested in env:native_bus_binding); bus_binding.cpp is its ESP-IDF
+            # sibling.  Linked wherever config_source is, since bus_mqtt/config_fetch
+            # now resolve the active tier through it ([CXC-REPOINT-CLASS-ESP32]).
+            "bus_binding_core.cpp"
+            "bus_binding.cpp"
+            "restart.cpp"
+            # [SPEC:CXC-BOARD-HW] workstream 0.2 — DEVICE SELF-ANNOUNCEMENT.  In the
+            # SHARED app shell, never a board profile, for the same reason restart.cpp
+            # is ([CXC-ER-C19]): the fleet is only as enumerable as the last board
+            # somebody remembered to edit.  announce.cpp names NO substrate — it asks
+            # the BusTransport seam for everything it reports (DP-CIO-6).
+            # build_stamp.cpp is a separate 40-line TU on purpose: it includes the
+            # per-build generated gen/build_stamp.h, so it recompiles on EVERY build,
+            # and confining that to a tiny file is what keeps a never-stale build
+            # fingerprint from costing a main.cpp rebuild each time (see announce.h).
+            # ns_announce.cpp is the OTHER HALF of the announcement and is not
+            # optional beside it: announce.cpp publishes VALUES on `_device/<id>/*`,
+            # namespaces a CAN bridge CANNOT NAME (the wire id is a CRC over the
+            # full name including the device id, so a `_device/*` prefix cannot be
+            # expanded without already knowing every device id — the thing being
+            # discovered).  ns_announce.cpp publishes the NAMES over the one
+            # well-known root every bridge hardcodes, which is what makes those
+            # values reachable over CAN at all ([PLAN G2]).  A board built with
+            # one and not the other announces into a void.
+            "announce.cpp"
+            "freshness.cpp"
+            "freshness_yaml.cpp"
+            "freshness_bus.cpp"
+            "ns_announce.cpp"
+            "build_stamp.cpp"
+        INCLUDE_DIRS
+            "."
+            "../include"
+            "../test"
+            "../../firmware/reactive_core/src"
+        REQUIRES
+            driver
+            esp_wifi
+            esp_netif
+            esp_event
+            esp_hw_support
+            esp_timer
+            nvs_flash
+            esp_http_client
+            esp_http_server
+            mqtt
+    )
+
+    # Board identity prefix -> device_id() == "rs3-<last3 STA MAC hex>".
+    # A CMake definition, never a platformio.ini build_flag: those are
+    # silently dropped for framework=espidf (see the Hosyond branch).
+    # Keep it short: device_id()'s buffer is char[16].
+    target_compile_definitions(${COMPONENT_LIB} PUBLIC CXC_DEVICE_PREFIX="rs3")
+
+    # Wi-Fi: the board supplies the driver's buffer counts (wifi_tune_init_config in the board profile) and joins the
+    # strongest access point of its network name (wifi.cpp).
+    target_compile_definitions(${COMPONENT_LIB} PUBLIC
+        CXC_WIFI_TUNING=1
+        CXC_WIFI_CONNECT_STRONGEST=1)
+
+    # UART transport wiring DEFAULTS (inert unless NVS selects the UART
+    # transport): GPIO43/44, the S3's UART0 pads, unused by the display.
+    target_compile_definitions(${COMPONENT_LIB} PUBLIC
+        CXC_UART_TX_GPIO=43
+        CXC_UART_RX_GPIO=44)
+    return()
+endif()
+
 # [SPEC:CXC-EMBED-REACTIVE] R1 — on a non-Xtensa target (the ESP32-C3
 # RISC-V corpus re-verify, env:esp32c3_dsl_test) only the portable DSL +
 # its conformance harness build; the CYD display/board sources are
