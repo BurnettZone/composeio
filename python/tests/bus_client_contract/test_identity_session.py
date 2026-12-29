@@ -115,7 +115,7 @@ def _composebus_sources(module):
     return {m.namespace: m.source for m in seen if m.namespace.startswith("srcpy/")}
 
 
-NOT_YET_SRC = ("not met in substance (ruling 9): composebus's ComposeIOBus writes the module's "
+NOT_YET_SRC = ("not met in substance: composebus's ComposeIOBus writes the module's "
                "source as `src`, not its client id; the publisher half of the migration is a later "
                "change")
 
@@ -332,7 +332,7 @@ def test_scen_bcc_retained_reassert(wire):
     wire.peers.remove(other)
     wire.broker.stop()
     wire.broker.start()
-    # Meanwhile, while app-1 is away: a second client publishes `ra/c` (ruling 11).
+    # Meanwhile, while app-1 is away, a second client publishes `ra/c` (the scenario's `b`).
     meanwhile = wire.peer()
     meanwhile.publish("ra/c", state("ra/c", "theirs-c", src="other-2"), retain=True)
     wire.proxy.refuse = False
@@ -362,7 +362,7 @@ def test_scen_bcc_lwt(wire):
     monitor = wire.peer(listen="composeio/#")
     node = wire.started("app-1")
     # The receiver is on its own link, straight to the broker, which the cut does not touch: only
-    # the will can tell it that the node died (ruling 7).
+    # the will can tell it that the node died.
     receiver = surface.make_client("watch-1", broker=f"127.0.0.1:{wire.broker.port}")
     wire.clients.append(receiver)
     receiver.start()
