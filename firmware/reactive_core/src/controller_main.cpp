@@ -33,6 +33,9 @@
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
 #include <esp_system.h>          /* esp_restart() for the remote-reload seam */
+#include <esp_task_wdt.h>        /* the relay fail-safe task is watched by the chip's task watchdog */
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <string>
 #include <vector>
 
@@ -254,6 +257,59 @@ static void relaySink(void*, int pin, bool level) {
     digitalWrite(pin, level ? HIGH : LOW);
 }
 
+/* --- Relay fail-safe: the link-loss clock runs in its own task -----------
+ * loop() can sit for seconds in a reconnect or a config fetch, and for good if
+ * something inside it hangs, so the 5-minute clock cannot live there.  loop()
+ * only stamps "the link was up now" (link_seen); this task, which waits on
+ * nothing from the network, compares the stamp with the clock twice a second
+ * and opens every relay when the stamp is link_loss_off_s old.  The two tasks
+ * share the actuator, so every call into it holds g_relay_mx (a few
+ * microseconds: no call under it waits on anything).
+ *
+ * The task is subscribed to the chip's task watchdog (5 s, panic = reset in
+ * this SDK).  If it hangs, or can never get the mutex, the chip resets; a
+ * restart leaves the relays open (start_open_until_new) once the config is
+ * applied, and until then the pins are inputs (what the relay board does with
+ * them is the board's circuit, not this code's). */
+static SemaphoreHandle_t g_relay_mx = nullptr;
+
+struct RelayLock {
+    bool ok;
+    explicit RelayLock(TickType_t wait)
+        : ok(g_relay_mx && xSemaphoreTake(g_relay_mx, wait) == pdTRUE) {}
+    ~RelayLock() { if (ok) xSemaphoreGive(g_relay_mx); }
+};
+
+static void relayFailsafeTask(void*) {
+    esp_task_wdt_add(nullptr);                       /* hang -> chip reset */
+    for (;;) {
+        bool opened = false;
+        {
+            RelayLock lk(pdMS_TO_TICKS(1000));
+            if (lk.ok) {
+                esp_task_wdt_reset();                /* fed only when it ran */
+                opened = g_relay.link_check(millis());
+            }
+        }
+        if (opened)
+            Serial.printf("relay: no broker connection for %d s - every relay "
+                          "opened; only a new speed closes one\n",
+                          g_cfg.relay.link_loss_off_s);
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+}
+
+static void startRelayFailsafe() {
+    static bool started = false;
+    if (started || g_cfg.relay.link_loss_off_s <= 0) return;
+    g_relay_mx = xSemaphoreCreateMutex();
+    if (!g_relay_mx) { Serial.println("relay: fail-safe mutex failed"); return; }
+    started = xTaskCreate(relayFailsafeTask, "relay_failsafe", 4096, nullptr,
+                          2, nullptr) == pdPASS;
+    Serial.println(started ? "relay: fail-safe task running"
+                           : "relay: fail-safe task failed to start");
+}
+
 /* --- DY-SV5F: write the "play track" UART frame -------------------------- */
 static void playTrack(int index) {
     if (index <= 0 || !g_cfg.audio.present || g_cfg.audio.tx_pin < 0) return;
@@ -396,7 +452,11 @@ static void mqttCallback(char* topic, byte* payload, unsigned int length) {
      * the break-before-make sequence (the make completes in loop()'s tick). */
     if (g_relay.present() && strcmp(ns, g_relay.ns()) == 0) {
         const char* val = doc["val"] | "";
-        int fired = g_relay.on_value(val, millis());
+        int fired;
+        {
+            RelayLock lk(portMAX_DELAY);
+            fired = g_relay.on_value(val, millis());
+        }
         if (fired) Serial.printf("relay %s <- '%s' (break %d pins; make in %dms)\n",
                                  g_relay.ns(), val, fired, g_cfg.relay.dead_time_ms);
         else if (*g_relay.last_error())
@@ -496,6 +556,13 @@ static void reconnectMQTT() {
          * on the next boot. */
         static uint32_t s_mqttConnects = 0;
         if (++s_mqttConnects > 1) assetBackstopCheck("reconnect");
+
+        /* the speeds the broker sends right now are its stored copies, not
+         * new speeds (see RelayActuator::link_up) */
+        if (g_relay.present()) {
+            RelayLock lk(portMAX_DELAY);
+            g_relay.link_up(millis());
+        }
     } else {
         Serial.printf("MQTT failed (rc=%d)\n", mqtt.state());
     }
@@ -560,8 +627,9 @@ static void applyConfig() {
             digitalWrite(p, g_cfg.relay.active_high ? LOW : HIGH);  /* open */
         }
         g_relay.set_sink(relaySink, nullptr);
-        g_relay.configure(&g_cfg.relay);
-        g_relay.on_value(g_cfg.relay.default_value.c_str(), millis());
+        g_relay.configure(&g_cfg.relay, millis());
+        g_relay.begin(millis());     /* open; the default is closed only if the rule is off */
+        startRelayFailsafe();
     }
 
     /* S6 audio: the DY-SV5F UART (TX only) + optional BUSY input */
@@ -594,6 +662,12 @@ static void applyConfig() {
                       g_cfg.relay.ns.c_str(), (unsigned)g_cfg.relay.pins.size(),
                       g_cfg.relay.active_high ? "active-HIGH" : "active-LOW",
                       g_cfg.relay.dead_time_ms, g_cfg.relay.default_value.c_str());
+        Serial.printf("Relay fail-safe: open after %d s without the broker "
+                      "(0 = never), %s after a start, stored speed window %d ms\n",
+                      g_cfg.relay.link_loss_off_s,
+                      g_cfg.relay.start_open_until_new
+                          ? "open until a new speed" : "default closed",
+                      g_cfg.relay.retained_settle_ms);
         for (const auto& st : g_cfg.relay.states)
             Serial.printf("  %-8s -> %s\n", st.value.c_str(),
                           st.pin < 0 ? "(all open)"
@@ -691,6 +765,10 @@ void loop() {
 
     if (wifiConnected) {
         if (!mqtt.connected()) reconnectMQTT();
+        if (g_relay.present() && mqtt.connected()) {
+            RelayLock lk(portMAX_DELAY);
+            g_relay.link_seen(millis());      /* the link-loss clock's stamp */
+        }
         mqtt.loop();
     } else if (WiFi.status() == WL_CONNECTED) {
         wifiConnected = true;
@@ -725,7 +803,10 @@ void loop() {
 
     /* OUTPUT: complete any pending break-before-make (energize the target
      * relay once the dead-time has elapsed). */
-    if (g_relay.present()) g_relay.tick(millis());
+    if (g_relay.present()) {
+        RelayLock lk(portMAX_DELAY);
+        g_relay.tick(millis());
+    }
 
     /* PHYSICAL half: sample each ADC at its rate, publish on change. */
     const uint32_t now = millis();
