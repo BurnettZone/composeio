@@ -6,6 +6,9 @@
         --exceptions FILE            exact path, blob id and reason of each file that a person has read (may be empty)
         --scoped-exceptions FILE     the same format, but only the rules whose name starts with --scoped-rule-prefix skip that content
         --scoped-rule-prefix TEXT    the name prefix of the rules a scoped exception is for (default: structural-)
+        --line-exceptions FILE       exact path, SHA-256 of one exact line (its text without the line end) and reason: in THAT file, and only
+                                     in a line with exactly that text, no rule reads the line; every other line of the file, and the same
+                                     line in any other file, are read as before
         --report FILE                the result as JSON: counts, findings (place and rule, never text), refusals
         --text FILE                  a text that is published with the change (a title and a description), repeatable
         --held-paths-file NAME       a file at the top of each tree that lists paths which must not be published;
@@ -156,6 +159,26 @@ def load_exceptions(path):
     return found, problems
 
 
+def load_line_exceptions(path):
+    """-> ({path bytes: {SHA-256 hex of one exact line: reason}}, problems).  A named line is read by no rule: whoever writes a row has read the line."""
+    if path is None:
+        return {}, []
+    try:
+        text = pathlib.Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        return {}, [f"line exceptions file: cannot be read as UTF-8 text ({type(e).__name__})"]
+    found, problems = {}, []
+    for n, raw in enumerate(text.splitlines(), 1):
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        parts = [p.strip() for p in raw.split("\t")]
+        if len(parts) != 3 or not all(parts) or not re.fullmatch(r"[0-9a-f]{64}", parts[1]):
+            problems.append(f"line exceptions file: line {n}: expected path, the SHA-256 of one line (64 lower-case hex digits) and reason, separated by tabs")
+        else:
+            found.setdefault(parts[0].encode("utf-8", errors="surrogateescape"), {})[parts[1]] = parts[2]
+    return found, problems
+
+
 # ---- matching ---------------------------------------------------------------------------------------------------------------------
 
 def match(rules, numbered):
@@ -195,8 +218,9 @@ def _say(*labels):
 class Content:
     """What one object's bytes hold: every reading of them and of what is packed in them, the kinds met, what was unreadable."""
 
-    def __init__(self, rules, budget):
+    def __init__(self, rules, budget, skip=frozenset()):
         self.rules, self.budget = rules, budget
+        self.skip = skip                             # the SHA-256 of each line that no rule reads (a line exception)
         self.hits, self.kinds, self.problems = [], [], []
 
     def read(self, data, depth=0, label=""):
@@ -207,10 +231,27 @@ class Content:
             self.problems.append(_say(label, str(e)))
         self.kinds.append(kind or "refused")
         for reading, text in READ.texts(READ.without_pixels(data) if kind == "png" else data):
-            for view, numbered in text_views(text.splitlines()):
-                self.hits += [(n, rule, _say(label, reading, view)) for n, rule in match(self.rules, numbered)]
+            lines = text.splitlines()
+            skipped = self._skipped(lines)
+            for view, numbered in text_views(lines):
+                self.hits += [(n, rule, _say(label, reading, view)) for n, rule in self._match(numbered, skipped, view)]
         if kind:
             self._members(data, kind, depth, label)
+
+    def _skipped(self, lines):
+        """-> the numbers of the lines whose exact text a line exception names."""
+        if not self.skip:
+            return set()
+        return {n for n, line in enumerate(lines, 1) if hashlib.sha256(line.encode("utf-8", errors="surrogatepass")).hexdigest() in self.skip}
+
+    def _match(self, numbered, skipped, view):
+        """-> match(), except that no rule reads a line that a line exception names (nor the text that a view joins to it)."""
+        if not skipped:
+            return match(self.rules, numbered)
+        joined = view.startswith("joined")
+        named = [(n, t) for n, t in numbered if n in skipped or (joined and n + 1 in skipped)]
+        rest = [(n, t) for n, t in numbered if (n, t) not in named]
+        return match(self.rules, rest)
 
     def _members(self, data, kind, depth, label):
         try:
@@ -233,6 +274,7 @@ class Options:
     def __init__(self, **given):
         self.exceptions, self.allowed, self.held, self.noted = {}, set(), None, []
         self.scoped_exceptions, self.scoped_prefix = {}, "structural-"
+        self.line_exceptions = {}                    # {path bytes: {SHA-256 of one exact line: reason}}
         self.max_commits, self.budget, self.batch_bytes = MAX_COMMITS, None, READ.BATCH_BYTES
         for key, value in given.items():
             if not hasattr(self, key):
@@ -253,6 +295,7 @@ class Scan:
         self.entries, self.commits, self.parents = [], [], {}
         self.found = collections.defaultdict(list)       # subject -> [(place, rule)]; a subject is ("commit", id), ("blob", id) ...
         self.refusals, self.kinds, self.noted, self.used, self.scoped_used = [], collections.Counter(), {}, [], []
+        self.line_used = []
         self.read_bytes, self.files, self.labels, self.held_files = 0, 0, [], {}
         self.commits_read, self.base_held = 0, set()
 
@@ -390,7 +433,7 @@ class Scan:
                 self.found[("path", n)].append((view, rule))
 
     def _blobs(self):
-        wanted, excepted, narrow = {}, set(), {}
+        wanted, excepted, narrow, lined = {}, set(), {}, {}
         for _c, _a, n, mode, oid in self.entries:
             if mode == READ.SUBMODULE_MODE:
                 continue
@@ -399,19 +442,26 @@ class Scan:
                 excepted.add((n, oid))
             elif key in self.opt.scoped_exceptions:
                 narrow.setdefault(oid, set()).add(n)
+            elif key[0] in self.opt.line_exceptions:
+                lined.setdefault(oid, []).append((n, frozenset(self.opt.line_exceptions[key[0]])))
             else:
                 wanted.setdefault(oid, n)
         # a blob that any other entry reads in full is read by every rule: a scoped exception never narrows what that entry needs
-        narrow = {oid: ns for oid, ns in narrow.items() if oid not in wanted}
+        # (a path with a line exception needs every rule on every line but the named one, so it counts here too)
+        lined = {oid: items for oid, items in lined.items() if oid not in wanted}
+        narrow = {oid: ns for oid, ns in narrow.items() if oid not in wanted and oid not in lined}
+        # a blob that is also at a path without a line exception is read in full; a blob at two listed paths skips only the lines both name
+        skip = {oid: frozenset.intersection(*(h for _n, h in items)) for oid, items in lined.items()}
+        self.line_used = sorted((n, oid) for oid, items in lined.items() for n, _h in items)
         self.used, came = sorted(excepted), set()
         self.scoped_used = sorted((n, oid) for oid, ns in narrow.items() for n in ns)
-        first = {**{oid: min(ns) for oid, ns in narrow.items()}, **wanted}
+        first = {**{oid: min(ns) for oid, ns in narrow.items()}, **{oid: min(n for n, _h in items) for oid, items in lined.items()}, **wanted}
         reduced = [r for r in self.rules if not r.name.startswith(self.opt.scoped_prefix)]
         for oid, kind, data in READ.objects(self.git, list(first), self.opt.batch_bytes):
             came.add(oid)
             if kind != "blob":
                 raise Refused(f"object {oid[:12]} is listed as a file and is not one")
-            content = Content(self.rules if oid in wanted else reduced, self.budget)
+            content = Content(self.rules if oid in wanted or oid in lined else reduced, self.budget, skip.get(oid, frozenset()))
             content.read(self._write(data, f"path #{first[oid]} {shown(self, first[oid])}"))
             self.kinds.update(content.kinds)
             self.found[("blob", oid)] = [(f"{n}" + (f" ({label})" if label else ""), rule) for n, rule, label in content.hits]
@@ -490,6 +540,7 @@ def result(scan):
             "objects": list(scan.labels),
             "exceptions_used": [f"path #{n} {shown(scan, n)}" for n, _oid in scan.used],
             "scoped_exceptions_used": [f"path #{n} {shown(scan, n)}" for n, _oid in scan.scoped_used],
+            "line_exceptions_used": [f"path #{n} {shown(scan, n)}" for n, _oid in scan.line_used],
             "noted_paths": {p.decode("utf-8", errors="replace"): [c[:12] if c else "the difference" for c in cs] for p, cs in scan.noted.items()}}
 
 
@@ -522,6 +573,7 @@ def arguments(argv):
     ap.add_argument("--exceptions")
     ap.add_argument("--scoped-exceptions")
     ap.add_argument("--scoped-rule-prefix", default="structural-")
+    ap.add_argument("--line-exceptions")
     ap.add_argument("--report")
     ap.add_argument("--text", action="append", default=[])
     ap.add_argument("--held-paths-file")
@@ -541,6 +593,8 @@ def arguments(argv):
 
 def _options(a):
     exceptions, problems = load_exceptions(a.exceptions)
+    line, more_lines = load_line_exceptions(a.line_exceptions)
+    problems += more_lines
     scoped, more = load_exceptions(a.scoped_exceptions)
     problems += [p.replace("exceptions file", "scoped exceptions file", 1) for p in more]
     allowed = set()
@@ -552,7 +606,7 @@ def _options(a):
             allowed.add((m.group(1).encode("utf-8"), m.group(2).encode("utf-8")))
     held = (a.held_paths_file, a.held_paths_rule) if a.held_paths_file else None
     noted = [p.encode("utf-8") for p in a.note_path]
-    return Options(exceptions=exceptions, scoped_exceptions=scoped, scoped_prefix=a.scoped_rule_prefix, allowed=allowed, held=held,
+    return Options(exceptions=exceptions, scoped_exceptions=scoped, scoped_prefix=a.scoped_rule_prefix, line_exceptions=line, allowed=allowed, held=held,
                    noted=noted, max_commits=a.max_commits), problems
 
 
