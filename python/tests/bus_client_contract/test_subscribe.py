@@ -403,8 +403,9 @@ def test_scen_bcc_delivery_event__restarted_node_first_message_delivered(rig):
     of its uptime) also forgets the copies it remembers of that node. A live node's periodic
     online health forgets neither (the control); a copy with no restart is still dropped."""
     c, t, k = rig.started("rx-rerun")
-    got = []
+    got, beats = [], []
     c.subscribe("rs/e", _collect(got))
+    c.subscribe("_device/n1/heartbeat", _collect(beats))
     t.deliver(_beat_of("n1", 3, uptime=100))
     received = c.counters()["received"]
     t.deliver(_boot_event())
@@ -420,8 +421,10 @@ def test_scen_bcc_delivery_event__restarted_node_first_message_delivered(rig):
                                   "seq": 0},
                                  _beat_of("n1", 2, online=False)), start=2):    # offline beat
         t.deliver(trigger)
+        t.deliver(trigger)                              # the trigger's own copy is still a copy
         t.deliver(_boot_event())
         assert len(got) == n, f"the first message after restart trigger {n - 1} was dropped"
+    assert len(beats) == 3, [surface.field(b, "seq") for b in beats]
     # The event, the health, then three triggers and three events.
     assert c.counters()["received"] - received == 1 + 1 + 3 + 3
 

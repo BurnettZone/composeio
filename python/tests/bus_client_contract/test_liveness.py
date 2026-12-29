@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 
 from . import surface
-from ._rig import beat, health, state
+from ._rig import FakeClock, FakeTransport, beat, health, state
 
 NOT_ALIVE = "node_silent"
 
@@ -820,3 +820,24 @@ def test_scen_bcc_liveness_suspension__bounded_like_an_interval(rig):
     assert c.counters()["recv_dropped_malformed"] - before == 1
     k.advance(100)
     assert (_verdict(c, "bd/a"), _verdict(c, "bd/b")) == ("never_received", "fresh")
+
+
+class _NoBeatWrite(FakeTransport):
+    """A transport that cannot write a heartbeat (its send raises), and writes the rest."""
+
+    def send(self, message, qos, retain):
+        if str(getattr(message, "ns", "")).endswith("/heartbeat"):
+            raise OSError("this transport cannot write a heartbeat")
+        return super().send(message, qos, retain)
+
+
+def test_scen_bcc_heartbeat_publish__unwritable_beat_refused(rig):
+    """A beat the transport cannot write is refused and counted in `send_refused_type` on the
+    client's own timer: nothing raises out of it, each next beat is still tried, the link stays up
+    and the health is still sent."""
+    k = FakeClock()
+    c, t, k = rig.started("guard-4", clock=k, transport=_NoBeatWrite(k))
+    k.advance(16)
+    assert c.counters()["send_refused_type"] == 4          # the beats due at 0, 5, 10 and 15 s
+    assert c.link_state() == "ok" and t.named("_device/guard-4/health")
+    assert not t.named("_device/guard-4/heartbeat")

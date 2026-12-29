@@ -396,3 +396,17 @@ def test_scen_bcc_publish_state__unwritable_frame_refused(rig, monkeypatch):
     assert [s.env["val"] for s in t.named("gw/c")] == [3]
     assert not t.named("gw/big")
     assert surface.accepted(c.publish_state("gw/d", 4)) and t.named("gw/d")
+
+
+def test_scen_bcc_publish_state__unserialisable_envelope_refused(rig):
+    """A message forwarded to an exported name whose value cannot be written as JSON returns a
+    refusal counted in `send_refused_type`; nothing is raised and nothing is sent."""
+    c, t, k = rig.started("guard-3", export=["fx/x"])
+    message = surface.core().Delivered("fx/x", "state", val={"a": {1, 2}}, src="n1")
+    before = c.counters()
+    result = surface.forward(c, message)
+    assert not surface.accepted(result)
+    after = c.counters()
+    assert (after["send_refused_type"] - before["send_refused_type"],
+            after["sent"] - before["sent"]) == (1, 0)
+    assert not t.named("fx/x")

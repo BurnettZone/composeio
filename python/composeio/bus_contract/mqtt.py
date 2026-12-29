@@ -38,7 +38,6 @@ logger = logging.getLogger("composeio.bus_contract")
 #: "unacceptable protocol version" answer to a version 5 CONNECT.
 UNSUPPORTED_PROTOCOL = 0x84
 MQTT_MAX_PAYLOAD = 268435455
-MQTT_MAX_EXPIRY = 2 ** 32 - 1
 DECLARATION = {"max-payload-bytes": MQTT_MAX_PAYLOAD,
                "carried-kinds": ["CK-STATE", "CK-EVENT", "CK-COMMAND", "CK-LOG", "CK-ACK"],
                "retains-state": "yes", "carries-identity": "yes", "carries-seq": "yes",
@@ -210,12 +209,10 @@ class MqttTransport:
 
 
 def _expiry(packet_type, exp):
-    """The Message Expiry Interval property; an expiry it cannot hold (4 bytes) raises ValueError,
-    which the client core refuses (it never sends a frame that cannot be written)."""
+    """The Message Expiry Interval property (4 bytes: paho raises for a wider number, and the
+    client core refuses that frame)."""
     if exp is None:
         return None
-    if not 0 <= exp <= MQTT_MAX_EXPIRY:
-        raise ValueError(f"an expiry of {exp} s does not fit MQTT 5's 4-byte Message Expiry Interval")
     props = Properties(packet_type)
     props.MessageExpiryInterval = int(exp)
     return props
