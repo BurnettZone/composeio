@@ -943,37 +943,55 @@ def _signature_text(body):
     body that is no signature, or has a part that does not fit."""
     version = body[0] if body else 0
     if version == 3:
-        # version, 5, type, time (4), key id (8), algorithm, hash algorithm, hash prefix (2), then the MPIs of the value: nothing else
-        if len(body) < 19 or body[1] != 5 or body[15] not in MPI_COUNT or not _mpis(body[19:], MPI_COUNT[body[15]], MPI_MAX_BYTES.get(body[15])):
-            raise ValueError("a version 3 packet that does not parse")
-        return []
+        return _version3_text(body)
     if version not in (4, 5, 6):
         raise ValueError("no known version")
     if len(body) < 4:
         raise ValueError("no signature")
     width, pos, fields = (2 if version == 4 else 4), 4, []
     for _area in ("hashed", "unhashed"):
-        size = int.from_bytes(body[pos:pos + width], "big")
-        if len(body[pos:pos + width]) < width or pos + width + size > len(body):
-            raise ValueError("a subpacket area that does not fit")
-        for kind, content in _subpackets(body[pos + width:pos + width + size]):
-            if kind == 20:
-                name_size, value_size = int.from_bytes(content[4:6], "big"), int.from_bytes(content[6:8], "big")
-                if len(content) != 8 + name_size + value_size:
-                    raise ValueError("a notation that does not fit")
-                fields += [content[8:8 + name_size], content[8 + name_size:]]
-            elif kind == 32:
-                fields += _signature_text(content)
-            elif kind == 29:
-                fields.append(content[1:])
-            elif not _random_subpacket(kind, content, body[3]):
-                fields.append(content)
-        pos += width + size
+        found, pos = _area_text(body, pos, width)
+        fields += found
     if len(body) < pos + 2:
         raise ValueError("no signature value")
     if not _value_is_random(body, pos, version):
         fields.append(body[pos:])                      # no exact value of a known algorithm: all that stands there is read
     return fields
+
+
+def _version3_text(body):
+    """-> [] for a version 3 signature packet that parses exactly, as no part of it is read as text. Raises ValueError for any other."""
+    # version, 5, type, time (4), key id (8), algorithm, hash algorithm, hash prefix (2), then the MPIs of the value: nothing else
+    if len(body) < 19 or body[1] != 5 or body[15] not in MPI_COUNT or not _mpis(body[19:], MPI_COUNT[body[15]], MPI_MAX_BYTES.get(body[15])):
+        raise ValueError("a version 3 packet that does not parse")
+    return []
+
+
+def _area_text(body, pos, width):
+    """-> (fields, position after the area): the text fields of the subpacket area of `body` that starts at `pos` with a size of
+    `width` bytes. Raises ValueError for an area or a notation that does not fit."""
+    size = int.from_bytes(body[pos:pos + width], "big")
+    if len(body[pos:pos + width]) < width or pos + width + size > len(body):
+        raise ValueError("a subpacket area that does not fit")
+    fields = []
+    for kind, content in _subpackets(body[pos + width:pos + width + size]):
+        fields += _subpacket_text(kind, content, body[3])
+    return fields, pos + width + size
+
+
+def _subpacket_text(kind, content, hash_algo):
+    """-> the fields of one subpacket that are read as text: a notation's name and value, a signature inside it, a kind 29 subpacket after
+    its first byte, and the whole of any other that is not proven random. Raises ValueError for a notation that does not fit."""
+    if kind == 20:
+        name_size, value_size = int.from_bytes(content[4:6], "big"), int.from_bytes(content[6:8], "big")
+        if len(content) != 8 + name_size + value_size:
+            raise ValueError("a notation that does not fit")
+        return [content[8:8 + name_size], content[8 + name_size:]]
+    if kind == 32:
+        return _signature_text(content)
+    if kind == 29:
+        return [content[1:]]
+    return [] if _random_subpacket(kind, content, hash_algo) else [content]
 
 
 def _pgp_text(raw):
