@@ -25,7 +25,7 @@ DEV_FIELDS = ("spec-says", "code-does", "cause", "x-designer-can-count-on")
 def _dev(ident, covers, **over):
     node = {"id": ident, "disposition": "accepted", "x-covers": list(covers), "spec-says": "s",
             "code-does": "c", "cause": "why", "x-designer-can-count-on": "d",
-            "x-accepted-by": "architect", "x-accepted-on": "2026-12-29"}
+            "x-accepted-by": "maintainer", "x-accepted-on": "2026-12-29"}
     node.update(over)
     return {k: v for k, v in node.items() if v is not None}
 
