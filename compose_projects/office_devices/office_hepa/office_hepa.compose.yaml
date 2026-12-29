@@ -30,6 +30,16 @@ relay_actuator:
   active_high: true
   dead_time_ms: 80
   default: "off"                   # quote "off": unquoted off/on are YAML booleans
+  # FAIL-SAFE (these are the values a block that names none of them gets).
+  # After this many seconds without a broker connection every relay is open,
+  # and the link coming back does not close one; 0 turns the rule off.
+  link_loss_off_s: 300
+  # After any start (power cut, restart, update) every relay stays open until
+  # a NEW speed is set; the speed the broker still holds is not new.
+  start_open_until_new: true
+  # A speed that arrives within this many ms of a connect is the broker's
+  # stored copy, not a new speed.
+  retained_settle_ms: 3000
   pins: [mcu.GPIO32, mcu.GPIO33, mcu.GPIO25, mcu.GPIO26]
   states:
     - {value: "off",  pin: none}        # RY1..RY4 all open

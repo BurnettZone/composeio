@@ -106,6 +106,35 @@ def test_duplicate_state_value_rejected():
         parse_relay_actuator(bad)
 
 
+# --- the fail-safe keys ------------------------------------------------------
+
+def test_failsafe_defaults_when_not_named():
+    ra = parse_relay_actuator(FAN_BLOCK)
+    assert ra.link_loss_off_s == 300
+    assert ra.start_open_until_new is True
+    assert ra.retained_settle_ms == 3000
+
+
+def test_failsafe_keys_are_read():
+    block = dict(FAN_BLOCK, link_loss_off_s=60, start_open_until_new=False,
+                 retained_settle_ms=1500)
+    ra = parse_relay_actuator(block)
+    assert (ra.link_loss_off_s, ra.start_open_until_new, ra.retained_settle_ms) == (
+        60, False, 1500)
+    assert parse_relay_actuator(dict(FAN_BLOCK, link_loss_off_s=0)).link_loss_off_s == 0
+
+
+@pytest.mark.parametrize("key,value", [
+    ("link_loss_off_s", -1), ("link_loss_off_s", 86401), ("link_loss_off_s", "300"),
+    ("link_loss_off_s", True), ("retained_settle_ms", -5),
+    ("retained_settle_ms", 60001), ("start_open_until_new", "yes"),
+    ("start_open_until_new", 1),
+])
+def test_failsafe_keys_are_checked(key, value):
+    with pytest.raises(RelayActuatorError, match=key):
+        parse_relay_actuator(dict(FAN_BLOCK, **{key: value}))
+
+
 # --- the real fetched configs parse end-to-end ------------------------------
 
 @pytest.mark.parametrize("device", ["office_fan", "office_hepa"])
@@ -123,3 +152,11 @@ def test_real_compose_yaml_parses(device):
     assert ra.dead_time_ms == 80
     assert ra.active_high is True
     assert ra.default == "off"
+
+
+@pytest.mark.parametrize("device", ["office_fan", "office_hepa"])
+def test_real_compose_yaml_names_the_failsafe(device):
+    path = os.path.join(OFFICE, device, f"{device}.compose.yaml")
+    ra = parse_compose_yaml(path).relay_actuator
+    assert (ra.link_loss_off_s, ra.start_open_until_new, ra.retained_settle_ms) == (
+        300, True, 3000)

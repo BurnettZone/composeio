@@ -82,6 +82,24 @@ mosquitto_pub -h mqtt-broker.local \
 
 `val` ∈ `off | low | medium | high`. An unknown value is withheld (relays untouched).
 
+## Fail-safe: a lost link and a restart never leave a relay closed
+
+The relays switch a motor on mains, so three settings in the `relay_actuator:` block keep
+a relay from being closed by anything but a new speed. A block that names none of them gets
+the values shown.
+
+| key | default | meaning |
+|---|---|---|
+| `link_loss_off_s` | `300` | After this many seconds without a broker connection every owned relay is open. The link coming back does not close one: only a new speed does. `0` = off. A link that returns within the time changes nothing. |
+| `start_open_until_new` | `true` | After any start (power cut, restart, watchdog reset, a live re-fetch, an update) every owned relay stays open until a new speed is set. `default:` is not closed. |
+| `retained_settle_ms` | `3000` | A speed that arrives within this long after a connect is the broker's stored copy, not a new speed. The client library does not tell the firmware whether a message is stored, so time after the connect is the only mark. `0` = every speed counts as new. |
+
+What this means in use: a speed that is stored on the broker (published with `-r`) is
+**not** applied when the board starts or reconnects; publish the speed again after the
+board is up (more than `retained_settle_ms` after it connected). A speed published
+while the board is within that time of a connect is missed and leaves the relays open.
+A live re-fetch (section 4) restarts the board, so it opens the relays too.
+
 ## 4. Live re-fetch / reconfigure (no power-cycle)
 
 Edit a `.compose.yaml`, re-PUT it (step 1), then publish a **truthy** command to the
@@ -113,6 +131,8 @@ re-delivered/retained command so the device cannot restart-loop.
 ## Tests (broker-free, host-runnable)
 
 - Firmware: `cd firmware/reactive_core && pio run -e native_test && .pio/build/native_test/program`
-  (relay break-before-make + dead-time + config lowering + reload handler).
+  (relay break-before-make + dead-time + config lowering + reload handler); the fail-safe
+  rules alone, with a simulated clock: `pio run -e native_relay_failsafe &&
+  .pio/build/native_relay_failsafe/program`.
 - Python: `cd python && PYTHONPATH=. python3 -m pytest tests/render/test_relay_actuator.py`
   (the `relay_actuator:` parser + the two real configs).

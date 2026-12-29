@@ -23,6 +23,9 @@ Schema (top-level, sibling of ``audio_cover:``)::
       active_high: true                # relay energizes on GPIO HIGH
       dead_time_ms: 80                 # break-before-make dead-time
       default: off                     # state asserted at boot
+      link_loss_off_s: 300             # fail-safe: open every relay after 5 min without the broker
+      start_open_until_new: true       # fail-safe: after a start, open until a NEW speed
+      retained_settle_ms: 3000         # a speed this soon after a connect is the stored copy
       pins: [mcu.GPIO32, mcu.GPIO33, mcu.GPIO25, mcu.GPIO26]   # ALL owned relays
       states:                          # enum value -> energized relay pin
         - {value: off,    pin: none}   # pin-less state: all relays open
@@ -36,6 +39,11 @@ Validation:
   * each ``states`` row has a ``value`` and a ``pin`` (``none``/absent -> all open);
     a state that energizes a pin NOT in ``pins`` is an error (break-before-make
     must own every pin it can close).
+  * ``link_loss_off_s`` is an int 0..86400 (0 = off, default 300),
+    ``start_open_until_new`` a bool (default true), ``retained_settle_ms`` an int
+    0..60000 (default 3000): the fail-safe rules that keep a relay from being closed
+    by a lost link, a start, or a speed the broker only stored (see the C++
+    ``RelayActuatorSpec``; a block that names none of them gets the defaults).
   * ``dead_time_ms`` >= 0; ``active_high`` is a bool; ``default`` (if given) names
     a declared state.
 
@@ -114,6 +122,9 @@ class RelayActuator:
     active_high: bool = True
     dead_time_ms: int = 80
     default: str = "off"
+    link_loss_off_s: int = 300
+    start_open_until_new: bool = True
+    retained_settle_ms: int = 3000
 
     def pin_for(self, value: str) -> Optional[int]:
         """The energized pin for ``value`` (-1 = all open), or None if unknown."""
@@ -126,6 +137,94 @@ class RelayActuator:
     def values(self) -> Tuple[str, ...]:
         """The enum values this actuator maps (the state-engine domain)."""
         return tuple(st.value for st in self.states)
+
+
+def _int_in_range(block: dict, key: str, default: int, high: int) -> int:
+    """An int ``key`` of ``block`` in 0..``high`` (``default`` when absent)."""
+    value = block.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= high:
+        raise RelayActuatorError(
+            f"relay_actuator: {key} must be an int 0..{high}, got {value!r}")
+    return value
+
+
+def _parse_failsafe(block: dict) -> Tuple[int, bool, int]:
+    """The three fail-safe keys: (link_loss_off_s, start_open_until_new, retained_settle_ms)."""
+    start_open = block.get("start_open_until_new", True)
+    if not isinstance(start_open, bool):
+        raise RelayActuatorError(
+            f"relay_actuator: start_open_until_new must be a bool, got {start_open!r}")
+    return (_int_in_range(block, "link_loss_off_s", 300, 86400), start_open,
+            _int_in_range(block, "retained_settle_ms", 3000, 60000))
+
+
+def _parse_pins(block: dict) -> List[int]:
+    """The owned relay GPIOs of ``block`` (a non-empty list of real pins)."""
+    raw_pins = block.get("pins", []) or []
+    if not isinstance(raw_pins, list) or not raw_pins:
+        raise RelayActuatorError(
+            "relay_actuator: `pins:` must be a non-empty list of relay GPIOs")
+    pins: List[int] = []
+    for p in raw_pins:
+        gp = parse_gpio(p)
+        if gp < 0:
+            raise RelayActuatorError(
+                f"relay_actuator: owned pin {p!r} must be a real GPIO")
+        pins.append(gp)
+    return pins
+
+
+def _parse_state_row(entry: Any, pins: List[int], seen_values: set) -> RelayState:
+    """One `states:` row; records its value in ``seen_values``."""
+    if not isinstance(entry, dict):
+        raise RelayActuatorError(
+            f"relay_actuator.states entry must be a mapping: {entry!r}")
+    value = _enum_token(entry.get("value", ""))
+    if not value:
+        raise RelayActuatorError(
+            f"relay_actuator.states entry needs a `value`: {entry!r}")
+    if value in seen_values:
+        raise RelayActuatorError(
+            f"relay_actuator: duplicate state value '{value}'")
+    seen_values.add(value)
+    pin = parse_gpio(entry.get("pin"))
+    if pin >= 0 and pin not in pins:
+        raise RelayActuatorError(
+            f"relay_actuator: state '{value}' energizes GPIO{pin}, which is "
+            f"not one of the owned pins {pins} (break-before-make must own "
+            f"every pin it can close)")
+    return RelayState(value=value, pin=pin)
+
+
+def _parse_states(block: dict, pins: List[int]) -> Tuple[List[RelayState], set]:
+    """The value->pin rows of ``block`` and the set of their values."""
+    raw_states = block.get("states", []) or []
+    if not isinstance(raw_states, list) or not raw_states:
+        raise RelayActuatorError(
+            "relay_actuator: `states:` must be a non-empty value->pin list")
+    seen_values: set = set()
+    states = [_parse_state_row(e, pins, seen_values) for e in raw_states]
+    return states, seen_values
+
+
+def _parse_dead_time(block: dict) -> int:
+    """``dead_time_ms``: a non-negative int (default 80)."""
+    dead_time_ms = block.get("dead_time_ms", 80)
+    if not isinstance(dead_time_ms, int) or dead_time_ms < 0:
+        raise RelayActuatorError(
+            f"relay_actuator: dead_time_ms must be a non-negative int, "
+            f"got {dead_time_ms!r}")
+    return dead_time_ms
+
+
+def _parse_default(block: dict, seen_values: set) -> str:
+    """``default``: a declared state (default ``off``)."""
+    default = _enum_token(block.get("default", "off")) or "off"
+    if default not in seen_values:
+        raise RelayActuatorError(
+            f"relay_actuator: default '{default}' is not a declared state "
+            f"({sorted(seen_values)})")
+    return default
 
 
 def parse_relay_actuator(block: Any) -> RelayActuator:
@@ -142,65 +241,20 @@ def parse_relay_actuator(block: Any) -> RelayActuator:
         raise RelayActuatorError(
             "relay_actuator: missing `subscribes:` namespace")
 
-    raw_pins = block.get("pins", []) or []
-    if not isinstance(raw_pins, list) or not raw_pins:
-        raise RelayActuatorError(
-            "relay_actuator: `pins:` must be a non-empty list of relay GPIOs")
-    pins: List[int] = []
-    for p in raw_pins:
-        gp = parse_gpio(p)
-        if gp < 0:
-            raise RelayActuatorError(
-                f"relay_actuator: owned pin {p!r} must be a real GPIO")
-        pins.append(gp)
-
-    raw_states = block.get("states", []) or []
-    if not isinstance(raw_states, list) or not raw_states:
-        raise RelayActuatorError(
-            "relay_actuator: `states:` must be a non-empty value->pin list")
-    states: List[RelayState] = []
-    seen_values = set()
-    for entry in raw_states:
-        if not isinstance(entry, dict):
-            raise RelayActuatorError(
-                f"relay_actuator.states entry must be a mapping: {entry!r}")
-        value = _enum_token(entry.get("value", ""))
-        if not value:
-            raise RelayActuatorError(
-                f"relay_actuator.states entry needs a `value`: {entry!r}")
-        if value in seen_values:
-            raise RelayActuatorError(
-                f"relay_actuator: duplicate state value '{value}'")
-        seen_values.add(value)
-        pin = parse_gpio(entry.get("pin"))
-        if pin >= 0 and pin not in pins:
-            raise RelayActuatorError(
-                f"relay_actuator: state '{value}' energizes GPIO{pin}, which is "
-                f"not one of the owned pins {pins} (break-before-make must own "
-                f"every pin it can close)")
-        states.append(RelayState(value=value, pin=pin))
-
-    active_high = bool(block.get("active_high", True))
-
-    dead_time_ms = block.get("dead_time_ms", 80)
-    if not isinstance(dead_time_ms, int) or dead_time_ms < 0:
-        raise RelayActuatorError(
-            f"relay_actuator: dead_time_ms must be a non-negative int, "
-            f"got {dead_time_ms!r}")
-
-    default = _enum_token(block.get("default", "off")) or "off"
-    if default not in seen_values:
-        raise RelayActuatorError(
-            f"relay_actuator: default '{default}' is not a declared state "
-            f"({sorted(seen_values)})")
+    pins = _parse_pins(block)
+    states, seen_values = _parse_states(block, pins)
+    link_loss_off_s, start_open_until_new, retained_settle_ms = _parse_failsafe(block)
 
     return RelayActuator(
         subscribes=subscribes,
         pins=tuple(pins),
         states=tuple(states),
-        active_high=active_high,
-        dead_time_ms=dead_time_ms,
-        default=default,
+        active_high=bool(block.get("active_high", True)),
+        dead_time_ms=_parse_dead_time(block),
+        default=_parse_default(block, seen_values),
+        link_loss_off_s=link_loss_off_s,
+        start_open_until_new=start_open_until_new,
+        retained_settle_ms=retained_settle_ms,
     )
 
 
