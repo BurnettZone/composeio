@@ -25,7 +25,7 @@ Schema (top-level, sibling of ``audio_cover:``)::
       default: off                     # state asserted at boot
       link_loss_off_s: 300             # fail-safe: open every relay after 5 min without the broker
       start_open_until_new: true       # fail-safe: after a start, open until a NEW speed
-      retained_settle_ms: 3000         # a speed this soon after a connect is the stored copy
+      retained_settle_ms: 3000         # second lock: a speed this soon after a connect is held back
       pins: [mcu.GPIO32, mcu.GPIO33, mcu.GPIO25, mcu.GPIO26]   # ALL owned relays
       states:                          # enum value -> energized relay pin
         - {value: off,    pin: none}   # pin-less state: all relays open
@@ -41,7 +41,9 @@ Validation:
     must own every pin it can close).
   * ``link_loss_off_s`` is an int 0..86400 (0 = off, default 300),
     ``start_open_until_new`` a bool (default true), ``retained_settle_ms`` an int
-    0..60000 (default 3000): the fail-safe rules that keep a relay from being closed
+    0..60000 (default 3000; a speed the broker sends with its retained flag set is
+    a stored copy at any time, this is a second lock for the first moments after a
+    connect): the fail-safe rules that keep a relay from being closed
     by a lost link, a start, or a speed the broker only stored (see the C++
     ``RelayActuatorSpec``; a block that names none of them gets the defaults).
   * ``dead_time_ms`` >= 0; ``active_high`` is a bool; ``default`` (if given) names

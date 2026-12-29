@@ -37,8 +37,9 @@ relay_actuator:
   # After any start (power cut, restart, update) every relay stays open until
   # a NEW speed is set; the speed the broker still holds is not new.
   start_open_until_new: true
-  # A speed that arrives within this many ms of a connect is the broker's
-  # stored copy, not a new speed.
+  # A speed the broker hands over with its "retained" flag set is its stored
+  # copy, at any time, and never closes a relay. As a second lock, any speed
+  # that arrives within this many ms of a connect is held back too (0 = off).
   retained_settle_ms: 3000
   pins: [mcu.GPIO32, mcu.GPIO33, mcu.GPIO25, mcu.GPIO26]
   states:

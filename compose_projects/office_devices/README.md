@@ -92,12 +92,15 @@ the values shown.
 |---|---|---|
 | `link_loss_off_s` | `300` | After this many seconds without a broker connection every owned relay is open. The link coming back does not close one: only a new speed does. `0` = off. A link that returns within the time changes nothing. |
 | `start_open_until_new` | `true` | After any start (power cut, restart, watchdog reset, a live re-fetch, an update) every owned relay stays open until a new speed is set. `default:` is not closed. |
-| `retained_settle_ms` | `3000` | A speed that arrives within this long after a connect is the broker's stored copy, not a new speed. The client library does not tell the firmware whether a message is stored, so time after the connect is the only mark. `0` = every speed counts as new. |
+| `retained_settle_ms` | `3000` | A second lock. A speed that the broker sends with its "retained" flag set is its stored copy and never closes a relay, however late it comes (the board reads the flag of each message). On top of that, a speed that arrives within this long after a connect is held back, flag or not (a bridge or broker that hands a stored copy over as if it were new). `0` = no second lock. |
 
 What this means in use: a speed that is stored on the broker (published with `-r`) is
-**not** applied when the board starts or reconnects; publish the speed again after the
-board is up (more than `retained_settle_ms` after it connected). A speed published
-while the board is within that time of a connect is missed and leaves the relays open.
+**not** applied when the board starts or reconnects, whenever the broker hands it over;
+publish the speed again after the board is up. A speed published while the board is
+within `retained_settle_ms` of a connect is missed and leaves the relays open. A source
+that sends an unchanged speed again as a live message (not as a stored copy) is setting
+a speed: after a start or a lost link it closes a relay. A copy that reaches the board
+through a bridge that clears the flag, later than `retained_settle_ms`, does the same.
 A live re-fetch (section 4) restarts the board, so it opens the relays too.
 
 ## 4. Live re-fetch / reconfigure (no power-cycle)
