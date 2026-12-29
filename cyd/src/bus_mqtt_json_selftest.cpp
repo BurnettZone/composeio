@@ -100,7 +100,8 @@ static void room_after_escaping() {
             const int n = bus_mqtt_state_text(payload, sizeof payload, ns, v.c_str(), kSrc, 1);
             CHECK(n == fixed + (int)(count * each));                 /* the size after escaping */
             CHECK(bus_fits(n, sizeof payload) == (count == fits));
-            if (count == fits) CHECK(payload[n - 1] == '}' && read_back(std::string(payload + strlen("{\"ns\":\"") + strlen(ns) + strlen("\",\"type\":\"state\",\"val\":\""), count * each)) == v);
+            const std::string head = std::string("{\"ns\":\"") + ns + "\",\"type\":\"state\",\"src\":\"" + kSrc + "\",\"scope\":\"global\",\"seq\":1,\"val\":\"";
+            if (count == fits) CHECK(payload[n - 1] == '}' && read_back(std::string(payload + head.size(), count * each)) == v);
         }
     }
     /* the same text a valid reader takes back: the escaped form of every byte value that is a control character */
@@ -120,7 +121,7 @@ static void numbers_and_topics() {
     CHECK(bus_mqtt_state_number(payload, sizeof payload, "n", INFINITY, "s", 1) == kBusJsonNotFinite);
     CHECK(bus_mqtt_state_number(payload, sizeof payload, "n", -INFINITY, "s", 1) == kBusJsonNotFinite);
     CHECK(!bus_fits(kBusJsonNotFinite, 256));
-    CHECK(bus_mqtt_state_number(payload, sizeof payload, "n", -0.5, "s", 1) > 0 && strstr(payload, "\"val\":-0.5,"));
+    CHECK(bus_mqtt_state_number(payload, sizeof payload, "n", -0.5, "s", 1) > 0 && strstr(payload, "\"val\":-0.5}"));
     CHECK(bus_mqtt_state_number(payload, sizeof payload, "n\"q", 3, "s", 1) > 0 && strstr(payload, "{\"ns\":\"n\\\"q\",") == payload);
     char topic[128];
     CHECK(bus_mqtt_topic(topic, sizeof topic, "composeio", "a/+/b") == kBusTopicWildcard && topic[0] == 0);
@@ -226,7 +227,7 @@ int main() {
         std::string v(len, 'v');
         const int n = bus_mqtt_state_text(payload, sizeof payload, ns, v.c_str(), kSrc, 7);
         CHECK(bus_fits(n, sizeof payload) && (size_t)n == strlen(payload));
-        CHECK(payload[n - 1] == '}' && strstr(payload, ("\"val\":\"" + v + "\",").c_str()) && strstr(payload, "\"seq\":7}"));
+        CHECK(payload[n - 1] == '}' && strstr(payload, ("\"val\":\"" + v + "\"}").c_str()) && strstr(payload, "\"seq\":7,"));
     }
     /* one byte over the room: not a whole message (what snprintf wrote is cut, its end is gone) */
     for (size_t len : {room + 1, room + 2, (size_t)400}) {
@@ -241,9 +242,9 @@ int main() {
     {
         char payload[256];
         int n = bus_mqtt_state_number(payload, sizeof payload, ns, 87.3, kSrc, 9);
-        CHECK(bus_fits(n, sizeof payload) && strstr(payload, "\"val\":87.3,"));
+        CHECK(bus_fits(n, sizeof payload) && strstr(payload, "\"val\":87.3}"));
         n = bus_mqtt_state_number(payload, sizeof payload, ns, 4294967295.0, kSrc, 9);
-        CHECK(bus_fits(n, sizeof payload) && strstr(payload, "\"val\":4294967295,"));      /* every 32-bit integer stays exact */
+        CHECK(bus_fits(n, sizeof payload) && strstr(payload, "\"val\":4294967295}"));      /* every 32-bit integer stays exact */
         std::string longns(300, 'n');
         n = bus_mqtt_state_number(payload, sizeof payload, longns.c_str(), 1, kSrc, 9);
         CHECK(!bus_fits(n, sizeof payload));

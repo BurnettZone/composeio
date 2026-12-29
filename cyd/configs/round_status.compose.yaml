@@ -1,0 +1,66 @@
+# A small status scene for the round-S3 board (360x360 round panel), drawn so that everything sits inside the circle.
+#
+# Same widgets as cyd_status.compose.yaml (rect, label, led), unchanged engine; only the
+# composition differs: everything sits inside the circle (centre 180,180, radius 180), each
+# row inside its own chord with a margin:
+#   title   y=58..90   chord half-width at its top edge 135 px  -> x 80..280 fits
+#   rows    y=100..252 chord half-width >= 161 px at the top row -> x 70..290 fits
+#   footer  y=290..304 chord half-width 142 px                   -> x 90..270 fits
+# Deliver it as displays/default.compose.yaml (or displays/<device_id>.compose.yaml) in the store.
+
+app:
+  id: round-status
+
+design:
+  title: "Round Status"
+  width: 360
+  height: 360
+  background: "#101318"
+
+variables:
+  row_bg: "#1A2028"
+  ok_green: [0x2E, 0xCC, 0x71]
+
+widgets:
+  - type: pixel_stack
+    id: scene
+    width: 360
+    height: 360
+    children:
+      - type: label
+        id: title
+        text: "ROUND STATUS"
+        x: 80
+        y: 58
+        w: 200
+        h: 32
+        font_size: 16
+        font_weight: bold
+        align: center
+        color: [0xDC, 0xE4, 0xEE]
+
+      - {type: rect,  id: row1,      x: 70,  y: 100, w: 220, h: 44, fill_color: $row_bg, corner_radius: 6}
+      - {type: led,   id: row1_led,  x: 76,  y: 104, w: 36,  h: 36, state: "on"}
+      - {type: label, id: row1_name, x: 120, y: 104, w: 120, h: 18, text: server-a, font_size: 12, color: [0xD6, 0xD6, 0xD6]}
+      - {type: label, id: row1_stat, x: 120, y: 122, w: 160, h: 16, text: online, font_size: 10, color: $ok_green}
+
+      - {type: rect,  id: row2,      x: 70,  y: 150, w: 220, h: 44, fill_color: $row_bg, corner_radius: 6}
+      - {type: led,   id: row2_led,  x: 76,  y: 154, w: 36,  h: 36, state: "warning"}
+      - {type: label, id: row2_name, x: 120, y: 154, w: 120, h: 18, text: server-b, font_size: 12, color: [0xD6, 0xD6, 0xD6]}
+      - {type: label, id: row2_stat, x: 120, y: 172, w: 160, h: 16, text: degraded, font_size: 10, color: [0xF1, 0xC4, 0x0F]}
+
+      - {type: rect,  id: row3,      x: 70,  y: 200, w: 220, h: 44, fill_color: $row_bg, corner_radius: 6}
+      - {type: led,   id: row3_led,  x: 76,  y: 204, w: 36,  h: 36, state: "danger"}
+      - {type: label, id: row3_name, x: 120, y: 204, w: 120, h: 18, text: server-c, font_size: 12, color: [0xD6, 0xD6, 0xD6]}
+      - {type: label, id: row3_stat, x: 120, y: 222, w: 160, h: 16, text: unreachable, font_size: 10, color: [0xE7, 0x4C, 0x3C]}
+
+      - type: label
+        id: footer
+        text: "round panel, same engine"
+        x: 90
+        y: 290
+        w: 180
+        h: 14
+        font_size: 8
+        align: center
+        color: [0x66, 0x66, 0x78]
