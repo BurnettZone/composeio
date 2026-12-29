@@ -1,7 +1,8 @@
 /*
  * bus_binding.cpp — see bus_binding.h.  [SPEC:CXC-REPOINT]
  *
- * The ESP-IDF sibling of config_source.cpp, and deliberately shaped like it:
+ * The ESP-IDF sibling of config_source.cpp, and deliberately shaped like it (it also builds on the Arduino controllers of
+ * firmware/reactive_core, by reference: see THE SEAM below):
  * NVS-resident, resolve-once, loud-refusal-never-silent-fallback, validate-on-
  * write.  It persists TWO tiers of the binding record, reads the escape-hatch
  * GPIO, arms the commit-confirmed revert timer, and hands the read sites the
@@ -16,6 +17,9 @@
  *   bus.<t>.pname bus.<t>.pmqtt bus.<t>.pstore bus.<t>.pdocs  (last known-good)
  *   bus.<t>.state (u8: 0 Empty, 1 Confirmed, 2 Trial, 3 Reverting)  bus.<t>.seq (u32)  bus.<t>.reverts (u32)
  *   bus.<t>.why (str)   bus.<t>.deny (u32<-u16)  bus.<t>.tfp (u32<-u16)
+ * The Arduino controllers' own earlier copy of this file wrote the same keys through Arduino's Preferences (putUChar: u8,
+ * putUInt: u32, putString: str), so a controller's stored record is read by this file as the same binding, and the types
+ * written here are the ones Preferences reads back.
  * `bus.<t>.tfp` is ONE field beyond spec-74's original key list — it holds the
  * fingerprint the consecutive-revert counter is counting, which makes the
  * bounce latch exact.  `bus.d.reverts`/`bus.g.reverts` are 13 chars, `tfp` is
@@ -40,8 +44,32 @@
 
 #include "bus_binding.h"
 #include "bus_binding_core.h"
+
+/* THE SEAM.  This one file is the glue of every board that runs the binding: the ESP-IDF displays (cyd/) and the Arduino
+ * controllers (firmware/reactive_core/, which compile it by reference through bus_binding_glue_canonical.cpp).  What differs
+ * between them is exactly what is listed below, and the default of each is what the displays do, so a display's image does
+ * not change.  A platform that is not a display defines BUS_BINDING_SEAM before it includes this file, and then supplies:
+ *   - the board constants (CXC_ESCAPE_HATCH_*, CXC_HAS_CAPTIVE_PORTAL), the compiled storage address BUS_STORAGE_URL and
+ *     BUS_BINDING_FLOOR_MQTT(out, cap), which writes the compiled broker address: without BUS_BINDING_SEAM they come from
+ *     bus_binding_board.h and wifi_config.h (MQTT_BROKER_URI, BUS_STORAGE_URL);
+ *   - BUS_BINDING_REVERT_ON_TICK (default 0): 1 on a board whose publish may be used from one task only.  The elapsed window
+ *     is then taken by bus_binding_tick(), which publishes the answer; if the tick has not taken it within kTickGraceUs, the
+ *     timer's task stores the revert and restarts WITHOUT publishing.  0: the timer's task does it all and publishes;
+ *   - BUS_BINDING_ERASE_ON_NVS_ERROR (default 1): 0 on a board whose startup code has already opened NVS (and erased it on a
+ *     version error), so that this file never erases the store. */
+#ifdef BUS_BINDING_SEAM
+/* supplied by the platform */
+#else
 #include "bus_binding_board.h"
 #include "wifi_config.h"
+#define BUS_BINDING_FLOOR_MQTT(out, cap) snprintf((out), (cap), "%s", MQTT_BROKER_URI)
+#endif
+#ifndef BUS_BINDING_REVERT_ON_TICK
+#define BUS_BINDING_REVERT_ON_TICK 0
+#endif
+#ifndef BUS_BINDING_ERASE_ON_NVS_ERROR
+#define BUS_BINDING_ERASE_ON_NVS_ERROR 1
+#endif
 
 #include <atomic>
 #include <cstdio>
@@ -113,6 +141,21 @@ static bool     s_revert_failure_said = false;
 /* A revert that cannot be stored is tried again after this; one that finds the store taken looks again after this. */
 static constexpr uint64_t kRevertRetryUs = 30ULL * 1000000ULL;
 static constexpr uint64_t kRevertLookAgainUs = 1ULL * 1000000ULL;
+#if BUS_BINDING_REVERT_ON_TICK
+/* The window has elapsed and the revert has not begun: the tick takes it (and publishes), or, after kTickGraceUs, the timer's
+ * task does (and does not).  Whoever swaps it from true to false runs the revert; the other finds nothing. */
+static std::atomic<bool> s_window_elapsed(false);
+/* 90 seconds.  The loop task can be inside a store fetch when the window ends, and the tick waits for it.  esp_http_client's
+ * timeout_ms (10,000 in config_fetch.cpp) holds for each step on the socket, not for the whole request.  Before the tick the
+ * loop runs at most two fetches in a row (the own file, then the default after a 404).  The slow one: the name look-up (up to 21 s:
+ * 7 s for each of three DNS servers, lwIP dns.c; none if the store is given as an address) + the connect 10 + the request 10 +
+ * the first read of the headers 10 = 51 s; the second reuses the look-up: 30 s; about 81 s in all.  Read from the ESP-IDF 5.5 sources
+ * (esp_http_client.c, esp-tls, lwIP dns.c); the IDF 4.4 under the Arduino core is assumed to behave the same, not read.
+ * Not bounded at all: a server that sends the headers or the body a few bytes at a time (each read gets its own 10 s).  A loop
+ * blocked for longer than this still reverts, correctly, but without the message.  The price: a loop that is really hung reverts
+ * 90 s after the window. */
+static constexpr uint64_t kTickGraceUs = 90ULL * 1000000ULL;
+#endif
 
 static void default_reboot(void) {
     ESP_LOGW(TAG, "restarting to apply/revert bus binding");
@@ -155,10 +198,17 @@ void bus_binding_set_reboot(BusBindingRebootFn reboot) {
 
 static void ensure_nvs(void) {
     esp_err_t e = nvs_flash_init();
+#if BUS_BINDING_ERASE_ON_NVS_ERROR
     if (e == ESP_ERR_NVS_NO_FREE_PAGES || e == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         nvs_flash_erase();
         nvs_flash_init();
     }
+#else
+    /* The startup code of this board has opened NVS already (and erased it on a version error, once, before any code of
+     * ours ran); a second nvs_flash_init() of an open partition returns ESP_OK and touches nothing.  If it returns an error
+     * the store is not usable, and every open below fails and says so: this file never erases. */
+    (void)e;
+#endif
 }
 
 static char tier_letter(BindTier t) {
@@ -410,7 +460,7 @@ static BusBinding compiled_floor(void) {
     BusBinding b;
     binding_clear(&b);
     snprintf(b.name,  sizeof(b.name),  "compiled");
-    snprintf(b.mqtt,  sizeof(b.mqtt),  "%s", MQTT_BROKER_URI);
+    BUS_BINDING_FLOOR_MQTT(b.mqtt, sizeof(b.mqtt));
     snprintf(b.store, sizeof(b.store), "%s", BUS_STORAGE_URL);
     /* [SPEC:CXC-STORE] document_store is retired; the vestigial docs plane
      * mirrors the store so the floor's fingerprint equals what an overlay that
@@ -495,7 +545,10 @@ static uint32_t measure_hatch_hold(void) {
 #endif
 }
 
-/* The window of a trial has elapsed without a confirm.  This runs on the esp_timer task.
+/* The window of a trial has elapsed without a confirm.  This runs on the esp_timer task (revert_callback), or, on a board with
+ * BUS_BINDING_REVERT_ON_TICK, as revert_run(), called by the tick (may_publish) or by the timer's task after the grace
+ * (not may_publish: it says nothing on the bus, neither "reverted" nor "revert not stored"; the failure is said by the next
+ * try, which the tick makes, once the loop runs again).
  *  - the flag is taken, or the call looks again after a second (a command or a confirm is storing);
  *  - both planes have held (s_trial_proven): nothing to do, whatever the store did with the confirm, and the timer is not
  *    started again; a confirm that got in first has already ended the trial: nothing to do;
@@ -511,7 +564,12 @@ static uint32_t measure_hatch_hold(void) {
  *    instead of the binding before.  With the flag held that command is answered `busy`, writes nothing, and the next boot is
  *    what the answer said.  (The command path holds the flag over its own restart the same way.)  The flag is given back
  *    on every way out that does not restart: no trial left (confirmed meanwhile), or a store that failed (tried again). */
+#if BUS_BINDING_REVERT_ON_TICK
+static void revert_run(bool may_publish) {
+#else
 static void revert_callback(void*) {
+    const bool may_publish = true;
+#endif
     if (s_trial_proven.load()) return;   /* both planes held: the revert does nothing, whatever the store did */
     if (s_cmd_busy.exchange(true)) {
         if (s_revert_timer && !s_trial_proven.load()) esp_timer_start_once(s_revert_timer, kRevertLookAgainUs);
@@ -546,7 +604,7 @@ static void revert_callback(void*) {
     if (!trial) return;   /* confirmed after all: this call was already on its way */
     if (!stored) {
         ESP_LOGE(TAG, "the revert of '%s' could not be stored — NOT restarting, trying again", s_active.name);
-        if (!s_revert_failure_said) {
+        if (may_publish && !s_revert_failure_said) {
             s_revert_failure_said = true;
             char msg[96];
             if (binding_ack_refused(msg, sizeof(msg), "revert not stored (nvs)")) ack(msg);
@@ -554,7 +612,7 @@ static void revert_callback(void*) {
         if (s_revert_timer && !s_trial_proven.load()) esp_timer_start_once(s_revert_timer, kRevertRetryUs);
         return;
     }
-    if (loaded && s_publish && s_ns_status[0]) {
+    if (may_publish && loaded && s_publish && s_ns_status[0]) {
         char msg[96];
         if (binding_ack_reverted(msg, sizeof(msg), s_active.name, reason))
             s_publish(s_ns_status, msg);
@@ -562,6 +620,24 @@ static void revert_callback(void*) {
     s_reboot();
     s_cmd_busy.store(false);   /* the restart does not return on a chip; on the host test it does, and the flag is the command path's */
 }
+
+#if BUS_BINDING_REVERT_ON_TICK
+/* The timer's callback, on the esp_timer task.  It never publishes: the publish of these boards belongs to the loop task.
+ *  - first call (the window has elapsed): the window is offered to the tick (s_window_elapsed), and the timer is set to come
+ *    back after kTickGraceUs;
+ *  - second call, the tick has not taken it (the loop is hung): this task takes it, stores the revert and restarts, without
+ *    publishing.  Every rule of revert_run (the flag, the proof, the stored revert, the retry) holds for both ways.
+ * Nothing is done once the trial is over (confirmed, or its revert stored), so the timer does not go on offering a window. */
+static void revert_callback(void*) {
+    if (s_trial_proven.load() || !s_trial_active) return;
+    if (s_window_elapsed.exchange(false)) {   /* the tick did not come: this is the second call */
+        revert_run(false);
+        return;
+    }
+    s_window_elapsed.store(true);
+    if (s_revert_timer) esp_timer_start_once(s_revert_timer, kTickGraceUs);
+}
+#endif
 
 void bus_binding_boot_init(const char* device_id, uint32_t confirm_window_s) {
     if (device_id && device_id[0])
@@ -920,6 +996,17 @@ static constexpr uint32_t kAnnounceIntervalMs = 60000;  /* fleet census cadence 
 static constexpr uint32_t kEchoIntervalMs = 2000;       /* trial confirm probe  */
 
 void bus_binding_tick(uint32_t now_ms) {
+#if BUS_BINDING_REVERT_ON_TICK
+    /* The window has elapsed and the timer's task has not taken it: the revert runs here, on the task that owns the publish,
+     * and says so.  It stands before the check that a publish function is set, so a revert before the network is up is valid.
+     * On the controllers that order cannot be seen: control_init() sets the publish function and runs before loop() calls this
+     * tick, so no tick comes while s_publish is still unset. */
+    if (s_window_elapsed.exchange(false)) {
+        if (s_revert_timer) esp_timer_stop(s_revert_timer);   /* the grace is not needed any more; a failed or busy revert starts its own */
+        revert_run(true);
+        return;   /* the restart does not return on a chip */
+    }
+#endif
     if (!s_publish) return;
 
     if (s_ns_perdev[0] && (now_ms >= s_next_announce_ms || s_next_announce_ms == 0)) {
@@ -968,6 +1055,9 @@ void bus_binding_reset(void) {
     s_reboot = default_reboot;
     s_cmd_busy.store(false);
     s_trial_proven.store(false);
+#if BUS_BINDING_REVERT_ON_TICK
+    s_window_elapsed.store(false);
+#endif
     s_trial_reverts = 0;
     s_trial_tfp = 0;
     s_trial_deny = 0;

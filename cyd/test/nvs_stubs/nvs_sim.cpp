@@ -26,10 +26,11 @@ struct SimTimer {
     void (*cb)(void*) = nullptr;
     void* arg = nullptr;
     bool exists = false, armed = false;
-    uint64_t delay_us = 0;
+    uint64_t delay_us = 0, deadline_us = 0;
     int starts = 0, stops = 0;
 };
 static SimTimer g_timer;
+static uint64_t g_clock_us = 0;   // the simulated clock: moved only by nvs_sim_clock_advance_us
 
 namespace {
 struct Val { int type; uint32_t num; std::string str; size_t entries; };   // type 1=u8 2=u32 3=str 4=blob
@@ -106,8 +107,14 @@ esp_err_t get(nvs_handle_t h, const char* key, int type, Val** out) {
 }
 }  // namespace
 
-esp_err_t nvs_flash_init(void) { g_init = true; return ESP_OK; }
-esp_err_t nvs_flash_erase(void) { g_vals.clear(); g_ns.clear(); return ESP_OK; }
+// A start-up fault: nvs_flash_init() returns this error until an erase (what the real erase and re-init cure) or until cleared.
+esp_err_t g_init_err = ESP_OK;
+int g_erase_calls = 0;
+esp_err_t nvs_flash_init(void) { if (g_init_err != ESP_OK) return g_init_err; g_init = true; return ESP_OK; }
+esp_err_t nvs_flash_erase(void) { g_erase_calls++; g_vals.clear(); g_ns.clear(); g_init_err = ESP_OK; return ESP_OK; }
+void nvs_sim_init_error(esp_err_t e) { g_init_err = e; }
+int nvs_sim_erase_calls(void) { return g_erase_calls; }
+int nvs_sim_type(const char* ns, const char* key) { auto it = g_vals.find(mk(ns, key)); return it == g_vals.end() ? 0 : it->second.type; }
 
 esp_err_t nvs_open(const char* ns, nvs_open_mode_t mode, nvs_handle_t* h) {
     Probe probe;
@@ -167,7 +174,7 @@ esp_err_t nvs_erase_key(nvs_handle_t h, const char* k) {
 void nvs_sim_reset(int pages) {
     g_vals.clear(); g_ns.clear(); g_h.clear();
     g_pages = pages; g_init = false; g_stats = NvsSimStats();
-    g_fail_after = -1; g_fail_one = -1; g_cut_after = -1; g_dead = false; g_fail_commit = false; g_fail_erase = false; g_fail_erase_once = false; g_cut_at_commit = false; g_base = nullptr; g_depth = 0; g_log.clear(); g_timer = SimTimer();
+    g_fail_after = -1; g_fail_one = -1; g_cut_after = -1; g_dead = false; g_fail_commit = false; g_fail_erase = false; g_fail_erase_once = false; g_cut_at_commit = false; g_base = nullptr; g_depth = 0; g_log.clear(); g_timer = SimTimer(); g_init_err = ESP_OK; g_erase_calls = 0;
 }
 void nvs_sim_power_cycle(void) { g_h.clear(); g_init = false; g_dead = false; g_cut_after = -1; g_fail_one = -1; g_fail_erase_once = false; g_cut_at_commit = false; g_timer = SimTimer(); }
 bool nvs_sim_fill_blob(const char* ns, const char* key, size_t len) {
@@ -224,7 +231,7 @@ esp_err_t esp_timer_create(const esp_timer_create_args_t* a, esp_timer_handle_t*
     *h = &g_timer;
     return ESP_OK;
 }
-esp_err_t esp_timer_start_once(esp_timer_handle_t h, uint64_t d) { h->armed = true; h->delay_us = d; h->starts++; return ESP_OK; }
+esp_err_t esp_timer_start_once(esp_timer_handle_t h, uint64_t d) { h->armed = true; h->delay_us = d; h->deadline_us = g_clock_us + d; h->starts++; return ESP_OK; }
 esp_err_t esp_timer_stop(esp_timer_handle_t h) { h->armed = false; h->stops++; return ESP_OK; }
 esp_err_t esp_timer_delete(esp_timer_handle_t h) { h->exists = false; h->armed = false; return ESP_OK; }
 bool nvs_sim_timer_exists(void) { return g_timer.exists; }
@@ -233,6 +240,14 @@ uint64_t nvs_sim_timer_delay_us(void) { return g_timer.delay_us; }
 int nvs_sim_timer_starts(void) { return g_timer.starts; }
 int nvs_sim_timer_stops(void) { return g_timer.stops; }
 void nvs_sim_timer_force_arm(void) { if (g_timer.exists) { g_timer.armed = true; } }
+void nvs_sim_clock_advance_us(uint64_t us) {
+    uint64_t target = g_clock_us + us;
+    while (nvs_sim_timer_armed() && g_timer.deadline_us <= target) {   // the callback may arm the timer again, for a later time
+        if (g_timer.deadline_us > g_clock_us) g_clock_us = g_timer.deadline_us;
+        nvs_sim_timer_fire();
+    }
+    g_clock_us = target;
+}
 bool nvs_sim_timer_fire(void) {
     if (!nvs_sim_timer_armed()) return false;
     g_timer.armed = false;
