@@ -853,18 +853,101 @@ def _proven(label, body):
     return SIGNATURES[label](raw)
 
 
+NOT_TEXT_SUBPACKETS = frozenset((2, 3, 4, 5, 7, 9, 11, 12, 16, 21, 22, 23, 25, 27, 30, 31, 33, 34, 35, 37, 38, 39))   # times, flags, ids, hashes
+
+
+def _subpackets(area):
+    """-> [(kind, content)] of the subpackets in `area`. Raises ValueError unless they fill it exactly."""
+    found, pos = [], 0
+    while pos < len(area):
+        first = area[pos]
+        if first < 192:
+            start, size = pos + 1, first
+        elif first < 255:
+            start, size = pos + 2, (((first - 192) << 8) + area[pos + 1] + 192 if pos + 1 < len(area) else -1)
+        else:
+            start, size = pos + 5, int.from_bytes(area[pos + 1:pos + 5], "big")
+        if size < 1 or start + size > len(area):
+            raise ValueError("a subpacket that does not fit its area")
+        found.append((area[start] & 0x7F, area[start + 1:start + size]))
+        pos = start + size
+    return found
+
+
+def _signature_text(body):
+    """-> the fields of one OpenPGP signature that are text (RFC 9580): notations, the signer's user id, the policy URI, a key server, a
+    regular expression, the reason for a revocation, a signature inside a signature, and a kind that is not known. The times, the
+    key ids and fingerprints, the flags and the signature value are not. Raises ValueError for a body that is no signature."""
+    version = body[0] if body else 0
+    if version == 3:
+        return []
+    if version not in (4, 5, 6):
+        raise ValueError("no known version")
+    width, pos, fields = (2 if version == 4 else 4), 4, []
+    for _area in ("hashed", "unhashed"):
+        size = int.from_bytes(body[pos:pos + width], "big")
+        if len(body[pos:pos + width]) < width or pos + width + size > len(body):
+            raise ValueError("a subpacket area that does not fit")
+        for kind, content in _subpackets(body[pos + width:pos + width + size]):
+            if kind == 20:
+                name_size, value_size = int.from_bytes(content[4:6], "big"), int.from_bytes(content[6:8], "big")
+                if len(content) != 8 + name_size + value_size:
+                    raise ValueError("a notation that does not fit")
+                fields += [content[8:8 + name_size], content[8 + name_size:]]
+            elif kind == 32:
+                fields += _signature_text(content)
+            elif kind == 29:
+                fields.append(content[1:])
+            elif kind not in NOT_TEXT_SUBPACKETS:
+                fields.append(content)
+        pos += width + size
+    if len(body) < pos + 2:
+        raise ValueError("no signature value")
+    return fields
+
+
+def _pgp_text(raw):
+    """-> the text fields of the OpenPGP signatures that are `raw`, from the first byte to the last one. Raises ValueError or IndexError."""
+    fields, pos = [], 0
+    while pos < len(raw):
+        _tag, start, pos = _pgp_packet(raw, pos)
+        fields += _signature_text(raw[start:pos])
+    return fields
+
+
+def _ssh_text(raw):
+    """-> the fields of an SSH signature that are text: the namespace, the reserved field and the name of the hash. Not the key and not the value."""
+    fields, pos = [], 10
+    for number in range(5):
+        size = int.from_bytes(raw[pos:pos + 4], "big")
+        fields.append(raw[pos + 4:pos + 4 + size] if number in (1, 2, 3) else b"")
+        pos += 4 + size
+    return [f for f in fields if f]
+
+
+SIGNATURE_TEXT = {"PGP SIGNATURE": _pgp_text, "PGP MESSAGE": _pgp_text, "SSH SIGNATURE": _ssh_text}     # X.509 (CMS): all of it is read
+
+
 def signature_lines(lines):
     """-> the lines that stand for a signature header's value. Every line as it stands, and the bytes that its base64 holds. Only the
     base64 lines and the checksum of a PROVEN signature are left out as they stand: random letters match a short rule by chance,
-    and nobody wrote them. Whatever is not proven is matched both ways."""
+    and nobody wrote them. Of a proven OpenPGP or SSH signature only the fields that are text are read besides (see `_signature_text`):
+    its key ids, times and signature value are random bytes, and a term in them is nobody's. A signature whose fields do not parse is
+    read whole, as before. Whatever is not proven is matched both ways."""
     m = ARMOR.fullmatch(lines[0]) if lines else None
     end = lines.index(f"-----END {m.group(1)}-----") if m and f"-----END {m.group(1)}-----" in lines else 0
     start = 1
     if m and m.group(1).startswith("PGP"):
         start = next((k + 1 for k in range(1, end) if not lines[k].strip()), end)
     proven = end and m.group(1) in SIGNATURES and _proven(m.group(1), lines[start:end])
+    pieces = [_decoded(lines[start:end] if proven else lines)]
+    if proven and m.group(1) in SIGNATURE_TEXT:
+        try:
+            pieces = SIGNATURE_TEXT[m.group(1)](pieces[0])
+        except (ValueError, IndexError):
+            pass                                  # fields that do not parse: the whole of the bytes is read as text, as before
     kept = lines[:start] + lines[end:] if proven else lines
-    held = [t for _label, text in texts(_decoded(lines[start:end] if proven else lines)) for t in text.splitlines()]
+    held = [t for piece in pieces for _label, text in texts(piece) for t in text.splitlines()]
     return kept + [""] + held
 
 

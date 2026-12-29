@@ -14,6 +14,8 @@ import io
 import json
 import os
 import pathlib
+import random
+import struct
 import subprocess
 import sys
 import zipfile
@@ -357,6 +359,144 @@ def test_the_base64_of_a_signature_is_read_as_the_bytes_it_holds(tmp_path):
     assert any(w.startswith("gpgsig") for _c, w, _r in run.places), run.places
     broken = s.commit(s.clean, [s.base], extra=signed(b"not base64 at all: " + T))
     assert_refused(scan(s, "--base", s.base, "--head", broken))
+
+
+# ---- the signature of a signed commit: material is not text, the text fields of it are --------------------------------------------
+
+def _subpacket(kind, content):
+    size = len(content) + 1
+    head = bytes([size]) if size < 192 else bytes([192 + ((size - 192) >> 8), (size - 192) & 255])
+    return head + bytes([kind]) + content
+
+
+def _openpgp_signature(hashed=b"", unhashed=b"", material=b"", version=4):
+    """One OpenPGP signature packet (RSA, SHA-256) of the shape that GitHub and gpg write, around the given material."""
+    wide = ">I" if version > 4 else ">H"
+    body = bytes([version, 0, 1, 8]) + struct.pack(wide, len(hashed)) + hashed + struct.pack(wide, len(unhashed)) + unhashed
+    body += b"\xab\xcd" + struct.pack(">H", len(material) * 8) + material
+    return b"\xc2" + (bytes([len(body)]) if len(body) < 192 else bytes([192 + ((len(body) - 192) >> 8), (len(body) - 192) & 255])) + body
+
+
+def _armor_lines(raw, crc=True):
+    text = base64.b64encode(raw).decode()
+    lines = [text[i:i + 64] for i in range(0, len(text), 64)]
+    if crc:
+        value = 0xB704CE
+        for byte in raw:
+            value ^= byte << 16
+            for _ in range(8):
+                value = ((value << 1) ^ 0x1864CFB) if value & 0x800000 else value << 1
+        lines.append("=" + base64.b64encode(value.to_bytes(4, "big")[1:]).decode())
+    return ["-----BEGIN PGP SIGNATURE-----", ""] + lines + ["-----END PGP SIGNATURE-----"]
+
+
+def _signed(lines):
+    return b"gpgsig " + "\n ".join(lines).encode() + b"\n"
+
+
+def _github_shaped(material=None, fingerprint=None, extra_hashed=b"", extra_unhashed=b""):
+    """A signature with the subpackets of a real one: creation time and issuer fingerprint hashed, issuer key id not."""
+    rng = random.Random(7)
+    hashed = _subpacket(2, b"\x65\x4f\x00\x00") + _subpacket(33, b"\x04" + (fingerprint or rng.randbytes(20))) + extra_hashed
+    unhashed = _subpacket(16, rng.randbytes(8)) + extra_unhashed
+    return _openpgp_signature(hashed, unhashed, material or rng.randbytes(256))
+
+
+@pytest.mark.parametrize("where", ["the signature value", "the issuer fingerprint", "both"])
+def test_the_material_of_a_proven_signature_is_not_text(tmp_path, where):
+    """A term that the random bytes of a whole, proven signature happen to spell is nobody's text: the key ids, fingerprints,
+    times and the signature value are not matched, however they are read."""
+    s = R.Scratch(tmp_path)
+    rng = random.Random(8)
+    material = rng.randbytes(100) + T + rng.randbytes(100) if where != "the issuer fingerprint" else None
+    fingerprint = T + rng.randbytes(9) if where != "the signature value" else None
+    raw = _github_shaped(material=material, fingerprint=fingerprint)
+    assert raw.count(T) >= 1 and READ._proven("PGP SIGNATURE", _armor_lines(raw)[2:-1])
+    head = s.commit(s.clean, [s.base], extra=_signed(_armor_lines(raw)))
+    run = scan(s, "--base", s.base, "--head", head)
+    assert run.rc == 0, (run.out, run.places)
+
+
+TEXT_SUBPACKETS = {
+    "the name of a notation": (20, b"\x80\0\0\0" + struct.pack(">HH", len(T), 1) + T + b"v"),
+    "the value of a notation": (20, b"\x80\0\0\0" + struct.pack(">HH", 1, len(T)) + b"n" + T),
+    "a notation that is not marked as text": (20, b"\0\0\0\0" + struct.pack(">HH", 1, len(T) + 2) + b"n" + b"\x01" + T + b"\x02"),
+    "the signer's user id": (28, b"Jane " + T + b" <j@example.org>"),
+    "a policy URI": (26, b"https://example.org/" + T),
+    "a preferred key server": (24, b"hkps://" + T + b".example.org"),
+    "a reason for revocation": (29, b"\x20" + T),
+    "a regular expression": (6, b"<[^>]+[@.]" + T + b">$\0"),
+    "a kind of subpacket that is not known": (100, b"made up " + T),
+}
+
+
+@pytest.mark.parametrize("name", sorted(TEXT_SUBPACKETS))
+@pytest.mark.parametrize("area", ["hashed", "unhashed"])
+def test_a_text_subpacket_of_a_proven_signature_is_matched(tmp_path, name, area):
+    s = R.Scratch(tmp_path)
+    kind, content = TEXT_SUBPACKETS[name]
+    raw = _github_shaped(**{"extra_" + area: _subpacket(kind, content)})
+    assert READ._proven("PGP SIGNATURE", _armor_lines(raw)[2:-1])
+    head = s.commit(s.clean, [s.base], extra=_signed(_armor_lines(raw)))
+    run = scan(s, "--base", s.base, "--head", head)
+    assert_refused(run)
+    assert any(w.startswith("gpgsig") for _c, w, _r in run.places), run.places
+
+
+def test_a_signature_inside_a_signature_is_read_by_the_same_rule(tmp_path):
+    s = R.Scratch(tmp_path)
+    inner = _openpgp_signature(_subpacket(26, b"https://example.org/" + T), b"", b"\x01" * 40)
+    raw = _github_shaped(extra_unhashed=_subpacket(32, inner[2:]))
+    head = s.commit(s.clean, [s.base], extra=_signed(_armor_lines(raw)))
+    assert_refused(scan(s, "--base", s.base, "--head", head))
+    spelled = _openpgp_signature(b"", b"", b"\x01" * 20 + T)
+    plain = _github_shaped(extra_unhashed=_subpacket(32, spelled[2:]))
+    head = s.commit(s.clean, [s.base], extra=_signed(_armor_lines(plain)))
+    assert scan(s, "--base", s.base, "--head", head).rc == 0
+
+
+@pytest.mark.parametrize("version", [5, 6])
+def test_the_newer_versions_of_a_signature_are_read_by_the_same_rule(tmp_path, version):
+    s = R.Scratch(tmp_path)
+    rng = random.Random(9)
+    for hashed, material, found in ((_subpacket(2, bytes(4)), rng.randbytes(60) + T, False),
+                                    (_subpacket(26, b"https://example.org/" + T), rng.randbytes(60), True)):
+        raw = _openpgp_signature(hashed, b"", material, version=version)
+        head = s.commit(s.clean, [s.base], extra=_signed(_armor_lines(raw)))
+        run = scan(s, "--base", s.base, "--head", head)
+        assert (run.rc != 0) == found, (version, run.out)
+
+
+def test_a_signature_that_is_not_proven_is_still_matched_both_ways(tmp_path):
+    """The same bytes as a proven signature that spells the term: with a wrong checksum or a short line the signature is not proven,
+    and with a subpacket area that does not hold subpackets its bytes are read whole: a fake may carry anything."""
+    s = R.Scratch(tmp_path)
+    rng = random.Random(10)
+    raw = _github_shaped(material=rng.randbytes(100) + T + rng.randbytes(100))
+    lines = _armor_lines(raw)
+    wrong_checksum = lines[:-2] + ["=AAAA", lines[-1]]
+    short_line = lines[:2] + [lines[2][:40], lines[2][40:]] + lines[3:]
+    broken_area = _openpgp_signature(b"\x7f\x02" + bytes(3), b"", rng.randbytes(100) + T)       # a subpacket longer than its area
+    cases = {"a wrong checksum": wrong_checksum, "a short line": short_line, "an area that is none": _armor_lines(broken_area)}
+    for name, case in cases.items():
+        assert not READ._proven("PGP SIGNATURE", case[2:-1]) or name == "an area that is none", name
+        head = s.commit(s.clean, [s.base], extra=_signed(case))
+        run = scan(s, "--base", s.base, "--head", head)
+        assert_refused(run)
+        assert any(w.startswith("gpgsig") for _c, w, _r in run.places), (name, run.places)
+
+
+@pytest.mark.parametrize("field,found", [(0, False), (1, True), (2, True), (3, True), (4, False)],
+                         ids=["the key", "the namespace", "the reserved field", "the name of the hash", "the signature value"])
+def test_only_the_text_fields_of_a_proven_ssh_signature_are_matched(tmp_path, field, found):
+    s = R.Scratch(tmp_path)
+    fields = [b"k" * 51, b"git", b"", b"sha512", b"v" * 83]
+    fields[field] = T
+    raw = b"SSHSIG\0\0\0\x01" + b"".join(struct.pack(">I", len(f)) + f for f in fields)
+    lines = ["-----BEGIN SSH SIGNATURE-----"] + [base64.b64encode(raw).decode()[i:i + 70] for i in range(0, len(base64.b64encode(raw)), 70)] + ["-----END SSH SIGNATURE-----"]
+    assert READ._proven("SSH SIGNATURE", lines[1:-1])
+    head = s.commit(s.clean, [s.base], extra=_signed(lines))
+    assert (scan(s, "--base", s.base, "--head", head).rc != 0) == found
 
 
 def test_held_paths_a_noted_path_and_the_allowed_committer_are_the_callers_to_name(tmp_path):
