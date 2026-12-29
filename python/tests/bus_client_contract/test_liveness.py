@@ -841,3 +841,88 @@ def test_scen_bcc_heartbeat_publish__unwritable_beat_refused(rig):
     assert c.counters()["send_refused_type"] == 4          # the beats due at 0, 5, 10 and 15 s
     assert c.link_state() == "ok" and t.named("_device/guard-4/health")
     assert not t.named("_device/guard-4/heartbeat")
+
+
+# --- an uptime fall that is a replay, not a restart (REQ-BCC-LIVENESS-BEAT-SEQUENCE: a beat counts
+# --- only when its seq advances; a restart is the one exception, and a replay is not one)
+def _up_beat(node, seq, uptime):
+    return {**beat(node, seq), "val": {"node": node, "interval_s": 5, "uptime_s": uptime}}
+
+
+def test_scen_bcc_liveness_beat_sequence__replayed_old_beat_not_a_restart(rig):
+    """Three nodes up for 1000 s beat seq 20 to 23 at 0, 5, 10 and 15 s, then go silent; a live
+    online health of each at 20 s. At 34 s, 19 s after their last counted beat:
+    * n5 is sent an old beat again (seq 21, its uptime of 5 s that run): its uptime fell, but by
+      far more than a restart since its last beat could explain, so it is a replay: not counted;
+    * n6 says seq 1 and uptime 24 s, exactly the 19 s since its last beat plus one interval: a
+      restart, so its beat counts (the bound is "at most");
+    * n7 says seq 1 and uptime 24.5 s, half a second over: not a restart, and seq 1 is no advance.
+    A replay also forgets no copy of the node's messages: its last state, sent again, is still one."""
+    c, t, k = rig.client("rx-replay")
+    for node in ("n5", "n6", "n7"):
+        _quiet_name(c, f"rp/{node}", node)
+    states = []
+    c.subscribe("rp/s", states.append)
+    c.start()
+    k.advance(0)
+    for node in ("n5", "n6", "n7"):
+        t.deliver(state(f"rp/{node}", 1, src=node))
+    last = {"ns": "rp/s", "type": "state", "val": 7, "src": "n5", "scope": "global", "seq": 30}
+    t.deliver(last)
+    for seq, at in ((20, 0), (21, 5), (22, 10), (23, 15)):
+        k.advance_to(at)
+        for node in ("n5", "n6", "n7"):
+            t.deliver(_up_beat(node, seq, 1000 + at))
+    k.advance_to(20)
+    for node in ("n5", "n6", "n7"):
+        t.deliver(health(node, True))                   # its 60 s health: it is alive
+    assert [_verdict(c, f"rp/{n}") for n in ("n5", "n6", "n7")] == ["fresh"] * 3
+    k.advance_to(34)
+    assert [_verdict(c, f"rp/{n}") for n in ("n5", "n6", "n7")] == [NOT_ALIVE] * 3
+    before = c.counters()["received"]
+    t.deliver(_up_beat("n5", 21, 1005))                 # the replay
+    t.deliver(_up_beat("n6", 1, 24))                    # a restart, at the bound
+    t.deliver(_up_beat("n7", 1, 24.5))                  # over it
+    t.deliver(last)                                     # n5's last state again
+    k.advance_to(35)
+    assert [_verdict(c, f"rp/{n}") for n in ("n5", "n6", "n7")] == [NOT_ALIVE, "fresh", NOT_ALIVE]
+    assert _vals_of(states) == [7], "a replay is no restart: the node's last state is still a copy"
+    assert c.counters()["received"] - before == 3, "the beats were not read: nothing observed"
+    t.deliver(_up_beat("n5", 24, 1039))                 # n5's own run goes on: counted
+    k.advance_to(36)
+    assert surface.verdict_of(c, "rp/n5") == ("fresh", "beat-resumed")
+
+
+def _vals_of(messages):
+    return [surface.field(m, "val") for m in messages]
+
+
+# --- the order at link-up: health, then the first beat, then the held messages (REQ-BCC-HEARTBEAT-
+# --- PUBLISH, REQ-BCC-HELD-QUEUE), so a receiver sees a restart before a held message of the new run
+def _order(sent, cid):
+    kinds = {f"_device/{cid}/health": "health", f"_device/{cid}/heartbeat": "beat"}
+    return [kinds.get(s.env["ns"], s.env["ns"]) for s in sent]
+
+
+def test_scen_bcc_heartbeat_publish__first_beat_before_the_held_flush(rig):
+    """A message published before the start is held; at link-up the client sends its health, its
+    first beat, and only then the held message. After a lost link the same: health, a beat, then
+    what was held while down. The beat goes on every interval from the beat at link-up."""
+    c, t, k = rig.client("order-1")
+    c.publish_event("boot/e", "boot", {})
+    c.start()
+    k.advance(0)
+    assert _order(t.sent, "order-1") == ["health", "beat", "boot/e"]
+    k.advance_to(12)
+    t.refuse_all = True
+    t.set_link(False)
+    c.publish_state("held/a", 1)
+    down = len(t.sent)
+    t.refuse_all = False
+    k.advance_to(13.5)                                  # the first retry, 1 s after the loss
+    assert c.link_state() == "ok"
+    up_at = t.sent[down].t
+    assert _order(t.sent[down:], "order-1")[:3] == ["health", "beat", "held/a"]
+    k.advance_to(up_at + 10.5)
+    beats = [s.t for s in t.named("_device/order-1/heartbeat") if s.t >= up_at]
+    assert beats == pytest.approx([up_at, up_at + 5, up_at + 10])

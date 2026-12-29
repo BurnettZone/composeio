@@ -142,9 +142,26 @@ def test_scen_bcc_constants_from_table():
 DRIVEN = ("send_refused_name", "send_refused_size", "send_refused_nonfinite", "send_refused_type",
           "send_dropped_down", "held_shed", "connects", "connect_failures", "received",
           "recv_dropped_size", "recv_dropped_malformed", "recv_dropped_no_val",
-          "recv_dropped_unknown_type", "events_dropped", "coalesced", "subscribe_refused", "sent")
+          "recv_dropped_unknown_type", "events_dropped", "coalesced", "subscribe_refused", "sent",
+          "recv_duplicate")
 NOT_DRIVEN = ("retained_command_dropped", "config_fetch_failed", "actuation_refused",
               "command_ignored", "control_refused", "membrane_refused")
+
+
+def _receive_counters(fresh, moved):
+    """run_counters' sent, received and receive-side drops, each on its own drive."""
+    c, t, _ = fresh()
+    moved(c, lambda: c.publish_state("c/ok", 1), "sent")
+    moved(c, lambda: t.deliver(state("c/v", 1)), "received")
+    for counter, raw in (("recv_dropped_malformed", b"{not json"),
+                         ("recv_dropped_no_val", b'{"ns":"c/v"}'),
+                         ("recv_dropped_unknown_type", b'{"ns":"c/v","type":"zzz","val":1}')):
+        moved(c, lambda: t.deliver(ns="c/v", raw=raw), counter)
+    copied = state("c/v", 9)
+    moved(c, lambda: t.deliver(copied), "received")
+    moved(c, lambda: t.deliver(copied), "recv_duplicate")
+    c, t, _ = fresh(receive_limit_bytes=512)
+    moved(c, lambda: t.deliver(state("c/v", "x" * 600)), "recv_dropped_size")
 
 
 def run_counters(rig):
@@ -182,15 +199,7 @@ def run_counters(rig):
         call(c)
         assert c.counters()[counter] == first + 1, "a repeat makes it one more"
 
-    c, t, k = fresh()
-    moved(c, lambda: c.publish_state("c/ok", 1), "sent")
-    moved(c, lambda: t.deliver(state("c/v", 1)), "received")
-    for counter, raw in (("recv_dropped_malformed", b"{not json"),
-                         ("recv_dropped_no_val", b'{"ns":"c/v"}'),
-                         ("recv_dropped_unknown_type", b'{"ns":"c/v","type":"zzz","val":1}')):
-        moved(c, lambda: t.deliver(ns="c/v", raw=raw), counter)
-    c, t, k = fresh(receive_limit_bytes=512)
-    moved(c, lambda: t.deliver(state("c/v", "x" * 600)), "recv_dropped_size")
+    _receive_counters(fresh, moved)
 
     c, t, k = rig.client("cnt-conn")
     t.refuse_next = 1

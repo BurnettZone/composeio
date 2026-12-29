@@ -16,8 +16,9 @@ heartbeat, or the transport's network loop.
 
 As built, where the spec leaves the reading open:
 * One delivery per message: a second copy of a message, which a broker sends once per matching
-  filter and again as the retained copy on a new filter, is not delivered or counted again. A copy
-  is the same `src`, `seq` and bytes on a name as the last message read there; a RETAINED message
+  filter and again as the retained copy on a new filter, is not delivered or counted in `received`
+  again; each copy withheld is counted in `recv_duplicate`. A copy is the same `src`, `seq` and
+  bytes on a name as the last message read there; a RETAINED message
   identical in `src` and bytes to the last one read on its name is a copy with or without a
   `seq`, and a live message with no `seq` is never one (two equal events are two events). What a
   client remembers of a node's messages is forgotten when the node restarts (liveness: its will,
@@ -358,6 +359,7 @@ class Client(Session):
         key = (fields["src"], fields.get("seq"),
                hashlib.blake2b(bytes(payload), digest_size=8).digest())
         if self._copy_of_last(fields["ns"], key, retained):
+            self._counters.bump("recv_duplicate")   # withheld, never without a trace
             return                          # a second copy of a message already read
         message = Delivered(fields.pop("ns"), fields.pop("type"), retained=retained,
                             age_s=_age(age_s) if retained else None,

@@ -64,12 +64,15 @@ VERDICT_SUFFIXES = ("/_fresh", "/_verdict", "/_cause")
 LINK_KINDS = ("CK-STATE", "CK-EVENT", "CK-COMMAND", "CK-LOG", "CK-ACK")
 
 #: The counters of IF-BCC-COUNTERS. The last six are moved by the control spec and spec 111 only.
+#: `recv_duplicate` (a copy the de-duplication withholds) is the build's, ruled for the table's
+#: next text.
 COUNTER_NAMES = (
     "sent", "send_refused_name", "send_refused_size", "send_refused_nonfinite", "send_refused_type",
     "send_dropped_down", "held_shed", "connects", "connect_failures", "received", "recv_dropped_size",
     "recv_dropped_malformed", "recv_dropped_no_val", "recv_dropped_unknown_type", "events_dropped",
-    "coalesced", "subscribe_refused", "retained_command_dropped", "config_fetch_failed",
-    "actuation_refused", "command_ignored", "control_refused", "membrane_refused",
+    "coalesced", "subscribe_refused", "recv_duplicate", "retained_command_dropped",
+    "config_fetch_failed", "actuation_refused", "command_ignored", "control_refused",
+    "membrane_refused",
 )
 
 #: Gnomon's publishers of `source=` (x-publishers-of-source of REQ-BCC-SRC-MIGRATION). They are

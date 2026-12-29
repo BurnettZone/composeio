@@ -531,3 +531,74 @@ def wire_cleared_value_not_handed(wire):
 def test_scen_bcc_retained_on_receive__cleared_value_not_handed(rig, request):
     run_cleared_value_not_handed(rig)
     wire_cleared_value_not_handed(request.getfixturevalue("wire"))
+
+
+# --- a restarted publisher's held boot event, and every copy withheld is counted
+class _Pump:
+    """Carries what publisher transports sent to a receiver's transport, in the order sent."""
+
+    def __init__(self, into):
+        self.into, self.done = into, {}
+
+    def __call__(self, source):
+        for s in source.sent[self.done.get(id(source), 0):]:
+            self.into.deliver(s.env, retained=s.retain)
+        self.done[id(source)] = len(source.sent)
+
+
+def test_scen_bcc_delivery_event__restarted_publisher_held_boot_event_delivered(rig):
+    """A publisher with no clock (no `ts`) publishes a boot event before its start, so it is held.
+    It runs 20 s, then dies, and the receiver never hears its will. Its new run holds the same boot
+    event: the same src, seq and bytes as the last run's. The new run's first beat reaches the
+    receiver before the held event (its uptime fell: a restart), so the event is delivered."""
+    c, t, k = rig.started("rx-reboot")
+    c.declare_node("rb/state", "n7")
+    got = []
+    c.subscribe("rb/boot", _collect(got))
+    pump = _Pump(t)
+    for run in (1, 2):
+        p, tp, kp = rig.client("n7")
+        p.publish_event("rb/boot", "boot", {})
+        p.start()
+        kp.advance(0)
+        pump(tp)
+        boots = [s for s in tp.sent if s.env["ns"] == "rb/boot"]
+        assert len(boots) == 1 and "ts" not in boots[0].env, "the boot event must carry no ts"
+        if run == 1:
+            first = json.dumps(boots[0].env, sort_keys=True)
+            for _ in range(4):
+                kp.advance(5)
+                k.advance(5)
+                pump(tp)
+            k.advance(10)                               # it died; its will never reached us
+        else:
+            assert json.dumps(boots[0].env, sort_keys=True) == first, "not the same bytes"
+    assert len(got) == 2, "the new run's held boot event was dropped as a copy of the last run's"
+
+
+def test_scen_bcc_delivery_state__withheld_copy_counted(rig):
+    """Every copy the client withholds moves `recv_duplicate` by one and moves `received` not at
+    all: a live message read again (same src, seq and bytes), the broker's retained copy on a new
+    filter, and a seq-less publisher's retained copy. What is delivered never moves it: a new
+    value, and a seq-less live message equal to the last (two equal events are two events)."""
+    c, t, _ = rig.started("dup-count")
+    got = []
+    c.subscribe("dc/a", _collect(got))
+
+    def moved(message, **where):
+        before = c.counters()
+        t.deliver(message, **where)
+        after = c.counters()
+        return after["recv_duplicate"] - before["recv_duplicate"], after["received"] - before["received"]
+
+    value = state("dc/a", 1, src="p1")
+    assert moved(value) == (0, 1)
+    assert moved(value) == (1, 0), "a live copy"
+    c.subscribe_pattern("dc/*", _collect([]))
+    assert moved(value, retained=True) == (1, 0), "the retained copy on the new filter"
+    assert moved(state("dc/a", 2, src="p1")) == (0, 1)
+    legacy = {"ns": "dc/a", "type": "state", "val": 3, "src": "old", "scope": "global"}
+    assert moved(legacy) == (0, 1)
+    assert moved(legacy, retained=True) == (1, 0), "a seq-less retained copy"
+    assert moved(legacy) == (0, 1), "a live seq-less message is never a copy"
+    assert _vals(got) == [1, 2, 3, 3]

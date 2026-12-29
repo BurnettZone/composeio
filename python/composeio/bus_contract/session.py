@@ -13,6 +13,10 @@ As built, where the spec leaves the reading open:
 * A publish after `stop()` and before the next `start()` is refused (`send_dropped_down`): after a
   stop no further message is sent. A stop with the link down drops what the held queue holds and
   counts each one in `send_dropped_down`.
+* At every link-up the order is: the health state, a beat, the held messages (then the reassert).
+  The beat timer runs on from that beat. So a receiver hears a restarted node's fall of uptime
+  before a held message of its new run, which would otherwise be taken for a copy of the last
+  run's (a node with no clock and seq from 1 again sends the same bytes).
 * The health state (and the will) carries no expiry (NS-DEVICE-ID-HEALTH: expiry-s none).
 * Nothing a send raises reaches the caller or the transport's network loop: a frame the transport
   cannot write (it raised: a number too wide for its field, say) is refused and counted in
@@ -62,7 +66,7 @@ class Session:
         self._link_epoch = 0
         self._sent_this_link: set = set()
         self._wait_i = 0
-        self._lost = self._beating = False
+        self._lost = False
         self._run_id = 0
         self._started_at = None
         self._subscribed: set = set()
@@ -144,13 +148,11 @@ class Session:
         self._subscribed = set()
         self._sync_filters()
         self._publish_health()
+        self._beat()                        # before the held flush: a restart is seen first
         self._flush_held()
         if self._lost:
             self._reassert_when_subscribed()
         self._live.set_link(True)
-        if not self._beating:
-            self._beating = True
-            self._beat()
 
     def _link_down(self) -> None:
         if self._state == "ok":
@@ -316,7 +318,7 @@ class Session:
             self._run_id += 1
             self._wait_i = 0
             self._stopped = False
-            self._lost = self._beating = False
+            self._lost = False
             self._started_at = self._clock.now()
             self._state = "down"
             self._live.start()

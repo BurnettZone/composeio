@@ -23,11 +23,15 @@ Where the spec leaves a choice, the choice is made once, here:
 * A name declared or subscribed after the start has its own first wait from that moment.
 * A RESTARTED node: the last counted `seq` of a node is forgotten ONLY when its will (or any
   health or beat saying `online` false) is heard, and when a beat's `uptime_s` is lower than the
-  last one's; the next beat then counts. A node that restarts numbers its messages from 1 again
-  (REQ-BCC-SEQ). An online health of a live node changes nothing (every client publishes one each
-  60 s, REQ-BCC-HEALTH-STATE, so it would re-open the count for a node that never restarted); of a
-  dead node, it is what lets the next beat revive it (REQ-BCC-DEATH-NOTICE). Each restart is told
-  to `on_restart(node)` as well, so the client forgets the copies it remembers of that node.
+  last one's and at most the time since the last counted beat plus one declared interval (the
+  node's, as last counted); the next beat then counts. A lower uptime over that bound is a REPLAY
+  of an old beat: it is not counted and changes nothing, not even the uptime kept for the node.
+  With no counted beat to measure from, a fall is a restart. A node that restarts numbers its
+  messages from 1 again (REQ-BCC-SEQ). An online health of a live node changes nothing (every
+  client publishes one each 60 s, REQ-BCC-HEALTH-STATE, so it would re-open the count for a node
+  that never restarted); of a dead node, it is what lets the next beat revive it
+  (REQ-BCC-DEATH-NOTICE). Each restart is told to `on_restart(node)` as well, so the client
+  forgets the copies it remembers of that node.
 * Every number that bounds a wait fits every field it is written into: an interval, a beat's
   `interval_s` or a suspension that is not finite, or is over INTERVAL_MAX_S, is refused.
 """
@@ -181,7 +185,9 @@ class Liveness:
         state = self._nodes.setdefault(node, _Node())
         if uptime is not None:
             if state.uptime is not None and uptime < state.uptime:
-                self._restarted(node, state)        # its uptime fell
+                if self._replayed(state, uptime):
+                    return                          # an old beat sent again: nothing counts
+                self._restarted(node, state)        # its uptime fell: a restart
             state.uptime = uptime
         if online is False:
             state.dead, state.online_seen = True, False
@@ -203,6 +209,14 @@ class Liveness:
         elif state.dead:                            # the next beat may revive it
             state.online_seen = True
         self._judge()
+
+    def _replayed(self, state: _Node, uptime) -> bool:
+        """A beat whose uptime fell is a restart only when the node can have booted after its last
+        counted beat: an uptime of at most the time since that beat plus one declared interval.
+        Over that, it is a replay of an old beat (it carries its old run's uptime)."""
+        if state.beat_t is None:
+            return False                            # no counted beat to measure from
+        return uptime > self._now() - state.beat_t + state.interval
 
     def _restarted(self, node: str, state: _Node) -> None:
         """The one place a node's restart is acted on: its last counted seq is forgotten, and the
