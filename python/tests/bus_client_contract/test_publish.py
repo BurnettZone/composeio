@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import json
 import math
+import struct
+
+import pytest
 
 from . import surface
-from ._rig import FakeClock, wait_until
+from ._rig import FakeClock, FakeTransport, wait_until
 
 
 def _one(wire, name):
@@ -303,3 +306,93 @@ def test_scen_bcc_envelope_keys(wire):
                                        ("ek/e", "ek/e2", ("type", "evt", "data", "src", "seq"))):
         for f in fields:
             assert surface.field(by_name[original], f) == surface.field(by_name[shuffled], f), f
+
+
+# --- every interval fits every field it is written into (the door) --------------------------------
+#: The largest interval whose expiry, 3 times it, fills MQTT 5's 4-byte Message Expiry Interval.
+LARGEST = 1_431_655_765
+WIDEST = 2 ** 32 - 1
+
+
+def test_scen_bcc_retained_expiry_interval__every_interval_fits_the_field(rig):
+    """An interval up to LARGEST is accepted and its expiry fits 4 bytes; one above it is
+    refused at the declaration, as the configured heartbeat interval and tick are."""
+    c, t, k = rig.started("door-1")
+    c.declare_interval("big/max", LARGEST)
+    assert surface.accepted(c.publish_state("big/max", 1))
+    assert t.named("big/max")[-1].env["exp"] == WIDEST
+    for over in (LARGEST + 1, LARGEST + 0.5, 2e9, 1e10, 1e300):
+        with pytest.raises(ValueError):
+            c.declare_interval("big/over", over)
+    assert surface.accepted(c.publish_state("big/over", 1))
+    assert t.named("big/over")[-1].env["exp"] == 86400      # no interval was recorded
+    surface.make_client("door-2", transport=FakeTransport(k), clock=k,
+                        heartbeat_interval_s=LARGEST, tick_ms=LARGEST * 1000)
+    for key, over in (("heartbeat_interval_s", LARGEST + 1), ("heartbeat_interval_s", 2e9),
+                      ("tick_ms", LARGEST * 1000 + 1), ("tick_ms", 1e300)):
+        with pytest.raises(ValueError):
+            surface.make_client("door-3", transport=FakeTransport(k), clock=k, **{key: over})
+
+
+def test_scen_bcc_retained_expiry_interval__largest_on_the_wire(wire):
+    c = wire.started("door-4")
+    c.declare_interval("big/wire", LARGEST)
+    assert surface.accepted(c.publish_state("big/wire", 1))
+    packet = _one(wire, "big/wire")[0]
+    assert packet["expiry"] == WIDEST == _body(packet)["exp"]
+
+
+# --- a frame that cannot be written is refused, never raised (the wire guard) ---------------------
+class _FourByteExpiry(FakeTransport):
+    """Writes a retained message's expiry into 4 bytes, as MQTT 5 does: a wider one raises."""
+
+    def __init__(self, clock):
+        super().__init__(clock)
+        self.raised = 0
+
+    def send(self, message, qos, retain):
+        exp = getattr(message, "exp", None)
+        if retain and exp is not None and not 0 <= exp <= WIDEST:
+            self.raised += 1
+            raise struct.error(f"'L' format requires 0 <= number <= {WIDEST}")
+        return super().send(message, qos, retain)
+
+
+def plant_expiry_past_the_door(monkeypatch, interval):
+    """A name declared `interval` gets an expiry wider than 4 bytes: what the door keeps out,
+    planted past it."""
+    from composeio.bus_contract import session
+    real = session.expiry_for
+    monkeypatch.setattr(session, "expiry_for", lambda i: WIDEST + 6 if i == interval else real(i))
+
+
+def test_scen_bcc_publish_state__unwritable_frame_refused(rig, monkeypatch):
+    """A publish whose frame the transport cannot write returns a refusal counted in
+    `send_refused_type`, moves no `sent` and uses no `seq`; one held while the link was down is
+    dropped at the flush and counted in `send_dropped_down`, and the link stays up."""
+    plant_expiry_past_the_door(monkeypatch, 7777)
+    k = FakeClock()
+    c, t, k = rig.started("guard-1", clock=k, transport=_FourByteExpiry(k))
+    c.declare_interval("gw/big", 7777)
+    assert surface.accepted(c.publish_state("gw/a", 1))
+    before = c.counters()
+    refused = c.publish_state("gw/big", 1)
+    assert not surface.accepted(refused) and t.raised == 1
+    assert surface.accepted(c.publish_state("gw/b", 1))
+    after = c.counters()
+    assert (after["send_refused_type"] - before["send_refused_type"],
+            after["sent"] - before["sent"]) == (1, 1)
+    assert t.named("gw/b")[-1].env["seq"] == t.named("gw/a")[-1].env["seq"] + 1
+    t.refuse_all = True
+    t.set_link(False)
+    connects = c.counters()["connects"]
+    assert surface.accepted(c.publish_state("gw/big", 2))      # held
+    assert surface.accepted(c.publish_state("gw/c", 3))        # held behind it
+    t.refuse_all = False
+    k.advance(10)
+    assert t.raised == 2 and c.link_state() == "ok"
+    assert c.counters()["connects"] - connects == 1
+    assert c.counters()["send_dropped_down"] - after["send_dropped_down"] == 1
+    assert [s.env["val"] for s in t.named("gw/c")] == [3]
+    assert not t.named("gw/big")
+    assert surface.accepted(c.publish_state("gw/d", 4)) and t.named("gw/d")

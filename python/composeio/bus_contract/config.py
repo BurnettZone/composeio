@@ -4,10 +4,9 @@ A key outside this table is refused at construction, naming it, so a misspelt ke
 silent default. The control spec's keys are hooks: read and kept, with no behaviour here."""
 from __future__ import annotations
 
-import math
 import uuid
 
-from .constants import LIMITS
+from .constants import INTERVAL_MAX_S, LIMITS
 from .names import check_client_id, derive_client_id, is_verdict_name, name_problem
 
 DEFAULTS = {
@@ -34,9 +33,9 @@ def read_config(config) -> dict:
     cfg["client_id"] = _client_id(cfg["client_id"])
     for key, floor in FLOORS:
         _at_least(cfg, key, floor)
-    _positive(cfg, "heartbeat_interval_s")
+    _positive(cfg, "heartbeat_interval_s", INTERVAL_MAX_S)
     if cfg["tick_ms"] is not None:
-        _positive(cfg, "tick_ms")
+        _positive(cfg, "tick_ms", INTERVAL_MAX_S * 1000)
     cfg["export"] = [check_uplink_name(n) for n in cfg["export"]]
     cfg["import"] = [check_uplink_name(n) for n in cfg["import"]]
     return cfg
@@ -54,12 +53,11 @@ def _at_least(cfg, key, floor):
         raise ValueError(f"{key} is an integer of at least {floor}, not {value!r}")
 
 
-def _positive(cfg, key):
-    """A finite number above 0, whose three-fold (the bound a receiver judges it by) is finite."""
+def _positive(cfg, key, most):
+    """A number above 0 and at most `most` (the largest interval, in the key's unit), so finite."""
     value = cfg[key]
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0 or \
-            not math.isfinite(value * LIMITS["L-LIVENESS-MULT"]):
-        raise ValueError(f"{key} is a finite number above 0, not {value!r}")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= most:
+        raise ValueError(f"{key} is a number above 0 and at most {most}, not {value!r}")
 
 
 def check_uplink_name(name) -> str:

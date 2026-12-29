@@ -499,3 +499,30 @@ def test_scen_bcc_mqtt_version(wire, caplog):
     assert connects[1]["at"] - connects[0]["at"] >= 0.9, "retried faster than the backoff"
     assert c.link_state() != "ok"
     assert len([r for r in caplog.records if "3.1.1" in r.getMessage()]) == 1
+
+
+def test_scen_bcc_held_queue__unwritable_frame_on_the_wire(wire, monkeypatch):
+    """On MQTT, a frame paho cannot write (an expiry wider than its 4 bytes, planted past the
+    door) is refused at the publish, and dropped and counted at the flush of the held queue: the
+    network loop never sees the error, so the link comes back once and stays up."""
+    import time
+    from .test_publish import plant_expiry_past_the_door
+    plant_expiry_past_the_door(monkeypatch, 7777)
+    c = wire.started("guard-2")
+    c.declare_interval("gw/big", 7777)
+    before = c.counters()
+    assert not surface.accepted(c.publish_state("gw/big", 1))
+    assert surface.accepted(c.publish_state("gw/ok", 1))
+    wait_until(lambda: wire.proxy.publishes("gw/ok"), what="gw/ok")
+    wire.proxy.cut()
+    wait_until(lambda: c.link_state() == "down", what="the link down")
+    assert surface.accepted(c.publish_state("gw/big", 2))      # held
+    assert surface.accepted(c.publish_state("gw/after", 3))    # held behind it
+    wait_until(lambda: wire.proxy.publishes("gw/after"), what="the flush")
+    time.sleep(3)
+    after = c.counters()
+    assert c.link_state() == "ok"
+    assert after["connects"] - before["connects"] == 1
+    assert after["send_refused_type"] - before["send_refused_type"] == 1
+    assert after["send_dropped_down"] - before["send_dropped_down"] == 1
+    assert not wire.proxy.publishes("gw/big")

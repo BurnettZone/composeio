@@ -137,8 +137,9 @@ def run_beat_sequence(rig):
 
 def run_restarted_node(rig):
     """A node that restarts numbers from 1 again (REQ-BCC-SEQ): its last counted seq is forgotten
-    on its will and online health state (n1), and on a fall of its uptime (n2), and the next beat
-    counts. The control (n3): without any of them, a lower seq is still not counted."""
+    on its will (n1, whose online health then lets the next beat count), and on a fall of its
+    uptime (n2), and the next beat counts. The control (n3): without any of them, a lower seq is
+    still not counted."""
     c, t, k = rig.client("rx-restart")
     _quiet_name(c, "rn/a", "n1")
     _quiet_name(c, "rn/b", "n2")
@@ -691,3 +692,131 @@ def test_scen_bcc_legacy_beat_read__earlier_publisher_also_beats_new_form():
     names = {m.namespace for m in seen}
     assert "_bus/heartbeat" in names, "the earlier beat was not seen: the check observed nothing"
     assert "_device/oldpy/heartbeat" in names, sorted(names)
+
+
+# --- the last counted seq of a node: forgotten on a death notice or an uptime fall, never on a live
+# --- node's online health (REQ-BCC-LIVENESS-BEAT-SEQUENCE with REQ-BCC-HEALTH-STATE's 60 s health)
+def _no_uptime_beat(node, seq):
+    """A beat whose body carries no `uptime_s`: no uptime fall can say the node restarted."""
+    return {**beat(node, seq), "val": {"node": node, "interval_s": 5}}
+
+
+def _first_run(c, t, k, nodes, seqs=(40, 41, 42, 43)):
+    """Each of `nodes` beats `seqs` every 5 s (uptime rising with the seq); all read fresh."""
+    for node in nodes:
+        _quiet_name(c, f"ls/{node}", node)
+    c.start()
+    k.advance(0)
+    for node in nodes:
+        t.deliver(state(f"ls/{node}", 1, src=node))
+    for seq in seqs:
+        for node in nodes:
+            t.deliver(beat(node, seq))
+        k.advance(5)
+    assert [_verdict(c, f"ls/{n}") for n in nodes] == ["fresh"] * len(nodes)
+
+
+def test_scen_bcc_liveness_beat_sequence__live_node_health_reopens_no_seq(rig):
+    """The scenario as the spec writes it, with a live node's periodic online health (and its
+    retained copy) between the beats: the repeat of seq 12 at 24 s is still not counted."""
+    c, t, k = rig.client("rx-live-health")
+    _quiet_name(c, "lh/a", "n1")
+    _quiet_name(c, "lh/c", "ctl")
+    c.start()
+    k.advance(0)
+    Beater(t, k, "ctl")
+    t.deliver(state("lh/a", 1, src="n1"))
+    for seq, at in ((10, 0), (11, 5), (12, 10)):
+        k.advance_to(at)
+        t.deliver(beat("n1", seq))
+    k.advance_to(14)
+    assert (_verdict(c, "lh/a"), _verdict(c, "lh/c")) == ("fresh", "fresh")
+    k.advance_to(20)                                    # the control's beat at 20 s runs first
+    before = c.counters()["received"]
+    t.deliver(health("n1", True))                       # its 60 s health, live
+    k.advance_to(22)
+    t.deliver(health("n1", True), retained=True)        # and a retained health of it
+    assert c.counters()["received"] - before == 2, "the healths were not read: nothing observed"
+    k.advance_to(24)
+    t.deliver({**beat("n1", 12), "val": {"node": "n1", "interval_s": 5, "uptime_s": 24}})
+    k.advance_to(26)
+    assert (_verdict(c, "lh/a"), _verdict(c, "lh/c")) == (NOT_ALIVE, "fresh")
+    k.advance_to(27)
+    t.deliver(beat("n1", 13))
+    k.advance_to(28)
+    assert (_verdict(c, "lh/a"), _verdict(c, "lh/c")) == ("fresh", "fresh")
+
+
+def test_scen_bcc_liveness_beat_sequence__will_alone_forgets_the_seq(rig):
+    """n1's will alone forgets its last counted seq: after its online health, its new run's beat
+    from seq 1 counts. n9 (the control) gets the online health with no will: seq 1 is not counted.
+    Neither new run says an uptime, so no uptime fall can stand in for the will."""
+    c, t, k = rig.client("rx-will-alone")
+    _first_run(c, t, k, ("n1", "n9"))
+    t.deliver(health("n1", False))                      # n1's will
+    k.advance(0)
+    assert surface.verdict_of(c, "ls/n1") == (NOT_ALIVE, "death-notice")
+    t.deliver(health("n1", True))
+    t.deliver(health("n9", True))
+    for seq in (1, 2, 3):
+        t.deliver(_no_uptime_beat("n1", seq))
+        t.deliver(_no_uptime_beat("n9", seq))
+        k.advance(5)
+    assert surface.verdict_of(c, "ls/n1") == ("fresh", "online")
+    assert _verdict(c, "ls/n9") == NOT_ALIVE
+
+
+def test_scen_bcc_liveness_beat_sequence__offline_beat_alone_forgets_the_seq(rig):
+    """A beat saying `online` false is a death notice too: it alone forgets the seq."""
+    c, t, k = rig.client("rx-offline-beat")
+    _first_run(c, t, k, ("n1", "n9"))
+    t.deliver(beat("n1", 44, online=False))
+    k.advance(0)
+    assert surface.verdict_of(c, "ls/n1") == (NOT_ALIVE, "death-notice")
+    t.deliver(health("n1", True))
+    t.deliver(health("n9", True))
+    for seq in (1, 2, 3):
+        t.deliver(_no_uptime_beat("n1", seq))
+        t.deliver(_no_uptime_beat("n9", seq))
+        k.advance(5)
+    assert surface.verdict_of(c, "ls/n1") == ("fresh", "online")
+    assert _verdict(c, "ls/n9") == NOT_ALIVE
+
+
+def test_scen_bcc_liveness_beat_sequence__uptime_fall_alone_forgets_the_seq(rig):
+    """No will and no health: n2's uptime falls, so its beat from seq 1 counts. The control n3
+    beats from seq 1 with its uptime still rising: not counted."""
+    c, t, k = rig.client("rx-uptime-alone")
+    _first_run(c, t, k, ("n2", "n3"))
+    for seq in (1, 2, 3):
+        t.deliver({**beat("n2", seq), "val": {"node": "n2", "interval_s": 5, "uptime_s": seq / 2}})
+        rising = {"node": "n3", "interval_s": 5, "uptime_s": 900 + seq}
+        t.deliver({**beat("n3", seq), "val": rising})
+        k.advance(5)
+    assert _verdict(c, "ls/n2") == "fresh"
+    assert _verdict(c, "ls/n3") == NOT_ALIVE
+
+
+def test_scen_bcc_liveness_suspension__bounded_like_an_interval(rig):
+    """A suspension, and a received beat's `interval_s`, are bounded as an interval is: up to
+    1,431,655,765 s is accepted; above it a suspension is refused with an error and a beat is
+    dropped and counted, so it keeps nothing alive."""
+    largest = 1_431_655_765
+    c, t, k = rig.started("rx-bounded")
+    c.suspend("n1", largest)
+    assert "n1" in c.health()["suspended"]
+    for over in (largest + 1, 2e9, 1e300):
+        with pytest.raises(ValueError):
+            c.suspend("n2", over)
+    assert "n2" not in c.health()["suspended"]
+    for name, node in (("bd/a", "n3"), ("bd/b", "n4")):
+        c.declare_node(name, node)              # no interval: only the node judges the name
+        c.subscribe(name, lambda m: None)
+    t.deliver(state("bd/a", 1, src="n3"))
+    t.deliver(state("bd/b", 1, src="n4"))
+    before = c.counters()["recv_dropped_malformed"]
+    t.deliver(beat("n3", 1, interval_s=2e9))
+    t.deliver(beat("n4", 1, interval_s=largest))
+    assert c.counters()["recv_dropped_malformed"] - before == 1
+    k.advance(100)
+    assert (_verdict(c, "bd/a"), _verdict(c, "bd/b")) == ("never_received", "fresh")

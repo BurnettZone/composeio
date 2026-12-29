@@ -15,10 +15,18 @@ the client's own bookkeeping, so a slow handler never holds up a publish from an
 heartbeat, or the transport's network loop.
 
 As built, where the spec leaves the reading open:
-* One delivery per message: a second copy of a message (the same `src`, `seq` and bytes on a name
-  as the last one read there), which a broker sends once per matching filter and again as the
-  retained copy on a new filter, is not delivered or counted again. The client's broker filters
-  are also kept from overlapping (a name under a pattern it holds is not subscribed exactly).
+* One delivery per message: a second copy of a message, which a broker sends once per matching
+  filter and again as the retained copy on a new filter, is not delivered or counted again. A copy
+  is the same `src`, `seq` and bytes on a name as the last message read there; a RETAINED message
+  identical in `src` and bytes to the last one read on its name is a copy with or without a
+  `seq`, and a live message with no `seq` is never one (two equal events are two events). What a
+  client remembers of a node's messages is forgotten when the node restarts (liveness: its will,
+  a beat saying `online` false, a fall of its uptime), so a new run's first message is never taken
+  for a copy of the last run's. The client's broker filters are also kept from overlapping (a name
+  under a pattern it holds is not subscribed exactly).
+* A cleared retained value (an empty payload on a name: the broker deleted the retained message)
+  removes the latest state the client keeps for that name, so a later subscriber is never handed
+  a deleted value. The empty payload itself is still counted in `recv_dropped_malformed`.
 * A forwarded message (`internal.forward`) is the forwarder's own publish: `src` and `seq` are
   the forwarder's (REQ-BCC-SRC-FIELD); the origin travels as provenance, `arrived_via` and
   `origin_src` (the id of the client that published it first).
@@ -42,8 +50,9 @@ from .config import check_uplink_name, read_config
 from .constants import DELIVERED_TYPES, LIMITS, SCOPES
 from .delivery import Board, Outbox, Subscription
 from .envelope import Delivered, Unreadable
-from .liveness import Liveness, finite_interval
-from .names import client_id_problem, exact_filter, name_problem, pattern_filter, pattern_prefix
+from .liveness import Liveness, bounded_interval
+from .names import (client_id_problem, exact_filter, name_problem, pattern_filter, pattern_prefix,
+                    split_topic)
 from .observability import Counters
 from .session import Session
 
@@ -84,7 +93,7 @@ class Client(Session):
         self._last_rx: dict = {}
         tick = cfg["tick_ms"] / 1000 if cfg["tick_ms"] else None
         self._live = Liveness(emit=self._emit_verdict, schedule=self._later, now=self._clock.now,
-                              tick_s=tick, probe=cfg["link_probe"])
+                              tick_s=tick, probe=cfg["link_probe"], restarted=self._forget_rx)
         self._scopes: dict = {}
         self._intervals: dict = {}
         self._commands: set = set()
@@ -148,7 +157,7 @@ class Client(Session):
     # -- declarations ----------------------------------------------------------------------------
     def declare_interval(self, name: str, seconds) -> None:
         with self._critical():
-            self._live.declare_interval(name, seconds)     # refuses a number that is not finite
+            self._live.declare_interval(name, seconds)     # refuses one that is not finite or too big
             self._intervals[name] = float(seconds)
 
     def declare_node(self, name: str, node: str) -> None:
@@ -221,15 +230,20 @@ class Client(Session):
         return envelope.form_problem(body["val"])
 
     def _outward(self, base) -> Result:
+        """Number, frame and send (or hold) one message. Nothing here raises: an envelope that
+        cannot be serialised, or a frame the transport cannot write, is a refusal counted in
+        `send_refused_type` that uses no `seq` and moves no `sent`."""
         seq = self._next_seq()
-        frame = self._frame(base, seq)
+        frame, why = self._framed(base, seq)
+        if why is not None:
+            return self._refuse("send_refused_type", why)
         if len(frame) > self._cfg["publish_limit_bytes"]:
             return self._refuse("send_refused_size", f"{base['ns']!r} of {len(frame)} bytes, over "
                                 f"the publish limit of {self._cfg['publish_limit_bytes']}")
-        self._seq = seq
-        self._counters.bump("sent")
         state = base["type"] == "state"
-        self._emit(frame, 1 if state else 0, state, base)
+        why = self._commit(frame, 1 if state else 0, state, base, seq)
+        if why is not None:
+            return self._refuse("send_refused_type", why)
         return Result(True, seq=seq)
 
     def _refuse(self, counter, reason) -> Result:
@@ -317,6 +331,8 @@ class Client(Session):
     # -- receive -----------------------------------------------------------------------------------
     def _from_transport(self, topic, payload, retained=False, age_s=None) -> None:
         with self._critical():
+            if not payload:
+                self._cleared(topic)
             if len(payload) > self._cfg["receive_limit_bytes"]:
                 self._counters.bump("recv_dropped_size", reason=f"a payload of {len(payload)} "
                                     f"bytes, over the receive limit of "
@@ -338,7 +354,9 @@ class Client(Session):
                                     f"reading raised {type(exc).__name__}")
 
     def _take(self, fields, payload, retained, age_s) -> None:
-        if self._copy_of_last(fields, payload):
+        key = (fields["src"], fields.get("seq"),
+               hashlib.blake2b(bytes(payload), digest_size=8).digest())
+        if self._copy_of_last(fields["ns"], key, retained):
             return                          # a second copy of a message already read
         message = Delivered(fields.pop("ns"), fields.pop("type"), retained=retained,
                             age_s=_age(age_s) if retained else None,
@@ -348,21 +366,33 @@ class Client(Session):
             self._counters.bump("recv_dropped_malformed", reason=f"a heartbeat on "
                                 f"{message.ns!r}: {problem}")
             return
-        self._receive(message)
+        self._receive(message)              # may forget the sender's copies: it restarted
+        self._last_rx[message.ns] = key
 
-    def _copy_of_last(self, fields, payload) -> bool:
-        if fields.get("seq") is None or not fields["src"]:
+    def _copy_of_last(self, ns, key, retained) -> bool:
+        """The message is the one last read on `ns` again: the same src, seq and bytes from a
+        sender with a src and a seq, or a retained one identical in src and bytes."""
+        if self._last_rx.get(ns) != key:
             return False
-        key = (fields["src"], fields["seq"], hashlib.blake2b(bytes(payload), digest_size=8).digest())
-        if self._last_rx.get(fields["ns"]) == key:
-            return True
-        self._last_rx[fields["ns"]] = key
-        return False
+        src, seq, _ = key
+        return retained or (seq is not None and bool(src))
 
     def _forget_rx(self, src: str) -> None:
-        """A node said online false: what it sends next is a new run's, whatever its numbers."""
+        """Node `src` restarted (liveness tells each restart): what it sends next is a new run's,
+        whatever its numbers and bytes."""
         for ns in [ns for ns, key in self._last_rx.items() if key[0] == src]:
             del self._last_rx[ns]
+
+    def _cleared(self, topic) -> None:
+        """An empty payload: the broker deleted the name's retained value, so the client no longer
+        keeps a latest state for it (a later subscriber is handed nothing)."""
+        _, name = split_topic(topic)
+        if name is None:
+            return
+        self._bus.forget(name)
+        if name in self._import:
+            self._inner.forget(name)
+        self._last_rx.pop(name, None)
 
     def _receive(self, message: Delivered) -> None:
         if message.type not in DELIVERED_TYPES:
@@ -379,14 +409,10 @@ class Client(Session):
         if beat is not None:
             if not message.retained:
                 self._live.on_beat(*beat)
-            if beat[3] is False:
-                self._forget_rx(beat[0])
         else:
             health = health_of(message)
             if health is not None:
                 self._live.on_health(*health)
-                if health[1] is False:
-                    self._forget_rx(health[0])
         self._live.on_value(message.ns, message.src, message.retained, message.age_s)
         self._sync_filters()
 
@@ -492,8 +518,8 @@ def beat_problem(message: Delivered):
         return "a body that is not an object"
     if "node" in body and client_id_problem(body["node"]) is not None:
         return f"a node that is not a client id ({str(body['node'])[:40]!r})"
-    if "interval_s" in body and not finite_interval(body["interval_s"]):
-        return "an interval that is not a finite number of seconds above 0"
+    if "interval_s" in body and not bounded_interval(body["interval_s"]):
+        return "an interval that is not a number of seconds above 0 and within the largest"
     if "uptime_s" in body and not _number(body["uptime_s"]):
         return "an uptime that is not a number"
     if "online" in body and not isinstance(body["online"], bool):
@@ -521,7 +547,7 @@ def heartbeat_of(message: Delivered):
         return None
     if online is False:
         return node, message.seq, interval, False, uptime
-    if message.seq is None or not finite_interval(interval):
+    if message.seq is None or not bounded_interval(interval):
         return None
     return node, message.seq, interval, True, uptime
 

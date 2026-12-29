@@ -31,6 +31,12 @@ LIMITS = {
     "L-LIVENESS-FIRST-MULT": 6,
 }
 
+#: The largest interval, in seconds, that a client accepts: its expiry (L-LIVENESS-MULT times it)
+#: still fits MQTT 5's 4-byte Message Expiry Interval, and every wait it bounds fits a timer. It
+#: bounds a declared interval, a beat's `interval_s` and a suspension. Not a row of CFG-BCC-LIMITS
+#: yet: the spec's next text round adds it there.
+INTERVAL_MAX_S = (2 ** 32 - 1) // LIMITS["L-LIVENESS-MULT"]
+
 #: CFG-BCC-WIRE-CODES. A link kind's code is its own row name; the reserved row is 10 to 15.
 WIRE_CODES = {
     "CT-STATE": 0, "CT-EVENT": 1, "CT-CONFIG-PUSH": 2, "CT-CONFIG-REQUEST": 3, "CT-HEARTBEAT": 4,

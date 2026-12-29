@@ -378,3 +378,153 @@ def test_scen_bcc_receive_size(rig):
     t.deliver(ns="rs/v", raw=_payload_of(513))
     assert len(got) == 1
     assert c.counters()["recv_dropped_size"] - before == 1
+
+
+# --- one delivery per message, and what a copy is ------------------------------------------------
+def _boot_event():
+    """A boot event with no `ts`: a new run's copy of it is byte-identical to the last run's."""
+    return {"ns": "rs/e", "type": "event", "evt": "boot", "data": {}, "src": "n1",
+            "scope": "global", "seq": 5}
+
+
+def _beat_of(node, seq, uptime=None, online=None):
+    body = {"node": node, "interval_s": 5}
+    if uptime is not None:
+        body["uptime_s"] = uptime
+    if online is not None:
+        body["online"] = online
+    return {"ns": f"_device/{node}/heartbeat", "type": "heartbeat", "val": body, "src": node,
+            "scope": "global", "seq": seq}
+
+
+def test_scen_bcc_delivery_event__restarted_node_first_message_delivered(rig):
+    """A restarted node's first message is never dropped as a copy of its last run's: what makes
+    the receiver forget a node's last counted seq (its will, a beat saying `online` false, a fall
+    of its uptime) also forgets the copies it remembers of that node. A live node's periodic
+    online health forgets neither (the control); a copy with no restart is still dropped."""
+    c, t, k = rig.started("rx-rerun")
+    got = []
+    c.subscribe("rs/e", _collect(got))
+    t.deliver(_beat_of("n1", 3, uptime=100))
+    received = c.counters()["received"]
+    t.deliver(_boot_event())
+    t.deliver(_boot_event())                            # a copy: no restart in between
+    assert len(got) == 1
+    t.deliver({"ns": "_device/n1/health", "type": "state", "val": {"online": True}, "src": "n1",
+               "scope": "global", "seq": 4})            # a live node's periodic health
+    t.deliver(_boot_event())
+    assert len(got) == 1, "an online health of a live node is not a restart"
+    for n, trigger in enumerate((_beat_of("n1", 1, uptime=0.5),                 # uptime fell
+                                 {"ns": "_device/n1/health", "type": "state",   # its will
+                                  "val": {"online": False}, "src": "n1", "scope": "global",
+                                  "seq": 0},
+                                 _beat_of("n1", 2, online=False)), start=2):    # offline beat
+        t.deliver(trigger)
+        t.deliver(_boot_event())
+        assert len(got) == n, f"the first message after restart trigger {n - 1} was dropped"
+    # The event, the health, then three triggers and three events.
+    assert c.counters()["received"] - received == 1 + 1 + 3 + 3
+
+
+def run_retained_copy_without_seq(rig):
+    """A publisher that writes no `seq`: the broker's retained copy on a new filter, identical in
+    bytes and src to the message last read on that name, is not delivered again. A live message
+    with no `seq` is never a copy: two equal events are two events, two equal states two states."""
+    c, t, k = rig.started("once-noseq")
+    exact, pattern = [], []
+    c.subscribe("nq/a", _collect(exact))
+    value = {"ns": "nq/a", "type": "state", "val": 1, "src": "legacy", "scope": "global"}
+    before = c.counters()["received"]
+    t.deliver(value)
+    c.subscribe_pattern("nq/*", _collect(pattern))      # handed the stored copy
+    t.deliver(value, retained=True)                     # the broker's copy on the new filter
+    assert (_vals(exact), _vals(pattern)) == ([1], [1])
+    assert c.counters()["received"] - before == 1
+    t.deliver(value)                                    # live, again: a second state
+    assert (_vals(exact), _vals(pattern)) == ([1, 1], [1, 1])
+    t.deliver({**value, "val": 2}, retained=True)       # retained, but not the last read
+    assert (_vals(exact), _vals(pattern)) == ([1, 1, 2], [1, 1, 2])
+    events = []
+    c.subscribe("nq/e", _collect(events))
+    tick = {"ns": "nq/e", "type": "event", "evt": "tick", "data": {}, "src": "legacy",
+            "scope": "global"}
+    t.deliver(tick)
+    t.deliver(tick)
+    assert len(events) == 2
+
+
+def wire_retained_copy_without_seq(wire):
+    import time
+    wire.peer().publish("nw/a", {"ns": "nw/a", "type": "state", "val": 1, "src": "legacy",
+                                 "scope": "global"}, retain=True)
+    c = wire.started("once-noseq-2")
+    exact, pattern = [], []
+    c.subscribe("nw/a", _collect(exact))
+    wait_until(lambda: exact, what="the retained value")
+    before = c.counters()["received"]
+    c.subscribe_pattern("nw/*", _collect(pattern))
+    wait_until(lambda: any("nw/#" in f for s in wire.proxy.packets("SUBSCRIBE")
+                           for f in s["filters"]), what="the pattern's SUBSCRIBE")
+    time.sleep(1.0)                                     # the broker's retained copy arrives
+    assert (len(exact), len(pattern)) == (1, 1), (_vals(exact), _vals(pattern))
+    assert c.counters()["received"] - before == 0
+
+
+def test_scen_bcc_delivery_state__retained_copy_without_seq(rig, request):
+    run_retained_copy_without_seq(rig)
+    wire_retained_copy_without_seq(request.getfixturevalue("wire"))
+
+
+# --- a cleared retained value --------------------------------------------------------------------
+def run_cleared_value_not_handed(rig):
+    """A cleared retained value (an empty payload on its name) removes the value a later
+    subscriber in the same client would be handed, on the bus and, for an imported name, on the
+    internal bus. Before the clear a later subscriber is handed it (the control); a value after
+    the clear is handed again."""
+    c, t, k = rig.started("clear-1", **{"import": ["cl/i"]})
+    first = []
+    c.subscribe("cl/x", _collect(first))
+    c.subscribe("cl/i", lambda m: None)
+    t.deliver(state("cl/x", "old"), retained=True)
+    t.deliver(state("cl/i", "old-i"), retained=True)
+    control = []
+    c.subscribe("cl/x", _collect(control))
+    assert _vals(control) == ["old"], "no stored value to clear: the check observed nothing"
+    inner_control = []
+    surface.internal_subscribe(c, "cl/i", _collect(inner_control))
+    assert _vals(inner_control) == ["old-i"]
+    t.deliver(ns="cl/x", raw=b"")
+    t.deliver(ns="cl/i", raw=b"")
+    late, inner_late = [], []
+    c.subscribe("cl/x", _collect(late))
+    surface.internal_subscribe(c, "cl/i", _collect(inner_late))
+    assert late == [] and inner_late == [], (_vals(late), _vals(inner_late))
+    t.deliver(state("cl/x", "new"))
+    later = []
+    c.subscribe("cl/x", _collect(later))
+    assert _vals(later) == ["new"]
+
+
+def wire_cleared_value_not_handed(wire):
+    import time
+    peer = wire.peer()
+    peer.publish("cw/x", state("cw/x", "old", src="other"), retain=True)
+    c = wire.started("clear-2")
+    first = []
+    c.subscribe("cw/x", _collect(first))
+    wait_until(lambda: first, what="the retained value")
+    dropped = c.counters()["recv_dropped_malformed"]
+    peer.publish("cw/x", b"", retain=True)              # the broker deletes its retained value
+    wait_until(lambda: c.counters()["recv_dropped_malformed"] > dropped, what="the clear")
+    late = []
+    c.subscribe("cw/x", _collect(late))
+    fresh = wire.started("clear-3")
+    other = []
+    fresh.subscribe("cw/x", _collect(other))
+    time.sleep(1.0)
+    assert late == [] and other == [], (_vals(late), _vals(other))
+
+
+def test_scen_bcc_retained_on_receive__cleared_value_not_handed(rig, request):
+    run_cleared_value_not_handed(rig)
+    wire_cleared_value_not_handed(request.getfixturevalue("wire"))

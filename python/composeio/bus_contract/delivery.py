@@ -159,6 +159,10 @@ class Board:
                 else:
                     self._outbox.post(subscription, current)
 
+    def forget(self, ns: str) -> None:
+        """The latest state of `ns` was deleted: a later subscription is handed nothing for it."""
+        self._latest.pop(ns, None)
+
     def remove(self, subscription: Subscription) -> bool:
         if subscription in self._subs:
             self._subs.remove(subscription)

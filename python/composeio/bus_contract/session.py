@@ -14,6 +14,10 @@ As built, where the spec leaves the reading open:
   stop no further message is sent. A stop with the link down drops what the held queue holds and
   counts each one in `send_dropped_down`.
 * The health state (and the will) carries no expiry (NS-DEVICE-ID-HEALTH: expiry-s none).
+* Nothing a send raises reaches the caller or the transport's network loop: a frame the transport
+  cannot write (it raised: a number too wide for its field, say) is refused and counted in
+  `send_refused_type` when it is published, and a held one is dropped and counted in
+  `send_dropped_down` at the flush, never retried.
 * Reassert waits, when the transport can say so (`after_subscribed`), until every retained
   message that the resubscription brought has been read; a name on which such a message from
   another client arrived (it was published while this client was away) is not reasserted.
@@ -99,6 +103,13 @@ class Session:
             exp = env["exp"] = expiry_for(self._intervals.get(env["ns"]))
         return serialise(env, exp=exp)
 
+    def _framed(self, base: dict, seq: int):
+        """-> (frame, None), or (None, why) for an envelope that cannot be serialised."""
+        try:
+            return self._frame(base, seq), None
+        except (TypeError, ValueError, RecursionError) as exc:
+            return None, f"{base['ns']!r}: its envelope cannot be serialised ({type(exc).__name__})"
+
     def _link_max(self):
         declared = (self._transport.declaration() or {}).get("max-payload-bytes")
         return declared if isinstance(declared, int) else self._cfg["publish_limit_bytes"]
@@ -150,48 +161,84 @@ class Session:
         self._retry()
 
     # -- sending -------------------------------------------------------------------------------
-    def _emit(self, frame, qos, retain, base, holdable=True) -> None:
-        if self._state == "ok" and self._transport.send(frame, qos, retain):
-            if retain and frame.ns != self.health_name:
-                self._reassert[frame.ns] = base
-                self._reassert.move_to_end(frame.ns)
-                self._sent_this_link.add(frame.ns)
-            return
+    def _send_now(self, frame, qos, retain):
+        """The one call of the transport's `send` -> (sent, None), or (False, why) when it raised:
+        that frame cannot be written. What it raises never goes further."""
+        try:
+            return bool(self._transport.send(frame, qos, retain)), None
+        except Exception as exc:  # noqa: BLE001 - a frame that cannot be written is refused
+            logger.debug("bus_contract %s: the transport could not write %r", self._cid, frame.ns,
+                         exc_info=True)
+            return False, f"{type(exc).__name__}: {str(exc)[:80]}"
+
+    def _sent(self, frame, base, retain) -> None:
+        if retain and frame.ns != self.health_name:
+            self._reassert[frame.ns] = base
+            self._reassert.move_to_end(frame.ns)
+            self._sent_this_link.add(frame.ns)
+
+    def _emit(self, frame, qos, retain, base, holdable=True):
+        """Send `frame`, or hold it while the link is down -> None, or why the transport could not
+        write it (then nothing is sent or held)."""
+        if self._state == "ok":
+            sent, why = self._send_now(frame, qos, retain)
+            if why is not None:
+                return why
+            if sent:
+                self._sent(frame, base, retain)
+                return None
         if not holdable:
             self._counters.bump("send_dropped_down", reason=f"{frame.ns!r} while the link is down")
-            return
+            return None
         if len(self._held) >= LIMITS["L-HELD-MAX"]:
             shed = self._held.popleft()
             self._counters.bump("held_shed", reason=f"the held {shed.frame.ns!r}, shed for room")
         self._held.append(Held(frame, qos, retain, base))
+        return None
+
+    def _commit(self, frame, qos, retain, base, seq, holdable=True):
+        """Hand on a numbered frame -> None when accepted (`sent` counts it), else why the
+        transport could not write it: then it uses no `seq` and moves no `sent`."""
+        previous, self._seq = self._seq, seq
+        why = self._emit(frame, qos, retain, base, holdable)
+        if why is None:
+            self._counters.bump("sent")
+            return None
+        if self._seq == seq:
+            self._seq = previous
+        return f"{frame.ns!r}: the transport cannot write its frame ({why})"
 
     def _send_own(self, base: dict, qos: int, retain: bool, holdable: bool) -> bool:
-        """A message of the client's own (beat, health): measured against the link, not the
-        caller's publish limit."""
+        """A message of the client's own (beat, health, reassert): measured against the link, not
+        the caller's publish limit."""
         seq = self._next_seq()
-        frame = self._frame(base, seq)
-        if len(frame) > self._link_max():
+        frame, why = self._framed(base, seq)
+        if why is None and len(frame) > self._link_max():
             self._counters.bump("send_refused_size", reason=f"{base['ns']!r} over the link's size")
             return False
-        if self._state != "ok" and not holdable:
+        if why is None and self._state != "ok" and not holdable:
             self._counters.bump("send_dropped_down", reason=f"{base['ns']!r} while the link is down")
             return False
-        self._seq = seq
-        self._counters.bump("sent")
-        self._emit(frame, qos, retain, base, holdable)
+        why = why or self._commit(frame, qos, retain, base, seq, holdable)
+        if why is not None:
+            self._counters.bump("send_refused_type", reason=why)
+            return False
         return True
 
     def _flush_held(self) -> None:
-        """In publish order; a send the transport refuses stays first in the queue."""
+        """In publish order; a send the link does not take stays first in the queue. A held frame
+        the transport cannot write is dropped and counted, never retried."""
         while self._held and self._state == "ok":
             item = self._held[0]
-            if not self._transport.send(item.frame, item.qos, item.retain):
+            sent, why = self._send_now(item.frame, item.qos, item.retain)
+            if why is None and not sent:
                 return
             self._held.popleft()
-            if item.retain:
-                self._reassert[item.frame.ns] = item.base
-                self._reassert.move_to_end(item.frame.ns)
-                self._sent_this_link.add(item.frame.ns)
+            if why is not None:
+                self._counters.bump("send_dropped_down", reason=f"the held {item.frame.ns!r}: the "
+                                    f"transport cannot write its frame ({why}); dropped")
+                continue
+            self._sent(item.frame, item.base, item.retain)
 
     def _reassert_when_subscribed(self) -> None:
         """Reassert once the resubscription's retained messages have been read (a transport

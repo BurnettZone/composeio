@@ -21,18 +21,21 @@ Where the spec leaves a choice, the choice is made once, here:
   name with a node) or `stale` (one without), with the cause `link-down`, never `never_received`:
   it heard nothing because it could not hear.
 * A name declared or subscribed after the start has its own first wait from that moment.
-* A RESTARTED node: the last counted `seq` of a node is forgotten when its will (or any health or
-  beat saying `online` false) is heard, when a health state of it saying `online` true arrives, and
-  when a beat's `uptime_s` is lower than the last one's; the next beat then counts. A node that
-  restarts numbers its messages from 1 again (REQ-BCC-SEQ), and is otherwise dead for good.
-* Every number that bounds a wait is finite: an interval or a suspension that is not is refused.
+* A RESTARTED node: the last counted `seq` of a node is forgotten ONLY when its will (or any
+  health or beat saying `online` false) is heard, and when a beat's `uptime_s` is lower than the
+  last one's; the next beat then counts. A node that restarts numbers its messages from 1 again
+  (REQ-BCC-SEQ). An online health of a live node changes nothing (every client publishes one each
+  60 s, REQ-BCC-HEALTH-STATE, so it would re-open the count for a node that never restarted); of a
+  dead node, it is what lets the next beat revive it (REQ-BCC-DEATH-NOTICE). Each restart is told
+  to `restarted(node)` as well, so the client forgets the copies it remembers of that node.
+* Every number that bounds a wait fits every field it is written into: an interval, a beat's
+  `interval_s` or a suspension that is not finite, or is over INTERVAL_MAX_S, is refused.
 """
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
-from .constants import LIMITS
+from .constants import INTERVAL_MAX_S, LIMITS
 from .envelope import seq_after, staleness_timeout
 
 FRESH, STALE, NEVER, SILENT = "fresh", "stale", "never_received", "node_silent"
@@ -86,10 +89,12 @@ class _Node:
 
 class Liveness:
     """`schedule(delay_s, fn)` runs `fn` later (the client's clock, under the client's lock);
-    `now()` reads that clock; `probe()` is the link probe, or None."""
+    `now()` reads that clock; `probe()` is the link probe, or None; `restarted(node)` is told each
+    restart of a node."""
 
-    def __init__(self, *, emit, schedule, now, tick_s=None, probe=None):
+    def __init__(self, *, emit, schedule, now, tick_s=None, probe=None, restarted=None):
         self._emit, self._schedule, self._now = emit, schedule, now
+        self._on_restart = restarted
         self._tick_s, self._probe = tick_s, probe
         self._names: dict[str, _Name] = {}
         self._nodes: dict[str, _Node] = {}
@@ -101,8 +106,9 @@ class Liveness:
 
     # -- declarations ------------------------------------------------------------------------
     def declare_interval(self, name: str, seconds) -> None:
-        if not finite_interval(seconds):
-            raise ValueError(f"an interval is a finite number of seconds above 0, not {seconds!r}")
+        if not bounded_interval(seconds):
+            raise ValueError(f"an interval is a number of seconds above 0 and at most "
+                             f"{INTERVAL_MAX_S}, not {seconds!r}")
         self._entry(name).interval = float(seconds)
         self._judge()
 
@@ -174,10 +180,11 @@ class Liveness:
         state = self._nodes.setdefault(node, _Node())
         if uptime is not None:
             if state.uptime is not None and uptime < state.uptime:
-                state.last_seq = None               # the node restarted
+                self._restarted(node, state)        # its uptime fell
             state.uptime = uptime
         if online is False:
-            state.dead, state.online_seen, state.last_seq = True, False, None
+            state.dead, state.online_seen = True, False
+            self._restarted(node, state)
         elif seq_after(seq, state.last_seq):
             state.last_seq = seq
             if not state.dead or state.online_seen:
@@ -189,18 +196,26 @@ class Liveness:
         if not self.running:
             return
         state = self._nodes.setdefault(node, _Node())
-        state.last_seq = state.uptime = None        # a will or an online health: a new run's beats
-        if online is False:
-            state.dead, state.online_seen = True, False
-        elif state.dead:
+        if online is False:                         # a will, or a clean stop
+            state.dead, state.online_seen, state.uptime = True, False, None
+            self._restarted(node, state)
+        elif state.dead:                            # the next beat may revive it
             state.online_seen = True
         self._judge()
+
+    def _restarted(self, node: str, state: _Node) -> None:
+        """The one place a node's restart is acted on: its last counted seq is forgotten, and the
+        client is told (it forgets the copies it remembers of the node)."""
+        state.last_seq = None
+        if self._on_restart is not None:
+            self._on_restart(node)
 
     def suspend(self, node: str, seconds) -> None:
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
             raise TypeError(f"a suspension needs a duration in seconds, not {seconds!r}")
-        if not seconds > 0 or not math.isfinite(seconds):
-            raise ValueError(f"a suspension lasts a finite number of seconds above 0, not {seconds!r}")
+        if not bounded_interval(seconds):
+            raise ValueError(f"a suspension lasts a number of seconds above 0 and at most "
+                             f"{INTERVAL_MAX_S}, not {seconds!r}")
         self._suspended[node] = self._now() + seconds
         self._judge()
 
@@ -344,7 +359,8 @@ class Liveness:
         self._timer = self._timer_due = None
 
 
-def finite_interval(seconds) -> bool:
-    """A number of seconds above 0 whose staleness timeout is finite too."""
-    return (not isinstance(seconds, bool) and isinstance(seconds, (int, float)) and seconds > 0
-            and math.isfinite(staleness_timeout(seconds)))
+def bounded_interval(seconds) -> bool:
+    """A number of seconds above 0 and at most INTERVAL_MAX_S: so finite (NaN and infinity fail
+    the comparison), and its expiry fits MQTT 5's 4 bytes."""
+    return (not isinstance(seconds, bool) and isinstance(seconds, (int, float))
+            and 0 < seconds <= INTERVAL_MAX_S)
