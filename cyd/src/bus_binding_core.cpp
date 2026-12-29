@@ -351,6 +351,10 @@ BindArm binding_arm_trial(BindRecord* r, const BusBinding* newb,
     return BindArm::Armed;
 }
 
+bool binding_is_empty(const BusBinding* b) {
+    return !b || (!b->name[0] && !b->mqtt[0] && !b->store[0]);
+}
+
 void binding_confirm(BindRecord* r) {
     if (!r) return;
     r->state = BindState::Confirmed;
@@ -380,6 +384,10 @@ void binding_revert(BindRecord* r, const char* reason) {
     /* go home */
     r->cur = r->prev;
     r->state = BindState::Confirmed;
+    /* a trial that was the first this tier ever had has nothing to go home to: the tier goes back to Empty (the board
+     * then falls to the next tier or the compiled address), never to a Confirmed record with empty addresses.  The
+     * counters below stay in the record, so the three-revert latch still holds for such a tier. */
+    if (binding_is_empty(&r->cur)) r->state = BindState::Empty;
 
     /* [CXC-REPOINT-BOUNCE] count CONSECUTIVE reverts toward the SAME target */
     if (r->tfp == failfp && r->reverts > 0) {
@@ -446,8 +454,8 @@ size_t binding_ack_cached(char* out, size_t cap, const char* name, bool unknown_
     return bus_ack_echo(out, cap, "bus", "=", name, name ? strlen(name) : 0, tail);
 }
 
-size_t binding_ack_refused(char* out, size_t cap, const char* error) {
-    return bus_ack_echo(out, cap, "bus REFUSED", ": ", error, error ? strlen(error) : 0, "");
+size_t binding_ack_refused(char* out, size_t cap, const char* error, bool unknown_key) {
+    return bus_ack_echo(out, cap, "bus REFUSED", ": ", error, error ? strlen(error) : 0, unknown_key ? kBindAckUnknownKey : "");
 }
 
 const char* binding_default_reason(bool store_required, bool store_ok,

@@ -265,6 +265,36 @@ static void test_commit_confirmed(void) {
 }
 
 /* ================================================================== */
+/* A first-ever trial (the tier held nothing: prev is empty) that is reverted makes the tier Empty, not a Confirmed record
+ * with empty addresses; the counters stay, so the three-revert latch holds. */
+static void test_first_trial_revert(void) {
+    printf("-- a revert to nothing makes the tier Empty --\n");
+    BindRecord r;
+    memset(&r, 0, sizeof(r));
+    char ack[96];
+    BusBinding sk = buildhost();
+    uint16_t skfp = binding_fingerprint(&sk);
+    for (int i = 0; i < 3; i++) {
+        CHECK(binding_arm_trial(&r, &sk, ack, sizeof(ack)) == BindArm::Armed, "a first trial arms");
+        CHECK(binding_is_empty(&r.prev), "its previous binding is empty");
+        binding_revert(&r, "broker-no-connack");
+        CHECK(r.state == BindState::Empty, "its revert leaves the tier Empty, not Confirmed");
+        CHECK(binding_is_empty(&r.cur), "with nothing to run on");
+        CHECK(r.reverts == (uint32_t)(i + 1) && r.tfp == skfp, "the revert is counted");
+    }
+    CHECK(r.deny == skfp, "three reverts latch the address on an Empty tier");
+    CHECK(binding_arm_trial(&r, &sk, ack, sizeof(ack)) == BindArm::RefusedDeny, "and the same address is then refused");
+    /* a tier that had a binding goes back to it, Confirmed */
+    BindRecord q;
+    memset(&q, 0, sizeof(q));
+    q.cur = maker();
+    q.state = BindState::Confirmed;
+    CHECK(binding_arm_trial(&q, &sk, ack, sizeof(ack)) == BindArm::Armed, "a trial over a binding arms");
+    binding_revert(&q, "timeout");
+    CHECK(q.state == BindState::Confirmed && binding_addresses_equal(&q.cur, &q.prev), "its revert is Confirmed on the old binding");
+}
+
+/* ================================================================== */
 static void test_bounce(void) {
     printf("-- three reverts latch a refusal ([CXC-REPOINT-BOUNCE]) --\n");
     BindRecord r;
@@ -482,6 +512,7 @@ int main(void) {
     test_absorbing();
     test_commit_confirmed();
     test_bounce();
+    test_first_trial_revert();
     test_confirm_gate();
     test_hatch();
     test_announce();
