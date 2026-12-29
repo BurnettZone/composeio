@@ -196,17 +196,17 @@ class Session:
         self._held.append(Held(frame, qos, retain, base))
         return None
 
-    def _commit(self, frame, qos, retain, base, seq, holdable=True):
+    def _commit(self, item: Held, seq, holdable=True):
         """Hand on a numbered frame -> None when accepted (`sent` counts it), else why the
         transport could not write it: then it uses no `seq` and moves no `sent`."""
         previous, self._seq = self._seq, seq
-        why = self._emit(frame, qos, retain, base, holdable)
+        why = self._emit(item.frame, item.qos, item.retain, item.base, holdable)
         if why is None:
             self._counters.bump("sent")
             return None
         if self._seq == seq:
             self._seq = previous
-        return f"{frame.ns!r}: the transport cannot write its frame ({why})"
+        return f"{item.frame.ns!r}: the transport cannot write its frame ({why})"
 
     def _send_own(self, base: dict, qos: int, retain: bool, holdable: bool) -> bool:
         """A message of the client's own (beat, health, reassert): measured against the link, not
@@ -219,7 +219,7 @@ class Session:
         if why is None and self._state != "ok" and not holdable:
             self._counters.bump("send_dropped_down", reason=f"{base['ns']!r} while the link is down")
             return False
-        why = why or self._commit(frame, qos, retain, base, seq, holdable)
+        why = why or self._commit(Held(frame, qos, retain, base), seq, holdable)
         if why is not None:
             self._counters.bump("send_refused_type", reason=why)
             return False

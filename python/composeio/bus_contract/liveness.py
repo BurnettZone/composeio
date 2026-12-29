@@ -27,7 +27,7 @@ Where the spec leaves a choice, the choice is made once, here:
   (REQ-BCC-SEQ). An online health of a live node changes nothing (every client publishes one each
   60 s, REQ-BCC-HEALTH-STATE, so it would re-open the count for a node that never restarted); of a
   dead node, it is what lets the next beat revive it (REQ-BCC-DEATH-NOTICE). Each restart is told
-  to `restarted(node)` as well, so the client forgets the copies it remembers of that node.
+  to `on_restart(node)` as well, so the client forgets the copies it remembers of that node.
 * Every number that bounds a wait fits every field it is written into: an interval, a beat's
   `interval_s` or a suspension that is not finite, or is over INTERVAL_MAX_S, is refused.
 """
@@ -89,12 +89,13 @@ class _Node:
 
 class Liveness:
     """`schedule(delay_s, fn)` runs `fn` later (the client's clock, under the client's lock);
-    `now()` reads that clock; `probe()` is the link probe, or None; `restarted(node)` is told each
-    restart of a node."""
+    `now()` reads that clock; `probe()` is the link probe, or None. `on_restart(node)`, when set,
+    is told each restart of a node."""
 
-    def __init__(self, *, emit, schedule, now, tick_s=None, probe=None, restarted=None):
+    on_restart = None
+
+    def __init__(self, *, emit, schedule, now, tick_s=None, probe=None):
         self._emit, self._schedule, self._now = emit, schedule, now
-        self._on_restart = restarted
         self._tick_s, self._probe = tick_s, probe
         self._names: dict[str, _Name] = {}
         self._nodes: dict[str, _Node] = {}
@@ -207,8 +208,8 @@ class Liveness:
         """The one place a node's restart is acted on: its last counted seq is forgotten, and the
         client is told (it forgets the copies it remembers of the node)."""
         state.last_seq = None
-        if self._on_restart is not None:
-            self._on_restart(node)
+        if self.on_restart is not None:
+            self.on_restart(node)
 
     def suspend(self, node: str, seconds) -> None:
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):

@@ -54,7 +54,7 @@ from .liveness import Liveness, bounded_interval
 from .names import (client_id_problem, exact_filter, name_problem, pattern_filter, pattern_prefix,
                     split_topic)
 from .observability import Counters
-from .session import Session
+from .session import Held, Session
 
 logger = logging.getLogger("composeio.bus_contract")
 
@@ -93,7 +93,8 @@ class Client(Session):
         self._last_rx: dict = {}
         tick = cfg["tick_ms"] / 1000 if cfg["tick_ms"] else None
         self._live = Liveness(emit=self._emit_verdict, schedule=self._later, now=self._clock.now,
-                              tick_s=tick, probe=cfg["link_probe"], restarted=self._forget_rx)
+                              tick_s=tick, probe=cfg["link_probe"])
+        self._live.on_restart = self._forget_rx
         self._scopes: dict = {}
         self._intervals: dict = {}
         self._commands: set = set()
@@ -241,7 +242,7 @@ class Client(Session):
             return self._refuse("send_refused_size", f"{base['ns']!r} of {len(frame)} bytes, over "
                                 f"the publish limit of {self._cfg['publish_limit_bytes']}")
         state = base["type"] == "state"
-        why = self._commit(frame, 1 if state else 0, state, base, seq)
+        why = self._commit(Held(frame, 1 if state else 0, state, base), seq)
         if why is not None:
             return self._refuse("send_refused_type", why)
         return Result(True, seq=seq)
