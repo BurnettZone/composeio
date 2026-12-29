@@ -172,7 +172,9 @@ to every computer that can reach it, and a warning in the log says so. Do that o
     any namespace, and the namespace still holds no value (`test_an_exact_subscriber_that_raises_leaves_no_value`).
 
   It is known, measured and not tested, that:
-  - publishing the value None, the default, reaches the pattern and `on_message` subscribers but no exact subscriber;
+  - publishing the value None, the default, reaches the pattern and `on_message` subscribers but no exact subscriber.
+    On a namespace registered first with another engine (below), publishing a value equal to that engine's default
+    does the same (`binary`: `'off'`, a continuous engine: `0`);
   - the value is held while the subscribers of its publish run. A subscriber that publishes another value on the same
     name hands an exact subscriber the first value as `old`; one that publishes an equal value calls no exact
     subscriber a second time;
@@ -183,9 +185,19 @@ to every computer that can reach it, and a warning in the log says so. Do that o
   - a critical write (`CriticalAckOrigin.publish_critical`, `stamp_and_send_critical`) is sent again at each retry, and
     each send, retries included, reaches an exact subscriber as a new value, on the sender and on the receiver: an exact
     subscriber that actuates acts once per send or retry. A name that drives an actuator should not be declared
-    `keeps_value=False`.
+    `keeps_value=False`;
+  - over MQTT, "once per send or retry" on the receiver holds on a broker that offers subscription identifiers
+    (mosquitto does). On a broker that offers none, every copy is for every subscription (composeio's documented
+    fallback), so where the receiver's subscriptions overlap the name (an exact name beside a pattern over it, or
+    `*`) its exact subscriber is called once per matching subscription for each send or retry.
 
   Other cases are not specified in 0.1.8.
+- A connector attached after an exact subscription is told the name, as one attached after a pattern subscription
+  is told the pattern (0.1.7): `attach_connector` calls a new external connector's `subscribe` for each exact name
+  that has a change, event or receipt subscriber. Over MQTT 5 such a subscriber was called by a pattern's copy at
+  best, and on a `keeps_value=False` name by none; now the late connector asks its broker for the name, and is sent
+  its retained value, as a connector attached first is. `subscribe_receipts` now hears a copy for the exact name over
+  a connector attached after the call.
 
 ## What changed in 0.1.7
 

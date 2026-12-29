@@ -69,6 +69,16 @@
   `declare_command(..., keeps_value=False)`. composebus 0.1.8 is not released yet. On a name declared so, each send
   of a critical write, retries included, reaches an exact subscriber as a new value, so an exact subscriber that
   actuates acts once per send or retry: a name that drives an actuator should not be declared `keeps_value=False`.
+  On the receiver, over the MQTT transport, "once per send or retry" holds on a broker that offers subscription
+  identifiers (mosquitto does); on one that offers none every copy is for every subscription (the fallback above),
+  so where the receiver's subscriptions overlap the name its exact subscriber is called once per matching
+  subscription for each send or retry.
+- A connector attached to a bus after an exact subscription is told the name (composebus 0.1.8), as it is told a
+  pattern (0.1.7): over the MQTT transport an exact subscriber made before the attach was called by a pattern's copy
+  at best, and on a `keeps_value=False` name by none, nor were its receipt subscribers. A transport that a started
+  `ComposeApp` adds was already told every namespace by the app itself, and is now told the subscribed ones twice (the
+  MQTT transport subscribes a filter once per connection); one added before the app starts, and one a bare kernel
+  attaches late, are now told the names subscribed before them, which they were not.
 - `ComposeApp` may declare an OPT-IN command dictionary: `command(name, args, kind, human=, agent=,
   agent_callable=True, namespace=, verb=)` with typed `ArgSpec` arguments (int, float, str, bool, enum; range,
   `max_len`, values, default), declared in `setup()` (a declaration or `remove_command` after `start()` raises
