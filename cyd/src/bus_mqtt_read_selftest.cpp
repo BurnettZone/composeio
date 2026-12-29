@@ -319,7 +319,15 @@ template <int STR> static void suite() {
  * One hash for each class of message, so that a red check says which class changed.  The numbers were made by the
  * chip's own handle_data of commit 80a2968 (the function this step came out of), run on the host with the same stream
  * and the same text of outcome; they are not made by this code.  Changing one is a decision about the behaviour of the
- * board.  The sink does what handle_data does around the step: it drops a payload that does not fit the payload buffer
+ * board.  THE EXCEPTION, decided with the change that made the field finder read the top level only (bus_json_value):
+ * classes 0 and 1 (well-formed messages, and each of them cut at every length) keep the numbers of that commit, so the
+ * finder answers on them as the first-match reader did.  Classes 2, 3 and 4 hold other numbers since that change, and only
+ * for the messages the new finder reads differently, which are of three kinds: a key inside a value (the class 3 messages
+ * with a nested message in the value, and the one val of the stream that holds a src and a type), a key that stands twice
+ * (the same word, the last one is read now), and a text that is not JSON (a string left open or a bracket put in by the
+ * one-byte change, where the old reader and this one read the broken text each in its own way).  bus_head_selftest
+ * (same_answers_as_main_without_nested_keys) and python/scripts/bus_head_fuzz.py hold the finder against the old reader
+ * on messages with none of these.  The sink does what handle_data does around the step: it drops a payload that does not fit the payload buffer
  * (BUS_PAYLOAD_CAP: 512, and 2048 on the Qualia) and ends the text at its first NUL. */
 template <int STR>
 struct StreamSink {
@@ -357,9 +365,9 @@ static void stream_against_the_record(size_t payload_cap, const uint64_t (&want)
 }
 static void stream_of_generated_messages() {
     /* classes: 0 well-formed, 1 cut at every length, 2 one byte changed, 3 field missing, doubled, nested, 4 long texts around the rooms */
-    static const uint64_t small[kStreamClasses] = { 0x68d2fd532ac10d18ULL, 0x4ffe9e847f58bd4eULL, 0xe09f8f8966955eddULL, 0xac86123263e3de3aULL, 0xa0dc73e04f0e9338ULL };
+    static const uint64_t small[kStreamClasses] = { 0x68d2fd532ac10d18ULL, 0x4ffe9e847f58bd4eULL, 0xe351bd99dbb2afc0ULL, 0xd03460c6f30027cfULL, 0xa7e31d3b53abbd2aULL };
     static const long small_n[kStreamClasses] = { 3000, 4695, 3600, 3000, 2500 };
-    static const uint64_t big[kStreamClasses] = { 0x2ae9b81bac2306beULL, 0xad18f8703216cbe1ULL, 0x749eac612236e1c0ULL, 0xa579466d81b53bb6ULL, 0x53cf9d0165368cc6ULL };
+    static const uint64_t big[kStreamClasses] = { 0x2ae9b81bac2306beULL, 0xad18f8703216cbe1ULL, 0xb6f29b8f97e0519dULL, 0x23ee32365b5c3a05ULL, 0x2b0191d3c6ee9448ULL };
     static const long big_n[kStreamClasses] = { 3000, 6103, 3600, 3000, 2500 };
     stream_against_the_record<96>(512, small, small_n);
     stream_against_the_record<1026>(2048, big, big_n);

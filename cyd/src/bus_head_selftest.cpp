@@ -442,19 +442,202 @@ static void step_finds_a_field_and_skips_string_literals() {
     CHECK(!bus_json_value(m, "scope") && !bus_json_value("", "src"));
 }
 
-/* A KNOWN LIMIT, pinned as it is today, not a wish: the scanner does not track braces, so the first match wins at any
- * depth and a key inside a nested object is found.  A message that has its own src and type before val is read right. */
-static void step_first_match_wins_at_any_depth() {
-    const char* nested = "{\"ns\":\"x/y\",\"val\":{\"type\":\"event\",\"src\":\"cyd-01\"}}";
-    const char* p = bus_json_value(nested, "src");
-    CHECK(p && !strncmp(p, "\"cyd-01\"", 8));
-    p = bus_json_value(nested, "type");
-    CHECK(p && !strncmp(p, "\"event\"", 7));
-    const char* own = "{\"src\":\"a\",\"type\":\"state\",\"val\":{\"type\":\"event\",\"src\":\"b\"}}";
-    p = bus_json_value(own, "src");
-    CHECK(p && !strncmp(p, "\"a\"", 3));
-    p = bus_json_value(own, "type");
-    CHECK(p && !strncmp(p, "\"state\"", 7));
+/* ---- the envelope keys are read at the top level only ---- */
+
+/* The reader main had until this change, kept here as the reference for "same answers on a message with no nested
+ * envelope key": the first match of a key anywhere in the text, string literals skipped. */
+static const char* flat_value(const char* s, const char* key) {
+    size_t klen = strlen(key);
+    const char* p = s;
+    while ((p = strchr(p, '"')) != nullptr) {
+        const char* k = p + 1;
+        if (strncmp(k, key, klen) == 0 && k[klen] == '"') {
+            const char* q2 = k + klen + 1;
+            while (*q2 == ' ' || *q2 == '\t') q2++;
+            if (*q2 == ':') {
+                q2++;
+                while (*q2 == ' ' || *q2 == '\t') q2++;
+                return q2;
+            }
+        }
+        p++;
+        while (*p && *p != '"') {
+            if (*p == '\\' && p[1]) p++;
+            p++;
+        }
+        if (*p) p++;
+    }
+    return nullptr;
+}
+
+/* the value text of `key` as the reader finds it, from its first byte to the next ',' or '}' at depth 0 of that value; "<none>" when the key is not found */
+static std::string val_of(const std::string& m, const char* key) {
+    const char* p = bus_json_value(m.c_str(), key);
+    if (!p) return "<none>";
+    const char* q2 = p;
+    int depth = 0;
+    bool str = false;
+    for (; *q2; q2++) {
+        if (str) { if (*q2 == '\\' && q2[1]) q2++; else if (*q2 == '"') str = false; continue; }
+        if (*q2 == '"') str = true;
+        else if (*q2 == '{' || *q2 == '[') depth++;
+        else if (*q2 == '}' || *q2 == ']') { if (depth == 0) break; depth--; }
+        else if (*q2 == ',' && depth == 0) break;
+    }
+    return std::string(p, (size_t)(q2 - p));
+}
+
+static void top_level_only() {
+    /* a key inside val or data is not the key of the message, whatever stands before or after it */
+    CHECK(val_of("{\"val\":{\"src\":\"box-9\"},\"src\":\"box-1\"}", "src") == "\"box-1\"");
+    CHECK(val_of("{\"src\":\"box-1\",\"val\":{\"src\":\"box-9\"}}", "src") == "\"box-1\"");
+    CHECK(val_of("{\"val\":{\"src\":\"box-9\"}}", "src") == "<none>");
+    CHECK(val_of("{\"val\":[{\"src\":\"box-9\"},[{\"src\":1}]]}", "src") == "<none>");
+    CHECK(val_of("{\"data\":{\"type\":\"event\"},\"type\":\"state\"}", "type") == "\"state\"");
+    CHECK(val_of("{\"val\":{\"ns\":\"n/m\",\"scope\":\"s\",\"val\":3},\"ns\":\"a/b\",\"scope\":\"global\"}", "ns") == "\"a/b\"");
+    CHECK(val_of("{\"val\":{\"ns\":\"n/m\",\"scope\":\"s\",\"val\":3},\"ns\":\"a/b\",\"scope\":\"global\"}", "scope") == "\"global\"");
+    CHECK(val_of("{\"x\":{\"val\":3},\"val\":4}", "val") == "4");
+    CHECK(val_of("{\"x\":{\"val\":3}}", "val") == "<none>");
+    /* a key that is the value of another key, or text in a string, is not a key */
+    CHECK(val_of("{\"a\":\"src\",\"src\":\"z\"}", "src") == "\"z\"");
+    CHECK(val_of("{\"a\":\"x\\\",\\\"src\\\":\\\"y\",\"src\":\"z\"}", "src") == "\"z\"");
+    CHECK(val_of("{\"a\":\"{\\\"src\\\":1}\",\"b\":\"}\",\"src\":\"x\"}", "src") == "\"x\"");
+    CHECK(val_of("{\"a\":\"}}}]]]\",\"src\":\"x\"}", "src") == "\"x\"");
+    CHECK(val_of("{\"a\":\"\\\\\",\"src\":\"x\"}", "src") == "\"x\"");          /* a string that ends in an escaped backslash */
+    /* the value of src may itself be an object: the pointer is at it, and src reads as not a string */
+    CHECK(val_of("{\"src\":{\"src\":\"in\"},\"type\":\"state\"}", "src") == "{\"src\":\"in\"}");
+    CHECK(val_of("{\"src\":{\"src\":\"in\"},\"type\":\"state\"}", "type") == "\"state\"");
+    /* white space around the colon, and in front of the object; a message that is not an object has no keys */
+    CHECK(val_of(" \t\r\n{ \"src\" \t: \"a\" , \"type\" : \"state\" }", "src") == "\"a\" ");
+    CHECK(val_of("[{\"src\":\"a\"}]", "src") == "<none>");
+    CHECK(val_of("\"src\":\"a\"", "src") == "<none>");
+    CHECK(val_of("", "src") == "<none>" && val_of("{", "src") == "<none>" && val_of("{}", "src") == "<none>");
+    /* a key written with escapes is the key it decodes to, as Python reads it; one that decodes to another word is not */
+    CHECK(val_of("{\"s\\u0072c\":\"a\"}", "src") == "\"a\"");
+    CHECK(val_of("{\"\\u0073\\u0072\\u0063\":\"a\"}", "src") == "\"a\"");
+    CHECK(val_of("{\"s\\rc\":\"a\"}", "src") == "<none>");
+    CHECK(val_of("{\"src\\u0000\":\"a\"}", "src") == "<none>");
+    CHECK(val_of("{\"sr\\u00e9\":\"a\"}", "src") == "<none>");
+    CHECK(val_of("{\"srcx\":\"a\",\"sr\":\"b\",\"Src\":\"c\"}", "src") == "<none>");
+    CHECK(val_of("{\"s\\u00zz\":\"a\"}", "src") == "<none>");
+    CHECK(val_of("{\"sr\\r\":\"a\"}", "src") == "<none>" && val_of("{\"sr\\n\":\"a\"}", "src") == "<none>");          /* an escape is its own letter, not another */
+    CHECK(val_of("{\"x\\\"\":1,\"src\":\"a\"}", "src") == "\"a\"");                                           /* a quote inside a key does not end it */
+    CHECK(val_of("{\"x\\\"src\":1,\"src\":\"a\"}", "src") == "\"a\"");
+    CHECK(val_of("{\"s\\\"rc\":\"no\"}", "src") == "<none>");
+    /* a duplicate top-level key: the last one wins, as in Python's json.loads (a dict keeps the last) */
+    CHECK(val_of("{\"src\":\"a\",\"src\":\"b\"}", "src") == "\"b\"");
+    CHECK(val_of("{\"src\":\"a\",\"val\":{\"src\":\"n\"},\"src\":\"b\",\"x\":1}", "src") == "\"b\"");
+    CHECK(val_of("{\"src\":\"a\",\"s\\u0072c\":\"b\"}", "src") == "\"b\"");
+    /* a text that is cut: what stands before the cut is read, and nothing past it is invented */
+    CHECK(val_of("{\"src\":\"a\",\"type\":", "type") == "");
+    CHECK(val_of("{\"src\":\"a\",\"type\"", "type") == "<none>");
+    CHECK(val_of("{\"src\":\"a\",\"ty", "type") == "<none>");
+    CHECK(val_of("{\"val\":{\"src\":\"in", "src") == "<none>");
+    CHECK(val_of("{\"src\":\"in", "src") == "\"in");
+    CHECK(val_of("{\"val\":[1,2,{\"src\":", "src") == "<none>");
+    CHECK(val_of("{\"val\":\"x\\", "src") == "<none>");
+}
+
+/* the top level of a message that is not well-formed: nothing crashes and nothing is read past the end */
+static void top_level_on_odd_text() {
+    const char* odd[] = { "{{{{", "}}}}", "{]", "{\"a\":[}", "{\"src\":\"a\"}}}}\"src\":\"b\"", "{\"a\"\"src\":\"x\"}", "{,\"src\":\"x\"}", "{\"src\"\"x\"}",
+                          "{\"src\":\"a\"]\"src\":\"b\"}", "}\"src\":\"a\"" };
+    for (const char* t : odd) {
+        const char* p = bus_json_value(t, "src");
+        CHECK(!p || (p >= t && p <= t + strlen(t)));
+    }
+    /* depth: the scan counts levels and does not call itself, so a very deep message costs time and no stack */
+    std::string deep = "{\"val\":" + std::string(200000, '[') + std::string(200000, ']') + ",\"src\":\"x\"}";
+    CHECK(val_of(deep, "src") == "\"x\"");
+    std::string deepo = "{\"val\":";
+    for (int i = 0; i < 100000; i++) deepo += "{\"src\":\"n\",\"a\":";
+    deepo += "1";
+    for (int i = 0; i < 100000; i++) deepo += "}";
+    deepo += ",\"src\":\"top\"}";
+    CHECK(val_of(deepo, "src") == "\"top\"");
+}
+
+/* what the step does with it: the sender is the message's, not one inside its value */
+static void step_reads_the_message_not_its_value() {
+    Rig g;
+    g.own = "box-9";
+    /* a state from box-1 whose value holds a src of box-9: box-9 must not drop it as its own echo */
+    goes_on(g, kTopic, "{\"ns\":\"x/y\",\"val\":{\"src\":\"box-9\"},\"src\":\"box-1\",\"type\":\"state\"}");
+    goes_on(g, kTopic, "{\"ns\":\"x/y\",\"type\":\"state\",\"src\":\"box-1\",\"val\":{\"src\":\"box-9\"}}");
+    goes_on(g, kTopic, "{\"ns\":\"x/y\",\"type\":\"state\",\"src\":\"box-1\",\"data\":{\"src\":\"box-9\"}}");
+    /* box-9's own message, with another src inside its value, is its own echo whatever stands inside */
+    dropped_quietly(g, kTopic, "{\"ns\":\"x/y\",\"val\":{\"src\":\"usb\"},\"src\":\"box-9\"}");
+    dropped_quietly(g, kTopic, "{\"ns\":\"x/y\",\"val\":{\"src\":\"usb\"},\"data\":{\"src\":\"usb\"},\"type\":\"state\",\"src\":\"box-9\"}");
+    dropped_quietly(g, kTopic, "{\"val\":[{\"src\":\"usb\"}],\"src\":\"box-9\"}");
+    CHECK(g.refused.total == 0);
+    /* the type inside a value is not the type of the message, either way */
+    goes_on(g, kTopic, "{\"val\":{\"type\":\"event\"},\"type\":\"state\",\"src\":\"box-1\"}");
+    CHECK(g.r.type == BusMessageType::State);
+    dropped_quietly(g, kTopic, "{\"val\":{\"type\":\"state\"},\"type\":\"event\",\"src\":\"box-1\"}");
+    goes_on(g, kTopic, "{\"val\":{\"type\":\"event\"},\"src\":\"box-1\"}");                  /* no type of its own: state */
+    CHECK(g.r.type == BusMessageType::State);
+    goes_on(g, kTopic, "{\"val\":{\"type\":\"b\\q\"},\"src\":\"box-1\"}");                   /* a bad text in a value is not read */
+    /* a refused text inside a value is nobody's refusal, and one at the top level still is */
+    CHECK(g.refused.total == 0);
+    dropped_counted(g, kTopic, "{\"val\":{\"src\":\"ok\"},\"type\":\"b\\q\"}", BusHeadField::Type, BusJsonRead::BadEscape);
+    dropped_counted(g, kTopic, "{\"val\":{\"src\":\"ok\"},\"src\":\"b\\q\"}", BusHeadField::Src, BusJsonRead::BadEscape);
+    /* the scope in a value does not stand in for the message's, when the topic has none */
+    goes_on(g, kNoScope, "{\"val\":{\"scope\":\"inner\"},\"src\":\"box-1\"}");
+    CHECK(g.r.scope[0] == '\0');
+    goes_on(g, kNoScope, "{\"val\":{\"scope\":\"inner\"},\"src\":\"box-1\",\"scope\":\"outer\"}");
+    CHECK(!strcmp(g.r.scope, "outer"));
+    /* the name of the confirm topic is the message's, not the one in its value */
+    Rig c;
+    c.own = "box-9"; c.confirm = "a/confirm";
+    goes_on(c, kTopic, "{\"ns\":\"a/confirm\",\"val\":{\"ns\":\"z/z\"},\"src\":\"box-9\"}");
+    dropped_quietly(c, kTopic, "{\"ns\":\"z/z\",\"val\":{\"ns\":\"a/confirm\"},\"src\":\"box-9\"}");
+    /* a duplicate src: the last one is the sender (Python's reader does the same) */
+    dropped_quietly(g, kTopic, "{\"src\":\"box-1\",\"src\":\"box-9\"}");
+    goes_on(g, kTopic, "{\"src\":\"box-9\",\"src\":\"box-1\"}");
+}
+
+/* messages with no envelope key inside a value and no key twice: this reader answers as the flat reader of main did,
+ * for each of the five keys, on a good message and on every cut of it */
+static void same_answers_as_main_without_nested_keys() {
+    static const char* keys[] = { "src", "type", "scope", "ns", "val" };
+    unsigned long long st = 88172645463325252ULL;
+    auto rnd = [&](unsigned n) { st ^= st << 13; st ^= st >> 7; st ^= st << 17; return (unsigned)(st % n); };
+    static const char* strs[] = { "\"a\"", "\"\"", "\"x/y\"", "\"b\\\"q\"", "\"{}[]\"", "\"\\\\\"", "\"a,b:c\"", "\"{\\\"src\\\":1}\"", "\"\\u00e9\"",
+                                  "\"src\"", "\"val\"", "\"\\\\\\\"\"" };
+    static const char* nests[] = { "{}", "[]", "{\"a\":1}", "[1,2,[3]]", "{\"k\":{\"j\":[{\"i\":null}]}}", "[\"{\",\"}\"]", "{\"a\":\"}\"}", "[[[[1]]]]",
+                                   "{\"q\":\"src\"}", "[\"src\",\"type\"]" };
+    static const char* others[] = { "seq", "exp", "evt", "data", "ts", "gw", "a" };
+    long compared = 0;
+    for (int n = 0; n < 4000; n++) {
+        std::string m = "{";
+        bool used[5] = { false, false, false, false, false };
+        const int fields = 1 + (int)rnd(9);
+        for (int i = 0; i < fields; i++) {
+            if (i) m += rnd(4) == 0 ? " , " : ",";
+            std::string key;
+            const unsigned k = rnd(8);
+            if (k < 5 && !used[k]) { used[k] = true; key = keys[k]; } else key = others[rnd(7)];
+            m += "\"" + key + "\"";
+            m += rnd(3) == 0 ? " : " : ":";
+            const unsigned v = rnd(4);
+            if (v == 0) m += strs[rnd(12)];
+            else if (v == 1) m += nests[rnd(10)];
+            else if (v == 2) m += std::to_string((int)rnd(100000));
+            else m += rnd(2) ? "true" : "null";
+        }
+        m += "}";
+        for (size_t cut = 0; cut <= m.size(); cut++) {
+            const std::string t = m.substr(0, cut);
+            for (const char* key : keys) {
+                const char* a = bus_json_value(t.c_str(), key);
+                const char* b = flat_value(t.c_str(), key);
+                ++compared;
+                if (a != b) printf("  differs on '%s' for key %s\n", t.c_str(), key);
+                CHECK(a == b);
+            }
+        }
+    }
+    CHECK(compared > 100000);
 }
 
 int main() {
@@ -472,7 +655,10 @@ int main() {
     step_the_topic_scope();
     step_a_val_text_that_does_not_end_is_counted();
     step_finds_a_field_and_skips_string_literals();
-    step_first_match_wins_at_any_depth();
+    top_level_only();
+    top_level_on_odd_text();
+    step_reads_the_message_not_its_value();
+    same_answers_as_main_without_nested_keys();
     printf("native_bus_head: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }
