@@ -56,7 +56,13 @@ public:
      * de-energized, so the fan is OFF the instant the pins are configured.
      * No value is applied yet (current() == ""); the shell asserts the
      * default with on_value(spec.default_value, now). */
-    void configure(const RelayActuatorSpec* spec);
+    void configure(const RelayActuatorSpec* spec, uint32_t now_ms = 0);
+
+    /* Start-up state, called once after configure().  With
+     * start_open_until_new the relays stay open and the spec's default is NOT
+     * closed (a speed must be set anew); otherwise the default is asserted
+     * as on_value() would. */
+    void begin(uint32_t now_ms);
 
     bool present() const { return _spec != nullptr; }
     const char* ns() const { return _spec ? _spec->ns.c_str() : ""; }
@@ -74,6 +80,37 @@ public:
      * time, energize the target pin.  Call every loop().  Returns commands
      * fired (0 or 1). */
     int tick(uint32_t now_ms);
+
+    /* ---- FAIL-SAFE: link loss and "new speed" (see RelayActuatorSpec) -----
+     * The shell calls these; the actuator keeps the clock, so every rule is
+     * host-testable with a simulated millis().  All times are millis(),
+     * wrap-safe (unsigned differences).
+     *
+     * link_up   : a broker connection was made and its subscribes sent.  The
+     *             speeds that arrive during the next retained_settle_ms are
+     *             the broker's stored copy, not new, when the rule for this
+     *             connect asks for it (the first connect after a start:
+     *             start_open_until_new; a later one: link_loss_off_s > 0).
+     * link_seen : the connection was seen up (call on every pass of loop()).
+     *             A pass more than kStallMs after the last one restarts the
+     *             settle window, so a stall inside the window cannot turn a
+     *             stored speed into a new one.
+     * link_check: call from a task that does not wait on the network.  When
+     *             link_loss_off_s seconds have passed since the last
+     *             link_seen/link_up every owned relay is opened and no make is
+     *             armed.  Returns true when it opened them now. */
+    void link_up(uint32_t now_ms);
+    void link_seen(uint32_t now_ms);
+    bool link_check(uint32_t now_ms);
+
+    /* True once link_check opened the relays and no new speed or link_seen
+     * has come since. */
+    bool link_expired() const { return _expired; }
+
+    /* True while a speed arriving at now_ms would be taken as the stored copy. */
+    bool settling(uint32_t now_ms) const;
+
+    static constexpr uint32_t kStallMs = 1000;
 
     /* True while a make is armed (dead-time in progress). */
     bool sequencing() const { return _armed; }
@@ -93,6 +130,12 @@ private:
      * pin-less state (off). */
     bool _resolve(const char* value, int& pin) const;
 
+    /* Open every owned pin and record the open state; no make is armed. */
+    int _open_all();
+
+    /* Name of the state that opens everything ("" when the spec has none). */
+    const char* _open_name() const;
+
     /* Emit the physical level for one pin (polarity applied here). */
     void _drive(int pin, bool energized);
 
@@ -105,6 +148,13 @@ private:
     bool _armed = false;       /* a make is pending (dead-time running)   */
     uint32_t _due_ms = 0;      /* when the make fires                     */
     std::string _error;
+
+    /* fail-safe state */
+    uint32_t _connects = 0;     /* link_up calls since configure           */
+    uint32_t _last_link = 0;    /* last link_seen / link_up / configure     */
+    uint32_t _settle_from = 0;  /* start of the settle window               */
+    bool _settling = false;     /* a window is open (it may have run out)   */
+    bool _expired = false;
 };
 
 #endif /* RELAY_ACTUATOR_H */

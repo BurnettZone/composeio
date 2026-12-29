@@ -108,6 +108,23 @@ struct RelayActuatorSpec {
     bool active_high = true;        /* relay energizes on GPIO HIGH           */
     int dead_time_ms = 80;          /* break-before-make dead-time            */
     std::string default_value = "off"; /* state asserted at boot              */
+    /* --- FAIL-SAFE (a block that names none of these gets the safe values) -
+     * The relays switch a mains motor, so a lost link or a restart must never
+     * leave one closed, and a stored speed must never close one on its own.
+     *   link_loss_off_s        after this many seconds without a broker
+     *                          connection every owned relay is open, and a
+     *                          return does not close one: only a NEW speed
+     *                          does.  0 = off (the old behaviour).
+     *   start_open_until_new   after any start every owned relay stays open
+     *                          until a NEW speed is set; the `default:` state
+     *                          is not closed.  false = the old behaviour.
+     *   retained_settle_ms     a speed that arrives this long after a connect
+     *                          or less is the broker's stored copy, not a new
+     *                          speed (the client library gives no retained
+     *                          flag, so time is the only mark there is). */
+    int link_loss_off_s = 300;
+    bool start_open_until_new = true;
+    int retained_settle_ms = 3000;
 };
 
 /* The DY-SV5F audio cover config (a pure bus SUBSCRIBER + UART actuator). */

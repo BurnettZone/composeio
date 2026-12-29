@@ -153,6 +153,19 @@ ControllerConfig controller_config_from_yaml(const YamlNode* root) {
         r.dead_time_ms = ra->get_int("dead_time_ms", 80);
         const char* dv = ra->get_str("default", nullptr);
         r.default_value = (dv && *dv) ? dv : "off";
+        r.link_loss_off_s = ra->get_int("link_loss_off_s", r.link_loss_off_s);
+        r.start_open_until_new =
+            ra->get_bool("start_open_until_new", r.start_open_until_new);
+        r.retained_settle_ms =
+            ra->get_int("retained_settle_ms", r.retained_settle_ms);
+        /* A value out of range is refused (the board then drives no relay
+         * from this file) rather than read as "off" or as a huge number. */
+        if (r.link_loss_off_s < 0 || r.link_loss_off_s > 86400 ||
+            r.retained_settle_ms < 0 || r.retained_settle_ms > 60000) {
+            cfg.error = "relay_actuator: link_loss_off_s must be 0..86400 and "
+                        "retained_settle_ms 0..60000";
+            return cfg;
+        }
 
         /* ALL owned relay pins (break de-energizes every one). */
         const YamlNode* pins = ra->get("pins");
