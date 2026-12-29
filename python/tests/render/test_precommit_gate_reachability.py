@@ -271,6 +271,12 @@ RUN_ON_GITHUB = [
 ]
 
 
+#: The one job that may carry an `if`: with the repository variable QUEUE_MACOS_RUNNER at `self-hosted`, `macos` runs for a merge
+#: group only (a pull request runs the same two suites in `render`, `python` and `plugins`, and merge-gate then requires `macos`
+#: to be skipped there); otherwise it runs on both events.
+ONLY_IF = {"macos": "github.event_name == 'merge_group' || vars.QUEUE_MACOS_RUNNER != 'self-hosted'"}
+
+
 def _run_on_github_faults(workflow: str):
     """Why GitHub does not run both suites on every pull request and merge group ([] = it does)."""
     jobs = yaml.safe_load(workflow)["jobs"]
@@ -280,7 +286,7 @@ def _run_on_github_faults(workflow: str):
         steps = [s for s in job.get("steps", []) if re.search(command, s.get("run", ""))]
         if len(steps) != 1 or steps[0].get("working-directory") != "python":
             faults.append(f"{name}: no single step runs its suite from python/")
-        elif "if" in job or steps[0].get("if", "${{ !cancelled() }}") != "${{ !cancelled() }}" or job.get("continue-on-error") or steps[0].get("continue-on-error"):
+        elif job.get("if") != ONLY_IF.get(name) or steps[0].get("if", "${{ !cancelled() }}") != "${{ !cancelled() }}" or job.get("continue-on-error") or steps[0].get("continue-on-error"):
             faults.append(f"{name}: its suite can be skipped or its failure ignored")
         if name not in jobs["merge-gate"]["needs"]:
             faults.append(f"{name}: merge-gate does not need it")
