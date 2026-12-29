@@ -131,16 +131,14 @@ class Unreadable(Exception):
         self.counter = counter
 
 
-def _no_constant(token):
-    raise ValueError(f"the token {token} is not JSON")
-
-
 def parse(payload: bytes):
     """The JSON value of a payload, or Unreadable (recv_dropped_malformed) for a text the client
     refuses: not UTF-8, not JSON, nested past what the parser holds, a NaN or Infinity token, a
     number too large to be finite, or a bad escape (a lone surrogate)."""
     try:
-        body = json.loads(bytes(payload).decode("utf-8"), parse_constant=_no_constant)
+        body = json.loads(bytes(payload).decode("utf-8"))
+        # Written back as the bus writes: a NaN or Infinity token (or a number too large to be
+        # finite) and a lone surrogate escape are refused here, whatever json.loads accepted.
         json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (UnicodeError, ValueError, RecursionError) as exc:
         raise Unreadable("recv_dropped_malformed",

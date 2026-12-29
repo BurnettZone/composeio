@@ -387,8 +387,7 @@ class Client(Session):
                 self._live.on_health(*health)
                 if health[1] is False:
                     self._forget_rx(health[0])
-        src = message.src if client_id_problem(message.src) is None else ""
-        self._live.on_value(message.ns, src, message.retained, message.age_s)
+        self._live.on_value(message.ns, message.src, message.retained, message.age_s)
         self._sync_filters()
 
     def _forward(self, message: Delivered) -> Result:

@@ -137,8 +137,8 @@ def run_beat_sequence(rig):
 
 def run_restarted_node(rig):
     """A node that restarts numbers from 1 again (REQ-BCC-SEQ): its last counted seq is forgotten
-    on its will, on an online health state and on a fall of its uptime, and the next beat counts.
-    The control: without any of the three, a lower seq is still not counted."""
+    on its will and online health state (n1), and on a fall of its uptime (n2), and the next beat
+    counts. The control (n3): without any of them, a lower seq is still not counted."""
     c, t, k = rig.client("rx-restart")
     _quiet_name(c, "rn/a", "n1")
     _quiet_name(c, "rn/b", "n2")
@@ -157,7 +157,8 @@ def run_restarted_node(rig):
     k.advance(0)
     restarted = {"node": "n2", "interval_s": 5, "uptime_s": 0.5}
     for seq in range(1, 6):
-        t.deliver(beat("n1", seq))
+        # n1's new beats say no uptime: only its will and online health can revive it.
+        t.deliver({**beat("n1", seq), "val": {"node": "n1", "interval_s": 5}})
         t.deliver({**beat("n2", seq), "val": dict(restarted, uptime_s=0.5 + seq)} if seq > 1
                   else {**beat("n2", seq), "val": restarted})
         t.deliver({**beat("n3", seq), "val": {"node": "n3", "interval_s": 5, "uptime_s": 1000 + seq}})
