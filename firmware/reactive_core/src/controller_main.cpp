@@ -42,7 +42,8 @@
 #include "config_fetch.h"        /* cyd/src via -I: device_id(), config_fetch() */
 #include "controller_config.h"
 #include "signal_conditioning.h"
-#include "relay_actuator.h"      /* break-before-make relay bank ([CXC-HAL-ACTUATE]) */
+#include "relay_actuator.h"
+#include "retain_tap_client.h"   /* the socket with the MQTT framing watched: which PUBLISH is a stored copy */
 #include "restart.h"             /* cyd/src via -I: remote config-reload ([CXC-ER-REMOTE-RESTART]) */
 #include "audio_cover.h"
 #include "bus_binding.h"         /* cyd/src via -I: the ComposeBus repoint binding ([SPEC:CXC-REPOINT]) */
@@ -75,7 +76,8 @@
 
 /* --- Globals ------------------------------------------------------------- */
 static WiFiClient espClient;
-static PubSubClient mqtt(espClient);
+static RetainTapClient tapClient(espClient);
+static PubSubClient mqtt(tapClient);
 static ControllerConfig g_cfg;
 static RelayActuator g_relay;
 
@@ -452,10 +454,18 @@ static void mqttCallback(char* topic, byte* payload, unsigned int length) {
      * the break-before-make sequence (the make completes in loop()'s tick). */
     if (g_relay.present() && strcmp(ns, g_relay.ns()) == 0) {
         const char* val = doc["val"] | "";
+        /* Is it the broker's stored copy?  The RETAIN bit of this very packet
+         * (RetainTapClient); Unknown when the bytes do not fit. */
+        const ArrivalOrigin origin = tapClient.origin(strlen(topic), length);
+        if (origin != ArrivalOrigin::Live)
+            Serial.printf("relay: speed '%s' %s\n", val,
+                          origin == ArrivalOrigin::Stored
+                              ? "is the broker's stored copy (retain flag set)"
+                              : "has an unreadable retain flag, taken as stored");
         int fired;
         {
             RelayLock lk(portMAX_DELAY);
-            fired = g_relay.on_value(val, millis());
+            fired = g_relay.on_arrival(val, millis(), origin);
         }
         if (fired) Serial.printf("relay %s <- '%s' (break %d pins; make in %dms)\n",
                                  g_relay.ns(), val, fired, g_cfg.relay.dead_time_ms);
@@ -628,6 +638,7 @@ static void applyConfig() {
         }
         g_relay.set_sink(relaySink, nullptr);
         g_relay.configure(&g_cfg.relay, millis());
+        tapClient.watch(true);       /* read the retain bit of every incoming PUBLISH */
         g_relay.begin(millis());     /* open; the default is closed only if the rule is off */
         startRelayFailsafe();
     }

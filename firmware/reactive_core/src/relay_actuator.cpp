@@ -44,6 +44,7 @@ void RelayActuator::configure(const RelayActuatorSpec* spec, uint32_t now_ms) {
     _connects = 0;
     _last_link = now_ms;
     _settle_from = 0;
+    _filter = false;
     _settling = false;
     _expired = false;
     _current.clear();
@@ -85,8 +86,9 @@ void RelayActuator::link_up(uint32_t now_ms) {
     /* which connects hand over a stored copy that must not close a relay:
      * the first after a start (start_open_until_new), and every later one
      * (link_loss_off_s), so that coming back never closes a relay. */
-    _settling = (_connects == 1) ? _spec->start_open_until_new
-                                 : _spec->link_loss_off_s > 0;
+    _filter = (_connects == 1) ? _spec->start_open_until_new
+                               : _spec->link_loss_off_s > 0;
+    _settling = _filter;
     _settle_from = now_ms;
 }
 
@@ -114,6 +116,11 @@ bool RelayActuator::link_check(uint32_t now_ms) {
 }
 
 int RelayActuator::on_value(const char* value, uint32_t now_ms) {
+    return on_arrival(value, now_ms, ArrivalOrigin::Live);
+}
+
+int RelayActuator::on_arrival(const char* value, uint32_t now_ms,
+                              ArrivalOrigin origin) {
     if (!_spec) return 0;
     _error.clear();
 
@@ -124,11 +131,13 @@ int RelayActuator::on_value(const char* value, uint32_t now_ms) {
         return 0;                            /* leave relays as-is */
     }
 
-    /* A speed inside the settle window is the broker's stored copy.  It never
+    /* A speed the client marked Stored or Unknown, or one that comes inside the
+     * settle window (the second lock), is the broker's stored copy.  It never
      * closes a relay: the same as the running one changes nothing, a different
      * one opens everything (the speed was set while the link was away, and
      * which one is wanted is for a new speed to say). */
-    if (settling(now_ms)) {
+    const bool marked = _filter && origin != ArrivalOrigin::Live;
+    if (marked || settling(now_ms)) {
         if (_current == (value ? value : "")) return 0;
         _error = _spec->ns + ": stored speed '" + std::string(value ? value : "") +
                  "' differs from the running one; relays opened, waiting for a new speed";

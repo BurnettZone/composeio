@@ -41,6 +41,7 @@
 #include <string>
 
 #include "controller_config.h"   /* RelayActuatorSpec / RelayState */
+#include "mqtt_publish_mark.h"    /* ArrivalOrigin */
 
 class RelayActuator {
 public:
@@ -74,7 +75,16 @@ public:
      * WITHHELD (last_error set, relays left as-is — never thrash the motor
      * on a bad command).  Returns the number of drive commands emitted (the
      * break emits; the make fires later from tick()). */
-    int on_value(const char* value, uint32_t now_ms);
+    int on_value(const char* value, uint32_t now_ms);   /* = on_arrival(.., Live) */
+
+    /* The same, told where the message came from (MqttPublishMark): on a
+     * connection that the fail-safe rules filter (see link_up), a speed marked
+     * Stored (the broker's copy, RETAIN = 1) or Unknown (the mark could not be
+     * read) never closes a relay, however long after the connect it comes:
+     * equal to the running speed it changes nothing, different it opens every
+     * relay.  The shell calls THIS form; on_value is for tests of the
+     * sequencing and takes the message as Live. */
+    int on_arrival(const char* value, uint32_t now_ms, ArrivalOrigin origin);
 
     /* Complete a pending break-before-make: once now_ms >= the armed due
      * time, energize the target pin.  Call every loop().  Returns commands
@@ -87,10 +97,13 @@ public:
      * wrap-safe (unsigned differences).
      *
      * link_up   : a broker connection was made and its subscribes sent.  The
-     *             speeds that arrive during the next retained_settle_ms are
-     *             the broker's stored copy, not new, when the rule for this
-     *             connect asks for it (the first connect after a start:
-     *             start_open_until_new; a later one: link_loss_off_s > 0).
+     *             rule for this connect asks for stored speeds to be kept
+     *             out (the first connect after a start: start_open_until_new;
+     *             a later one: link_loss_off_s > 0).  Then (1) a speed marked
+     *             Stored or Unknown (on_arrival) is the broker's copy at any
+     *             time, and (2) as a second lock, so is any speed that arrives
+     *             in the next retained_settle_ms, marked or not (a bridge or a
+     *             broker that hands a copy over as if it were live).
      * link_seen : the connection was seen up (call on every pass of loop()).
      *             A pass more than kStallMs after the last one restarts the
      *             settle window, so a stall inside the window cannot turn a
@@ -153,6 +166,7 @@ private:
     uint32_t _connects = 0;     /* link_up calls since configure           */
     uint32_t _last_link = 0;    /* last link_seen / link_up / configure     */
     uint32_t _settle_from = 0;  /* start of the settle window               */
+    bool _filter = false;       /* this connection keeps stored speeds out  */
     bool _settling = false;     /* a window is open (it may have run out)   */
     bool _expired = false;
 };

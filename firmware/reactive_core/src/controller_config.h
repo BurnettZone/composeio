@@ -118,10 +118,13 @@ struct RelayActuatorSpec {
      *   start_open_until_new   after any start every owned relay stays open
      *                          until a NEW speed is set; the `default:` state
      *                          is not closed.  false = the old behaviour.
-     *   retained_settle_ms     a speed that arrives this long after a connect
-     *                          or less is the broker's stored copy, not a new
-     *                          speed (the client library gives no retained
-     *                          flag, so time is the only mark there is). */
+     *   retained_settle_ms     a second lock: a speed that arrives this long
+     *                          after a connect or less is held back as the
+     *                          broker's stored copy, whatever its retain flag
+     *                          says.  The first lock is the flag itself: a
+     *                          speed the broker sends with RETAIN = 1 is a
+     *                          stored copy at any time (mqtt_publish_mark.h).
+     *                          0 = no second lock. */
     int link_loss_off_s = 300;
     bool start_open_until_new = true;
     int retained_settle_ms = 3000;

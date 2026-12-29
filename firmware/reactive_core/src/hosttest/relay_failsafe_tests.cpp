@@ -18,6 +18,7 @@
 
 #include "../relay_actuator.h"
 #include "../controller_config.h"
+#include "../mqtt_publish_mark.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -113,6 +114,8 @@ struct Rig {
     }
     /* a speed arrives (callback); a make that is due is fired by the next tick */
     void speed(const char* v, uint32_t t) { at(t); ra.on_value(v, t); }
+    /* a speed with the mark the client read on it (the shell's path) */
+    void arrive(const char* v, uint32_t t, ArrivalOrigin o) { at(t); ra.on_arrival(v, t, o); }
     void run(uint32_t t) { at(t); ra.tick(t); }
     /* a new speed, then enough time for the dead-time */
     void set(const char* v, uint32_t t) {
@@ -448,6 +451,254 @@ static void test_check_once() {
     FCHECK(!r.ra.link_expired(), "seen: flag cleared");
 }
 
+
+/* --- the retain mark: bytes of a real PUBLISH, cut anywhere ------------- */
+
+namespace {
+
+typedef std::vector<uint8_t> Bytes;
+
+Bytes mqtt_publish(const std::string& topic, const std::string& payload,
+                   bool retain, int qos) {
+    Bytes body;
+    body.push_back((uint8_t)(topic.size() >> 8));
+    body.push_back((uint8_t)(topic.size() & 0xFF));
+    body.insert(body.end(), topic.begin(), topic.end());
+    if (qos) { body.push_back(0x00); body.push_back(0x07); }          /* packet id */
+    body.insert(body.end(), payload.begin(), payload.end());
+    Bytes out;
+    out.push_back((uint8_t)(0x30 | (qos << 1) | (retain ? 1 : 0)));
+    size_t n = body.size();
+    do { uint8_t d = n % 128; n /= 128; out.push_back(n ? (d | 0x80) : d); } while (n);
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+}
+
+const Bytes kSuback = {0x90, 0x03, 0x00, 0x01, 0x01};
+const char* kTopic = "composeio/global/office_fan/speed";
+const char* kVal = "{\"ns\":\"office_fan/speed\",\"val\":\"high\"}";
+
+}  // namespace
+
+static void test_mark_framing() {
+    MqttPublishMark m;
+    const Bytes stored = mqtt_publish(kTopic, kVal, true, 0);
+    const Bytes live = mqtt_publish(kTopic, kVal, false, 0);
+    const size_t tl = strlen(kTopic), pl = strlen(kVal);
+
+    m.feed(stored.data(), stored.size());
+    FCHECK(m.origin(tl, pl) == ArrivalOrigin::Stored, "mark: RETAIN = 1 reads Stored");
+    m.feed(live.data(), live.size());
+    FCHECK(m.origin(tl, pl) == ArrivalOrigin::Live, "mark: RETAIN = 0 reads Live");
+
+    /* QoS 1 carries a packet id after the topic */
+    const Bytes q1 = mqtt_publish(kTopic, kVal, true, 1);
+    m.feed(q1.data(), q1.size());
+    FCHECK(m.origin(tl, pl) == ArrivalOrigin::Stored, "mark: QoS 1 stored copy reads Stored");
+    const Bytes q1l = mqtt_publish(kTopic, kVal, false, 1);
+    m.feed(q1l.data(), q1l.size());
+    FCHECK(m.origin(tl, pl) == ArrivalOrigin::Live, "mark: QoS 1 live reads Live");
+
+    /* a packet of 128 bytes and more has a two-byte length */
+    const std::string big(300, 'x');
+    const Bytes bigp = mqtt_publish(kTopic, big, true, 0);
+    FCHECK(bigp[1] & 0x80, "mark: the test packet really has a two-byte length");
+    m.feed(bigp.data(), bigp.size());
+    FCHECK(m.origin(tl, big.size()) == ArrivalOrigin::Stored, "mark: a long packet reads Stored");
+
+    /* the same packet cut in two reads at every place; a question asked in the
+     * middle is Unknown, never a guess */
+    for (const Bytes* pk : {&stored, &live, &q1, &bigp}) {
+        const size_t pay = (pk == &bigp) ? big.size() : pl;
+        const ArrivalOrigin want = (pk == &live) ? ArrivalOrigin::Live : ArrivalOrigin::Stored;
+        bool all_ok = true, mid_unknown = true;
+        for (size_t cut = 1; cut < pk->size(); cut++) {
+            MqttPublishMark s;
+            s.feed(kSuback.data(), kSuback.size());
+            s.feed(pk->data(), pk->size());                 /* a whole one before it */
+            s.feed(pk->data(), cut);
+            if (s.origin(tl, pay) != ArrivalOrigin::Unknown) mid_unknown = false;
+            s.feed(pk->data() + cut, pk->size() - cut);
+            if (s.origin(tl, pay) != want) all_ok = false;
+        }
+        FCHECK(all_ok, "mark: cut in two reads at every place gives the same answer");
+        FCHECK(mid_unknown, "mark: asked before the packet is whole it says Unknown");
+    }
+
+    /* what the library says it read must fit what was on the wire */
+    m.feed(stored.data(), stored.size());
+    FCHECK(m.origin(tl + 1, pl) == ArrivalOrigin::Unknown, "mark: a topic length that does not fit is Unknown");
+    FCHECK(m.origin(tl, pl + 1) == ArrivalOrigin::Unknown, "mark: a payload length that does not fit is Unknown");
+    FCHECK(m.origin(tl, pl - 1) == ArrivalOrigin::Unknown, "mark: a shorter payload is Unknown too");
+
+    /* a packet that is not a PUBLISH, a QoS 2 header, a malformed length */
+    MqttPublishMark n;
+    n.feed(kSuback.data(), kSuback.size());
+    FCHECK(n.origin(tl, pl) == ArrivalOrigin::Unknown, "mark: SUBACK is not a PUBLISH: Unknown");
+    const uint8_t pingresp[] = {0xD0, 0x00};
+    n.feed(stored.data(), stored.size());
+    n.feed(pingresp, 2);
+    FCHECK(n.origin(tl, pl) == ArrivalOrigin::Unknown, "mark: a PINGRESP after the PUBLISH: Unknown");
+    const Bytes q2 = {0x35, 0x05, 0x00, 0x01, 'a', 0x00, 0x09};   /* QoS 2, retain, whole */
+    n.feed(q2.data(), q2.size());
+    FCHECK(n.origin(1, 0) == ArrivalOrigin::Unknown, "mark: QoS 2 header: Unknown");
+    /* a packet of another kind whose length happens to fit, with bit 0 set */
+    Bytes odd = {0x41, (uint8_t)(2 + tl + pl)};
+    odd.resize(2 + 2 + tl + pl, 0);
+    n.feed(odd.data(), odd.size());
+    FCHECK(n.origin(tl, pl) == ArrivalOrigin::Unknown, "mark: not a PUBLISH, though the length fits: Unknown");
+    const uint8_t bad[] = {0x31, 0x80, 0x80, 0x80, 0x80, 0x01};   /* 5-byte length */
+    n.feed(bad, sizeof bad);
+    FCHECK(n.origin(tl, pl) == ArrivalOrigin::Unknown, "mark: a length of five bytes: Unknown");
+    MqttPublishMark bm;
+    bm.feed(stored.data(), stored.size());
+    bm.feed(bad, 5);                                   /* header + four length bytes, all with the "more" bit */
+    FCHECK(bm.origin(tl, pl) == ArrivalOrigin::Unknown, "mark: a bad length after a good packet does not leave its answer standing");
+    n.reset();
+    n.feed(live.data(), live.size());
+    FCHECK(n.origin(tl, pl) == ArrivalOrigin::Live, "mark: reads again after a reset");
+
+    /* a connection stopped in the middle of a packet: reset, then a clean one */
+    MqttPublishMark r;
+    r.feed(stored.data(), 10);
+    r.reset();
+    r.feed(live.data(), live.size());
+    FCHECK(r.origin(tl, pl) == ArrivalOrigin::Live, "mark: reset in the middle of a packet forgets it");
+}
+
+/* --- the mark with the actuator: stored copies at any time -------------- */
+
+static void test_stored_copy_any_time() {
+    /* first connect: the broker hands the copy over 10 s after the connect */
+    Rig r; r.start(1000);
+    r.connect(20 * SEC);
+    r.up_until(30 * SEC);
+    r.arrive("high", 30 * SEC, ArrivalOrigin::Stored);
+    r.run(30 * SEC + 300);
+    FCHECK(closed_count() == 0 && !r.ra.sequencing(), "stored copy 10 s after the connect: relays stay open");
+    /* ... and a live speed afterwards is new */
+    r.up_until(40 * SEC);
+    r.arrive("high", 40 * SEC, ArrivalOrigin::Live);
+    r.run(40 * SEC + 200);
+    FCHECK(pin_closed(26) && closed_count() == 1, "a live speed after it closes its relay");
+
+    /* a mark that could not be read is taken as stored */
+    Rig u; u.start(0);
+    u.connect(10 * SEC);
+    u.up_until(50 * SEC);
+    u.arrive("low", 50 * SEC, ArrivalOrigin::Unknown);
+    u.run(50 * SEC + 300);
+    FCHECK(closed_count() == 0, "mark unreadable (the case 'fence lost'): relays stay open");
+    u.arrive("low", 51 * SEC, ArrivalOrigin::Live);
+    u.run(51 * SEC + 300);
+    FCHECK(pin_closed(33), "and the next live speed closes");
+
+    /* reconnect within 5 min: copy equal to the running speed: nothing changes;
+     * a different one opens everything, even 20 s after the connect */
+    Rig q; q.start(0); q.connect(1 * SEC); q.set("medium", 10 * SEC);
+    q.up_until(100 * SEC);
+    q.connect(110 * SEC);
+    q.arrive("medium", 130 * SEC, ArrivalOrigin::Stored);
+    q.run(130 * SEC + 300);
+    FCHECK(pin_closed(25) && closed_count() == 1, "reconnect: late stored copy equal to the running speed changes nothing");
+    q.up_until(200 * SEC);
+    q.connect(210 * SEC);
+    q.arrive("high", 235 * SEC, ArrivalOrigin::Stored);
+    q.run(235 * SEC + 300);
+    FCHECK(closed_count() == 0 && !q.ra.sequencing(), "reconnect: late stored copy that differs opens everything");
+    FCHECK(g.violations == 0, "motor rule held (stored copies)");
+
+    /* rules off: nothing is filtered, a stored copy is applied as before */
+    Rig o; o.spec.start_open_until_new = false; o.spec.link_loss_off_s = 0; o.start(0);
+    o.connect(10 * SEC);
+    o.arrive("medium", 20 * SEC, ArrivalOrigin::Stored);
+    o.run(20 * SEC + 300);
+    FCHECK(pin_closed(25), "rules off: a stored copy closes (the old behaviour)");
+}
+
+static void test_second_lock_and_the_hole() {
+    /* the second lock: a speed marked Live inside the window is still held back
+     * (a bridge or broker that hands a copy over as if it were live, early) */
+    Rig r; r.start(0);
+    r.connect(10 * SEC);
+    r.arrive("low", 10 * SEC + 2000, ArrivalOrigin::Live);
+    r.run(10 * SEC + 2300);
+    FCHECK(closed_count() == 0, "second lock: a live-marked speed 2 s after the connect is held back");
+    r.arrive("low", 10 * SEC + 3000, ArrivalOrigin::Live);
+    r.run(10 * SEC + 3200);
+    FCHECK(pin_closed(33), "second lock ends at 3 s");
+
+    /* THE HOLE the mark does not close: a copy handed over as a live message
+     * later than the window (a bridge that clears the flag and is late, or a
+     * publisher that sends its unchanged speed again) is a new speed. */
+    Rig h; h.start(0);
+    h.connect(10 * SEC);
+    h.up_until(40 * SEC);
+    h.arrive("high", 40 * SEC, ArrivalOrigin::Live);
+    h.run(40 * SEC + 200);
+    FCHECK(pin_closed(26), "not covered: a late copy that arrives marked Live closes");
+
+    /* after an expiry the same repeat of the old speed closes too (named in the spec) */
+    Rig e; e.start(0); e.connect(1 * SEC); e.set("medium", 10 * SEC);
+    e.ra.link_seen(20 * SEC);
+    e.ra.link_check(20 * SEC + 300 * SEC);
+    e.connect(330 * SEC);
+    e.up_until(340 * SEC);
+    e.arrive("medium", 340 * SEC, ArrivalOrigin::Live);
+    e.run(340 * SEC + 200);
+    FCHECK(pin_closed(25), "not covered: an unchanged speed sent again live after an expiry closes");
+}
+
+static void test_reconnect_twice() {
+    Rig r; r.start(0);
+    r.connect(10 * SEC);
+    r.arrive("high", 10 * SEC + 50, ArrivalOrigin::Stored);       /* first copy */
+    r.up_until(12 * SEC);
+    r.connect(14 * SEC);                                          /* dropped and back at once */
+    r.arrive("high", 14 * SEC + 50, ArrivalOrigin::Stored);
+    r.run(14 * SEC + 400);
+    FCHECK(closed_count() == 0, "two connects in a row: each stored copy keeps the relays open");
+    r.up_until(30 * SEC);
+    r.connect(31 * SEC);                                          /* a third, slow copy */
+    r.arrive("high", 45 * SEC, ArrivalOrigin::Stored);
+    r.run(45 * SEC + 300);
+    FCHECK(closed_count() == 0, "third connect, copy 14 s late: still open");
+    r.up_until(50 * SEC);
+    r.arrive("high", 50 * SEC, ArrivalOrigin::Live);
+    r.run(50 * SEC + 200);
+    FCHECK(pin_closed(26) && closed_count() == 1, "then a live speed closes one relay");
+    FCHECK(g.violations == 0, "motor rule held (two reconnects)");
+
+    /* a running fan, two quick reconnects, copies equal: the fan keeps going */
+    Rig k; k.start(0); k.connect(1 * SEC); k.set("low", 10 * SEC);
+    k.up_until(20 * SEC); k.connect(21 * SEC);
+    k.arrive("low", 21 * SEC + 20, ArrivalOrigin::Stored);
+    k.up_until(40 * SEC); k.connect(41 * SEC);
+    k.arrive("low", 60 * SEC, ArrivalOrigin::Stored);
+    k.run(60 * SEC + 200);
+    FCHECK(pin_closed(33) && closed_count() == 1, "two quick reconnects with equal copies: the fan keeps its speed");
+}
+
+static void test_wire_to_relay() {
+    /* the whole path: bytes in two reads, a SUBACK first, the callback asks the
+     * mark, the actuator decides */
+    Rig r; r.start(0);
+    r.connect(10 * SEC);
+    MqttPublishMark m;
+    const Bytes pk = mqtt_publish(kTopic, kVal, true, 1);
+    m.feed(kSuback.data(), kSuback.size());
+    m.feed(pk.data(), 7);
+    m.feed(pk.data() + 7, pk.size() - 7);
+    r.arrive("low", 10 * SEC + 12000, m.origin(strlen(kTopic), strlen(kVal)));
+    r.run(10 * SEC + 12300);
+    FCHECK(closed_count() == 0, "wire: stored copy cut in two reads, 12 s late: relays open");
+    const Bytes lv = mqtt_publish(kTopic, kVal, false, 1);
+    m.feed(lv.data(), lv.size());
+    r.arrive("low", 10 * SEC + 20000, m.origin(strlen(kTopic), strlen(kVal)));
+    r.run(10 * SEC + 20300);
+    FCHECK(pin_closed(33), "wire: a live copy afterwards closes");
+}
+
 int relay_failsafe_tests(int* out_checks) {
     fs_checks = 0;
     fs_fail = 0;
@@ -465,6 +716,11 @@ int relay_failsafe_tests(int* out_checks) {
     test_break_before_make_paths();
     test_config_lowering();
     test_check_once();
+    test_mark_framing();
+    test_stored_copy_any_time();
+    test_second_lock_and_the_hole();
+    test_reconnect_twice();
+    test_wire_to_relay();
     if (out_checks) *out_checks = fs_checks;
     return fs_fail;
 }
