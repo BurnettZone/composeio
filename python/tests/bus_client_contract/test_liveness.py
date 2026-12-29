@@ -6,7 +6,6 @@ import pytest
 from . import surface
 from ._rig import beat, health, state
 
-NOT_BUILT = "spec 109 core not built"
 NOT_ALIVE = "node_silent"
 
 
@@ -58,7 +57,6 @@ def run_heartbeat_publish(rig):
         assert {(b.env["type"], b.retain, b.qos) for b in beats} == {("heartbeat", False, 0)}
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_heartbeat_publish(rig):
     run_heartbeat_publish(rig)
 
@@ -75,7 +73,6 @@ def run_heartbeat_body(rig):
         assert uptimes == sorted(set(uptimes))
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_heartbeat_body(rig):
     run_heartbeat_body(rig)
 
@@ -110,7 +107,6 @@ def run_liveness_rule(rig):
     assert _verdict(late, "lr/a") == "never_received"
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_liveness_rule(rig):
     run_liveness_rule(rig)
 
@@ -139,7 +135,6 @@ def run_beat_sequence(rig):
     assert (_verdict(c, "bs/a"), _verdict(c, "bs/c")) == ("fresh", "fresh")
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_liveness_beat_sequence(rig):
     run_beat_sequence(rig)
 
@@ -166,7 +161,6 @@ def run_death_notice(rig):
     assert _verdict(c, "dn/a") == "fresh"
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_death_notice(rig):
     run_death_notice(rig)
 
@@ -221,7 +215,6 @@ def run_unheard_node(rig):
     assert seen and "never_received" not in seen
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_unheard_node(rig):
     run_unheard_node(rig)
 
@@ -280,7 +273,6 @@ def run_liveness_cause(rig):
     assert not [s for s in t.sent if s.env["ns"].endswith(("/_cause", "/_fresh", "/_verdict"))]
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_liveness_cause(rig):
     run_liveness_cause(rig)
 
@@ -329,7 +321,6 @@ def run_suspension(rig):
     assert surface.suspended_until(c, "su/b") is None
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_liveness_suspension(rig):
     run_suspension(rig)
 
@@ -359,7 +350,6 @@ def run_verdict_state(rig):
     assert not [s for s in t.sent if s.env["ns"].endswith(("/_fresh", "/_verdict", "/_cause"))]
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_verdict_state(rig):
     run_verdict_state(rig)
 
@@ -402,12 +392,10 @@ def run_verdict_set(rig):
     assert verdicts[-1] == "receiver_impaired" and fresh[-1] == 0.0
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_verdict_set(rig):
     run_verdict_set(rig)
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_staleness_timeout(rig):
     c, t, k = rig.client()
     c.declare_interval("st/slow", 5)
@@ -473,7 +461,6 @@ def run_legacy_beat_read(rig):
     assert [_verdict(c, f"lg/{n}") for n in ("old", "word", "new", "both")] == [NOT_ALIVE] * 4
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_legacy_beat_read(rig):
     run_legacy_beat_read(rig)
 
@@ -505,6 +492,5 @@ def run_name_node(rig):
     assert NOT_ALIVE not in second and _verdict(c, "nn/second") != NOT_ALIVE
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_name_node(rig):
     run_name_node(rig)

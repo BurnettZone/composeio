@@ -61,46 +61,62 @@ def _props(b, i):
     return out, end
 
 
+def _parse_will(b, i, cflags, level):
+    wprops = {}
+    if level == 5:
+        wprops, i = _props(b, i)
+    topic, i = _bin(b, i)
+    payload, i = _bin(b, i)
+    return {"topic": topic.decode(), "payload": payload, "qos": (cflags >> 3) & 3,
+            "retain": bool(cflags & 0x20), "delay": wprops.get(0x18, 0)}
+
+
+def _parse_connect(b):
+    _, i = _bin(b, 0)
+    level, cflags, keepalive = b[i], b[i + 1], int.from_bytes(b[i + 2:i + 4], "big")
+    i += 4
+    props = {}
+    if level == 5:
+        props, i = _props(b, i)
+    cid, i = _bin(b, i)
+    out = {"level": level, "keepalive": keepalive, "clean_start": bool(cflags & 2),
+           "session_expiry": props.get(0x11, 0), "client_id": cid.decode(), "will": None}
+    if cflags & 4:
+        out["will"] = _parse_will(b, i, cflags, level)
+    return out
+
+
+def _parse_publish(flags, b, level):
+    qos = (flags >> 1) & 3
+    topic, i = _bin(b, 0)
+    if qos:
+        i += 2
+    props = {}
+    if level == 5:
+        props, i = _props(b, i)
+    return {"topic": topic.decode(), "qos": qos, "retain": bool(flags & 1),
+            "expiry": props.get(0x02), "alias": props.get(0x23), "payload": b[i:]}
+
+
+def _parse_subscribe(b, level):
+    i = 2
+    if level == 5:
+        _, i = _props(b, i)
+    filters = []
+    while i < len(b):
+        f, i = _bin(b, i)
+        filters.append(f.decode())
+        i += 1
+    return {"filters": filters}
+
+
 def parse(kind, flags, b, level):
     if kind == 1:
-        _, i = _bin(b, 0)
-        level, cflags, keepalive = b[i], b[i + 1], int.from_bytes(b[i + 2:i + 4], "big")
-        i += 4
-        props = {}
-        if level == 5:
-            props, i = _props(b, i)
-        cid, i = _bin(b, i)
-        out = {"level": level, "keepalive": keepalive, "clean_start": bool(cflags & 2),
-               "session_expiry": props.get(0x11, 0), "client_id": cid.decode(), "will": None}
-        if cflags & 4:
-            wprops = {}
-            if level == 5:
-                wprops, i = _props(b, i)
-            topic, i = _bin(b, i)
-            payload, i = _bin(b, i)
-            out["will"] = {"topic": topic.decode(), "payload": payload, "qos": (cflags >> 3) & 3,
-                           "retain": bool(cflags & 0x20), "delay": wprops.get(0x18, 0)}
-        return "CONNECT", out
+        return "CONNECT", _parse_connect(b)
     if kind == 3:
-        qos = (flags >> 1) & 3
-        topic, i = _bin(b, 0)
-        if qos:
-            i += 2
-        props = {}
-        if level == 5:
-            props, i = _props(b, i)
-        return "PUBLISH", {"topic": topic.decode(), "qos": qos, "retain": bool(flags & 1),
-                           "expiry": props.get(0x02), "alias": props.get(0x23), "payload": b[i:]}
+        return "PUBLISH", _parse_publish(flags, b, level)
     if kind == 8:
-        i = 2
-        if level == 5:
-            _, i = _props(b, i)
-        filters = []
-        while i < len(b):
-            f, i = _bin(b, i)
-            filters.append(f.decode())
-            i += 1
-        return "SUBSCRIBE", {"filters": filters}
+        return "SUBSCRIBE", _parse_subscribe(b, level)
     if kind == 14:
         return "DISCONNECT", {"reason": b[0] if b else 0}
     return f"TYPE{kind}", {}
@@ -178,29 +194,36 @@ class Proxy:
                 chunk = client.recv(65536)
                 if not chunk:
                     break
-                buf += chunk
-                while len(buf) >= 2:
-                    try:
-                        length, start = _varint(buf, 1)
-                    except IndexError:
-                        break
-                    if len(buf) < start + length:
-                        break
-                    packet, body = buf[:start + length], buf[start:start + length]
-                    buf = buf[start + length:]
-                    name, fields = parse(packet[0] >> 4, packet[0] & 0x0F, body, level)
-                    fields["at"] = time.monotonic()
-                    conn.packets.append((name, fields))
-                    if name == "CONNECT":
-                        level = fields["level"]
-                        if self.refuse_v5 and level == 5:
-                            client.sendall(b"\x20\x02\x00\x01")     # 3.1.1: unacceptable version
-                            return
-                    up.sendall(packet)
+                buf, level = self._pass_on(buf + chunk, level, client, up, conn)
+                if level is None:
+                    return
         except OSError:
             pass
         finally:
             self._shut(client, up)
+
+    def _pass_on(self, buf, level, client, up, conn):
+        """Record and pass on each whole packet in `buf` -> (what is left, the protocol level), or
+        a level of None once a version 5 CONNECT is refused."""
+        while len(buf) >= 2:
+            try:
+                length, start = _varint(buf, 1)
+            except IndexError:
+                break
+            if len(buf) < start + length:
+                break
+            packet, body = buf[:start + length], buf[start:start + length]
+            buf = buf[start + length:]
+            name, fields = parse(packet[0] >> 4, packet[0] & 0x0F, body, level)
+            fields["at"] = time.monotonic()
+            conn.packets.append((name, fields))
+            if name == "CONNECT":
+                level = fields["level"]
+                if self.refuse_v5 and level == 5:
+                    client.sendall(b"\x20\x02\x00\x01")     # 3.1.1: unacceptable version
+                    return buf, None
+            up.sendall(packet)
+        return buf, level
 
     def _down(self, up, client):
         try:
@@ -261,14 +284,20 @@ class RawPeer:
         self.client = c
         assert self._ready.wait(5), "the raw peer did not connect"
 
-    def publish(self, ns, envelope, *, scope="global", retain=False, qos=1, expiry=None):
+    PUBLISH_KEYS = ("scope", "retain", "qos", "expiry")
+
+    def publish(self, ns, envelope, **how):
+        """`how` holds the keywords `scope` ("global"), `retain` (False), `qos` (1) and `expiry`."""
+        unknown = set(how) - set(self.PUBLISH_KEYS)
+        assert not unknown, f"publish() takes no keyword {sorted(unknown)}"
         props = None
-        if expiry is not None:
+        if how.get("expiry") is not None:
             props = Properties(PacketTypes.PUBLISH)
-            props.MessageExpiryInterval = expiry
+            props.MessageExpiryInterval = how["expiry"]
         kwargs = {"properties": props} if self.v5 else {}
         payload = envelope if isinstance(envelope, bytes) else json.dumps(envelope)
-        info = self.client.publish(f"composeio/{scope}/{ns}", payload, qos=qos, retain=retain, **kwargs)
+        info = self.client.publish(f"composeio/{how.get('scope', 'global')}/{ns}", payload,
+                                   qos=how.get("qos", 1), retain=how.get("retain", False), **kwargs)
         info.wait_for_publish(5)
 
     def on(self, ns):

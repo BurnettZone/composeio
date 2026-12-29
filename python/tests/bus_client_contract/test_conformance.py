@@ -16,11 +16,8 @@ from __future__ import annotations
 
 import csv
 
-import pytest
-
 from . import surface
 
-NOT_BUILT = "spec 109 core not built"
 
 DEV_FIELDS = ("spec-says", "code-does", "cause", "x-designer-can-count-on")
 
@@ -40,7 +37,6 @@ def _impl(ident, *devs, **over):
     return node
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_exception_declaration():
     tool = surface.tooling()
     good = _dev("DEV-GOOD", ["REQ-A"])
@@ -79,7 +75,6 @@ def _table(path):
         return {row["requirement"]: row for row in csv.DictReader(handle, delimiter="\t")}
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_conformance_table_generated(tmp_path):
     tool = surface.tooling()
     table = tmp_path / "conformance.generated.tsv"
@@ -120,7 +115,6 @@ def test_scen_bcc_conformance_table_generated(tmp_path):
         assert rows[name]["status"] == "not-run", name
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_exception_documented(tmp_path):
     tool = surface.tooling()
     ids = ["DEV-ONE", "DEV-TWO"]

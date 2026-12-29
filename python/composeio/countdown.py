@@ -84,6 +84,8 @@ DEFAULT_LINGER_S = 3600
 #: "cylons/arrival/in") and neither one names a mechanism, so a second deriver
 #: could serve the same namespaces without a rename.
 AT_SUFFIX = "at"
+#: The source this service publishes under (see `CountdownService._source`).
+SOURCE = "countdown"
 IN_SUFFIX = "in"
 
 
@@ -165,6 +167,8 @@ class CountdownService:
 
     def __init__(self, bus, clock: BusClock | None = None):
         self._bus = bus
+        #: The identity every publish of this service carries, and the one its loop guard reads.
+        self._source = SOURCE
         self._clock = clock if clock is not None else shared_clock()
         self.active: dict[str, Countdown] = {}
         #: `/at` namespace -> the shared re-assertion helper for it, for the
@@ -223,7 +227,7 @@ class CountdownService:
         # retained copy is renewed within the horizon while this service runs.
         self._reassert_for(cd.at_namespace).send(
             lambda: self._bus.publish_state(cd.at_namespace, int(at_unix),
-                                            source="countdown"))
+                                            source=self._source))
         self._publish_remaining(cd, now)
         return cd
 
@@ -249,9 +253,9 @@ class CountdownService:
             return False
         self._renewing.discard(subject)
         self._bus.publish_state(f"{subject}/{AT_SUFFIX}", None,
-                                source="countdown")
+                                source=self._source)
         self._bus.publish_state(f"{subject}/{IN_SUFFIX}", None,
-                                source="countdown")
+                                source=self._source)
         del self.active[subject]
         self._release(subject)
         return True
@@ -278,7 +282,7 @@ class CountdownService:
         helper = self._reasserts.get(ns)
         if helper is None:
             helper = source_bus.RetainedReassert(
-                self._bus, ns, tick_s=COUNTDOWN_INTERVAL_S, source="countdown")
+                self._bus, ns, tick_s=COUNTDOWN_INTERVAL_S, source=self._source)
             self._reasserts[ns] = helper
         return helper
 
@@ -296,18 +300,18 @@ class CountdownService:
                 continue
             helper.try_resend(
                 lambda cd=cd: self._bus.publish_state(
-                    cd.at_namespace, int(cd.at_unix), source="countdown"))
+                    cd.at_namespace, int(cd.at_unix), source=self._source))
 
     def _publish_remaining(self, cd: Countdown, now: float) -> None:
         remaining = cd.remaining(now)
-        self._bus.publish_state(cd.in_namespace, remaining, source="countdown")
+        self._bus.publish_state(cd.in_namespace, remaining, source=self._source)
         if remaining is not None and remaining <= 0 and not cd._reached:
             cd._reached = True
             # ONE event, NOT retained. The sign change alone is a poor trigger:
             # a subscriber joining after the crossing sees only a negative
             # number and cannot tell whether it missed the moment.
             self._bus.publish_event(cd.subject, "reached",
-                                    {"at": cd.at_unix}, source="countdown")
+                                    {"at": cd.at_unix}, source=self._source)
 
     def _retire(self, cd: Countdown) -> None:
         """Stop deriving, and SAY SO.
@@ -316,7 +320,7 @@ class CountdownService:
         Simply going quiet would let the freshness contract report the deriver as
         dead — a false alarm produced by orderly completion.
         """
-        self._bus.publish_state(cd.in_namespace, None, source="countdown")
+        self._bus.publish_state(cd.in_namespace, None, source=self._source)
         self._renewing.discard(cd.subject)
         self.active.pop(cd.subject, None)
         self._release(cd.subject)
@@ -334,8 +338,12 @@ class CountdownService:
         """
         if not msg.namespace.endswith("/" + AT_SUFFIX):
             return
-        if msg.source == "countdown":
-            return                      # our own publish — the loop guard
+        if msg.source == self._source:
+            # Our own publish: the loop guard. It compares with the identity this service
+            # publishes under (held once, in `self._source`), never with a module-name literal,
+            # so it follows the publisher when `src` becomes the client id (spec 109,
+            # REQ-BCC-SRC-MIGRATION), as `source_bus.RetainedReassert` does.
+            return
         subject = msg.namespace[: -(len(AT_SUFFIX) + 1)]
         if subject in self._renewing:
             if getattr(msg, "retained", False):

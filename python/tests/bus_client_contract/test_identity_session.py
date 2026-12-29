@@ -11,7 +11,6 @@ import pytest
 from . import surface
 from ._rig import FakeClock, state, wait_until
 
-NOT_BUILT = "spec 109 core not built"
 REPO = Path(__file__).resolve().parents[3]
 
 
@@ -35,17 +34,14 @@ def run_client_id(rig):
     assert c.client_id() == "cyd-0a1b2c"
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_client_id(rig):
     run_client_id(rig)
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_client_id_derivation():
     assert surface.derive_client_id("cyd", "00:00:5E:00:53:2A") == "cyd-00532a"
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_src_field(wire):
     monitor = wire.peer(listen="composeio/#")
     one, two = wire.started("app-1"), wire.started("app-2")
@@ -87,7 +83,6 @@ def _module_name_comparisons(files):
     return found
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_src_migration(tmp_path):
     planted = tmp_path / "planted_reader.py"
     planted.write_text('def on(msg):\n    return msg.source == "countdown"\n')
@@ -109,7 +104,6 @@ def _departures(connect, client_id):
     return {k: connect[k] for k, v in want.items() if connect[k] != v}
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_connect_parameters(wire):
     from ._wire import paho, new_paho_client
     wire.started("app-1")
@@ -140,12 +134,10 @@ def run_reconnect_backoff(rig):
     assert t.attempts[8] - dropped_at == pytest.approx(1)
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_reconnect_backoff(rig):
     run_reconnect_backoff(rig)
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_resubscribe(wire):
     from paho.mqtt.client import topic_matches_sub
     c = wire.started("app-1")
@@ -197,12 +189,10 @@ def run_held_queue(rig):
                 if b.t > down_at and 4.5 <= b.env["val"]["uptime_s"] <= 5.5], "the due beat was held"
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_held_queue(rig):
     run_held_queue(rig)
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_retained_reassert(wire):
     c = wire.started("app-1")
     got = []
@@ -232,7 +222,6 @@ def test_scen_bcc_retained_reassert(wire):
     assert c.counters()["connects"] == 2
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_lwt(wire):
     monitor = wire.peer(listen="composeio/#")
     node = wire.started("app-1")
@@ -264,7 +253,6 @@ def test_scen_bcc_lwt(wire):
         control.start()
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_clean_stop(wire):
     monitor = wire.peer(listen="composeio/+/_device/+/health")
     stopped = wire.started("app-1")
@@ -289,7 +277,6 @@ def test_scen_bcc_clean_stop(wire):
                what="the control's will")
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_broker_port_default(monkeypatch):
     asked = []
     real = socket.getaddrinfo
@@ -312,7 +299,6 @@ def test_scen_bcc_broker_port_default(monkeypatch):
         assert set(asked) == {port}
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_mqtt_version(wire, caplog):
     wire.proxy.refuse_v5 = True
     c = wire.client("app-1")

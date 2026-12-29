@@ -8,8 +8,6 @@ import pytest
 from . import surface
 from ._rig import event, state, wait_until
 
-NOT_BUILT = "spec 109 core not built"
-
 
 def _collect(into):
     return lambda m: into.append(m)
@@ -19,7 +17,6 @@ def _vals(messages):
     return [surface.field(m, "val") for m in messages]
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_subscribe_exact(wire):
     c = wire.started("app-1")
     before = c.counters()["subscribe_refused"]
@@ -39,7 +36,6 @@ def test_scen_bcc_subscribe_exact(wire):
     assert not [f for f in filters() if "n/yyy" in f or "/a/" in f]
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_subscribe_pattern(wire):
     c = wire.started("app-1")
     got = []
@@ -65,7 +61,6 @@ def test_scen_bcc_subscribe_pattern(wire):
                 if "/p/" in f]
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_subscription_capacity(rig):
     c, t, k = rig.started(subscription_capacity=24)
     subs = [c.subscribe(f"cap/{i}", lambda m: None) for i in range(24)]
@@ -81,7 +76,6 @@ def test_scen_bcc_subscription_capacity(rig):
     assert _vals(got) == [7]
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_own_echo(wire):
     c = wire.started("app-1")
     got = []
@@ -117,7 +111,6 @@ def run_receive_types(rig):
     assert c.counters()["recv_dropped_unknown_type"] - before == 2
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_receive_types(rig):
     run_receive_types(rig)
 
@@ -141,12 +134,10 @@ def run_delivery_state(rig):
     assert sorted(_vals(got)) == ["a", "b"]
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_delivery_state(rig):
     run_delivery_state(rig)
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_delivery_event(rig):
     for index, size in enumerate((16, 4)):
         c, t, k = rig.started(f"app-{index}", manual_delivery=True, event_buffer=size)
@@ -183,7 +174,6 @@ def run_envelope_read(rig):
     assert len(got) == 3 and surface.field(got[-1], "val") is None
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_envelope_read(rig):
     run_envelope_read(rig)
 
@@ -200,13 +190,11 @@ def _late_subscriber(wire):
     return got
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_retained_on_receive(wire):
     got = _late_subscriber(wire)
     assert [surface.field(got[n], "retained") for n in ("ret/new", "ret/old")] == [True, True]
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_retained_age_on_receive(wire):
     got = _late_subscriber(wire)
     assert surface.field(got["ret/new"], "age_s") == pytest.approx(40, abs=1)
@@ -220,7 +208,6 @@ def _payload_of(size):
     return json.dumps(body).encode()
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_receive_size(rig):
     c, t, k = rig.started(receive_limit_bytes=512)
     got = []

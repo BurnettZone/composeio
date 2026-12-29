@@ -125,6 +125,11 @@ DYNAMIC: dict[str, str] = {
     f"{_PC}/app.py": "the app framework: the namespaces are its subclasses' arguments, read at their own call sites",
     f"{_PC}/audio/binding.py": "config bindings of a STATE value to a clip (equals / map); not examined as a command consumer",
     f"{_PC}/bus_client.py": "a raw MQTT client helper taking a topic filter from its caller",
+    f"{_PC}/bus_contract/client.py": (
+        "spec 109's client: the names are its callers' arguments, read at their own call sites; it "
+        "subscribes its transport to their filters. A retained command is the control spec's (not yet "
+        "written), and `declare_command` is its hook"),
+    f"{_PC}/bus_contract/mqtt.py": "spec 109's MQTT transport: the broker filters its client hands it",
     f"{_PC}/composer/chrome.py": "the composer's own local design bus: the names are the design's bindings",
     f"{_PC}/hal/drivers.py": "peripheral STATE namespaces from the descriptor; the transactional `cmd` namespace is "
                              "declared with `declare_command(self.cmd_ns)` and so is not in this count",

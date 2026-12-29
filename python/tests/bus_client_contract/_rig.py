@@ -130,11 +130,18 @@ class FakeTransport:
         assert self._on_link is not None, "the client never registered on_link"
         self._on_link(up)
 
-    def deliver(self, envelope=None, *, ns=None, scope="global", retained=False, age_s=None, raw=None):
+    DELIVER_KEYS = ("ns", "scope", "retained", "age_s", "raw")
+
+    def deliver(self, envelope=None, **where):
+        """`where` holds the keywords `ns`, `scope` ("global"), `retained` (False), `age_s` and `raw`."""
+        unknown = set(where) - set(self.DELIVER_KEYS)
+        assert not unknown, f"deliver() takes no keyword {sorted(unknown)}"
         assert self._on_message is not None, "the client never registered on_message"
-        name = ns or (envelope or {}).get("ns")
+        name = where.get("ns") or (envelope or {}).get("ns")
+        raw = where.get("raw")
         payload = raw if raw is not None else json.dumps(envelope).encode()
-        self._on_message(f"composeio/{scope}/{name}", payload, retained, age_s)
+        self._on_message(f"composeio/{where.get('scope', 'global')}/{name}", payload,
+                         where.get("retained", False), where.get("age_s"))
 
     def named(self, name):
         return [s for s in self.sent if s.env.get("ns") == name]

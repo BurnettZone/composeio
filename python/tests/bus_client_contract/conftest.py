@@ -1,7 +1,16 @@
-"""Fixtures for the acceptance tests of spec 109.  The broker is the repository's existing one."""
+"""Fixtures for the acceptance tests of spec 109.  The broker is the repository's existing one.
+
+The run writes the generated conformance table (CFG-BCC-CONFORMANCE-TABLE): every result of a
+`test_scen_bcc_*` test is kept, and at the end of the session the rows of the Python implementation
+are derived and merged into `conformance.generated.tsv` beside these tests (or the path in
+COMPOSEIO_BCC_TABLE), with the digest of the run beside it. A test with no result is `not-run`.
+"""
 from __future__ import annotations
 
+import datetime
 import os
+import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -94,3 +103,40 @@ def wire(request):
     w = Wire()
     yield w
     w.close()
+
+
+# --- the generated conformance table (REQ-BCC-CONFORMANCE-TABLE-GENERATED) ----------------------
+TABLE_ENV = "COMPOSEIO_BCC_TABLE"
+DEFAULT_TABLE = Path(__file__).with_name("conformance.generated.tsv")
+_RESULTS: dict = {}
+
+
+def pytest_runtest_logreport(report):
+    name = report.nodeid.rsplit("::", 1)[-1].split("[", 1)[0]
+    if not name.startswith("test_scen_bcc_"):
+        return
+    if report.failed:
+        _RESULTS[name] = "fail"
+    elif report.when == "call" and report.passed:
+        _RESULTS.setdefault(name, "pass")
+
+
+def _as_of() -> str:
+    here = Path(__file__).resolve().parent
+    try:
+        head = subprocess.run(["git", "-C", str(here), "rev-parse", "--short=7", "HEAD"],
+                              capture_output=True, text=True, timeout=10).stdout.strip()
+        changed = subprocess.run(["git", "-C", str(here), "status", "--porcelain",
+                                  "--untracked-files=no"],
+                                 capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        head, changed = "", ""
+    commit = (head or "unknown") + (" with uncommitted changes" if changed else "")
+    return f"{datetime.date.today().isoformat()} {commit}"
+
+
+def pytest_sessionfinish(session, exitstatus):
+    if hasattr(session.config, "workerinput"):
+        return                                  # a worker of a distributed run: the controller writes
+    from composeio.bus_contract import conformance
+    conformance.write_run(dict(_RESULTS), os.environ.get(TABLE_ENV) or DEFAULT_TABLE, _as_of())

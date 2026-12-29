@@ -4,12 +4,8 @@ from __future__ import annotations
 import json
 import math
 
-import pytest
-
 from . import surface
 from ._rig import FakeClock, wait_until
-
-NOT_BUILT = "spec 109 core not built"
 
 
 def _one(wire, name):
@@ -27,7 +23,6 @@ def _marker(wire, client):
     _one(wire, "zz/marker")
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_publish_state(wire):
     c = wire.started("app-1")
     before = c.counters()["sent"]
@@ -42,7 +37,6 @@ def test_scen_bcc_publish_state(wire):
     assert (_body(packet)["type"], _body(packet)["src"]) == ("state", "app-1")
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_publish_event(wire):
     c = wire.started("app-1")
     before = c.counters()["send_refused_type"]
@@ -68,7 +62,6 @@ def _three_types(wire):
     return c, s, e, h
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_retain_by_type(wire):
     c, s, e, h = _three_types(wire)
     assert (s["retain"], e["retain"], h["retain"]) == (True, False, False)
@@ -80,13 +73,11 @@ def test_scen_bcc_retain_by_type(wire):
     assert not wire.proxy.publishes("t/kept")
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_qos_by_type(wire):
     _, s, e, h = _three_types(wire)
     assert (s["qos"], e["qos"], h["qos"]) == (1, 0, 0)
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_value_forms(wire):
     c = wire.started("app-1")
     values = [1.5, "on", True, None, {"a": [1, 2]}]
@@ -105,7 +96,6 @@ def test_scen_bcc_value_forms(wire):
     assert not wire.proxy.publishes("vf/deep")
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_non_finite_number(wire):
     c = wire.started("app-1")
     before = c.counters()["send_refused_nonfinite"]
@@ -119,7 +109,6 @@ def test_scen_bcc_non_finite_number(wire):
         assert b"NaN" not in packet["payload"] and b"Infinity" not in packet["payload"]
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_name_limit(wire):
     c = wire.started("app-1")
     good = "n/" + "x" * 93
@@ -136,7 +125,6 @@ def test_scen_bcc_name_limit(wire):
     assert own == [], f"something was recorded for a refused name: {own}"
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_size_limit(wire):
     # A clock with no wall time, so no `ts` whose width varies.
     c = wire.started("app-1", publish_limit_bytes=256, clock=FakeClock())
@@ -177,7 +165,6 @@ def run_scope_on_publish(rig):
     assert out == {"sc/g": "global", "sc/r": "remote", "sc/a": "global"}
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_scope_on_publish(rig):
     run_scope_on_publish(rig)
 
@@ -199,7 +186,6 @@ def run_seq(rig):
     run()
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_seq(rig):
     run_seq(rig)
 
@@ -215,12 +201,10 @@ def run_ts(rig):
     assert all(s.env.get("ts", 1_800_000_000) >= 1_000_000_000 for s in t.sent)
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_ts(rig):
     run_ts(rig)
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_retained_expiry(rig):
     c, t, k = rig.started()
     c.declare_interval("x/v", 5)
@@ -230,7 +214,6 @@ def test_scen_bcc_retained_expiry(rig):
     assert [t.named(n)[0].env["exp"] for n in ("x/v", "y/v", "z/v")] == [15, 86400, 1]
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_retained_expiry_interval(wire):
     c = wire.started("app-1")
     c.declare_interval("x/v", 5)
@@ -247,7 +230,6 @@ def _keys(payload):
     return [k for k, _ in json.loads(payload, object_pairs_hook=_Pairs)]
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_envelope_keys(wire):
     c = wire.started("app-1", clock=FakeClock())
     got = []

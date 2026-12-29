@@ -167,6 +167,15 @@ LEGITIMATE: dict[str, str] = {
         "IS the MQTT Transport — the concrete implementation behind the `Transport` "
         "ABC that `transport_registry.build({'type': 'mqtt'})` returns. If this file "
         "did not import paho there would be no MQTT substrate at all.",
+    "python/composeio/bus_contract/mqtt.py":
+        "IS the MQTT transport of the bus client contract (spec 109, IF-BCC-TRANSPORT over "
+        "LINK-BCC-MQTT): the concrete implementation behind `composeio.bus_contract.Client`, "
+        "as `transport_mqtt.py` is behind `Transport`. It holds the contract's own session, "
+        "which `MQTTTransport` does not have: one connect per attempt with the core owning the "
+        "backoff of REQ-BCC-RECONNECT-BACKOFF, keepalive 30, a clean start, the health will of "
+        "REQ-BCC-LWT and the MQTT 5 expiry of REQ-BCC-RETAINED-EXPIRY-INTERVAL. It builds its "
+        "client with `new_paho_client`; callers hand the client names and scopes, never topics, "
+        "and never see paho.",
     "python/composeio/media_lane_mqtt.py":
         "IS the MQTT media lane, spec 108 CMP-MEDIA-LANE-MQTT: the concrete "
         "implementation behind composebus's `MediaLaneTransport`, as `transport_mqtt.py` is "

@@ -12,8 +12,6 @@ from . import test_subscribe as subscribe
 from .conftest import Rig
 from ._rig import FakeClock, FakeTransport, event, state
 
-NOT_BUILT = "spec 109 core not built"
-
 
 def run_internal_bus(rig):
     clock = FakeClock()
@@ -34,7 +32,6 @@ def run_internal_bus(rig):
     assert t.sent == [] and t.attempts == []
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_internal_bus(rig):
     run_internal_bus(rig)
 
@@ -58,7 +55,6 @@ def run_uplink_export(rig):
     assert got == ["a"]
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_uplink_export(rig):
     run_uplink_export(rig)
 
@@ -85,12 +81,10 @@ def run_uplink_provenance(rig):
     assert t.named("pv/own")[-1].env.get("arrived_via") is None
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_uplink_provenance(rig):
     run_uplink_provenance(rig)
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_capacity_stated(rig):
     c, t, k = rig.started(publish_limit_bytes=256, subscription_capacity=24)
     h = c.health()
@@ -122,7 +116,6 @@ def _differences(table, carried):
     return sorted(row for row, want in table.items() if row not in carried or carried[row] != want)
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_constants_from_table():
     assert (len(LIMIT_TABLE), len(CODE_TABLE)) == (20, 23)
     planted = dict(LIMIT_TABLE, **{"L-NAME-MAX": 96})
@@ -215,7 +208,6 @@ def run_counters(rig):
     assert all(c.counters()[n] == 0 for n in NOT_DRIVEN)
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_counters(rig):
     run_counters(rig)
 
@@ -242,12 +234,10 @@ def run_health_state(rig):
     assert healths[1].env["val"]["counters"]["connect_failures"] >= 1
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_health_state(rig):
     run_health_state(rig)
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_log_thinning(rig, caplog):
     c, t, k = rig.started()
     written = []                    # (clock time, refusals so far, line)
@@ -310,7 +300,6 @@ SEAM_SCENARIOS = (
 )
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_transport_seam():
     results = {}
     for transport in (FakeTransport, _SecondTransport):
@@ -338,7 +327,6 @@ class _Planted:
 KINDS = ("CK-STATE", "CK-EVENT", "CK-COMMAND", "CK-LOG", "CK-ACK")
 
 
-@pytest.mark.xfail(strict=True, reason=NOT_BUILT)
 def test_scen_bcc_link_declaration():
     # What the LINK- nodes of spec 109 and 111 list (the inter-process size is `unknown` there).
     shipped = {"mqtt": (268435455, set(KINDS)), "can": (8, set(KINDS) - {"CK-LOG"}),
