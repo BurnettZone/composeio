@@ -256,7 +256,7 @@ created: 2026-09-03
 
 ### [CXC-DEVICE-BASELINE-PRE-BUS-BINDING-BENCH] Has the bus_binding repoint/confirm/revert loop been proven on real silicon?
 
-- question: EMPTY. Per [CXC-DEVICE-BASELINE-CAP-BUS-BINDING], the state machine is host-proven but the live repoint, the auto-revert window, and the two-stage escape-hatch GPIO have not been bench-confirmed on any of the 8 boards. This baseline's comprehensive flash pass is a candidate moment to close this gap, but it has not yet been run.
+- question: EMPTY. Per [CXC-DEVICE-BASELINE-CAP-BUS-BINDING], the state machine is host-proven but the live repoint, the auto-revert window, and the two-stage escape-hatch GPIO have not been bench-confirmed on any of the nine ESP builds (the board profile `round_s3` is built and host-tested, and has not run on a board in this form: not tested). This baseline's comprehensive flash pass is a candidate moment to close this gap, but it has not yet been run.
 - see-also: [CXC-DEVICE-BASELINE-CAP-BUS-BINDING]
 - part-of: [SPEC:CXC-DEVICE-BASELINE]
 
@@ -299,10 +299,11 @@ created: 2026-09-03
 - evidence: EMPTY.
 - part-of: [SPEC:CXC-DEVICE-BASELINE]
 
-### [CXC-DEVICE-BASELINE-EV-02] bus_binding's repoint/confirm/revert loop is proven live on the bench, all 8 boards
+### [CXC-DEVICE-BASELINE-EV-02] bus_binding's repoint/confirm/revert loop is proven live on the bench, all nine ESP builds
 
 - evidence: EMPTY. Falsifiable against [CXC-DEVICE-BASELINE-PRE-BUS-BINDING-BENCH].
 - part-of: [SPEC:CXC-DEVICE-BASELINE]
+- boards: The nine ESP builds: cyd, hosyond_s3, waveshare_c6, esp32_c3_st7796, qualia_display, esp32_c3_can_bringup, rack_triple_gauge, esp32_can_relay and round_s3. round_s3 shares `main.cpp` and `bus_binding.cpp` with the others, is built and host-tested, and has NOT YET RUN ON A BOARD IN THIS FORM (not tested).
 
 ### [CXC-DEVICE-BASELINE-EV-03] content-hash-on-GET is landed and asset_reload's self-select rule is verified end to end against a live server-provided hash
 
