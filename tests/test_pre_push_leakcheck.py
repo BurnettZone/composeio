@@ -22,7 +22,7 @@ REPO = pathlib.Path(__file__).resolve().parents[1]
 TIMEOUT = 120
 ZEROS = "0" * 40
 COPIED = (".githooks/pre-push", "tools/leakcheck.py", "tools/leakcheck_structural_rules.tsv", "tools/leakcheck_structural_exceptions.tsv",
-          "tools/publication_read.py",
+          "tools/leakcheck_structural_line_exceptions.tsv", "tools/publication_read.py",
           "tools/publication_scan.py", "tools/workdir.py", "tools/disclosure_guard.py")
 NOREPLY = "@".join(("tester", "users.noreply." + "github.com"))
 

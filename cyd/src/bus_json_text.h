@@ -84,6 +84,8 @@ struct BusJsonText {
         need++;
     }
     void lit(const char* s) { for (; *s; s++) put(*s); }
+    /* JSON text that is already whole (one value, checked by bus_json_valid in bus_mqtt_build.h): written as it is */
+    void raw(const char* s) { lit(s); }
     /* a JSON string body: the text of `s`, escaped */
     void esc(const char* s) {
         const size_t n = strlen(s);

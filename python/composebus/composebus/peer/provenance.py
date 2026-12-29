@@ -15,6 +15,14 @@ protected name, from the route through which the message entered the bus
      refused;
   4. else a local publish on this bus: accepted as native.
 
+Input that a component puts on the bus with a plain publish call takes this last
+route: it counts as the host's own input, and the guard does not judge it as a
+plug-in's or a transport's. That holds for input that arrives over the WebSocket
+(``WSPeer``), through the MCP endpoint of a ComposeServer, and across a ComposeApp
+crossover from the app's other bus. The guard does not stop it: to keep such
+input from driving an actuator, do not expose that component on a bus that
+carries the actuator's name.
+
 A transport table (or a bridge predicate) that raises while the guard asks it
 is a refusal with reason ``allows-error``: the guard fails closed, and records
 and reports it like any other refusal.

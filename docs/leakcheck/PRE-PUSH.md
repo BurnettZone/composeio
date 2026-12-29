@@ -38,6 +38,8 @@ change of that file reads red again.** That is intended: read the new version, a
 (`git rev-parse HEAD:<path>` after the commit, or `git hash-object <path>`) into the row. A change to the exceptions file is a change to what
 the gate lets through: a person reads it.
 
+One exact line of one exact file can be cleared with `tools/leakcheck_structural_line_exceptions.tsv`: exact path, the SHA-256 of the line's text (without the line end) and a reason. In the default run no rule reads that line (the structural rules and the private vocabulary skip it). A run with `--neutrality-terms` (off unless asked for) hands the whole file, that line included, to `disclosure_guard.py`, which reads it with the neutrality rules. Every other line of the file, the same line in another file and a changed line are read as before. Today it holds one row: the copyright line of the xboot/xstar licence in `cyd/NOTICE`, which has to be copied word for word. Only the hash is written down.
+
 ### Pushes that add no commit
 
 A branch delete, and a tag or new branch that points at commits already on a remote-tracking ref **of the remote this push goes to** (the hook's
