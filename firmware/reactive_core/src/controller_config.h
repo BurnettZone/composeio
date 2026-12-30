@@ -148,7 +148,11 @@ struct RelayActuatorSpec {
      *                          broker sends with RETAIN = 1 is a stored copy at
      *                          any time (mqtt_publish_mark.h).  0 = no second
      *                          lock.
-     * Any other word for either key is a refused config. */
+     * Any other word for either key is a refused config.  So is any value of
+     * link_loss_off_s (0..86400), retained_settle_ms (0..60000) or dead_time_ms
+     * (0..60000, default 80) that is not a plain whole decimal number: a fraction,
+     * a sign, `nan`, `5m`, `1_000`, `off`, a quoted number, an empty value or a
+     * list is refused, never read as 0 or as the default. */
     int link_loss_off_s = 300;
     StoredSpeed stored_speed_at_start = StoredSpeed::Open;
     int retained_settle_ms = 3000;

@@ -40,9 +40,9 @@ Validation:
   * each ``states`` row has a ``value`` and a ``pin`` (``none``/absent -> all open);
     a state that energizes a pin NOT in ``pins`` is an error (break-before-make
     must own every pin it can close).
-  * ``link_loss_off_s`` is an int 0..86400 (default 300; 0 = off: no relay is
+  * ``link_loss_off_s`` is a whole number 0..86400 (default 300; 0 = off: no relay is
     opened for a lost link; it does not change what a return key does),
-    ``retained_settle_ms`` an int 0..60000 (default 3000; a speed the broker
+    ``retained_settle_ms`` a whole number 0..60000 (default 3000; a speed the broker
     sends with its retained flag set is a stored copy at any time, this is a
     second lock for the first moments after a connect whose key is ``open``):
     the fail-safe rules that keep a relay from being closed by a lost link, a
@@ -57,8 +57,13 @@ Validation:
     word, another case, an empty value) is an error, as an out-of-range
     ``link_loss_off_s`` is; it is never read as ``open`` or as ``apply``.  A key
     named by an older name is not read.
-  * ``dead_time_ms`` >= 0; ``active_high`` is a bool; ``default`` (if given) names
-    a declared state.
+  * ``link_loss_off_s``, ``retained_settle_ms`` and ``dead_time_ms`` (0..60000, default 80) are each a plain whole
+    decimal number: digits only, no quotes, sign, point, exponent, underscore, hex or leading zero (``0`` itself is
+    fine), in range, or the block is refused.  ``0.4``, ``-0.4``, ``nan``, ``5m``, ``1_000``, ``off``, an empty value,
+    a list and a quoted number are all refused, as the on-device parser refuses them (the digits as written are
+    checked in :func:`check_relay_actuator_numbers`, which :func:`parse_compose_yaml` runs on the file text).  A key
+    that is not there is the default.
+  * ``active_high`` is a bool (default true); ``default`` (if given) names a declared state.
 
 A scene WITHOUT a ``relay_actuator:`` block yields ``comp.relay_actuator is None``
 and is byte-for-byte unchanged — this module is purely additive.
@@ -66,8 +71,11 @@ and is byte-for-byte unchanged — this module is purely additive.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any, List, Optional, Tuple
+
+import yaml
 
 NONE_PIN = -1
 
@@ -153,13 +161,46 @@ class RelayActuator:
         return tuple(st.value for st in self.states)
 
 
+NUMBER_LIMITS = {"link_loss_off_s": 86400, "retained_settle_ms": 60000, "dead_time_ms": 60000}
+
+
 def _int_in_range(block: dict, key: str, default: int, high: int) -> int:
-    """An int ``key`` of ``block`` in 0..``high`` (``default`` when absent)."""
+    """An int ``key`` of ``block`` in 0..``high`` (``default`` when absent); a bool is not an int here."""
     value = block.get(key, default)
     if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= high:
         raise RelayActuatorError(
-            f"relay_actuator: {key} must be an int 0..{high}, got {value!r}")
+            f"relay_actuator: {key} must be a whole number 0..{high}, got {value!r}")
     return value
+
+
+_PLAIN_NUMBER = re.compile(r"0|[1-9][0-9]{0,8}")
+
+
+def check_relay_actuator_numbers(text: str) -> None:
+    """Refuse a number of the `relay_actuator:` block that is not a plain whole decimal number, as written.
+
+    YAML reads ``1_000`` as 1000, ``0x10`` as 16, ``+5`` as 5, ``010`` as 8 and ``-0`` as 0; the on-device parser reads
+    the digits as written and refuses all of those, and so does this.  Quoted numbers, fractions, ``nan``, words, an
+    empty value and a list are refused by the dict check as well; this one looks at the text, which the dict has lost.
+    Only the keys of :data:`NUMBER_LIMITS`; a key that is not there is the default.
+    """
+    root = yaml.compose(text)
+    if not isinstance(root, yaml.MappingNode):
+        return
+    for key_node, value_node in root.value:
+        if key_node.value != "relay_actuator" or not isinstance(value_node, yaml.MappingNode):
+            continue
+        for k, v in value_node.value:
+            if k.value not in NUMBER_LIMITS:
+                continue
+            ok = (isinstance(v, yaml.ScalarNode) and v.style is None
+                  and _PLAIN_NUMBER.fullmatch(v.value) is not None)
+            if not ok:
+                shown = v.value if isinstance(v, yaml.ScalarNode) else type(v).__name__
+                raise RelayActuatorError(
+                    f"relay_actuator: {k.value} must be a plain whole decimal number "
+                    f"0..{NUMBER_LIMITS[k.value]} (digits only, no quotes, sign, point, underscore or leading zero), "
+                    f"got {shown!r}")
 
 
 STORED_SPEED_WORDS = ("open", "apply")
@@ -178,8 +219,8 @@ def _stored_speed(block: dict, key: str) -> str:
 
 def _parse_failsafe(block: dict) -> Tuple[int, int]:
     """The two numeric fail-safe keys: (link_loss_off_s, retained_settle_ms)."""
-    return (_int_in_range(block, "link_loss_off_s", 300, 86400),
-            _int_in_range(block, "retained_settle_ms", 3000, 60000))
+    return (_int_in_range(block, "link_loss_off_s", 300, NUMBER_LIMITS["link_loss_off_s"]),
+            _int_in_range(block, "retained_settle_ms", 3000, NUMBER_LIMITS["retained_settle_ms"]))
 
 
 def _parse_pins(block: dict) -> List[int]:
@@ -232,13 +273,8 @@ def _parse_states(block: dict, pins: List[int]) -> Tuple[List[RelayState], set]:
 
 
 def _parse_dead_time(block: dict) -> int:
-    """``dead_time_ms``: a non-negative int (default 80)."""
-    dead_time_ms = block.get("dead_time_ms", 80)
-    if not isinstance(dead_time_ms, int) or dead_time_ms < 0:
-        raise RelayActuatorError(
-            f"relay_actuator: dead_time_ms must be a non-negative int, "
-            f"got {dead_time_ms!r}")
-    return dead_time_ms
+    """``dead_time_ms``: a whole number 0..60000 (default 80)."""
+    return _int_in_range(block, "dead_time_ms", 80, NUMBER_LIMITS["dead_time_ms"])
 
 
 def _parse_default(block: dict, seen_values: set) -> str:
@@ -285,5 +321,5 @@ def parse_relay_actuator(block: Any) -> RelayActuator:
 
 __all__ = [
     "RelayActuator", "RelayState", "RelayActuatorError",
-    "parse_relay_actuator", "parse_gpio", "NONE_PIN",
+    "parse_relay_actuator", "check_relay_actuator_numbers", "parse_gpio", "NONE_PIN",
 ]

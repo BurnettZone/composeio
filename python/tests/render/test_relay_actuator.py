@@ -7,6 +7,7 @@ C++ RelayActuatorSpec in step.
 """
 
 import os
+import re
 
 import pytest
 
@@ -162,6 +163,82 @@ def test_failsafe_keys_are_read():
 def test_failsafe_keys_are_checked(key, value):
     with pytest.raises(RelayActuatorError, match=key):
         parse_relay_actuator(dict(FAN_BLOCK, **{key: value}))
+
+
+# --- the three numbers: a whole decimal number in range, or the config is refused ---------------------------
+
+NUMBER_KEYS = {"link_loss_off_s": 86400, "retained_settle_ms": 60000, "dead_time_ms": 60000}
+
+# The same list as relay_failsafe_tests.cpp (test_config_numbers_are_strict): same inputs, same verdict.
+REFUSED_NUMBERS = [
+    "0.4", "-0.4", "nan", ".nan", "5m", "1_000", "off", "on", "true", "false", "null", "~",
+    '"300"', "'300'", '""', "300.0", "3e2", "0x10", "0b1", "+5", "010", "00", "-0", "-1",
+    ".5", "5.", "inf", "3 00", "99999999999", "4294967296", "2147483648"]
+REFUSED_SHAPES = ["", " [300]", " {a: 1}", " []"]
+
+
+def _fan_text_with(key, value=None):
+    """The real office_fan file with ``key`` set to ``value`` (raw YAML text), or removed when ``value`` is None."""
+    path = os.path.join(OFFICE, "office_fan", "office_fan.compose.yaml")
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    pattern = re.compile(r"^  " + key + r":.*\n", re.M)
+    assert len(pattern.findall(text)) == 1, key
+    line = "" if value is None else f"  {key}:{value if value[:1] == ' ' else ' ' + value}\n"
+    return pattern.sub(lambda m: line, text)
+
+
+def _parse_text(tmp_path, text):
+    path = tmp_path / "x.compose.yaml"
+    path.write_text(text, encoding="utf-8")
+    return parse_compose_yaml(str(path))
+
+
+@pytest.mark.parametrize("key", NUMBER_KEYS)
+@pytest.mark.parametrize("value", REFUSED_NUMBERS + REFUSED_SHAPES)
+def test_a_number_that_is_not_a_whole_decimal_number_in_range_is_refused(tmp_path, key, value):
+    with pytest.raises(RelayActuatorError, match=key):
+        _parse_text(tmp_path, _fan_text_with(key, value))
+
+
+@pytest.mark.parametrize("key,high", NUMBER_KEYS.items())
+def test_plain_numbers_in_range_are_read_and_a_missing_key_is_the_default(tmp_path, key, high):
+    default = {"link_loss_off_s": 300, "retained_settle_ms": 3000, "dead_time_ms": 80}[key]
+    for text, want in ((str(high), high), ("0", 0), ("120", 120), ("7   # a comment", 7)):
+        assert getattr(_parse_text(tmp_path, _fan_text_with(key, text)).relay_actuator, key) == want
+    assert getattr(_parse_text(tmp_path, _fan_text_with(key, None)).relay_actuator, key) == default
+    with pytest.raises(RelayActuatorError, match=key):
+        _parse_text(tmp_path, _fan_text_with(key, str(high + 1)))
+
+
+@pytest.mark.parametrize("value", [-1, -80, True, False, 60001, 0.5, "80", None, [80]])
+def test_dead_time_ms_refuses_a_negative_a_bool_and_anything_not_a_whole_number(value):
+    with pytest.raises(RelayActuatorError, match="dead_time_ms"):
+        parse_relay_actuator(dict(FAN_BLOCK, dead_time_ms=value))
+
+
+def test_dead_time_ms_limits_and_default():
+    assert parse_relay_actuator(dict(FAN_BLOCK, dead_time_ms=0)).dead_time_ms == 0
+    assert parse_relay_actuator(dict(FAN_BLOCK, dead_time_ms=60000)).dead_time_ms == 60000
+    block = dict(FAN_BLOCK)
+    del block["dead_time_ms"]
+    assert parse_relay_actuator(block).dead_time_ms == 80
+
+
+def test_active_high_default_and_value():
+    block = dict(FAN_BLOCK)
+    del block["active_high"]
+    assert parse_relay_actuator(block).active_high is True
+    assert parse_relay_actuator(dict(FAN_BLOCK, active_high=False)).active_high is False
+
+
+@pytest.mark.parametrize("key,high", NUMBER_KEYS.items())
+def test_the_limits_to_the_unit(key, high):
+    assert getattr(parse_relay_actuator(dict(FAN_BLOCK, **{key: high})), key) == high
+    assert getattr(parse_relay_actuator(dict(FAN_BLOCK, **{key: 0})), key) == 0
+    for bad in (high + 1, -1):
+        with pytest.raises(RelayActuatorError, match=key):
+            parse_relay_actuator(dict(FAN_BLOCK, **{key: bad}))
 
 
 # --- the real fetched configs parse end-to-end ------------------------------

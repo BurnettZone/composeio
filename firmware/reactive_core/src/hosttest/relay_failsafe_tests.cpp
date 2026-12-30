@@ -639,6 +639,75 @@ static void test_config_lowering() {
     text = std::string(base) + "  retained_settle_ms: 70000\n";
     c = controller_config_parse(text.c_str(), text.size());
     FCHECK(!c.ok(), "a retained_settle_ms above a minute is refused");
+
+    /* the upper and lower limits, to the unit */
+    struct Lim { const char* key; const char* v; bool ok; };
+    const Lim lims[] = {
+        {"link_loss_off_s", "86400", true},  {"link_loss_off_s", "86401", false},
+        {"retained_settle_ms", "60000", true}, {"retained_settle_ms", "60001", false},
+        {"retained_settle_ms", "-1", false}, {"retained_settle_ms", "0", true},
+        {"dead_time_ms", "60000", true},     {"dead_time_ms", "60001", false},
+        {"dead_time_ms", "-1", false},       {"dead_time_ms", "0", true},
+    };
+    for (const Lim& l : lims) {
+        text = std::string(base) + "  " + l.key + ": " + l.v + "\n";
+        c = controller_config_parse(text.c_str(), text.size());
+        FCHECK(c.ok() == l.ok, "a limit of link_loss_off_s, retained_settle_ms or dead_time_ms is kept to the unit");
+    }
+}
+
+/* The three numbers are each a whole decimal number in range, or the config is
+ * refused: the same verdict as the Python parser (python/tests/render/
+ * test_relay_actuator.py has the same list).  A missing key is the default. */
+static void test_config_numbers_are_strict() {
+    const char* base =
+        "app:\n  id: x\n"
+        "namespaces:\n  - name: x/speed\n    state_engine: enum\n    values: [\"off\", low]\n"
+        "relay_actuator:\n  subscribes: x/speed\n  pins: [mcu.GPIO33]\n"
+        "  states:\n    - {value: \"off\", pin: none}\n    - {value: low, pin: mcu.GPIO33}\n";
+    const char* keys[3] = {"link_loss_off_s", "retained_settle_ms", "dead_time_ms"};
+    const char* refused[] = {
+        "0.4", "-0.4", "nan", ".nan", "5m", "1_000", "off", "on", "true", "false", "null", "~",
+        "\"300\"", "'300'", "\"\"", "300.0", "3e2", "0x10", "0b1", "+5", "010", "00", "-0", "-1",
+        ".5", "5.", "inf", "3 00", "99999999999", "4294967296", "2147483648"};
+    for (const char* key : keys) {
+        for (const char* v : refused) {
+            std::string text = std::string(base) + "  " + key + ": " + v + "\n";
+            ControllerConfig c = controller_config_parse(text.c_str(), text.size());
+            if (c.ok()) printf("   accepted: %s: %s\n", key, v);
+            FCHECK(!c.ok(), "a number that is not a whole decimal number in range is refused");
+        }
+        /* an empty value, a list, a map */
+        const char* shapes[] = {"", " [300]", " {a: 1}", " []"};
+        for (const char* v : shapes) {
+            std::string text = std::string(base) + "  " + key + ":" + v + "\n";
+            ControllerConfig c = controller_config_parse(text.c_str(), text.size());
+            if (c.ok()) printf("   accepted: %s:%s\n", key, v);
+            FCHECK(!c.ok(), "an empty value, a list or a map is refused");
+        }
+        /* a flow block carries the same rule */
+        std::string flow = std::string("app:\n  id: x\nrelay_actuator: {subscribes: x/speed, pins: [mcu.GPIO33], ") + key +
+                           ": \"300\", states: [{value: low, pin: mcu.GPIO33}]}\n";
+        ControllerConfig f = controller_config_parse(flow.c_str(), flow.size());
+        FCHECK(!f.ok(), "a quoted number inside a flow block is refused");
+        std::string flow_ok = std::string("app:\n  id: x\nrelay_actuator: {subscribes: x/speed, pins: [mcu.GPIO33], ") + key +
+                              ": 300, states: [{value: low, pin: mcu.GPIO33}]}\n";
+        f = controller_config_parse(flow_ok.c_str(), flow_ok.size());
+        FCHECK(f.ok(), "the same flow block with a plain number is read");
+        /* the plain numbers are read; a missing key is the default */
+        std::string text = std::string(base) + "  " + key + ": 120\n";
+        ControllerConfig c = controller_config_parse(text.c_str(), text.size());
+        const int got = !strcmp(key, "link_loss_off_s") ? c.relay.link_loss_off_s
+                      : !strcmp(key, "retained_settle_ms") ? c.relay.retained_settle_ms : c.relay.dead_time_ms;
+        FCHECK(c.ok() && got == 120, "a plain whole number is read");
+        text = std::string(base) + "  " + key + ": 7   # a comment\n";
+        c = controller_config_parse(text.c_str(), text.size());
+        FCHECK(c.ok(), "a plain number with a comment after it is read");
+    }
+    std::string text = base;
+    ControllerConfig c = controller_config_parse(text.c_str(), text.size());
+    FCHECK(c.ok() && c.relay.link_loss_off_s == 300 && c.relay.retained_settle_ms == 3000 && c.relay.dead_time_ms == 80,
+           "a missing key is the default");
 }
 
 static void test_check_once() {
@@ -1282,6 +1351,7 @@ int relay_failsafe_tests(int* out_checks) {
     test_dead_time_across_the_wrap();
     test_active_low();
     test_settle_window_stays_shut_after_the_wrap();
+    test_config_numbers_are_strict();
     if (out_checks) *out_checks = fs_checks;
     return fs_fail;
 }

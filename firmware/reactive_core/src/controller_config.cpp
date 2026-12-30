@@ -58,6 +58,31 @@ static bool parse_stored_speed(const YamlNode* block, const char* key,
     return false;
 }
 
+/* A whole-number key of the `relay_actuator:` block: absent = keep `out` (the
+ * default); otherwise an unquoted plain decimal number, digits only (no sign, no
+ * point, no exponent, no underscore, no leading zero, no hex), 0..hi.  Anything
+ * else (a fraction, `nan`, `5m`, `off`, a quoted number, an empty value, a list,
+ * a number out of range) = false: the config is refused, never read as 0 or as
+ * the default.  The Python parser (relay_actuator.py) gives the same verdicts. */
+static bool parse_whole_number(const YamlNode* block, const char* key, int hi,
+                               int& out) {
+    const YamlNode* n = block->get(key);
+    if (!n) return true;
+    if (n->type != YamlNode::Type::Scalar || !n->scalar || n->quoted) return false;
+    const char* s = n->scalar;
+    const size_t len = strlen(s);
+    if (len == 0 || len > 9) return false;
+    if (len > 1 && s[0] == '0') return false;
+    long v = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+        v = v * 10 + (s[i] - '0');
+    }
+    if (v > hi) return false;
+    out = (int)v;
+    return true;
+}
+
 ControllerConfig controller_config_from_yaml(const YamlNode* root) {
     ControllerConfig cfg;
     if (!root) {
@@ -163,10 +188,8 @@ ControllerConfig controller_config_from_yaml(const YamlNode* root) {
         }
         r.ns = rns;
         r.active_high  = ra->get_bool("active_high", true);
-        r.dead_time_ms = ra->get_int("dead_time_ms", 80);
         const char* dv = ra->get_str("default", nullptr);
         r.default_value = (dv && *dv) ? dv : "off";
-        r.link_loss_off_s = ra->get_int("link_loss_off_s", r.link_loss_off_s);
         if (!parse_stored_speed(ra, "stored_speed_at_start",
                                 r.stored_speed_at_start) ||
             !parse_stored_speed(ra, "stored_speed_at_return",
@@ -175,14 +198,15 @@ ControllerConfig controller_config_from_yaml(const YamlNode* root) {
                         "stored_speed_at_return must each be `open` or `apply`";
             return cfg;
         }
-        r.retained_settle_ms =
-            ra->get_int("retained_settle_ms", r.retained_settle_ms);
-        /* A value out of range is refused (the board then drives no relay
-         * from this file) rather than read as "off" or as a huge number. */
-        if (r.link_loss_off_s < 0 || r.link_loss_off_s > 86400 ||
-            r.retained_settle_ms < 0 || r.retained_settle_ms > 60000) {
-            cfg.error = "relay_actuator: link_loss_off_s must be 0..86400 and "
-                        "retained_settle_ms 0..60000";
+        /* The three numbers are each a whole decimal number in range or the
+         * config is refused (the board then drives no relay from this file),
+         * never read as "off", as 0, or as the default. */
+        if (!parse_whole_number(ra, "link_loss_off_s", 86400, r.link_loss_off_s) ||
+            !parse_whole_number(ra, "retained_settle_ms", 60000, r.retained_settle_ms) ||
+            !parse_whole_number(ra, "dead_time_ms", 60000, r.dead_time_ms)) {
+            cfg.error = "relay_actuator: link_loss_off_s must be a whole number "
+                        "0..86400, retained_settle_ms and dead_time_ms a whole "
+                        "number 0..60000";
             return cfg;
         }
 

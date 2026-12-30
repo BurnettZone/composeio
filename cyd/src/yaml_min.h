@@ -43,6 +43,7 @@ struct YamlNode {
     YamlNode* first_child = nullptr;
     YamlNode* next_sibling = nullptr;
     int count = 0;                  /* number of children (Map/List) */
+    bool quoted = false;            /* Scalar: written in quotes ('..' or "..") */
 
     /* -- typed accessors (Map nodes) -------------------------------- */
     const YamlNode* get(const char* k) const;                    /* child by key */
@@ -94,7 +95,7 @@ private:
     YamlNode* parse_block(int& idx, int min_indent, bool as_list_item_body);
     YamlNode* parse_value(const char* s);
     YamlNode* parse_flow(const char*& s);
-    const char* parse_flow_scalar(const char*& s);
+    const char* parse_flow_scalar(const char*& s, bool* quoted = nullptr);
 
     friend struct YamlNode;
 };
