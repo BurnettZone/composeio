@@ -420,6 +420,13 @@ static void test_settle_boundary_and_stall() {
     z.speed("low", 10 * SEC + 1);
     z.run(10 * SEC + 200);
     FCHECK(pin_closed(33), "retained_settle_ms 0: no filter");
+    /* and in the moment between link_up and the first link_seen */
+    Rig y; y.spec.retained_settle_ms = 0; y.start(0);
+    y.at(10 * SEC); y.ra.link_up(10 * SEC);
+    FCHECK(!y.ra.settling(10 * SEC), "retained_settle_ms 0: the window is never open, not even before the first link_seen");
+    y.speed("low", 10 * SEC);
+    y.run(10 * SEC + 200);
+    FCHECK(pin_closed(33), "retained_settle_ms 0: a speed right after link_up is new");
 }
 
 static void test_stall_after_window() {
@@ -761,6 +768,14 @@ static void test_mark_framing() {
     FCHECK(m.origin(tl, pl) == ArrivalOrigin::Stored, "mark: RETAIN = 1 reads Stored");
     m.feed(live.data(), live.size());
     FCHECK(m.origin(tl, pl) == ArrivalOrigin::Live, "mark: RETAIN = 0 reads Live");
+
+    /* a re-sent PUBLISH (DUP = 1) is still read by its RETAIN bit */
+    Bytes dup = mqtt_publish(kTopic, kVal, true, 1);  dup[0] |= 0x08;
+    m.feed(dup.data(), dup.size());
+    FCHECK(m.origin(tl, pl) == ArrivalOrigin::Stored, "mark: a DUP PUBLISH with RETAIN = 1 reads Stored");
+    Bytes dupl = mqtt_publish(kTopic, kVal, false, 1);  dupl[0] |= 0x08;
+    m.feed(dupl.data(), dupl.size());
+    FCHECK(m.origin(tl, pl) == ArrivalOrigin::Live, "mark: a DUP PUBLISH with RETAIN = 0 reads Live");
 
     /* QoS 1 carries a packet id after the topic */
     const Bytes q1 = mqtt_publish(kTopic, kVal, true, 1);

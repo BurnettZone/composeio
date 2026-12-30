@@ -132,7 +132,7 @@ def test_stored_speed_keys_open_apply_and_missing(key):
 
 @pytest.mark.parametrize("key", STORED_KEYS)
 @pytest.mark.parametrize("bad", ["closed", "Open", "APPLY", "Apply", "true", "false", "yes",
-                                 "no", "1", "0", "on", "applied", "open apply", "", True, False,
+                                 "no", "1", "0", "on", "applied", "open apply", "open ", " open", "apply\n", "", True, False,
                                  1, 0, None, ["open"], {"a": 1}, 1.5])
 def test_stored_speed_keys_refuse_any_other_value(key, bad):
     with pytest.raises(RelayActuatorError, match=key):
