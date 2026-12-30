@@ -116,8 +116,11 @@ struct RelayActuatorSpec {
     int dead_time_ms = 80;          /* break-before-make dead-time            */
     std::string default_value = "off"; /* state asserted at boot              */
     /* --- FAIL-SAFE (a block that names none of these gets the safe values) -
-     * The relays switch a mains motor, so a lost link or a restart must never
-     * leave one closed, and a stored speed must never close one on its own.
+     * The relays switch a mains motor.  With both stored-speed keys `open`, a
+     * stored speed never closes one; with the defaults (all three keys), a
+     * link lost for link_loss_off_s seconds or more, and a start, never leave
+     * one closed.  `apply` and link_loss_off_s 0 each give some of that up, as
+     * the keys below say.
      *   link_loss_off_s        after this many seconds without a broker
      *                          connection every owned relay is open (0 = off:
      *                          no relay is opened for a lost link; it does not

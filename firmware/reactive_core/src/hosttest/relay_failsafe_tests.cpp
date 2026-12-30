@@ -382,12 +382,13 @@ static void test_stall_after_window() {
 }
 
 static void test_never_connected() {
-    /* rule R-B off and a default that closes: a board that never reaches the
-     * broker is opened 5 min after its start, counted from the start */
+    /* stored_speed_at_start: apply and a default that closes: a board that
+     * never reaches the broker is opened 5 min after its start, counted from
+     * the start */
     Rig r; r.spec.stored_speed_at_start = StoredSpeed::Apply; r.spec.default_value = "low";
     r.start(1000 * SEC);
     r.run(1000 * SEC + 200);
-    FCHECK(pin_closed(33), "default low is closed (rule R-B off)");
+    FCHECK(pin_closed(33), "default low is closed (stored_speed_at_start: apply)");
     FCHECK(!r.ra.link_check(1000 * SEC + 299 * SEC), "never connected: 4 min 59 s after the start, not opened");
     FCHECK(r.ra.link_check(1000 * SEC + 301 * SEC), "never connected: 5 min 1 s after the start, opened");
     FCHECK(closed_count() == 0, "never connected: open");
