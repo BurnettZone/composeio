@@ -206,8 +206,8 @@ def test_link_seen_only_while_the_broker_connection_is_up():
     calls = _calls_with_their_scopes("link_seen")
     assert len(calls) == 1
     headers = " ".join(calls[0][2])
-    assert "mqtt.connected()" in headers and "g_relay.present()" in headers, headers
-    assert "!mqtt.connected()" not in headers
+    assert re.search(r"g_relay\.present\(\)\s*&&\s*mqtt\.connected\(\)|mqtt\.connected\(\)\s*&&\s*g_relay\.present\(\)", headers), headers
+    assert "!mqtt.connected()" not in headers and "||" not in headers
 
 
 def test_a_speed_reaches_the_actuator_with_its_mark_unchanged():
