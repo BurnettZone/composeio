@@ -112,7 +112,7 @@ stays off. Without a broker it stays off, and a connect after 10 minutes applies
 speed. A link lost for less than 5 minutes changes nothing; if the broker then hands over
 a stored speed that differs from the running one, every relay opens. After a link lost for
 5 minutes or more (relays opened) a reconnect applies the stored speed, at any time after
-the connect (`resume_after_link_loss: true`, the owner's ruling of 2026-12-30). With the key
+the connect (`resume_after_link_loss: true`, as chosen for this device on 2026-12-30). With the key
 `false` (the fan) the relays stay open until a speed is newly set. A speed newly published within `retained_settle_ms` of a
 reconnect is missed. A mark of a stored speed that cannot be read after a restart is
 applied (the first connect is not filtered); after a reconnect it counts as stored.

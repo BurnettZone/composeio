@@ -687,7 +687,7 @@ static void test_reconnect_twice() {
  *     resume_after_link_loss true ------------------------------------------ */
 /* (owner's decision 2026-12-30: the air filter returns to its last speed after
  * a restart and goes off after 5 min without a link.)  What the code does in
- * each case is pinned here; (d) is the owner's ruling of 2026-12-30: after the
+ * each case is pinned here; (d) as chosen for this device on 2026-12-30: after the
  * 5-minute off the stored speed comes back by itself (the fan does not). */
 
 namespace {
