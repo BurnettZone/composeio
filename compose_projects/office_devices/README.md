@@ -94,8 +94,8 @@ restart and after the 5-minute off.
 |---|---|---|---|---|
 | `link_loss_off_s` | `300` | `300` | `300` | After this many seconds without a broker connection every owned relay is open. The link coming back does not close one: only a new speed does. `0` = off. A link that returns within the time changes nothing. |
 | `start_open_until_new` | `true` | `true` | `false` | `true`: after any start (power cut, restart, watchdog reset, a live re-fetch, an update) every owned relay stays open until a new speed is set; `default:` is not closed. `false`: the speed the broker holds is applied at the first connect after a start, at any time after it (a restart returns to the last speed); with nothing stored the relays stay open at `default:`. |
-| `retained_settle_ms` | `3000` | `3000` | `3000` | A second lock. At a connect that the rules filter (the first after a start when `start_open_until_new` is `true`, every later one when `link_loss_off_s` is above 0), a speed that the broker sends with its "retained" flag set is its stored copy and never closes a relay, however late it comes (the board reads the flag of each message). On top of that, a speed that arrives within this long after such a connect is held back, flag or not (a bridge or broker that hands a stored copy over as if it were new). `0` = no second lock. |
-| `resume_after_link_loss` | `false` | `false` | `true` | `false`: after the link-loss rule has opened the relays, a return does not close one; only a new speed does. `true`: the speed the broker then holds is applied, so the device starts again by itself at its last speed. Only a return after the rule fired; a shorter loss is unchanged. No effect when `link_loss_off_s` is `0`. |
+| `retained_settle_ms` | `3000` | `3000` | `3000` | A second lock. At a connect that the rules filter (the first after a start when `start_open_until_new` is `true`, every later one when `link_loss_off_s` is above 0 and `apply_stored_on_return` is `false`), a speed that the broker sends with its "retained" flag set is its stored copy and never closes a relay, however late it comes (the board reads the flag of each message). On top of that, a speed that arrives within this long after such a connect is held back, flag or not (a bridge or broker that hands a stored copy over as if it were new). `0` = no second lock. |
+| `apply_stored_on_return` | `false` | `false` | `true` | `false`: at a reconnect a stored speed never closes a relay; only a new speed does (an equal one changes nothing, a different one opens every relay). `true`: at every reconnect, after a short loss or after the link-loss off, the speed the broker holds is applied (open all, dead-time, then close the one relay), and nothing is held back by the second lock. The first connect after a start follows `start_open_until_new`. |
 
 What this means in use, for `office_fan`: a speed that is stored on the broker (published
 with `-r`) is **not** applied when the board starts or reconnects, whenever the broker
@@ -109,13 +109,13 @@ same. A live re-fetch (section 4) restarts the board, so it opens the relays too
 What it means for `office_hepa`: after a restart (also a live re-fetch) the board applies
 the speed the broker holds, at 1 s or 12 s after the connect alike; with nothing stored it
 stays off. Without a broker it stays off, and a connect after 10 minutes applies the stored
-speed. A link lost for less than 5 minutes changes nothing; if the broker then hands over
-a stored speed that differs from the running one, every relay opens. After a link lost for
-5 minutes or more (relays opened) a reconnect applies the stored speed, at any time after
-the connect (`resume_after_link_loss: true`, as chosen for this device on 2026-12-30). With the key
-`false` (the fan) the relays stay open until a speed is newly set. A speed newly published within `retained_settle_ms` of a
-reconnect is missed. A mark of a stored speed that cannot be read after a restart is
-applied (the first connect is not filtered); after a reconnect it counts as stored.
+speed. At every later reconnect (`apply_stored_on_return: true`, as chosen for this device
+on 2026-12-30) the stored speed is applied: after a link lost for less than 5 minutes (an
+equal one changes nothing; a different one is applied, relays opened first), and after 5
+minutes or more (relays opened by the rule) alike. `office_fan` keeps `false`: after the
+5-minute off its relays stay open until a speed is newly set, and a different stored speed
+after a short loss opens them. A mark of a stored speed that cannot be read counts as
+stored at `office_fan`; at `office_hepa` it is applied, after a restart and at a reconnect.
 
 ## 4. Live re-fetch / reconfigure (no power-cycle)
 

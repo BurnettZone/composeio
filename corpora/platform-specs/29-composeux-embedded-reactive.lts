@@ -54,7 +54,7 @@ artifact-readiness: system-design
 
 - realizes [CXC-HAL-DEVICE]: the device has a **local bus**; HAL inputs/outputs, widgets, and logic connect to it; a **per-namespace bridge policy** decides what crosses to the shared ComposeBus (a reading can stay local/self-contained or bridge). A device config is a composition — render widgets + HAL descriptors + logic + bridge policy. Participation is first-class here ([CXC-HAL-TOPOLOGY]); the relayed CH32 tier is deferred.
 - part-of: [SPEC:CXC-EMBED-REACTIVE]
-- relay-bank-fail-safe: on a relay-bank device (`relay_actuator:`), by default any restart, including the live re-fetch of [CXC-ER-REMOTE-RESTART], leaves every owned relay open until a new speed is set (`start_open_until_new`; `office_hepa` sets it false and returns to its last speed after a restart and after the link-loss off, `resume_after_link_loss`), and a connection lost for `link_loss_off_s` seconds (default 300) opens every owned relay; the rules and their keys are the `fail-safe` property of [CXC-HAL-RELAY-ACTUATOR].
+- relay-bank-fail-safe: on a relay-bank device (`relay_actuator:`), by default any restart, including the live re-fetch of [CXC-ER-REMOTE-RESTART], leaves every owned relay open until a new speed is set (`start_open_until_new`; `office_hepa` sets it false and applies the stored speed after a restart and at every reconnect, `apply_stored_on_return`), and a connection lost for `link_loss_off_s` seconds (default 300) opens every owned relay; the rules and their keys are the `fail-safe` property of [CXC-HAL-RELAY-ACTUATOR].
 
 ---
 

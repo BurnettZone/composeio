@@ -128,15 +128,17 @@ struct RelayActuatorSpec {
     int link_loss_off_s = 300;
     bool start_open_until_new = true;
     int retained_settle_ms = 3000;
-    /*   resume_after_link_loss  false (default) = after the link-loss rule has
-     *                          opened the relays, a return does not close one:
-     *                          only a NEW speed does.  true = the speed the
-     *                          broker then hands over (its stored copy) is
-     *                          applied, so the device starts again by itself
-     *                          at its last speed.  Only a return after the
-     *                          rule fired; a shorter loss is as before.  Has
-     *                          no effect when link_loss_off_s is 0. */
-    bool resume_after_link_loss = false;
+    /*   apply_stored_on_return  false (default) = at a reconnect a stored
+     *                          speed never closes a relay: only a NEW speed
+     *                          does (equal to the running one: nothing; a
+     *                          different one opens every relay).  true = at
+     *                          every reconnect the speed the broker holds is
+     *                          applied (break-before-make), after a short
+     *                          loss and after the link-loss off alike, so the
+     *                          device is at its last stored speed.  The first
+     *                          connect after a start follows
+     *                          start_open_until_new. */
+    bool apply_stored_on_return = false;
 };
 
 /* The DY-SV5F audio cover config (a pure bus SUBSCRIBER + UART actuator). */

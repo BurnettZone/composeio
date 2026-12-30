@@ -53,9 +53,9 @@ relay_actuator:
   # copy, at any time, and never closes a relay. As a second lock, any speed
   # that arrives within this many ms of a connect is held back too (0 = off).
   retained_settle_ms: 3000
-  # false (the default): after the 5-minute off, a return does not close a
-  # relay; the fan stays off until a speed is newly set.
-  resume_after_link_loss: false
+  # false (the default): at a reconnect a stored speed never closes a relay;
+  # the fan waits for a speed to be newly set.
+  apply_stored_on_return: false
   # ALL owned relay GPIOs — break de-energizes every one (incl. the spare).
   pins: [mcu.GPIO32, mcu.GPIO33, mcu.GPIO25, mcu.GPIO26]
   # enum value -> the SINGLE relay pin energized for that state.

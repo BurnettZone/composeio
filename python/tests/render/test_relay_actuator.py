@@ -113,14 +113,14 @@ def test_failsafe_defaults_when_not_named():
     assert ra.link_loss_off_s == 300
     assert ra.start_open_until_new is True
     assert ra.retained_settle_ms == 3000
-    assert ra.resume_after_link_loss is False
+    assert ra.apply_stored_on_return is False
 
 
-def test_resume_after_link_loss_is_read_and_checked():
-    assert parse_relay_actuator(dict(FAN_BLOCK, resume_after_link_loss=True)).resume_after_link_loss is True
+def test_apply_stored_on_return_is_read_and_checked():
+    assert parse_relay_actuator(dict(FAN_BLOCK, apply_stored_on_return=True)).apply_stored_on_return is True
     for bad in ("yes", 1, "true"):
-        with pytest.raises(RelayActuatorError, match="resume_after_link_loss"):
-            parse_relay_actuator(dict(FAN_BLOCK, resume_after_link_loss=bad))
+        with pytest.raises(RelayActuatorError, match="apply_stored_on_return"):
+            parse_relay_actuator(dict(FAN_BLOCK, apply_stored_on_return=bad))
 
 
 def test_failsafe_keys_are_read():
@@ -168,4 +168,4 @@ def test_real_compose_yaml_names_the_failsafe(device):
     ra = parse_compose_yaml(path).relay_actuator
     start_open, resume = (True, False) if device == "office_fan" else (False, True)
     assert (ra.link_loss_off_s, ra.start_open_until_new, ra.retained_settle_ms,
-            ra.resume_after_link_loss) == (300, start_open, 3000, resume)
+            ra.apply_stored_on_return) == (300, start_open, 3000, resume)

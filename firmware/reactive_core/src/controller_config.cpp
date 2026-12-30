@@ -158,8 +158,8 @@ ControllerConfig controller_config_from_yaml(const YamlNode* root) {
             ra->get_bool("start_open_until_new", r.start_open_until_new);
         r.retained_settle_ms =
             ra->get_int("retained_settle_ms", r.retained_settle_ms);
-        r.resume_after_link_loss =
-            ra->get_bool("resume_after_link_loss", r.resume_after_link_loss);
+        r.apply_stored_on_return =
+            ra->get_bool("apply_stored_on_return", r.apply_stored_on_return);
         /* A value out of range is refused (the board then drives no relay
          * from this file) rather than read as "off" or as a huge number. */
         if (r.link_loss_off_s < 0 || r.link_loss_off_s > 86400 ||

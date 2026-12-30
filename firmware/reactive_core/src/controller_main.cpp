@@ -679,9 +679,9 @@ static void applyConfig() {
                       g_cfg.relay.start_open_until_new
                           ? "open until a new speed" : "default closed",
                       g_cfg.relay.retained_settle_ms);
-        Serial.printf("Relay fail-safe: after the link-loss off, a return %s\n",
-                      g_cfg.relay.resume_after_link_loss
-                          ? "applies the stored speed" : "waits for a new speed");
+        Serial.printf("Relay fail-safe: at a reconnect the stored speed %s\n",
+                      g_cfg.relay.apply_stored_on_return
+                          ? "is applied" : "is not applied");
         for (const auto& st : g_cfg.relay.states)
             Serial.printf("  %-8s -> %s\n", st.value.c_str(),
                           st.pin < 0 ? "(all open)"

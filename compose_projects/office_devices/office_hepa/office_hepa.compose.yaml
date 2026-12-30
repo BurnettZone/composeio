@@ -43,15 +43,15 @@ relay_actuator:
   start_open_until_new: false
   # A speed the broker hands over with its "retained" flag set is its stored
   # copy and, at every connect AFTER the first, never closes a relay (except
-  # the return after the 5-minute off, see resume_after_link_loss); as a second
+  # where apply_stored_on_return is true, see below); as a second
   # lock a speed that arrives within this many ms of such a connect is held
   # back too (0 = off).  Neither applies to the first connect after a start
   # while start_open_until_new is false.
   retained_settle_ms: 3000
-  # true = after the 5-minute off, a return applies the speed the broker holds,
-  # so the filter starts again by itself at its last speed.  office_fan leaves
-  # it false: it stays off until a speed is newly set.
-  resume_after_link_loss: true
+  # true = at every reconnect (after a short loss or after the 5-minute off) the
+  # speed the broker holds is applied, so the filter is at its last stored speed.
+  # office_fan leaves it false: a stored speed never closes a relay there.
+  apply_stored_on_return: true
   pins: [mcu.GPIO32, mcu.GPIO33, mcu.GPIO25, mcu.GPIO26]
   states:
     - {value: "off",  pin: none}        # RY1..RY4 all open
