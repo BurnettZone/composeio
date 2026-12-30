@@ -3,7 +3,7 @@
 Generic home/office ComposeIO devices — **MIT-publishable**, permissive deps only
 (PlatformIO + Arduino-ESP32 + PubSubClient + ArduinoJson). NOT BSG game content.
 
-Two devices this pass, **identical** ESP32-WROOM-32E integrated 4-relay boards:
+Two devices this pass, **identical** ESP32-WROOM-32E integrated 4-relay boards (they differ in their fail-safe settings: see the table in the fail-safe section):
 
 | device | namespace (enum) | asset id |
 |---|---|---|
@@ -84,24 +84,38 @@ mosquitto_pub -h mqtt-broker.local \
 
 ## Fail-safe: a lost link and a restart never leave a relay closed
 
-The relays switch a motor on mains, so three settings in the `relay_actuator:` block keep
+The relays switch a motor on mains, so four settings in the `relay_actuator:` block keep
 a relay from being closed by anything but a new speed. A block that names none of them gets
-the values shown.
+the defaults shown. The two devices set them differently, on purpose (owner's decision,
+2026-12-30): the fan keeps the defaults; the air filter returns to its last speed after a
+restart and after the 5-minute off.
 
-| key | default | meaning |
-|---|---|---|
-| `link_loss_off_s` | `300` | After this many seconds without a broker connection every owned relay is open. The link coming back does not close one: only a new speed does. `0` = off. A link that returns within the time changes nothing. |
-| `start_open_until_new` | `true` | After any start (power cut, restart, watchdog reset, a live re-fetch, an update) every owned relay stays open until a new speed is set. `default:` is not closed. |
-| `retained_settle_ms` | `3000` | A second lock. A speed that the broker sends with its "retained" flag set is its stored copy and never closes a relay, however late it comes (the board reads the flag of each message). On top of that, a speed that arrives within this long after a connect is held back, flag or not (a bridge or broker that hands a stored copy over as if it were new). `0` = no second lock. |
+| key | default | `office_fan` | `office_hepa` | meaning |
+|---|---|---|---|---|
+| `link_loss_off_s` | `300` | `300` | `300` | After this many seconds without a broker connection every owned relay is open. The link coming back does not close one: only a new speed does. `0` = off. A link that returns within the time changes nothing. |
+| `start_open_until_new` | `true` | `true` | `false` | `true`: after any start (power cut, restart, watchdog reset, a live re-fetch, an update) every owned relay stays open until a new speed is set; `default:` is not closed. `false`: the speed the broker holds is applied at the first connect after a start, at any time after it (a restart returns to the last speed); with nothing stored the relays stay open at `default:`. |
+| `retained_settle_ms` | `3000` | `3000` | `3000` | A second lock. At a connect that the rules filter (the first after a start when `start_open_until_new` is `true`, every later one when `link_loss_off_s` is above 0), a speed that the broker sends with its "retained" flag set is its stored copy and never closes a relay, however late it comes (the board reads the flag of each message). On top of that, a speed that arrives within this long after such a connect is held back, flag or not (a bridge or broker that hands a stored copy over as if it were new). `0` = no second lock. |
+| `resume_after_link_loss` | `false` | `false` | `true` | `false`: after the link-loss rule has opened the relays, a return does not close one; only a new speed does. `true`: the speed the broker then holds is applied, so the device starts again by itself at its last speed. Only a return after the rule fired; a shorter loss is unchanged. No effect when `link_loss_off_s` is `0`. |
 
-What this means in use: a speed that is stored on the broker (published with `-r`) is
-**not** applied when the board starts or reconnects, whenever the broker hands it over;
-publish the speed again after the board is up. A speed published while the board is
-within `retained_settle_ms` of a connect is missed and leaves the relays open. A source
-that sends an unchanged speed again as a live message (not as a stored copy) is setting
-a speed: after a start or a lost link it closes a relay. A copy that reaches the board
-through a bridge that clears the flag, later than `retained_settle_ms`, does the same.
-A live re-fetch (section 4) restarts the board, so it opens the relays too.
+What this means in use, for `office_fan`: a speed that is stored on the broker (published
+with `-r`) is **not** applied when the board starts or reconnects, whenever the broker
+hands it over; publish the speed again after the board is up. A speed published while the
+board is within `retained_settle_ms` of a connect is missed and leaves the relays open. A
+source that sends an unchanged speed again as a live message (not as a stored copy) is
+setting a speed: after a start or a lost link it closes a relay. A copy that reaches the
+board through a bridge that clears the flag, later than `retained_settle_ms`, does the
+same. A live re-fetch (section 4) restarts the board, so it opens the relays too.
+
+What it means for `office_hepa`: after a restart (also a live re-fetch) the board applies
+the speed the broker holds, at 1 s or 12 s after the connect alike; with nothing stored it
+stays off. Without a broker it stays off, and a connect after 10 minutes applies the stored
+speed. A link lost for less than 5 minutes changes nothing; if the broker then hands over
+a stored speed that differs from the running one, every relay opens. After a link lost for
+5 minutes or more (relays opened) a reconnect applies the stored speed, at any time after
+the connect (`resume_after_link_loss: true`, the owner's ruling of 2026-12-30). With the key
+`false` (the fan) the relays stay open until a speed is newly set. A speed newly published within `retained_settle_ms` of a
+reconnect is missed. A mark of a stored speed that cannot be read after a restart is
+applied (the first connect is not filtered); after a reconnect it counts as stored.
 
 ## 4. Live re-fetch / reconfigure (no power-cycle)
 
