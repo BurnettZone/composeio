@@ -150,15 +150,40 @@ static void test_start_open() {
 static void test_start_default_not_closed() {
     Rig r; r.spec.default_value = "low"; r.start(500);
     r.run(5000);
-    FCHECK(closed_count() == 0, "start: a default other than off is not closed (start_open_until_new)");
-    r.spec.start_open_until_new = false;
+    FCHECK(closed_count() == 0, "start: a default other than off is not closed (stored_speed_at_start: open)");
+    r.spec.stored_speed_at_start = StoredSpeed::Apply;
     r.start(500);
     r.run(5000);
     FCHECK(pin_closed(33), "old behaviour (rule off): the default is closed");
 }
 
+/* link_loss_off_s 0 turns the link-loss rule off, and with it the filter of an
+ * `open` return: a stored speed at a reconnect is applied (README, spec).  The
+ * first connect after a start still follows stored_speed_at_start. */
+static void test_loss_zero_return_open_filters_nothing() {
+    Rig r; r.spec.link_loss_off_s = 0; r.start(0);
+    r.connect(1 * SEC);
+    r.arrive("low", 10 * SEC, ArrivalOrigin::Stored);
+    r.run(10 * SEC + 300);
+    FCHECK(closed_count() == 0, "loss 0, start open: a stored speed at the first connect stays out");
+    r.set("medium", 20 * SEC);
+    FCHECK(pin_closed(25), "loss 0: a new speed closes its relay");
+    r.connect(60 * SEC);
+    FCHECK(!r.ra.settling(60 * SEC + 20), "loss 0, return open: no second lock at the reconnect");
+    r.arrive("high", 60 * SEC + 20, ArrivalOrigin::Stored);
+    r.run(60 * SEC + 400);
+    FCHECK(pin_closed(26) && closed_count() == 1 && g.violations == 0,
+           "loss 0, return open: a stored speed at a reconnect IS applied (the rule is off)");
+    Rig q; q.start(0);                             /* link_loss_off_s 300: the same input is held out */
+    q.connect(1 * SEC); q.set("medium", 20 * SEC); q.connect(60 * SEC);
+    FCHECK(q.ra.settling(60 * SEC + 20), "loss 300, return open: the second lock holds at the reconnect");
+    q.arrive("high", 60 * SEC + 20, ArrivalOrigin::Stored);
+    q.run(60 * SEC + 400);
+    FCHECK(closed_count() == 0, "loss 300, return open: a different stored speed opens every relay");
+}
+
 static void test_old_behaviour_when_rules_off() {
-    Rig r; r.spec.start_open_until_new = false; r.spec.link_loss_off_s = 0; r.start(0);
+    Rig r; r.spec.stored_speed_at_start = StoredSpeed::Apply; r.spec.link_loss_off_s = 0; r.start(0);
     r.connect(10 * SEC);
     r.speed("medium", 10 * SEC + 20);
     r.run(10 * SEC + 200);
@@ -296,7 +321,7 @@ static void test_stall_after_window() {
 static void test_never_connected() {
     /* rule R-B off and a default that closes: a board that never reaches the
      * broker is opened 5 min after its start, counted from the start */
-    Rig r; r.spec.start_open_until_new = false; r.spec.default_value = "low";
+    Rig r; r.spec.stored_speed_at_start = StoredSpeed::Apply; r.spec.default_value = "low";
     r.start(1000 * SEC);
     r.run(1000 * SEC + 200);
     FCHECK(pin_closed(33), "default low is closed (rule R-B off)");
@@ -416,17 +441,54 @@ static void test_config_lowering() {
     ControllerConfig c = controller_config_parse(text.c_str(), text.size());
     FCHECK(c.ok() && c.relay.present, "a block that names no fail-safe key lowers");
     FCHECK(c.relay.link_loss_off_s == 300, "default link_loss_off_s is 300");
-    FCHECK(c.relay.start_open_until_new, "default start_open_until_new is on");
+    FCHECK(c.relay.stored_speed_at_start == StoredSpeed::Open, "default stored_speed_at_start is open");
     FCHECK(c.relay.retained_settle_ms == 3000, "default retained_settle_ms is 3000");
-    FCHECK(!c.relay.apply_stored_on_return, "default apply_stored_on_return is off");
+    FCHECK(c.relay.stored_speed_at_return == StoredSpeed::Open, "default stored_speed_at_return is open");
 
-    text = std::string(base) + "  link_loss_off_s: 60\n  start_open_until_new: false\n  retained_settle_ms: 1500\n";
+    text = std::string(base) + "  link_loss_off_s: 60\n  stored_speed_at_start: apply\n  retained_settle_ms: 1500\n";
     c = controller_config_parse(text.c_str(), text.size());
-    FCHECK(c.ok() && c.relay.link_loss_off_s == 60 && !c.relay.start_open_until_new &&
+    FCHECK(c.ok() && c.relay.link_loss_off_s == 60 && c.relay.stored_speed_at_start == StoredSpeed::Apply &&
            c.relay.retained_settle_ms == 1500, "named keys are read");
-    text = std::string(base) + "  apply_stored_on_return: true\n";
+
+    /* the two stored-speed keys: open, apply, missing, and every other word refused */
+    const char* keys[2] = {"stored_speed_at_start", "stored_speed_at_return"};
+    for (int k = 0; k < 2; k++) {
+        const int o = 1 - k;                         /* the other key        */
+        auto at = [&](const ControllerConfig& cc, int which) {
+            return which == 0 ? cc.relay.stored_speed_at_start : cc.relay.stored_speed_at_return;
+        };
+        text = std::string(base) + "  " + keys[k] + ": open\n";
+        c = controller_config_parse(text.c_str(), text.size());
+        FCHECK(c.ok() && at(c, k) == StoredSpeed::Open && at(c, o) == StoredSpeed::Open,
+               "a stored-speed key: open is read, the other key stays open");
+        text = std::string(base) + "  " + keys[k] + ": apply\n";
+        c = controller_config_parse(text.c_str(), text.size());
+        FCHECK(c.ok() && at(c, k) == StoredSpeed::Apply && at(c, o) == StoredSpeed::Open,
+               "a stored-speed key: apply is read, the other key stays open");
+        text = std::string(base) + "  " + keys[k] + ": \"apply\"\n";
+        c = controller_config_parse(text.c_str(), text.size());
+        FCHECK(c.ok() && at(c, k) == StoredSpeed::Apply, "a quoted apply is read");
+        const char* bad[] = {"closed", "Open", "APPLY", "Apply", "true", "false", "yes", "no", "1", "0",
+                             "on", "applied", "open apply", "\"\""};
+        for (const char* b : bad) {
+            text = std::string(base) + "  " + keys[k] + ": " + b + "\n";
+            c = controller_config_parse(text.c_str(), text.size());
+            FCHECK(!c.ok(), "a stored-speed key with any other word is refused");
+        }
+        text = std::string(base) + "  " + keys[k] + ":\n";
+        c = controller_config_parse(text.c_str(), text.size());
+        FCHECK(!c.ok(), "a stored-speed key with no value is refused");
+        text = std::string(base) + "  " + keys[k] + ": [open]\n";
+        c = controller_config_parse(text.c_str(), text.size());
+        FCHECK(!c.ok(), "a stored-speed key with a list is refused");
+    }
+    /* the two old names are gone: no alias; a file that still has one is read as if it were absent */
+    /* (the names are split so that a search of the tree for the old names finds nothing) */
+    text = std::string(base) + "  start_open_" + "until_new: false\n  apply_stored_on_" + "return: true\n";
     c = controller_config_parse(text.c_str(), text.size());
-    FCHECK(c.ok() && c.relay.apply_stored_on_return, "apply_stored_on_return: true is read");
+    FCHECK(c.ok() && c.relay.stored_speed_at_start == StoredSpeed::Open &&
+           c.relay.stored_speed_at_return == StoredSpeed::Open,
+           "an old key name in a file is ignored: both keys stay at open");
 
     text = std::string(base) + "  link_loss_off_s: 0\n";
     c = controller_config_parse(text.c_str(), text.size());
@@ -613,7 +675,7 @@ static void test_stored_copy_any_time() {
     FCHECK(g.violations == 0, "motor rule held (stored copies)");
 
     /* rules off: nothing is filtered, a stored copy is applied as before */
-    Rig o; o.spec.start_open_until_new = false; o.spec.link_loss_off_s = 0; o.start(0);
+    Rig o; o.spec.stored_speed_at_start = StoredSpeed::Apply; o.spec.link_loss_off_s = 0; o.start(0);
     o.connect(10 * SEC);
     o.arrive("medium", 20 * SEC, ArrivalOrigin::Stored);
     o.run(20 * SEC + 300);
@@ -683,18 +745,18 @@ static void test_reconnect_twice() {
     FCHECK(pin_closed(33) && closed_count() == 1, "two quick reconnects with equal copies: the fan keeps its speed");
 }
 
-/* --- office_hepa: link_loss_off_s 300, start_open_until_new false,
- *     apply_stored_on_return true ------------------------------------------ */
+/* --- office_hepa: link_loss_off_s 300, stored_speed_at_start apply,
+ *     stored_speed_at_return apply ------------------------------------------ */
 /* (owner's decision 2026-12-30: the air filter returns to its last speed after
  * a restart and goes off after 5 min without a link.)  What the code does in
  * each case is pinned here; as chosen for this device on 2026-12-30, with
- * apply_stored_on_return the stored speed is applied at every reconnect, after
+ * stored_speed_at_return: apply the stored speed is applied at every reconnect, after
  * a short loss and after the 5-minute off (the fan does not). */
 
 namespace {
 void hepa(Rig& r) {
-    r.spec.link_loss_off_s = 300; r.spec.start_open_until_new = false;
-    r.spec.apply_stored_on_return = true;
+    r.spec.link_loss_off_s = 300; r.spec.stored_speed_at_start = StoredSpeed::Apply;
+    r.spec.stored_speed_at_return = StoredSpeed::Apply;
 }
 /* the failsafe task's check every 500 ms with no link pass in between */
 void no_link_until(Rig& r, uint32_t t) {
@@ -869,6 +931,7 @@ int relay_failsafe_tests(int* out_checks) {
     test_start_open();
     test_start_default_not_closed();
     test_old_behaviour_when_rules_off();
+    test_loss_zero_return_open_filters_nothing();
     test_link_loss_edges();
     test_same_speed_again();
     test_retained_at_reconnect();

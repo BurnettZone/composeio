@@ -60,9 +60,9 @@ public:
     void configure(const RelayActuatorSpec* spec, uint32_t now_ms = 0);
 
     /* Start-up state, called once after configure().  With
-     * start_open_until_new the relays stay open and the spec's default is NOT
-     * closed (a speed must be set anew); otherwise the default is asserted
-     * as on_value() would. */
+     * stored_speed_at_start: open the relays stay open and the spec's default
+     * is NOT closed (a speed must be set anew); with apply the default is
+     * asserted as on_value() would. */
     void begin(uint32_t now_ms);
 
     bool present() const { return _spec != nullptr; }
@@ -98,13 +98,13 @@ public:
      *
      * link_up   : a broker connection was made and its subscribes sent.  The
      *             rule for this connect asks for stored speeds to be kept
-     *             out (the first connect after a start: start_open_until_new;
+     *             out (the first connect after a start: stored_speed_at_start: open;
      *             a later one: link_loss_off_s > 0).  Then (1) a speed marked
      *             Stored or Unknown (on_arrival) is the broker's copy at any
      *             time, and (2) as a second lock, so is any speed that arrives
      *             in the next retained_settle_ms, marked or not (a bridge or a
      *             broker that hands a copy over as if it were live).
-     *             With apply_stored_on_return, a later connect asks for
+     *             With stored_speed_at_return: apply, a later connect asks for
      *             nothing to be kept out: the stored speed is applied.
      * link_seen : the connection was seen up (call on every pass of loop()).
      *             A pass more than kStallMs after the last one restarts the

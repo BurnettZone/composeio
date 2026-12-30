@@ -24,9 +24,9 @@ Schema (top-level, sibling of ``audio_cover:``)::
       dead_time_ms: 80                 # break-before-make dead-time
       default: off                     # state asserted at boot
       link_loss_off_s: 300             # fail-safe: open every relay after 5 min without the broker
-      start_open_until_new: true       # fail-safe: after a start, open until a NEW speed
-      retained_settle_ms: 3000         # second lock: a speed this soon after a connect is held back
-      apply_stored_on_return: false    # true: at a reconnect the stored speed is applied
+      stored_speed_at_start: open      # open | apply: the speed the broker holds, at the first connect after a start
+      stored_speed_at_return: open     # open | apply: the same, at every later connect
+      retained_settle_ms: 3000         # second lock (at a connect whose key is open): a speed this soon after it is held back
       pins: [mcu.GPIO32, mcu.GPIO33, mcu.GPIO25, mcu.GPIO26]   # ALL owned relays
       states:                          # enum value -> energized relay pin
         - {value: off,    pin: none}   # pin-less state: all relays open
@@ -41,15 +41,21 @@ Validation:
     a state that energizes a pin NOT in ``pins`` is an error (break-before-make
     must own every pin it can close).
   * ``link_loss_off_s`` is an int 0..86400 (0 = off, default 300),
-    ``start_open_until_new`` a bool (default true), ``retained_settle_ms`` an int
-    0..60000 (default 3000; a speed the broker sends with its retained flag set is
-    a stored copy at any time, this is a second lock for the first moments after a
-    connect): the fail-safe rules that keep a relay from being closed
-    by a lost link, a start, or a speed the broker only stored (see the C++
-    ``RelayActuatorSpec``; a block that names none of them gets the defaults).
-  * ``apply_stored_on_return`` a bool (default false): true = at every reconnect
-    (after a short loss or after the link-loss off) the speed the broker then
-    hands over is applied; false = only a new speed closes a relay.
+    ``retained_settle_ms`` an int 0..60000 (default 3000; a speed the broker
+    sends with its retained flag set is a stored copy at any time, this is a
+    second lock for the first moments after a connect whose key is ``open``):
+    the fail-safe rules that keep a relay from being closed by a lost link, a
+    start, or a speed the broker only stored (see the C++ ``RelayActuatorSpec``;
+    a block that names none of them gets the defaults).
+  * ``stored_speed_at_start`` and ``stored_speed_at_return`` are each exactly
+    ``open`` or ``apply`` (lower case; default ``open``).  ``open``: a stored
+    speed never closes a relay (at a return, a different one opens them all).
+    ``apply``: the stored speed is applied through break-before-make, at the
+    first connect after a start / at every later reconnect (after a short loss
+    or after the link-loss off).  Any other value (a bool, a number, another
+    word, another case, an empty value) is an error, as an out-of-range
+    ``link_loss_off_s`` is; it is never read as ``open`` or as ``apply``.  A key
+    named by an older name is not read.
   * ``dead_time_ms`` >= 0; ``active_high`` is a bool; ``default`` (if given) names
     a declared state.
 
@@ -129,9 +135,9 @@ class RelayActuator:
     dead_time_ms: int = 80
     default: str = "off"
     link_loss_off_s: int = 300
-    start_open_until_new: bool = True
+    stored_speed_at_start: str = "open"      # "open" | "apply"
     retained_settle_ms: int = 3000
-    apply_stored_on_return: bool = False
+    stored_speed_at_return: str = "open"     # "open" | "apply"
 
     def pin_for(self, value: str) -> Optional[int]:
         """The energized pin for ``value`` (-1 = all open), or None if unknown."""
@@ -155,23 +161,24 @@ def _int_in_range(block: dict, key: str, default: int, high: int) -> int:
     return value
 
 
-def _parse_failsafe(block: dict) -> Tuple[int, bool, int]:
-    """The three fail-safe keys: (link_loss_off_s, start_open_until_new, retained_settle_ms)."""
-    start_open = block.get("start_open_until_new", True)
-    if not isinstance(start_open, bool):
+STORED_SPEED_WORDS = ("open", "apply")
+
+
+def _stored_speed(block: dict, key: str) -> str:
+    """A stored-speed key: exactly ``open`` or ``apply`` (default ``open``)."""
+    if key not in block:
+        return "open"
+    value = block[key]
+    if not isinstance(value, str) or value not in STORED_SPEED_WORDS:
         raise RelayActuatorError(
-            f"relay_actuator: start_open_until_new must be a bool, got {start_open!r}")
-    return (_int_in_range(block, "link_loss_off_s", 300, 86400), start_open,
+            f"relay_actuator: {key} must be 'open' or 'apply', got {value!r}")
+    return value
+
+
+def _parse_failsafe(block: dict) -> Tuple[int, int]:
+    """The two numeric fail-safe keys: (link_loss_off_s, retained_settle_ms)."""
+    return (_int_in_range(block, "link_loss_off_s", 300, 86400),
             _int_in_range(block, "retained_settle_ms", 3000, 60000))
-
-
-def _parse_resume(block: dict) -> bool:
-    """``apply_stored_on_return``: a bool, default false."""
-    resume = block.get("apply_stored_on_return", False)
-    if not isinstance(resume, bool):
-        raise RelayActuatorError(
-            f"relay_actuator: apply_stored_on_return must be a bool, got {resume!r}")
-    return resume
 
 
 def _parse_pins(block: dict) -> List[int]:
@@ -259,7 +266,7 @@ def parse_relay_actuator(block: Any) -> RelayActuator:
 
     pins = _parse_pins(block)
     states, seen_values = _parse_states(block, pins)
-    link_loss_off_s, start_open_until_new, retained_settle_ms = _parse_failsafe(block)
+    link_loss_off_s, retained_settle_ms = _parse_failsafe(block)
 
     return RelayActuator(
         subscribes=subscribes,
@@ -269,9 +276,9 @@ def parse_relay_actuator(block: Any) -> RelayActuator:
         dead_time_ms=_parse_dead_time(block),
         default=_parse_default(block, seen_values),
         link_loss_off_s=link_loss_off_s,
-        start_open_until_new=start_open_until_new,
+        stored_speed_at_start=_stored_speed(block, "stored_speed_at_start"),
         retained_settle_ms=retained_settle_ms,
-        apply_stored_on_return=_parse_resume(block),
+        stored_speed_at_return=_stored_speed(block, "stored_speed_at_return"),
     )
 
 

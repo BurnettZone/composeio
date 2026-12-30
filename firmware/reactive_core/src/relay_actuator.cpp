@@ -62,7 +62,7 @@ void RelayActuator::configure(const RelayActuatorSpec* spec, uint32_t now_ms) {
 
 void RelayActuator::begin(uint32_t now_ms) {
     if (!_spec) return;
-    if (_spec->start_open_until_new) {
+    if (_spec->stored_speed_at_start == StoredSpeed::Open) {
         /* every relay is already open (configure); the default is NOT closed:
          * only a new speed does that. */
         _current = _open_name();
@@ -84,14 +84,16 @@ void RelayActuator::link_up(uint32_t now_ms) {
     _connects++;
     _last_link = now_ms;
     /* which connects hand over a stored copy that must not close a relay:
-     * the first after a start (start_open_until_new), and every later one
-     * (link_loss_off_s), so that coming back never closes a relay. */
-    _filter = (_connects == 1) ? _spec->start_open_until_new
-                               : _spec->link_loss_off_s > 0;
-    /* apply_stored_on_return: at every later connect the stored speed is
-     * applied (through break-before-make), after a short loss as after the
+     * the first after a start (stored_speed_at_start: open), and every later
+     * one (stored_speed_at_return: open, and link_loss_off_s > 0), so that
+     * coming back never closes a relay. */
+    _filter = (_connects == 1)
+                  ? _spec->stored_speed_at_start == StoredSpeed::Open
+                  : _spec->link_loss_off_s > 0;
+    /* stored_speed_at_return: apply: at every later connect the stored speed
+     * is applied (through break-before-make), after a short loss as after the
      * link-loss off.  Neither the flag nor the second lock keeps it out. */
-    if (_connects > 1 && _spec->apply_stored_on_return)
+    if (_connects > 1 && _spec->stored_speed_at_return == StoredSpeed::Apply)
         _filter = false;
     _settling = _filter;
     _settle_from = now_ms;

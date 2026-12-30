@@ -111,32 +111,53 @@ def test_duplicate_state_value_rejected():
 def test_failsafe_defaults_when_not_named():
     ra = parse_relay_actuator(FAN_BLOCK)
     assert ra.link_loss_off_s == 300
-    assert ra.start_open_until_new is True
+    assert ra.stored_speed_at_start == "open"
     assert ra.retained_settle_ms == 3000
-    assert ra.apply_stored_on_return is False
+    assert ra.stored_speed_at_return == "open"
 
 
-def test_apply_stored_on_return_is_read_and_checked():
-    assert parse_relay_actuator(dict(FAN_BLOCK, apply_stored_on_return=True)).apply_stored_on_return is True
-    for bad in ("yes", 1, "true"):
-        with pytest.raises(RelayActuatorError, match="apply_stored_on_return"):
-            parse_relay_actuator(dict(FAN_BLOCK, apply_stored_on_return=bad))
+STORED_KEYS = ("stored_speed_at_start", "stored_speed_at_return")
+
+
+@pytest.mark.parametrize("key", STORED_KEYS)
+def test_stored_speed_keys_open_apply_and_missing(key):
+    other = STORED_KEYS[1 - STORED_KEYS.index(key)]
+    for word in ("open", "apply"):
+        ra = parse_relay_actuator(dict(FAN_BLOCK, **{key: word}))
+        assert getattr(ra, key) == word
+        assert getattr(ra, other) == "open"          # the other key is not touched
+    assert getattr(parse_relay_actuator(FAN_BLOCK), key) == "open"   # missing = open
+
+
+@pytest.mark.parametrize("key", STORED_KEYS)
+@pytest.mark.parametrize("bad", ["closed", "Open", "APPLY", "Apply", "true", "false", "yes",
+                                 "no", "1", "0", "on", "applied", "open apply", "", True, False,
+                                 1, 0, None, ["open"], {"a": 1}, 1.5])
+def test_stored_speed_keys_refuse_any_other_value(key, bad):
+    with pytest.raises(RelayActuatorError, match=key):
+        parse_relay_actuator(dict(FAN_BLOCK, **{key: bad}))
+
+
+def test_old_key_names_are_not_read():
+    """No alias: a file that still names an old key is read as if it were absent."""
+    old = {"start_open_" + "until_new": False, "apply_stored_on_" + "return": True}
+    ra = parse_relay_actuator(dict(FAN_BLOCK, **old))
+    assert (ra.stored_speed_at_start, ra.stored_speed_at_return) == ("open", "open")
 
 
 def test_failsafe_keys_are_read():
-    block = dict(FAN_BLOCK, link_loss_off_s=60, start_open_until_new=False,
+    block = dict(FAN_BLOCK, link_loss_off_s=60, stored_speed_at_start="apply",
                  retained_settle_ms=1500)
     ra = parse_relay_actuator(block)
-    assert (ra.link_loss_off_s, ra.start_open_until_new, ra.retained_settle_ms) == (
-        60, False, 1500)
+    assert (ra.link_loss_off_s, ra.stored_speed_at_start, ra.retained_settle_ms) == (
+        60, "apply", 1500)
     assert parse_relay_actuator(dict(FAN_BLOCK, link_loss_off_s=0)).link_loss_off_s == 0
 
 
 @pytest.mark.parametrize("key,value", [
     ("link_loss_off_s", -1), ("link_loss_off_s", 86401), ("link_loss_off_s", "300"),
     ("link_loss_off_s", True), ("retained_settle_ms", -5),
-    ("retained_settle_ms", 60001), ("start_open_until_new", "yes"),
-    ("start_open_until_new", 1),
+    ("retained_settle_ms", 60001),
 ])
 def test_failsafe_keys_are_checked(key, value):
     with pytest.raises(RelayActuatorError, match=key):
@@ -166,6 +187,6 @@ def test_real_compose_yaml_parses(device):
 def test_real_compose_yaml_names_the_failsafe(device):
     path = os.path.join(OFFICE, device, f"{device}.compose.yaml")
     ra = parse_compose_yaml(path).relay_actuator
-    start_open, resume = (True, False) if device == "office_fan" else (False, True)
-    assert (ra.link_loss_off_s, ra.start_open_until_new, ra.retained_settle_ms,
-            ra.apply_stored_on_return) == (300, start_open, 3000, resume)
+    word = "open" if device == "office_fan" else "apply"
+    assert (ra.link_loss_off_s, ra.stored_speed_at_start, ra.retained_settle_ms,
+            ra.stored_speed_at_return) == (300, word, 3000, word)

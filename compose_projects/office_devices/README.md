@@ -85,17 +85,23 @@ mosquitto_pub -h mqtt-broker.local \
 ## Fail-safe: a lost link and a restart never leave a relay closed
 
 The relays switch a motor on mains, so four settings in the `relay_actuator:` block keep
-a relay from being closed by anything but a new speed. A block that names none of them gets
-the defaults shown. The two devices set them differently, on purpose (owner's decision,
-2026-12-30): the fan keeps the defaults; the air filter returns to its last speed after a
-restart and after the 5-minute off.
+a relay from being closed by anything but a new speed, unless a block says `apply`. A block
+that names none of them gets the defaults shown. The two devices set them differently, on
+purpose (owner's decision, 2026-12-30): the fan keeps the defaults; the air filter returns
+to its last speed after a restart and after the 5-minute off.
 
 | key | default | `office_fan` | `office_hepa` | meaning |
 |---|---|---|---|---|
-| `link_loss_off_s` | `300` | `300` | `300` | After this many seconds without a broker connection every owned relay is open. The link coming back does not close one: only a new speed does. `0` = off. A link that returns within the time changes nothing. |
-| `start_open_until_new` | `true` | `true` | `false` | `true`: after any start (power cut, restart, watchdog reset, a live re-fetch, an update) every owned relay stays open until a new speed is set; `default:` is not closed. `false`: the speed the broker holds is applied at the first connect after a start, at any time after it (a restart returns to the last speed); with nothing stored the relays stay open at `default:`. |
-| `retained_settle_ms` | `3000` | `3000` | `3000` | A second lock. At a connect that the rules filter (the first after a start when `start_open_until_new` is `true`, every later one when `link_loss_off_s` is above 0 and `apply_stored_on_return` is `false`), a speed that the broker sends with its "retained" flag set is its stored copy and never closes a relay, however late it comes (the board reads the flag of each message). On top of that, a speed that arrives within this long after such a connect is held back, flag or not (a bridge or broker that hands a stored copy over as if it were new). `0` = no second lock. |
-| `apply_stored_on_return` | `false` | `false` | `true` | `false`: at a reconnect a stored speed never closes a relay; only a new speed does (an equal one changes nothing, a different one opens every relay). `true`: at every reconnect, after a short loss or after the link-loss off, the speed the broker holds is applied (open all, dead-time, then close the one relay), and nothing is held back by the second lock. The first connect after a start follows `start_open_until_new`. |
+| `link_loss_off_s` | `300` | `300` | `300` | After this many seconds without a broker connection every owned relay is open. Where `stored_speed_at_return` is `open`, the link coming back does not close one: only a new speed does. `0` = off: no relay is opened for a lost link, and an `open` return filters nothing. A link that returns within the time changes nothing. |
+| `stored_speed_at_start` | `open` | `open` | `apply` | What a stored speed (the one the broker holds) does at the first connect after a start (power cut, restart, watchdog reset, a live re-fetch, an update). `open`: it never closes a relay; every owned relay stays open until a new speed is set, and `default:` is not closed. `apply`: the speed the broker holds is applied (break-before-make) at the first connect, at any time after it (a restart returns to the last speed); with nothing stored the relays stay open at `default:`. |
+| `stored_speed_at_return` | `open` | `open` | `apply` | The same, at every later connect, after a short loss and after the link-loss off alike. `open`: a stored speed never closes a relay (an equal one changes nothing, a different one opens every relay). `apply`: the speed the broker holds is applied (open all, dead-time, then close the one relay), and nothing is held back by the second lock. |
+| `retained_settle_ms` | `3000` | `3000` | `3000` | A second lock. It applies only at a connect whose key is `open` (the first after a start when `stored_speed_at_start` is `open`; every later one when `stored_speed_at_return` is `open` and `link_loss_off_s` is above 0). At such a connect a speed that the broker sends with its "retained" flag set is its stored copy and never closes a relay, however late it comes (the board reads the flag of each message). On top of that, a speed that arrives within this long after such a connect is held back, flag or not (a bridge or broker that hands a stored copy over as if it were new). `0` = no second lock. |
+
+Each of the two stored-speed keys is exactly `open` or `apply`, in lower case. Any other
+value is a refused config (the board drives no relay from that file; the Python parser
+raises an error); it is never read as `open` or as `apply`. A key that is missing is
+`open`. The old names of these two settings are not read: a file that still has one is
+read as if the key were missing, so both keys stay at `open`.
 
 What this means in use, for `office_fan`: a speed that is stored on the broker (published
 with `-r`) is **not** applied when the board starts or reconnects, whenever the broker
@@ -109,10 +115,10 @@ same. A live re-fetch (section 4) restarts the board, so it opens the relays too
 What it means for `office_hepa`: after a restart (also a live re-fetch) the board applies
 the speed the broker holds, at 1 s or 12 s after the connect alike; with nothing stored it
 stays off. Without a broker it stays off, and a connect after 10 minutes applies the stored
-speed. At every later reconnect (`apply_stored_on_return: true`, as chosen for this device
+speed. At every later reconnect (`stored_speed_at_return: apply`, as chosen for this device
 on 2026-12-30) the stored speed is applied: after a link lost for less than 5 minutes (an
 equal one changes nothing; a different one is applied, relays opened first), and after 5
-minutes or more (relays opened by the rule) alike. `office_fan` keeps `false`: after the
+minutes or more (relays opened by the rule) alike. `office_fan` keeps `open`: after the
 5-minute off its relays stay open until a speed is newly set, and a different stored speed
 after a short loss opens them. A mark of a stored speed that cannot be read counts as
 stored at `office_fan`; at `office_hepa` it is applied, after a restart and at a reconnect.

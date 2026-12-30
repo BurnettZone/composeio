@@ -45,6 +45,19 @@ static const char* engine_for_ns(const YamlNode* root, const char* ns) {
     return nullptr;
 }
 
+/* A stored-speed key of the `relay_actuator:` block: absent = keep `out` (the
+ * default, open); `open` or `apply` exactly (lower case) = that; anything else,
+ * a key with no value or a list included, = false (the config is refused). */
+static bool parse_stored_speed(const YamlNode* block, const char* key,
+                               StoredSpeed& out) {
+    const YamlNode* n = block->get(key);
+    if (!n) return true;
+    if (n->type != YamlNode::Type::Scalar || !n->scalar) return false;
+    if (strcmp(n->scalar, "open") == 0) { out = StoredSpeed::Open; return true; }
+    if (strcmp(n->scalar, "apply") == 0) { out = StoredSpeed::Apply; return true; }
+    return false;
+}
+
 ControllerConfig controller_config_from_yaml(const YamlNode* root) {
     ControllerConfig cfg;
     if (!root) {
@@ -154,12 +167,16 @@ ControllerConfig controller_config_from_yaml(const YamlNode* root) {
         const char* dv = ra->get_str("default", nullptr);
         r.default_value = (dv && *dv) ? dv : "off";
         r.link_loss_off_s = ra->get_int("link_loss_off_s", r.link_loss_off_s);
-        r.start_open_until_new =
-            ra->get_bool("start_open_until_new", r.start_open_until_new);
+        if (!parse_stored_speed(ra, "stored_speed_at_start",
+                                r.stored_speed_at_start) ||
+            !parse_stored_speed(ra, "stored_speed_at_return",
+                                r.stored_speed_at_return)) {
+            cfg.error = "relay_actuator: stored_speed_at_start and "
+                        "stored_speed_at_return must each be `open` or `apply`";
+            return cfg;
+        }
         r.retained_settle_ms =
             ra->get_int("retained_settle_ms", r.retained_settle_ms);
-        r.apply_stored_on_return =
-            ra->get_bool("apply_stored_on_return", r.apply_stored_on_return);
         /* A value out of range is refused (the board then drives no relay
          * from this file) rather than read as "off" or as a huge number. */
         if (r.link_loss_off_s < 0 || r.link_loss_off_s > 86400 ||

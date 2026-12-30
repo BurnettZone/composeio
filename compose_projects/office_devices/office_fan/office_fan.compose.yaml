@@ -46,16 +46,19 @@ relay_actuator:
   # After this many seconds without a broker connection every relay is open,
   # and the link coming back does not close one; 0 turns the rule off.
   link_loss_off_s: 300
-  # After any start (power cut, restart, update) every relay stays open until
-  # a NEW speed is set; the speed the broker still holds is not new.
-  start_open_until_new: true
+  # What a speed the broker holds (a stored speed) does at the first connect after
+  # a start (power cut, restart, update).  open (the default) = it never closes a
+  # relay: every relay stays open until a NEW speed is set.  apply = it is applied.
+  stored_speed_at_start: open
+  # The same at every later connect (after a short loss and after the off).
+  # open (the default): a stored speed never closes a relay; the fan waits for a
+  # speed to be newly set.  apply: it is applied (office_hepa).
+  stored_speed_at_return: open
   # A speed the broker hands over with its "retained" flag set is its stored
   # copy, at any time, and never closes a relay. As a second lock, any speed
   # that arrives within this many ms of a connect is held back too (0 = off).
+  # This applies only at a connect whose key above is open.
   retained_settle_ms: 3000
-  # false (the default): at a reconnect a stored speed never closes a relay;
-  # the fan waits for a speed to be newly set.
-  apply_stored_on_return: false
   # ALL owned relay GPIOs — break de-energizes every one (incl. the spare).
   pins: [mcu.GPIO32, mcu.GPIO33, mcu.GPIO25, mcu.GPIO26]
   # enum value -> the SINGLE relay pin energized for that state.

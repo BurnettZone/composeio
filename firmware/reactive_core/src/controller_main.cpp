@@ -270,7 +270,7 @@ static void relaySink(void*, int pin, bool level) {
  *
  * The task is subscribed to the chip's task watchdog (5 s, panic = reset in
  * this SDK).  If it hangs, or can never get the mutex, the chip resets; a
- * restart leaves the relays open (start_open_until_new) once the config is
+ * restart leaves the relays open (stored_speed_at_start: open) once the config is
  * applied, and until then the pins are inputs (what the relay board does with
  * them is the board's circuit, not this code's). */
 static SemaphoreHandle_t g_relay_mx = nullptr;
@@ -674,14 +674,15 @@ static void applyConfig() {
                       g_cfg.relay.active_high ? "active-HIGH" : "active-LOW",
                       g_cfg.relay.dead_time_ms, g_cfg.relay.default_value.c_str());
         Serial.printf("Relay fail-safe: open after %d s without the broker "
-                      "(0 = never), %s after a start, stored speed window %d ms\n",
+                      "(0 = never), stored speed window %d ms\n",
                       g_cfg.relay.link_loss_off_s,
-                      g_cfg.relay.start_open_until_new
-                          ? "open until a new speed" : "default closed",
                       g_cfg.relay.retained_settle_ms);
-        Serial.printf("Relay fail-safe: at a reconnect the stored speed %s\n",
-                      g_cfg.relay.apply_stored_on_return
-                          ? "is applied" : "is not applied");
+        Serial.printf("Relay fail-safe: stored_speed_at_start %s, "
+                      "stored_speed_at_return %s\n",
+                      g_cfg.relay.stored_speed_at_start == StoredSpeed::Apply
+                          ? "apply" : "open",
+                      g_cfg.relay.stored_speed_at_return == StoredSpeed::Apply
+                          ? "apply" : "open");
         for (const auto& st : g_cfg.relay.states)
             Serial.printf("  %-8s -> %s\n", st.value.c_str(),
                           st.pin < 0 ? "(all open)"
