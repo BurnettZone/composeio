@@ -265,6 +265,23 @@ static esp_err_t nvs_set_state(nvs_handle_t h, const char* k, BindState st) {
     return nvs_set_u8(h, k, (uint8_t)st);
 }
 
+/* True when the store already holds, key for key, what store_record() would leave there: every key the mode writes has the
+ * value the record gives it, and `state` holds the record's state.  Nothing is erased, written or committed then (a repeated
+ * identical command, or a confirm or a revert of what the store already says).  The keys are the ones store_record() writes. */
+static bool str_key_equals(nvs_handle_t h, BindTier t, const char* field, const char* val) {
+    char k[16];
+    keyname(k, sizeof(k), t, field);
+    char cur[kBindUriMax];
+    size_t len = sizeof(cur);
+    return nvs_get_str(h, k, cur, &len) == ESP_OK && strcmp(cur, val ? val : "") == 0;
+}
+static bool num_key_equals(nvs_handle_t h, BindTier t, const char* field, uint32_t v) {
+    char k[16];
+    keyname(k, sizeof(k), t, field);
+    uint32_t cur = 0;
+    return nvs_get_u32(h, k, &cur) == ESP_OK && cur == v;
+}
+
 /* Load one tier's full record.  A tier with no `state` key is Empty. */
 static bool load_record(BindTier t, BindRecord* r) {
     memset(r, 0, sizeof(*r));
@@ -360,6 +377,23 @@ static bool store_record(BindTier t, const BindRecord* r, StoreMode mode) {
     }
     char k[16];
     keyname(k, sizeof(k), t, "state");
+    {   /* a store writes only a changed value: a record the store already holds is not erased, written or committed */
+        uint8_t cur_state = 0;
+        bool same = nvs_get_u8(h, k, &cur_state) == ESP_OK && cur_state == (uint8_t)r->state;
+        same = same && str_key_equals(h, t, "pname", r->prev.name) && str_key_equals(h, t, "pmqtt", r->prev.mqtt) &&
+               str_key_equals(h, t, "pstore", r->prev.store) && str_key_equals(h, t, "pdocs", r->prev.docs) &&
+               num_key_equals(h, t, "seq", r->seq) &&
+               num_key_equals(h, t, "reverts", r->reverts) && num_key_equals(h, t, "deny", r->deny) &&
+               num_key_equals(h, t, "tfp", r->tfp) && str_key_equals(h, t, "why", r->why);
+        if (same && !(mode == StoreMode::Revert && r->state == BindState::Empty))
+            same = str_key_equals(h, t, "name", r->cur.name) && str_key_equals(h, t, "mqtt", r->cur.mqtt) &&
+                   str_key_equals(h, t, "store", r->cur.store) && str_key_equals(h, t, "docs", r->cur.docs);
+        if (same) {
+            nvs_close(h);
+            ESP_LOGI(TAG, "binding record unchanged — nothing written");
+            return true;
+        }
+    }
     esp_err_t e = ESP_OK;
     bool dropped = false;   /* the old `state` key is gone: this store has changed the tier */
     if (mode == StoreMode::Revert) {

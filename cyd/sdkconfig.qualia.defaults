@@ -22,8 +22,8 @@ CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16384
 # ISR_IRAM_SAFE=y that refill faults -> Guru Meditation (Cache error) reboot
 # loop (David 2026-07-10).  =n is the documented config for a PSRAM-fb bounce
 # buffer; the tradeoff (ISR paused during flash ops) is covered by
-# the vsync restart (see RESTART_IN_VSYNC below) and is invisible on a steady
-# display.
+# the driver's per-frame reset of its bounce-buffer counter (see RESTART_IN_VSYNC
+# below) and is invisible on a steady display.
 CONFIG_LCD_RGB_ISR_IRAM_SAFE=n
 CONFIG_GDMA_CTRL_FUNC_IN_IRAM=y
 
