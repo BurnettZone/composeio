@@ -405,7 +405,7 @@ void QualiaCanvas::render_animated(DrawCallback draw_fn, void* user_data) {
     draw_fn(*this, user_data);
     _fb = _own_fb;
 
-    /* 3. Present by pointer swap (vsync-latched in the driver). */
+    /* 3. Present by pointer swap (the driver waits for the refill to take the new buffer). */
     if (_display->present_scanout(_scan_fb[back])) {
         _scan_front = back;
         _present_fb = _scan_fb[back];
