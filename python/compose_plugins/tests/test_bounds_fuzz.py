@@ -20,7 +20,9 @@ limit and over it, and the squat: emitters that hold an item and fall silent whi
 file red on each."""
 from __future__ import annotations
 
+import contextlib
 import copy
+import functools
 import gc
 import json
 import logging
@@ -958,6 +960,33 @@ def over_by_count(line: bytes) -> bool:
     return sum(line.count(one) for one in (b"[", b"{", b",", b":")) > WEIGHT_MAX
 
 
+@contextlib.contextmanager
+def settled_heap():
+    """What a full collection costs is what the process holds, and in this folder's run that is
+    the whole session: every test collected and every module of them imported (285,000 objects
+    at 5,100 tests: 25 ms a call). ``Held.now`` and ``decoded_memory`` collect before each
+    reading, about 1,600 times in one ``weight_run``, and test_bounds_faults.py makes that run
+    again for each fault of the weight: 41 of the 59 seconds of one fault, 568 seconds in all
+    (the first 1% of the CI log; 21 faults). The objects that are there when the run starts
+    are not what it measures (tracemalloc follows only what is made after it starts), so they
+    are set out of the collector's sight for the run (``gc.freeze``) and a collection costs what
+    the run itself holds (about 3 ms). They are back after it, also when an assertion ends it."""
+    gc.collect()
+    gc.freeze()
+    try:
+        yield
+    finally:
+        gc.unfreeze()
+
+
+def on_a_settled_heap(func):
+    @functools.wraps(func)
+    def run(*args, **kwargs):
+        with settled_heap():
+            return func(*args, **kwargs)
+    return run
+
+
 class Held:
     """What the host process holds above its start (``tracemalloc``), and the peak of one round."""
 
@@ -1237,6 +1266,9 @@ def weight_run(bench, phases=("fill", "hostile", "line", "shapes"), **plugin) ->
         f"{k} {v / MIB:.1f} MiB" for k, v in report.items()) + f"; refused {plugin_.heavy}"
         + (f"; most held by a message of a shape {worst:.2f} of the budget" if worst else ""))
     plugin_.stop()
+
+
+weight_run = on_a_settled_heap(weight_run)   # every caller, the faults of test_bounds_faults.py too
 
 
 def test_a_child_cannot_make_the_host_hold_more_than_the_budget_of_a_message_each(bench):  # noqa: F811
