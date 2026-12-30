@@ -301,15 +301,20 @@ static void relayFailsafeTask(void*) {
     }
 }
 
-static void startRelayFailsafe() {
+/* Create the mutex and the task the 5-minute rule needs.  true when none is
+ * needed (link_loss_off_s 0) or both exist; false when either could not be
+ * created.  applyConfig calls this BEFORE any relay pin is driven and restarts
+ * the chip on false, so a board never runs relays without the rule. */
+static bool startRelayFailsafe() {
     static bool started = false;
-    if (started || g_cfg.relay.link_loss_off_s <= 0) return;
+    if (started || g_cfg.relay.link_loss_off_s <= 0) return true;
     g_relay_mx = xSemaphoreCreateMutex();
-    if (!g_relay_mx) { Serial.println("relay: fail-safe mutex failed"); return; }
+    if (!g_relay_mx) { Serial.println("relay: fail-safe mutex failed"); return false; }
     started = xTaskCreate(relayFailsafeTask, "relay_failsafe", 4096, nullptr,
                           2, nullptr) == pdPASS;
     Serial.println(started ? "relay: fail-safe task running"
                            : "relay: fail-safe task failed to start");
+    return started;
 }
 
 /* --- DY-SV5F: write the "play track" UART frame -------------------------- */
@@ -632,6 +637,17 @@ static void applyConfig() {
      * THEN assert the default state.  configure() emits the safe baseline;
      * on_value(default) sequences to the default speed. */
     if (g_cfg.relay.present) {
+        /* The lock and the task first: where link_loss_off_s is above 0 no relay
+         * may close without the 5-minute rule behind it.  If either cannot be
+         * created, say so, wait a second and restart; no relay pin has been
+         * driven yet (they are inputs, or open). */
+        if (!startRelayFailsafe()) {
+            Serial.println("relay: the fail-safe task or its lock could not be "
+                           "created - no relay driven, restarting in 1 s");
+            delay(1000);
+            ESP.restart();
+        }
+        RelayLock lk(portMAX_DELAY);          /* configure and begin run under the lock */
         for (int p : g_cfg.relay.pins) {
             pinMode(p, OUTPUT);
             digitalWrite(p, g_cfg.relay.active_high ? LOW : HIGH);  /* open */
@@ -640,7 +656,6 @@ static void applyConfig() {
         g_relay.configure(&g_cfg.relay, millis());
         tapClient.watch(true);       /* read the retain bit of every incoming PUBLISH */
         g_relay.begin(millis());     /* open; the default is closed only with stored_speed_at_start: apply */
-        startRelayFailsafe();
     }
 
     /* S6 audio: the DY-SV5F UART (TX only) + optional BUSY input */
@@ -774,7 +789,12 @@ void loop() {
         static unsigned long lastTry = 0;
         if (wifiConnected && millis() - lastTry > 10000) {
             lastTry = millis();
-            if (fetchConfig()) { configReady = true; applyConfig(); }
+            if (fetchConfig()) {
+                configReady = true;
+                applyConfig();
+                /* a broker connection made before this config subscribed to none of its names: close it, so that reconnectMQTT subscribes to them and calls link_up as the first connect */
+                if (mqtt.connected()) mqtt.disconnect();
+            }
         }
     }
 
