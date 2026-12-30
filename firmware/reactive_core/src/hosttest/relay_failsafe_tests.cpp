@@ -43,18 +43,25 @@ const uint32_t SEC = 1000u;
 struct Bank {
     uint32_t now = 0;
     std::map<int, bool> closed;          /* pin -> closed now               */
+    std::map<int, bool> level;           /* pin -> last physical level       */
     std::map<int, uint32_t> opened_at;   /* pin -> time it last opened       */
     int dead_ms = 80;
+    bool active_high = true;
     int violations = 0;                  /* motor-rule breaches              */
     int closes = 0;                      /* make events                      */
+    int drives = 0;                      /* every drive of any pin           */
     uint32_t last_close_at = 0;
     int last_close_pin = -1;
 };
 
 Bank g;
+bool g_rig_ran = false;                  /* a rig has run since the program started */
 
-void sink(void*, int pin, bool level) {
-    if (level) {                         /* active-high: HIGH = closed       */
+void sink(void*, int pin, bool lvl) {
+    const bool is_closed = g.active_high ? lvl : !lvl;     /* polarity of the relay board */
+    g.level[pin] = lvl;
+    g.drives++;
+    if (is_closed) {
         for (const auto& kv : g.closed)
             if (kv.first != pin && kv.second) g.violations++;      /* two closed */
         for (const auto& kv : g.opened_at)
@@ -66,7 +73,7 @@ void sink(void*, int pin, bool level) {
     } else if (g.closed[pin] || !g.opened_at.count(pin)) {
         g.opened_at[pin] = g.now;
     }
-    g.closed[pin] = level;
+    g.closed[pin] = is_closed;
 }
 
 int closed_count() {
@@ -75,6 +82,12 @@ int closed_count() {
     return n;
 }
 bool pin_closed(int pin) { return g.closed.count(pin) && g.closed[pin]; }
+
+/* The motor rule is asserted for EVERY rig: when a rig starts again (the run
+ * before it is over) and when a rig ends.  A test cannot forget it. */
+void motor_rule(const char* when) {
+    FCHECK(g.violations == 0, when);
+}
 
 RelayActuatorSpec fan_spec() {
     RelayActuatorSpec s;
@@ -88,23 +101,37 @@ RelayActuatorSpec fan_spec() {
     return s;
 }
 
-/* A rig = spec + actuator + the clock.  start() is what setup() does. */
+/* A rig = spec + actuator + the clock.  start() is what setup() does.
+ * Time is stepped: run() ticks once 1 ms before a pending make is due and
+ * checks that nothing closed, then at the time asked, so a make that comes
+ * early, or never waits, or breaks at the millis() wrap, is seen. */
 struct Rig {
     RelayActuatorSpec spec;
     RelayActuator ra;
     uint32_t pass_t = 0;                 /* time of the last loop() pass     */
+    uint32_t armed_t = 0;                /* when the pending make was armed  */
+    bool started = false;
     Rig() : spec(fan_spec()) {}
+    ~Rig() { if (started) motor_rule("motor rule held at the end of a rig"); }
     void start(uint32_t t) {
+        if (g_rig_ran) motor_rule("motor rule held when a rig starts again");
+        g_rig_ran = true;
+        started = true;
         g = Bank();
         g.now = t;
+        g.dead_ms = spec.dead_time_ms;
+        g.active_high = spec.active_high;
         ra.set_sink(sink, nullptr);
         ra.configure(&spec, t);
         ra.begin(t);
+        armed_t = t;
         pass_t = t;
     }
     void at(uint32_t t) { g.now = t; }
     /* the shell's connect path, then the first pass of loop() */
     void connect(uint32_t t) { at(t); ra.link_up(t); ra.link_seen(t); pass_t = t; }
+    /* the same, in the shell's call order: link_up, link_seen, tick */
+    void connect_pass(uint32_t t) { connect(t); ra.tick(t); }
     /* loop() passes every 250 ms while the link is up, up to and including t */
     void up_until(uint32_t t) {
         while ((uint32_t)(t - pass_t) > 250) {
@@ -112,11 +139,37 @@ struct Rig {
         }
         pass_t = t; at(t); ra.link_seen(t);
     }
+    /* the link is down: only the fail-safe task runs, every 500 ms, from..to */
+    bool down(uint32_t from, uint32_t to) {
+        bool opened = false;
+        for (uint32_t x = from; (int32_t)(to - x) >= 0; x += 500) { at(x); opened = ra.link_check(x) || opened; }
+        return opened;
+    }
     /* a speed arrives (callback); a make that is due is fired by the next tick */
-    void speed(const char* v, uint32_t t) { at(t); ra.on_value(v, t); }
+    void speed(const char* v, uint32_t t) { arrive(v, t, ArrivalOrigin::Live); }
     /* a speed with the mark the client read on it (the shell's path) */
-    void arrive(const char* v, uint32_t t, ArrivalOrigin o) { at(t); ra.on_arrival(v, t, o); }
-    void run(uint32_t t) { at(t); ra.tick(t); }
+    void arrive(const char* v, uint32_t t, ArrivalOrigin o) {
+        at(t);
+        const int before = g.closes, drives = g.drives;
+        ra.on_arrival(v, t, o);
+        FCHECK(g.closes == before, "a speed never closes a relay by itself: the make waits for tick");
+        if (ra.sequencing() && g.drives != drives) armed_t = t;    /* a break re-arms the make */
+    }
+    void run(uint32_t t) {
+        if (ra.sequencing()) {
+            /* one tick just after the arming and one 1 ms before the due time */
+            const uint32_t stops[2] = {armed_t + 1u, armed_t + (uint32_t)spec.dead_time_ms - 1u};
+            for (uint32_t stop : stops) {
+                if ((int32_t)(stop - g.now) > 0 && (int32_t)(t - stop) > 0 &&
+                    (int32_t)(stop - armed_t) < spec.dead_time_ms) {
+                    const int before = g.closes;
+                    at(stop); ra.tick(stop);
+                    FCHECK(g.closes == before, "no make before its dead time is over");
+                }
+            }
+        }
+        at(t); ra.tick(t);
+    }
     /* a new speed, then enough time for the dead-time */
     void set(const char* v, uint32_t t) {
         up_until(t); speed(v, t); run(t + 100); pass_t = t + 100; ra.link_seen(pass_t);
@@ -493,6 +546,17 @@ static void test_break_before_make_paths() {
     const int before = g.closes;
     r.speed("turbo", 420 * SEC + 10);
     FCHECK(g.closes == before, "unknown speed in the window: withheld");
+    FCHECK(pin_closed(33) && closed_count() == 1 && strcmp(r.ra.current(), "low") == 0 && !r.ra.sequencing(),
+           "unknown speed in the window: nothing changes, the relay that was closed stays closed");
+    /* and with a make armed: an unknown speed leaves it armed and opens nothing */
+    r.up_until(430 * SEC);
+    r.speed("high", 430 * SEC);
+    FCHECK(r.ra.sequencing(), "a make is armed");
+    r.speed("turbo", 430 * SEC + 10);
+    FCHECK(r.ra.sequencing() && strcmp(r.ra.current(), "high") == 0 && closed_count() == 0,
+           "unknown speed with a make armed: the make stays, nothing else changes");
+    r.run(430 * SEC + 200);
+    FCHECK(pin_closed(26) && closed_count() == 1, "and the armed make then fires");
 }
 
 static void test_config_lowering() {
@@ -508,6 +572,14 @@ static void test_config_lowering() {
     FCHECK(c.relay.stored_speed_at_start == StoredSpeed::Open, "default stored_speed_at_start is open");
     FCHECK(c.relay.retained_settle_ms == 3000, "default retained_settle_ms is 3000");
     FCHECK(c.relay.stored_speed_at_return == StoredSpeed::Open, "default stored_speed_at_return is open");
+    FCHECK(c.relay.active_high, "default active_high is true");
+    FCHECK(c.relay.dead_time_ms == 80, "default dead_time_ms is 80");
+    text = std::string(base) + "  active_high: false\n  dead_time_ms: 120\n";
+    c = controller_config_parse(text.c_str(), text.size());
+    FCHECK(c.ok() && !c.relay.active_high && c.relay.dead_time_ms == 120, "active_high and dead_time_ms are read");
+    text = std::string(base) + "  active_high: true\n  dead_time_ms: 0\n";
+    c = controller_config_parse(text.c_str(), text.size());
+    FCHECK(c.ok() && c.relay.active_high && c.relay.dead_time_ms == 0, "active_high true and dead_time_ms 0 are read");
 
     text = std::string(base) + "  link_loss_off_s: 60\n  stored_speed_at_start: apply\n  retained_settle_ms: 1500\n";
     c = controller_config_parse(text.c_str(), text.size());
@@ -989,9 +1061,192 @@ static void test_wire_to_relay() {
     FCHECK(pin_closed(33), "wire: a live copy afterwards closes");
 }
 
+/* --- a make that is armed when the link drops -------------------------- */
+
+/* The shell's pass, in its own order (controller_main.cpp loop()): link_up when
+ * the broker connects, link_seen, then tick. */
+static void shell_pass(Rig& r, uint32_t t) { r.at(t); r.ra.link_seen(t); r.ra.tick(t); }
+static void shell_passes(Rig& r, uint32_t from, uint32_t to, uint32_t step) {
+    for (uint32_t x = from; (int32_t)(to - x) >= 0; x += step) shell_pass(r, x);
+    r.pass_t = to;
+}
+
+/* A live 'high' arrives, the link drops 40 ms later (dead time 80 ms): the make
+ * is armed and tick is not called while the link is down.  The link returns.
+ * The relay must not close at the reconnect: it is not a new speed.  Both
+ * return keys; the broker holds nothing, an off, or the same high. */
+static void test_pending_make_at_reconnect() {
+    for (int key = 0; key < 2; key++) {
+        for (int k = 0; k < 4; k++) {
+            Rig r;
+            if (k == 3) r.spec.link_loss_off_s = 0;
+            r.spec.stored_speed_at_return = key ? StoredSpeed::Apply : StoredSpeed::Open;
+            r.start(0); r.connect_pass(10 * SEC);
+            shell_passes(r, 10 * SEC, 20 * SEC, 10);
+            r.speed("high", 20 * SEC + 10);
+            shell_passes(r, 20 * SEC + 20, 20 * SEC + 50, 10);
+            FCHECK(r.ra.sequencing() && closed_count() == 0, "a make is armed when the link drops");
+            const uint32_t back = (k == 3) ? 36000000u : 260 * SEC;
+            if (k < 3) r.down(20 * SEC + 550, back);
+            r.connect_pass(back);                      /* link_up, link_seen, tick */
+            FCHECK(closed_count() == 0 && !r.ra.sequencing(),
+                   "S1: the first pass after the reconnect closes nothing and arms no make");
+            if (k == 1) { r.arrive("off", back + 30, ArrivalOrigin::Stored); r.run(back + 100); }
+            const int closes_before_copy = g.closes;
+            if (k == 2) { r.arrive("high", back + 30, ArrivalOrigin::Stored); r.run(back + 200); }
+            shell_passes(r, back + 250, back + 20 * SEC, 250);
+            if (k == 2 && key == 1) {
+                FCHECK(pin_closed(26) && closed_count() == 1 && g.closes == closes_before_copy + 1,
+                       "S3, apply: the stored high after the reconnect is applied, one make");
+            } else {
+                FCHECK(closed_count() == 0 && g.closes == closes_before_copy,
+                       "S1 to S4: twenty seconds later every relay is still open");
+                /* the same speed sent live after the reconnect is a new speed: it closes its relay */
+                r.up_until(back + 21 * SEC);
+                r.speed("high", back + 21 * SEC); r.run(back + 21 * SEC + 200);
+                FCHECK(pin_closed(26) && closed_count() == 1, "the same speed sent live after the reconnect closes its relay");
+            }
+        }
+        /* S5: away 301 s: the 5-minute rule has opened them and cancelled the make */
+        Rig e;
+        e.spec.stored_speed_at_return = key ? StoredSpeed::Apply : StoredSpeed::Open;
+        e.start(0); e.connect_pass(10 * SEC); shell_passes(e, 10 * SEC, 20 * SEC, 10);
+        e.speed("high", 20 * SEC + 10); shell_passes(e, 20 * SEC + 20, 20 * SEC + 50, 10);
+        FCHECK(e.down(20 * SEC + 550, 321500), "S5: the 5-minute rule opens the relays");
+        e.connect_pass(321500); shell_passes(e, 321750, 330 * SEC, 250);
+        FCHECK(closed_count() == 0, "S5: away 301 s: nothing closes at the return");
+    }
+}
+
+/* The first connect after a start is not a reconnect: an armed make there is
+ * the configured default (stored_speed_at_start: apply) and still closes. */
+static void test_armed_default_at_the_first_connect() {
+    Rig r; r.spec.stored_speed_at_start = StoredSpeed::Apply; r.spec.default_value = "medium";
+    r.start(100);
+    FCHECK(r.ra.sequencing(), "the default is armed at the start");
+    r.connect(150);                                    /* the connect lands inside the dead time */
+    FCHECK(r.ra.sequencing(), "the first connect leaves the armed default alone");
+    r.run(500);
+    FCHECK(pin_closed(25) && closed_count() == 1, "the armed default closes after the first connect");
+    /* the second connect is a reconnect: a make armed then is cancelled */
+    r.up_until(10 * SEC);
+    r.speed("low", 10 * SEC);
+    r.connect(10 * SEC + 20);
+    FCHECK(!r.ra.sequencing(), "a make armed at a later connect is cancelled");
+    r.run(10 * SEC + 300);
+    FCHECK(closed_count() == 0, "and every relay is open");
+}
+
+/* A different stored speed while a make is armed: it opens every relay and the
+ * armed make never fires.  An equal one changes nothing. */
+static void test_different_stored_speed_while_a_make_is_armed() {
+    Rig r; r.start(0); r.connect(1 * SEC); r.up_until(10 * SEC);
+    r.speed("high", 10 * SEC);
+    FCHECK(r.ra.sequencing(), "a make is armed");
+    r.arrive("high", 10 * SEC + 5, ArrivalOrigin::Stored);
+    FCHECK(r.ra.sequencing(), "an equal stored speed: the armed make stays");
+    r.run(10 * SEC + 150);
+    FCHECK(pin_closed(26) && closed_count() == 1, "and fires");
+    r.up_until(20 * SEC);
+    r.speed("low", 20 * SEC);
+    FCHECK(r.ra.sequencing(), "a make is armed (low)");
+    r.arrive("medium", 20 * SEC + 5, ArrivalOrigin::Stored);
+    FCHECK(!r.ra.sequencing(), "a different stored speed cancels the armed make");
+    r.run(20 * SEC + 300);
+    FCHECK(closed_count() == 0, "A27: the old speed does not close; every relay is open");
+}
+
+/* --- the dead time, seen by stepping through it ------------------------- */
+
+static void test_dead_time_other_than_80() {
+    Rig r; r.spec.dead_time_ms = 200; r.start(0); r.connect(1 * SEC); r.up_until(10 * SEC);
+    r.speed("low", 10 * SEC);
+    r.run(10 * SEC + 150);
+    FCHECK(closed_count() == 0, "dead time 200: nothing at 150 ms");
+    r.run(10 * SEC + 199);
+    FCHECK(closed_count() == 0, "dead time 200: nothing at 199 ms");
+    r.run(10 * SEC + 200);
+    FCHECK(pin_closed(33) && closed_count() == 1, "dead time 200: the make fires at 200 ms");
+    r.up_until(20 * SEC);
+    r.speed("high", 20 * SEC); r.run(20 * SEC + 500);
+    FCHECK(pin_closed(26) && closed_count() == 1, "dead time 200: a change goes through break and make");
+    /* dead time 0: the make is still left to the tick, never made in the call */
+    Rig z; z.spec.dead_time_ms = 0; z.start(0); z.connect(1 * SEC); z.up_until(10 * SEC);
+    z.speed("low", 10 * SEC);
+    FCHECK(closed_count() == 0 && z.ra.sequencing(), "dead time 0: the call arms the make, it does not close");
+    z.run(10 * SEC);
+    FCHECK(pin_closed(33) && closed_count() == 1, "dead time 0: the next tick closes");
+}
+
+static void test_dead_time_across_the_wrap() {
+    /* armed 20 ms before millis() wraps: the make is due 60 ms after the wrap */
+    const uint32_t arm = 0xFFFFFFFFu - 20 * 1u;
+    Rig r; r.start(arm - 20 * SEC); r.connect(arm - 15 * SEC); r.up_until(arm - 5 * SEC);
+    r.set("low", arm - 5 * SEC);
+    FCHECK(pin_closed(33), "wrap: running at low");
+    r.up_until(arm - 1000);
+    r.speed("high", arm);
+    FCHECK(r.ra.sequencing() && !pin_closed(33), "wrap: the break is done, the make waits");
+    r.run(arm + 300);                                  /* steps: arm + 1, arm + 79 (past the wrap), arm + 300 */
+    FCHECK(pin_closed(26) && closed_count() == 1, "wrap: the make fires after the dead time, across the wrap");
+}
+
+/* --- the settle window does not open again when millis() goes round ----- */
+
+static void test_settle_window_stays_shut_after_the_wrap() {
+    /* one connection for 49.7 days: the window ran out at 3 s and link_seen has
+     * been called on every pass since; millis() has now gone once round and
+     * (now - settle_from) is below the settle time again.  A live speed is new. */
+    Rig r; r.start(0); r.connect(10 * SEC);
+    uint32_t t = 10 * SEC;
+    for (uint64_t x = 10 * SEC; x < 10 * SEC + 4294967296ull + 1000ull; x += 500) {
+        t = (uint32_t)x; r.at(t); r.ra.link_seen(t);
+        if (x == 10 * SEC + 4000) FCHECK(!r.ra.settling(t), "the window has run out 4 s after the connect");
+    }
+    FCHECK(!r.ra.settling(t), "49.7 days on, the settle window is not open again");
+    r.speed("low", t); r.run(t + 200);
+    FCHECK(pin_closed(33) && closed_count() == 1, "a live speed after 49.7 days on one connection closes its relay");
+    /* the stall rule inside an open window is as before */
+    Rig s; s.start(0);
+    s.at(10 * SEC); s.ra.link_up(10 * SEC);
+    s.at(11 * SEC); s.ra.link_seen(11 * SEC);
+    s.at(19 * SEC); s.ra.link_seen(19 * SEC);              /* 8 s stall inside the window: it restarts */
+    FCHECK(s.ra.settling(19 * SEC + 2900) && !s.ra.settling(19 * SEC + 3000), "a stall inside an open window restarts it");
+    /* a window that has run out stays out across a stall */
+    for (uint32_t x = 19 * SEC + 500; x <= 25 * SEC; x += 500) { s.at(x); s.ra.link_seen(x); }
+    s.at(40 * SEC); s.ra.link_seen(40 * SEC);
+    FCHECK(!s.ra.settling(40 * SEC + 10), "a stall after the window does not reopen it");
+}
+
+/* --- polarity ----------------------------------------------------------- */
+
+static void test_active_low() {
+    Rig r; r.spec.active_high = false;
+    r.start(0);
+    bool all_high = true;
+    for (int p : r.spec.pins) all_high = all_high && g.level.count(p) && g.level[p];
+    FCHECK(closed_count() == 0 && all_high, "active-low: every pin is driven HIGH at the start (open)");
+    r.connect(1 * SEC);
+    r.set("medium", 10 * SEC);
+    FCHECK(pin_closed(25) && closed_count() == 1 && g.level[25] == false, "active-low: the target pin is driven LOW (closed)");
+    r.set("high", 11 * SEC);
+    FCHECK(pin_closed(26) && closed_count() == 1 && g.level[26] == false && g.level[25] == true,
+           "active-low: a change opens the old pin (HIGH) and closes the new one (LOW)");
+    r.set("off", 12 * SEC);
+    bool again_high = true;
+    for (int p : r.spec.pins) again_high = again_high && g.level[p];
+    FCHECK(closed_count() == 0 && again_high, "active-low: off drives every pin HIGH");
+    /* the 5-minute rule opens at the right level too */
+    r.set("low", 13 * SEC);
+    r.ra.link_seen(14 * SEC);
+    FCHECK(r.ra.link_check(14 * SEC + 300 * SEC) && closed_count() == 0 && g.level[33] == true,
+           "active-low: the 5-minute rule drives HIGH");
+}
+
 int relay_failsafe_tests(int* out_checks) {
     fs_checks = 0;
     fs_fail = 0;
+    g_rig_ran = false;
     test_start_open();
     test_start_default_not_closed();
     test_old_behaviour_when_rules_off();
@@ -1020,6 +1275,13 @@ int relay_failsafe_tests(int* out_checks) {
     test_hepa_c_two_minutes_lost();
     test_hepa_d_six_minutes_lost();
     test_hepa_e_unreadable_mark_after_restart();
+    test_pending_make_at_reconnect();
+    test_armed_default_at_the_first_connect();
+    test_different_stored_speed_while_a_make_is_armed();
+    test_dead_time_other_than_80();
+    test_dead_time_across_the_wrap();
+    test_active_low();
+    test_settle_window_stays_shut_after_the_wrap();
     if (out_checks) *out_checks = fs_checks;
     return fs_fail;
 }

@@ -83,6 +83,13 @@ void RelayActuator::link_up(uint32_t now_ms) {
     if (!_spec) return;
     _connects++;
     _last_link = now_ms;
+    /* A make that was armed when the link dropped is not a new speed at the
+     * return: tick() did not run while the link was down, so it would fire at
+     * the first pass after the reconnect.  Cancel it and open every relay
+     * (current becomes the open state, so the same speed sent again as new
+     * closes its relay).  Not at the first connect: with stored_speed_at_start:
+     * apply the armed make there is the configured default. */
+    if (_connects > 1 && _armed) _open_all();
     /* which connects hand over a stored copy that must not close a relay:
      * the first after a start follows stored_speed_at_start, every later one
      * follows stored_speed_at_return.  `open` filters (and holds the second
@@ -96,14 +103,19 @@ void RelayActuator::link_up(uint32_t now_ms) {
 
 void RelayActuator::link_seen(uint32_t now_ms) {
     if (!_spec) return;
-    /* a stall restarts a window that was still open at the previous pass, so
-     * that a stored speed waiting in the socket is not read as new when the
-     * loop was stuck; a window that had already run out stays shut. */
-    const bool window_was_open =
-        _settling && (uint32_t)(_last_link - _settle_from) <
-                         (uint32_t)_spec->retained_settle_ms;
-    if (window_was_open && (uint32_t)(now_ms - _last_link) > kStallMs)
-        _settle_from = now_ms;
+    if (_settling) {
+        /* a stall restarts a window that was still open at the previous pass, so
+         * that a stored speed waiting in the socket is not read as new when the
+         * loop was stuck.  A window that has run out is over for good: it is
+         * ended here, so that (now - settle_from) coming round again after
+         * 49.7 days on one connection cannot open it. */
+        const bool window_was_open =
+            (uint32_t)(_last_link - _settle_from) < (uint32_t)_spec->retained_settle_ms;
+        if (window_was_open && (uint32_t)(now_ms - _last_link) > kStallMs)
+            _settle_from = now_ms;
+        else if ((uint32_t)(now_ms - _settle_from) >= (uint32_t)_spec->retained_settle_ms)
+            _settling = false;
+    }
     _last_link = now_ms;
     _expired = false;
 }

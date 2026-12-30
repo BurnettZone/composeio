@@ -107,10 +107,19 @@ public:
      *             broker that hands a copy over as if it were live).
      *             With stored_speed_at_return: apply, a later connect asks for
      *             nothing to be kept out: the stored speed is applied.
+     *             At every connect after the first, a make that is still armed
+     *             (tick did not run while the link was down) is cancelled and
+     *             every relay is opened, for both keys: a speed that arrived
+     *             before the link dropped is not a new speed at the return, and
+     *             the same speed sent again as new closes its relay.  Not at the
+     *             first connect: with stored_speed_at_start: apply the armed
+     *             make there is the configured default.
      * link_seen : the connection was seen up (call on every pass of loop()).
      *             A pass more than kStallMs after the last one restarts the
      *             settle window, so a stall inside the window cannot turn a
-     *             stored speed into a new one.
+     *             stored speed into a new one.  Once the window has run out
+     *             this call ends it for good, so that millis() going round
+     *             after 49.7 days on one connection cannot open it again.
      * link_check: call from a task that does not wait on the network.  When
      *             link_loss_off_s seconds have passed since the last
      *             link_seen/link_up every owned relay is opened and no make is
