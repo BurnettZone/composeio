@@ -4,7 +4,7 @@
  *
  * Renders the `dradis/contacts` bus namespace (a JSON array of contact
  * objects) onto the round scope: each contact's (bearing, range) is
- * projected to a screen pixel and its type icon (a BMP32 fetched ONCE
+ * projected to a screen pixel and its type icon (a BMP32 fetched once
  * per type from bus://assets/icons/dradis/<type>.bmp and decoded via
  * the Canvas contract's decode_image) is blitted centered there.
  *
@@ -61,8 +61,8 @@
  * navigation terrain, not tracked targets.  Icons come from
  * bus://assets/icons/stellar/<type>.bmp (192x192 BMP32, ~147 KB — the
  * device-fit downscale; fits the 160 KB fetch cap), fetched+decoded
- * ONCE per type into a SEPARATE cache (main-loop context, never
- * draw()).  A missing/undecodable stellar icon warns once and that
+ * once per type into a SEPARATE cache, with the same rules as the
+ * ship pictures (main-loop context, never draw()).  A missing/undecodable stellar icon warns once and that
  * body is SKIPPED (no dot fallback — terrain either reads or stays
  * out of the picture); everything else is unaffected.  Default body
  * size 120 px (bigger than a ship's 72) — a planet reads as a disc.
@@ -94,13 +94,28 @@
 #include "widget.h"
 #include <cstdint>
 
+#if __has_include("sdkconfig.h")
+#include "sdkconfig.h"
+#endif
+
 class DradisContactsWidget : public Widget {
 public:
     static constexpr int kMaxContacts = 16;
-    static constexpr int kMaxIconTypes = 8;
     static constexpr int kMaxBodies = 12;
-    static constexpr int kMaxBodyIconTypes = 6;   /* 192x192 RGBA decodes
-                                                     (~147 KB PSRAM each) */
+#if defined(CONFIG_SPIRAM)
+    /* A board with PSRAM keeps a place for every picture the game can
+     * send today (13 ship types, 12 body types) and a spare for
+     * contacts: 16 x 48 KiB + 12 x 108 KiB of decoded pixels, about
+     * 2 MiB of the 8 MiB.  (A 128x128 ship picture decodes to 49,152
+     * bytes, a 192x192 body picture to 110,592.) */
+    static constexpr int kMaxIconTypes = 16;
+    static constexpr int kMaxBodyIconTypes = 12;
+#else
+    /* No PSRAM: the old size.  A full table makes room (see icon_warm)
+     * instead of leaving a type without its picture for good. */
+    static constexpr int kMaxIconTypes = 8;
+    static constexpr int kMaxBodyIconTypes = 6;
+#endif
 
     DradisContactsWidget(const char* id, Canvas* canvas);
 
@@ -119,9 +134,10 @@ public:
     void set_hud(bool on) { _hud = on; }
 
     /* -- reactive attribute setters (apply_binding_value) ------------ */
-    /** `source:` — the JSON contact array (parsed here; icons for new
-     * types are fetched+decoded here too, once per type — main-loop
-     * context, never draw()).  Projection + heading derivation also
+    /** `source:` — the JSON contact array (parsed here; the picture of
+     * a type not held yet is fetched+decoded here too, at most one per
+     * call, and a full table drops the type that has been off the scope
+     * longest to make room — main-loop context, never draw()).  Projection + heading derivation also
      * happen here, once per update — draw() only reads. */
     void set_source(const char* json);
     /** `bodies:` — the stellar-bodies JSON array (dradis/bodies).
@@ -176,6 +192,9 @@ private:
         char type[32];
         ImageHandle handle;   /* nullptr when fetch/decode failed */
         bool failed;
+        uint32_t seen;        /* update number that last listed this type */
+        int64_t retry_ms;     /* failed: not tried again before this time */
+        uint32_t backoff_ms;  /* failed: wait after the next failure */
     };
 
     /* Shared fetch+decode+cache path (one HTTP fetch per type, keyed
@@ -184,7 +203,10 @@ private:
     static ImageHandle icon_lookup(const Icon* icons, int count,
                                    const char* type);
     void icon_warm(Icon* icons, int& count, int cap, const char* dir,
-                   const char* type, bool& warned_full);
+                   const char* type, bool& warned_full, uint32_t epoch,
+                   bool& may_load);
+    static void icon_mark(Icon* icons, int count, const char* type,
+                          uint32_t epoch);
     void indicator_warm();
     float project_radius(float range_ls) const;
     void draw_rings(Canvas& canvas) const;
@@ -211,6 +233,8 @@ private:
     Icon _body_icons[kMaxBodyIconTypes];   /* stellar/ cache (separate:
                                               different asset dir) */
     int _body_icon_count = 0;
+    uint32_t _icon_epoch = 0;        /* counts set_source calls */
+    uint32_t _body_icon_epoch = 0;   /* counts set_bodies calls */
 
     ImageHandle _indicator = nullptr;   /* directional_indicator.bmp */
     bool _indicator_tried = false;      /* fetch attempted (warn-once) */
