@@ -17,7 +17,7 @@ from composebus.bus import ComposeIOBus
 from compose_plugins.reqhost import RequestHost
 from compose_plugins.requests import to_ms, utc_now, utc_text
 
-from reqrep_helpers import LONG, VERB, TOwner
+from reqrep_helpers import LONG, VERB, Clock, TOwner, inside_hold
 from wave2_helpers import wait_for
 
 
@@ -77,7 +77,7 @@ class Rig:
     def check(self, errors, after=True):
         assert self.closed.wait(15), "close() on the dispatch thread never returned"
         assert wait_for(lambda: not self.host._thread.is_alive(), 10), "dispatch thread lives"
-        assert self.took[0] < 1.0, self.took
+        inside_hold(self.took[0], 5.0, "close() on the dispatch thread")   # it never joins: 5 s is the join it avoids
         assert wait_for(lambda: all(f.done() for f in self.futs.values()), 5), \
             {k: f.done() for k, f in self.futs.items()}
         assert all(n == 1 for n in self.ends.values()) and len(self.ends) == len(self.futs), self.ends
@@ -305,18 +305,21 @@ def test_an_answer_already_queued_when_close_comes(where, errors):
 # ---- re-entrancy through may_ask (inline hand-off inside a decision) ------------------------- #
 def test_may_ask_hook_that_asks_with_the_same_request_id(errors):
     r = Rig()
+    clock = r.host.wall = Clock()
     done = []
 
     def hook():
         if not done:
             done.append(1)
             r.futs["inner"] = r.host.request("harness:a", VERB, {}, request_id="same",
-                                             deadline=to_ms(utc_now() + timedelta(seconds=1)))
+                                             deadline=to_ms(clock() + timedelta(seconds=1)))
         return True
     r.hooks[(2, "harness:a")] = hook
     r.futs["outer"] = r.host.request("harness:a", VERB, {}, request_id="same",
-                                     deadline=to_ms(utc_now() + timedelta(seconds=1)))
-    time.sleep(2.0)
+                                     deadline=to_ms(clock() + timedelta(seconds=1)))
+    r.host._call(lambda: None)              # both decided: the hook asked inside the outer one's decision
+    clock.step(2.0)                         # both deadlines fall (the host's clock is the test's)
+    r.host._call(r.host._expire_due)
     states = {k: (f.done(), f.done() and f.result().outcome) for k, f in r.futs.items()}
     load = r.host.owner_load(VERB)
     r.owner.release.set()

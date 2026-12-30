@@ -55,8 +55,7 @@ def test_slow_hook_delays_the_end_of_a_crashed_childs_request(tmp_path):
     assert entered.wait(30)
     os.kill(run.pid, signal.SIGKILL)
     assert wait_for(lambda: desk.pm.status("owner").startswith("failed"), 20)
-    time.sleep(3)
-    done = f.done()
+    done = wait_for(f.done, LIVENESS_S)         # ended while the hook is still held (go is set below)
     end = f.result(5) if done else None
     go.set(); other.join(20)
     r = f.result(40)
@@ -83,7 +82,7 @@ def test_delayed_failed_ends_a_request_of_the_recovered_run(tmp_path):
     assert entered.wait(30)
     def step(v):
         say[0] = v
-        x = threading.Thread(target=run.tick, daemon=True); x.start(); x.join(3)
+        x = threading.Thread(target=run.tick, daemon=True); x.start(); x.join(LIVENESS_S)
     step("boom"); step(None)
     status = desk.pm.status("owner")
     f = desk.request("p", deadline=desk.pm.wall() + timedelta(seconds=300))
@@ -107,11 +106,11 @@ def test_older_probe_taken_after_a_newer_one(tmp_path):
             raise RuntimeError("old answer")
         return "newer"
     run.instance.health_reason = hr
-    run._stop.set(); time.sleep(run.poll_s + .2)
+    quiet_probes(run)
     first[0] = True; entered.clear()
     t = threading.Thread(target=run.tick, daemon=True); t.start()
     assert entered.wait(10)
-    x = threading.Thread(target=run.tick, daemon=True); x.start(); x.join(3)
+    x = threading.Thread(target=run.tick, daemon=True); x.start(); x.join(LIVENESS_S)
     go.set(); t.join(20); x.join(20)
     print(f"\ntwo probes: newer finished first; status {desk.pm.status('owner')[:60]}")
     st = desk.pm.status("owner")

@@ -4,9 +4,10 @@ meaning for ordinary lines. So with the writer held:
 owed; (2) many owed endings and no ordinary line: an EVENT still enters; (3) a reading child with
 many owed endings is never stuck for their COUNT."""
 import socket
-import time
 
 from compose_plugins.runner import _Writer
+from reqrep_helpers import LIVENESS_S
+from wave2_helpers import wait_for
 
 
 def held_writer(limit, byte_limit=10_000_000):
@@ -16,7 +17,7 @@ def held_writer(limit, byte_limit=10_000_000):
     w.byte_limit = byte_limit
     w.start()
     assert w.put(None, b"H" * 400_000 + b"\n")             # the writer is held writing this
-    time.sleep(0.2)
+    assert wait_for(lambda: not w._waits, LIVENESS_S)       # ... once it has taken it off the queue
     return a, b, w
 
 

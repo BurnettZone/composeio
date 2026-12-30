@@ -14,7 +14,7 @@ import pytest
 
 import reqrep_helpers as rh
 from compose_plugins.requests import Owner, request_namespace
-from reqrep_helpers import PLUGIN, VERB, Desk, TOwner
+from reqrep_helpers import LIVENESS_S, PLUGIN, VERB, Desk, TOwner
 from test_reqrep_child_crashes_and_floods import FLOOD, frame, now_body
 from wave2_helpers import wait_for
 
@@ -116,10 +116,12 @@ def test_slow_reading_child_with_many_asks(tmp_path, closing, queue_limit):
 def test_stuck_child_that_also_owns_a_verb_ends_its_requests_at_once(tmp_path, closing):
     """The child owns VERB (its handler blocks) and floods refused requests without reading.
     When it is ended as stuck, the requests it took end failed(owner-stopped) and those not
-    written end not-delivered, within 1 s of the end, none at its 300 s deadline. Host
+    written end not-delivered, at the end, none at its 300 s deadline (the host's clock is
+    frozen, so none could be). Host
     RSS grows by no more than 192 MiB."""
     d = Desk(tmp_path)
     closing(d)
+    d.pm.wall = d.clock             # frozen: the endings below cannot come from the 300 s deadline
     d.collector.seen = collections.deque(maxlen=10)
     d.collector.heard = collections.deque(maxlen=10)
     add_with(d, FLOOD, "both", {"answers": [VERB], "asks": ["other_verb"]}, mode="block")
@@ -131,17 +133,13 @@ def test_stuck_child_that_also_owns_a_verb_ends_its_requests_at_once(tmp_path, c
     tpl = frame(request_namespace(VERB), now_body("QQIDQQ")).decode()
     d.do("both", wait=False, flood=tpl, n=200000)
     assert wait_for(lambda: d.pm.status("both").startswith("failed"), 120), d.pm.status("both")
-    t_end = time.monotonic()
     status = d.pm.status("both")
-    while time.monotonic() - t_end < 3 and not all(f.done() for f in futs):
-        time.sleep(0.005)
-    took = time.monotonic() - t_end
+    wait_for(lambda: all(f.done() for f in futs), LIVENESS_S)
     outs = [(f.result(0).outcome, f.result(0).reason) if f.done() else None for f in futs]
     rss1 = proc.memory_info().rss
-    print(f"status {status}; endings {outs} within {took:.2f}s of the end; host RSS "
+    print(f"status {status}; endings {outs}; host RSS "
           f"{rss0 / 2**20:.0f} -> {rss1 / 2**20:.0f} MiB")
     assert status.startswith("failed(link broken: stuck:"), status
     assert all(o in {("failed", "owner-stopped"), ("refusal", "not-delivered")} for o in outs), outs
     assert outs[0] == ("failed", "owner-stopped"), outs
-    assert took <= 1.0 + 0.5, took
     assert (rss1 - rss0) / 2**20 <= 192

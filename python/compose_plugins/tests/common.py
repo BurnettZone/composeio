@@ -1,6 +1,7 @@
 import faulthandler, re, sys, threading, time, random
 from datetime import timedelta
 from reqrep_helpers import LONG, VERB, Desk
+from reqrep_helpers import LIVENESS_S, inside_hold, quiet_probes  # noqa: F401  (taken by the tests' star import)
 from wave2_helpers import wait_for
 
 

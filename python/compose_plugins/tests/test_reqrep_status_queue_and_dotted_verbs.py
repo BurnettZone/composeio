@@ -33,7 +33,7 @@ from compose_plugins.requests import (
     request_namespace,
     verb_of,
 )
-from reqrep_helpers import LONG, Desk
+from reqrep_helpers import LONG, Desk, quiet_probes
 from reqrep_helpers import VERB as DEFAULT_VERB
 from wave2_helpers import told, wait_for
 
@@ -48,8 +48,7 @@ def _desk(tmp_path, level="inprocess", mode="silent"):
 
 def _alone(run):
     """Only the test's ticks probe ``run`` (its own poll loop is ended)."""
-    run._stop.set()
-    time.sleep(run.poll_s + .3)
+    quiet_probes(run)
 
 
 def _quick_bound(monkeypatch, seconds):
@@ -128,14 +127,14 @@ def test_a_status_a_start_waits_on_is_never_coalesced_or_dropped(caplog):
 
 def test_a_drop_is_logged_the_first_time_then_at_most_once_in_the_period_with_the_total(
         monkeypatch, caplog):
-    monkeypatch.setattr(R, "DROP_LOG_S", 0.3)
+    monkeypatch.setattr(R, "DROP_LOG_S", 2.0)       # a burst takes milliseconds: 2 s is far outside it
     held = Held()
     after = []
     for burst in range(2):
         for n in range(R.STATUS_QUEUE_MAX + 20):
             held.teller.put("running" if n % 2 else f"degraded({n})")
         after.append(held.teller.dropped)
-        time.sleep(.4)
+        time.sleep(2.2)                              # past the period: a load can only add to it
     held.drain()
     lines = [r.getMessage() for r in caplog.records if "dropped" in r.getMessage()]
     print("\n" + "\n".join(lines))

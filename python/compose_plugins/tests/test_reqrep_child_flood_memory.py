@@ -19,7 +19,7 @@ from compose_plugins.requests import request_namespace
 from compose_plugins.runner import _Writer
 
 import reqrep_helpers as rh
-from reqrep_helpers import Desk, TOwner, VERB
+from reqrep_helpers import LIVENESS_S, Desk, TOwner, VERB
 from test_reqrep_child_crashes_and_floods import FLOOD, frame, now_body
 from wave2_helpers import wait_for
 
@@ -134,7 +134,7 @@ def test_reading_a_one_big_ending_behind_waiting_states_is_delivered():
     a, b, w, broken = _pair(16384)
     w.start()
     assert w.put(None, b"E" * 300000 + b"\n")            # 0.6 lets one line into an empty queue
-    time.sleep(0.2)                                         # the writer is held writing it
+    assert wait_for(lambda: not w._waits, LIVENESS_S)       # the writer is held writing it
     for i in range(3):                                      # 0.6 STATEs wait behind it
         w.put(f"s/{i}", b'{"S":"' + b"s" * 200 + b'"}\n')
     waiting_before = (w._bytes, list(w._owed))
@@ -154,7 +154,7 @@ def test_reading_a_one_big_ending_behind_waiting_states_is_delivered():
     a, b, w, broken = _pair(16384)
     w.start()
     assert w.put(None, b"E" * 300000 + b"\n")
-    time.sleep(0.2)                                         # the writer is held writing it
+    assert wait_for(lambda: not w._waits, LIVENESS_S)       # the writer is held writing it
     w.put_command(b"B" * 40000 + b"\n", None, True)       # owed, waits
     assert w._stuck is None
     w.put_command(b"C" * 200 + b"\n", None, True)         # a second owed: past queue_bytes
@@ -172,7 +172,7 @@ def test_one_link_can_hold_states_at_twice_queue_bytes_plus_owed_endings_at_queu
     a, b, w, broken = _pair(100_000)
     w.start()
     assert w.put(None, b"E" * 600000 + b"\n")
-    time.sleep(0.2)                                         # the writer is held writing it
+    assert wait_for(lambda: not w._waits, LIVENESS_S)       # the writer is held writing it
     i = 0
     while w._bytes < 2 * w.byte_limit - 300 and i < 10_000:
         w.put(f"s/{i}", b'{"S":"' + b"s" * 200 + b'"}\n')

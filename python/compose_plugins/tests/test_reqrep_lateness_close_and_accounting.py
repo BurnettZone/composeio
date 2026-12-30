@@ -21,7 +21,8 @@ from composebus.bus import ComposeIOBus
 from compose_plugins.reqhost import RequestHost
 from compose_plugins.requests import Owner, to_ms, utc_now
 from compose_plugins.runner import _Writer
-from reqrep_helpers import SCALE
+from reqrep_helpers import LIVENESS_S, SCALE, Clock, TOwner, Trials, inside_hold
+from wave2_helpers import wait_for
 
 VERB = "decision_file"
 ENDINGS = {("answer", None), ("refusal", "not-delivered"), ("refusal", "busy"),
@@ -137,7 +138,8 @@ def test_answer_that_arrives_before_d_but_is_decided_after_d_is_an_answer(errors
             rows.append((offset, d, window, (out.outcome, out.reason)))
     finally:
         host.close()
-    wrong, ambiguous, table = [], 0, Counter()
+    trials = Trials("busy-dispatch trials", floor=len(rows) // 2)
+    wrong, table = [], Counter()
     for offset, d, window, got in rows:
         assert window is not None, (offset, got)
         t0, t1 = window
@@ -146,14 +148,16 @@ def test_answer_that_arrives_before_d_but_is_decided_after_d_is_an_answer(errors
         elif t0 > d:
             want = ("timeout", "taken")
         else:
-            ambiguous += 1
+            trials.count(False)
             continue
+        trials.count(True)
         table[(offset, got == want)] += 1
         if got != want:
             wrong.append((offset, (t0 - d).total_seconds() * 1e3, (t1 - d).total_seconds() * 1e3,
                           got))
-    print(f"busy-dispatch trials: {len(rows)}, ambiguous {ambiguous}, by (offset ms, right): "
+    print(f"busy-dispatch trials: {len(rows)}, ambiguous {trials.ambiguous}, by (offset ms, right): "
           f"{sorted(table.items())}")
+    trials.verdict()
     assert not wrong, f"answers judged by something other than their arrival: {wrong[:10]}"
     assert not errors.records, errors.texts()
 
@@ -162,25 +166,28 @@ def test_answer_that_arrives_before_d_while_the_hand_off_queue_is_full(errors):
     """Lateness by arrival, at the hand-off's own limit. The dispatch thread is held (a may_ask
     hook), and 4,096 hand-offs wait (JOBS_MAX, the default), so the next hand-off waits for room.
     The owner's answer ARRIVES (its publish is called) 150 ms before d; room comes 300 ms after d.
-    By that rule the answer arrived in time and is an `answer`."""
-    gate = threading.Event()
+    By that rule the answer arrived in time and is an `answer`. The host's clock is the test's
+    (``host.wall``): it reads d - 150 ms while the answer arrives and d + 300 ms when room comes,
+    and the test waits for the states (the queue full, the publish waiting), not for a time."""
+    gate, entered = threading.Event(), threading.Event()
 
     def hook(stamp, verb, verified):
         if stamp == "harness:block":
-            gate.wait(30)
+            entered.set()
+            gate.wait(LIVENESS_S)
             return True
         return stamp != "harness:fill"
     host = host_of(hook)
-    owner = AtOwner()
+    clock = host.wall = Clock()
+    owner = TOwner(mode="block")
     host.register_owner(owner)
-    timed_publish(owner)
-    d = to_ms(utc_now() + timedelta(seconds=2.0))
-    at = d - timedelta(milliseconds=150)
-    fut = host.request("harness:a", VERB, {"at": at.isoformat()}, request_id="ontime",
-                       deadline=d)
+    d = to_ms(clock() + timedelta(seconds=2.0))
+    fut = host.request("harness:a", VERB, {}, request_id="ontime", deadline=d)
     host._call(lambda: None)                                    # decided and taken
+    assert wait_for(lambda: len(owner.handled) == 1, LIVENESS_S)
     host.request("harness:block", "other_verb", {}, request_id="block",
                  deadline=d + timedelta(seconds=30))
+    assert entered.wait(LIVENESS_S)
     fills = []
 
     def fill():
@@ -189,22 +196,24 @@ def test_answer_that_arrives_before_d_while_the_hand_off_queue_is_full(errors):
                                       deadline=d + timedelta(seconds=30)))
     filler = threading.Thread(target=fill, daemon=True)
     filler.start()
-    until(d + timedelta(milliseconds=300))
-    assert host._jobs.full(), host._jobs.qsize()
+    assert wait_for(lambda: host._jobs.full() and host._putting == 1, LIVENESS_S), \
+        (host._jobs.qsize(), host._putting)                     # the queue full, the filler waiting
+    clock.now = d - timedelta(milliseconds=150)
+    owner.release.set()                                         # the answer arrives now ...
+    assert wait_for(lambda: host._putting == 2, LIVENESS_S), host._putting   # ... and waits for room
+    clock.now = d + timedelta(milliseconds=300)
     gate.set()
-    out = fut.result(10)
-    filler.join(30)
+    out = fut.result(LIVENESS_S)
+    filler.join(LIVENESS_S)
     host._call(lambda: None)
     counts = host.counts()
     host.close()
-    (rid, t0, t1), = owner.published
-    print(f"answer publish began {(t0 - d).total_seconds() * 1e3:.0f} ms from d, returned "
-          f"{(t1 - d).total_seconds() * 1e3:.0f} ms from d; outcome {out.outcome}/{out.reason}; "
-          f"unmatched {counts['unmatched-answers']}")
-    assert t0 < d - timedelta(milliseconds=100)
+    print(f"answer arrived 150 ms before d, room came 300 ms after; outcome "
+          f"{out.outcome}/{out.reason}; unmatched {counts['unmatched-answers']}")
     assert (out.outcome, out.reason) == ("answer", None), \
-        f"an answer that arrived {(d - t0).total_seconds() * 1e3:.0f} ms before d is " \
-        f"{out.outcome}({out.reason}): it was stamped when the full hand-off queue let it in"
+        f"an answer that arrived 150 ms before d is {out.outcome}({out.reason}): it was stamped " \
+        f"when the full hand-off queue let it in"
+    assert counts["unmatched-answers"] == 0, counts
 
 
 # --------------------------------------------------------------------------------------------- #
@@ -217,24 +226,37 @@ class LogOwner(Owner):
     def __init__(self, gate=None):
         self.ran, self.gate = [], gate
         self.started = threading.Event()
+        self._seen = None
         super().__init__()
+
+    def spy_clock(self):
+        """Keep, per thread, the last reading the owner took of its clock: for the request its
+        worker is about to handle, the reading the deadline was checked against."""
+        real, self._seen = self._now, threading.local()
+
+        def now():
+            self._seen.last = reading = real()
+            return reading
+        self._now = now
 
     def handle(self, request):
         start = utc_now()
+        checked = getattr(self._seen, "last", None)
         self.started.set()
         if self.gate is not None and request.payload.get("gate"):
             assert self.gate.wait(30)
         time.sleep(request.payload.get("s", 0))
-        self.ran.append((request.request_id, start, utc_now(), request.deadline))
+        self.ran.append((request.request_id, start, utc_now(), request.deadline, checked))
         return {"ok": True}
 
 
 def test_expired_waiting_is_dropped_running_finishes_one_ending_each(errors):
     gate = threading.Event()
     host = host_of()
+    clock = host.wall = Clock()
     owner = LogOwner(gate)
     host.register_owner(owner)
-    now = utc_now()
+    now = clock()
     futs = {
         "r0": host.request("harness:a", VERB, {"gate": True}, request_id="r0",
                            deadline=now + timedelta(seconds=20)),
@@ -245,7 +267,10 @@ def test_expired_waiting_is_dropped_running_finishes_one_ending_each(errors):
         "r3": host.request("harness:a", VERB, {}, request_id="r3",
                            deadline=now + timedelta(milliseconds=300)),
     }
-    time.sleep(0.6)            # r1 and r3 expire while r0 runs
+    host._call(lambda: None)
+    assert wait_for(lambda: owner.started.is_set() and owner.counts()["taken"] == 4, LIVENESS_S)
+    clock.step(0.6)            # r1 and r3 expire while r0 runs
+    host._call(host._expire_due)
     gate.set()
     outs = {k: f.result(10) for k, f in futs.items()}
     host._call(lambda: None)
@@ -260,53 +285,67 @@ def test_expired_waiting_is_dropped_running_finishes_one_ending_each(errors):
     assert not errors.records, errors.texts()
 
 
+def _dropped_early(order, sent, ran):
+    """A request that never ran was dropped when the worker looked at it, and the worker looks
+    in the order the host wrote them, so the reading its deadline was checked against is no later
+    than the reading of the next request that ran. A deadline after that reading was dropped early."""
+    bad, after = [], None
+    for rid in reversed(order):
+        if rid in ran:
+            after = ran[rid][4]
+        elif after is not None and sent[rid] > after:
+            bad.append(("dropped early", rid, (sent[rid] - after).total_seconds()))
+    return bad
+
+
+def _ending_of_dropped(order, ran, outs, sent, ended):
+    """(the faults, the count of bad-request endings) of the requests that never ran: each ended
+    timeout(taken), busy, or bad-request with its deadline passed when it ended."""
+    bad, badreq = [], 0
+    for rid in (r for r in order if r not in ran):
+        k = (outs[rid].outcome, outs[rid].reason)
+        if k == ("refusal", "bad-request") and sent[rid] <= ended[rid]:
+            badreq += 1
+        elif k not in {("timeout", "taken"), ("refusal", "busy")}:
+            bad.append(("ending of a dropped request", rid, outs[rid]))
+    return bad, badreq
+
+
 def test_no_request_is_dropped_before_its_deadline(errors):
-    """Random deadlines against a serial owner whose handles take 15 ms. A request that never ran
-    must have had its deadline pass by the time the worker was free for it (the end of the last
-    handle before it in the host's order, which here is submission order), with 10 ms of slack;
-    a request that ran must have started before its deadline. Each has exactly one outcome."""
+    """Random deadlines against a serial owner whose handles take 15 ms. Every deadline is judged
+    against the reading the owner's worker took of its clock for it (the test keeps that reading,
+    ``LogOwner.spy_clock``): a request that ran was checked against a reading before its deadline;
+    one that never ran was dropped no later than the next request that ran was looked at, so its
+    deadline must be at or before that reading. Each has exactly one outcome."""
     rnd = random.Random(7)
     host = host_of(request_queue_limit=256)
     owner = LogOwner()
     host.register_owner(owner)
-    order, futs, sent = [], {}, {}
+    owner.spy_clock()
+    order, futs, sent, ended = [], {}, {}, {}
     for i in range(150):
         rid = f"q{i}"
         d = to_ms(utc_now() + timedelta(milliseconds=rnd.randint(30, 1200)))
-        sent[rid] = (utc_now(), d)
+        sent[rid] = d
         futs[rid] = host.request("harness:a", VERB, {"s": 0.015}, request_id=rid, deadline=d)
+        futs[rid].add_done_callback(lambda _f, rid=rid: ended.__setitem__(rid, utc_now()))
         order.append(rid)
         time.sleep(rnd.random() * 0.004)
     outs = {rid: f.result(15) for rid, f in futs.items()}
-    time.sleep(0.2)
+    assert wait_for(lambda: len(ended) == len(order), LIVENESS_S)
     host._call(lambda: None)
     ocounts = host.counts()
     host.close()
     ran = {r[0]: r for r in owner.ran}
-    bad, free, worst, badreq = [], None, -1e9, 0
-    for rid in order:
-        took, d = sent[rid]
-        if rid in ran:
-            _, start, end, deadline = ran[rid]
-            if start >= deadline:
-                bad.append(("ran stale", rid, (start - deadline).total_seconds()))
-            free = end
-            continue
-        look = max(took, free) if free is not None else took
-        early = (d - look).total_seconds()
-        worst = max(worst, early)
-        if early > 0.05:
-            bad.append(("dropped early", rid, early))
-        k = (outs[rid].outcome, outs[rid].reason)
-        if k == ("refusal", "bad-request") and d <= took + timedelta(milliseconds=100):
-            badreq += 1
-        elif k not in {("timeout", "taken"), ("refusal", "busy")}:
-            bad.append(("ending of a dropped request", rid, outs[rid]))
+    bad = [("ran stale", rid, (r[4] - r[3]).total_seconds()) for rid, r in ran.items()
+           if r[4] >= r[3]]
+    bad += _dropped_early(order, sent, ran)
+    faults, badreq = _ending_of_dropped(order, ran, outs, sent, ended)
+    bad += faults
     dropped = len(order) - len(ran)
     print(f"random run: ran {len(ran)}, dropped {dropped}, owner expired "
           f"{owner.counts()['expired']}, host {ocounts['answered']} answered, "
-          f"{ocounts['timeout-taken']} timeout-taken, {ocounts['busy']} busy, {badreq} bad-request; "
-          f"latest drop relative to the worker's free time: {worst * 1e3:.1f} ms")
+          f"{ocounts['timeout-taken']} timeout-taken, {ocounts['busy']} busy, {badreq} bad-request")
     assert not bad, bad[:10]
     assert owner.counts()["expired"] == dropped - ocounts["busy"] - badreq, owner.counts()
     assert not errors.records, errors.texts()
@@ -326,10 +365,10 @@ def test_close_stops_the_worker_after_the_running_request(errors):
     t = time.monotonic()
     host.close()
     took = time.monotonic() - t
-    outs = [f.result(2) for f in futs]
+    outs = [f.result(LIVENESS_S) for f in futs]
     gate.set()
-    owner._worker.join(3)
-    assert took < 1.0, took
+    owner._worker.join(LIVENESS_S)
+    inside_hold(took, 5.0, "close()")          # it joins the dispatch thread for 5 s at most
     assert not owner._worker.is_alive()
     assert [r[0] for r in owner.ran] == ["c0"], owner.ran
     assert [(o.outcome, o.reason) for o in outs] == [("timeout", "taken")] * 5, outs
@@ -403,9 +442,7 @@ def test_close_hammer_from_several_threads(seed, errors):
     hung = [t.name for t in threads if t.is_alive()]
     with lock:
         allf = list(futs)
-    t = time.monotonic()
-    while time.monotonic() - t < 6 and not all(f.done() for f in allf):
-        time.sleep(0.01)
+    _wait(lambda: all(f.done() for f in allf), LIVENESS_S)
     open_ = [f for f in allf if not f.done()]
     kinds = Counter((f.result().outcome, f.result().reason) for f in allf if f.done())
     print(f"seed {seed}: {len(allf)} futures, {dict(kinds)}")
@@ -452,7 +489,7 @@ def test_close_while_the_dispatch_thread_is_held_longer_than_closes_join(errors)
     outs = {}
     for f in [first] + behind:
         try:
-            outs[f] = f.result(2)
+            outs[f] = f.result(LIVENESS_S)
         except Exception as exc:                  # noqa: BLE001
             outs[f] = repr(exc)
     unresolved = [k for k, v in outs.items() if isinstance(v, str)]
@@ -486,7 +523,7 @@ def test_close_called_on_the_dispatch_thread_does_not_hang(errors):
     f.add_done_callback(lambda _f: (host.close(), done.set()))
     assert done.wait(5), "close() from a done-callback on the dispatch thread hung"
     after = host.request("harness:a", VERB, {}, request_id="y",
-                         deadline=utc_now() + timedelta(seconds=10)).result(2)
+                         deadline=utc_now() + timedelta(seconds=10)).result(LIVENESS_S)
     assert (after.outcome, after.reason) == ("refusal", "not-delivered")
     assert _wait(lambda: not host._thread.is_alive(), 3)
 

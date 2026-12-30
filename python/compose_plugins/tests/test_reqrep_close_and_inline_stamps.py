@@ -19,7 +19,7 @@ from composebus.bus import ComposeIOBus
 from compose_plugins.reqhost import RequestHost
 from compose_plugins.requests import to_ms, utc_now
 
-from reqrep_helpers import LONG, VERB, Bench, TOwner
+from reqrep_helpers import LIVENESS_S, LONG, VERB, Bench, TOwner, inside_hold
 from wave2_helpers import wait_for
 
 
@@ -107,8 +107,8 @@ def test_close_on_the_dispatch_thread_ends_what_is_pending_and_queued_and_never_
     assert wait_for(lambda: not host._thread.is_alive(), 10)
     after = host.request("harness:a", VERB, {}, request_id="after", deadline=deadline)
     owner.release.set()
-    got = [(f.result(1).outcome, f.result(1).reason) for f in pend + behind]
-    assert took["s"] < 1.0, took
+    got = [(f.result(LIVENESS_S).outcome, f.result(LIVENESS_S).reason) for f in pend + behind]
+    inside_hold(took["s"], 5.0, "close() on the dispatch thread")     # the 5 s join it must not wait for
     assert got == [("timeout", "taken")] * 2 + [("refusal", "not-delivered")] * 3, got
     assert len(ends) == 5, len(ends)
     assert (after.result(1).outcome, after.result(1).reason) == ("refusal", "not-delivered")

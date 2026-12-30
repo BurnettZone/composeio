@@ -6,7 +6,7 @@ from common import *
 def test_teller_returns(tmp_path):
     desk = desk_(tmp_path, mode="silent")
     run = desk.pm.running("owner")
-    run._stop.set(); time.sleep(run.poll_s + .3)
+    quiet_probes(run)
     c = itertools.count()
     run.instance.health_reason = lambda: f"n{next(c)}"
     heard = []

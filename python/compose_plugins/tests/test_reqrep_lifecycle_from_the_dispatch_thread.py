@@ -524,11 +524,10 @@ def test_the_plug_in_lock():
             outcome[key] = exc
 
     held = threading.Thread(target=as_dispatch, args=("held",), daemon=True)
-    started = time.monotonic()
     held.start()
-    held.join(5)
-    assert isinstance(outcome.get("held"), DispatchThreadRefused), outcome
-    assert time.monotonic() - started < 2, "the dispatch thread waited for the held lock"
+    held.join(BOUND)         # a thread that waited for the held lock would not be done: no outcome
+    assert isinstance(outcome.get("held"), DispatchThreadRefused), \
+        f"the dispatch thread waited for the held lock: {outcome}"
     other: dict = {}
     plain = threading.Thread(target=lambda: other.setdefault("got", lock.acquire(timeout=0.2)))
     plain.start()
@@ -641,7 +640,7 @@ def test_a_hook_that_disables_a_plug_in_whose_stop_waits_on_the_dispatch_thread(
                           "dispatch thread for an outcome only that thread can give"
         assert got == ["stopped"], got
         assert len(in_stop) == 2 and isinstance(in_stop[0], DispatchThreadWaitRefused), in_stop
-        assert in_stop[1] < 2, f"the wait was refused only after {in_stop[1]:.1f} s"
+        # refused at once, or never: done.wait(BOUND) above ended (a wait that was not refused has no end)
         assert in_stop[0].host == desk.pm.name and "REFUSED" in str(in_stop[0])
         assert desk.pm.state("p") == "disabled"
         later = desk.request("later", OTHER).result(BOUND)   # off the dispatch thread: a wait

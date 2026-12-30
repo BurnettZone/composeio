@@ -34,7 +34,7 @@ import pytest
 from compose_plugins import lifecycle as L
 from compose_plugins import runner as R
 
-from reqrep_helpers import LONG, SCALE, VERB, Desk
+from reqrep_helpers import LIVENESS_S, LONG, SCALE, VERB, Desk, at_least, inside_hold, quiet_probes
 from wave2_helpers import wait_for
 
 
@@ -87,21 +87,22 @@ def test_a_child_killed_while_the_hook_holds_its_degraded_is_recorded_at_once(tm
     try:
         fut = desk.request("p", deadline=desk.pm.wall() + timedelta(seconds=60))
         assert wait_for(lambda: desk.lines("owner", "handle"), LONG)
-        hook = Hook(desk, hold="degraded", secs=5)
+        hook = Hook(desk, hold="degraded", secs=2 * LIVENESS_S)
         run = desk.pm.running("owner")
         desk.do("owner", wait=False, raw=_raw(tmp_path, {"_ctl": "degraded", "reason": "a"}))
         assert hook.entered.wait(LONG)
         os.kill(run.pid, signal.SIGKILL)
         t0 = time.monotonic()
-        assert wait_for(lambda: desk.pm.status("owner").startswith("failed"), 3), \
+        assert wait_for(lambda: desk.pm.status("owner").startswith("failed"), LIVENESS_S), \
             desk.pm.status("owner")
-        ended = fut.result(3)
+        ended = fut.result(LIVENESS_S)
         took = time.monotonic() - t0
+        print(f"\nkilled under a {2 * LIVENESS_S:g} s hook: recorded and the request ended in {took:.2f}s")
+        inside_hold(took, 2 * LIVENESS_S, "the end of the request")
+        hook.go.set()                           # held until here: the recording was not delayed by it
         assert (ended.outcome, ended.reason) == ("failed", "owner-stopped")
         assert desk.pm.resume("owner") == "running"
         assert desk.pm.running("owner") is not run
-        print(f"\nkilled under a 5 s hook: recorded and the request ended in {took:.2f}s")
-        assert took < 3
     finally:
         hook.go.set()
         desk.close()
@@ -115,12 +116,13 @@ def test_an_answer_is_not_delayed_by_a_hook_that_holds_a_childs_degraded(tmp_pat
         desk.do("owner", wait=False, raw=_raw(tmp_path, {"_ctl": "degraded", "reason": "a"},
                                               {"_ctl": "health"}))
         assert hook.entered.wait(LONG)
-        assert wait_for(lambda: desk.pm.status("owner") == "running", 3)
+        assert wait_for(lambda: desk.pm.status("owner") == "running", LIVENESS_S)
         t0 = time.monotonic()
         got = desk.request("p").result(LONG)
         took = time.monotonic() - t0
         print(f"\nasked while the hook holds degraded: {got.outcome} in {took:.2f}s")
-        assert got.outcome == "answer" and took < 2
+        assert got.outcome == "answer"
+        inside_hold(took, 30.0, "the answer")                       # the hook holds degraded for 30 s
     finally:
         hook.go.set()
         desk.close()
@@ -191,13 +193,20 @@ def test_a_hook_past_the_bound_on_a_starts_running_fails_the_start_and_stops_it_
 @pytest.mark.parametrize("level", ["inprocess", "subprocess"])
 def test_a_hook_within_the_bound_on_a_starts_running_keeps_the_start(tmp_path, monkeypatch,
                                                                     level):
-    """Control: a hook of 1 s within a bound of 2 s; the start waits for it and keeps its run."""
-    _quick_bound(monkeypatch, 2.0)
+    """Control: a hook that lets go before the start's bound; the start waits for it and keeps its
+    run. By order, no margin: the bound is LONG, and the test lets the hook go once it holds."""
+    _quick_bound(monkeypatch, LONG)
     desk = _desk(tmp_path, level)
     try:
         desk.pm.disable("owner", operator="op")
-        Hook(desk, hold="running", secs=1)
-        assert desk.pm.enable("owner", operator="op") == "running"
+        hook = Hook(desk, hold="running", secs=LONG)
+        starts = []
+        enable = threading.Thread(target=lambda: starts.append(desk.pm.enable("owner", operator="op")))
+        enable.start()
+        assert hook.entered.wait(LONG)
+        hook.go.set()
+        enable.join(LONG)
+        assert starts == ["running"], starts
         run = desk.pm.running("owner")
         assert run is not None and (level == "inprocess" or run.proc.poll() is None)
     finally:
@@ -211,7 +220,7 @@ def test_a_start_queued_behind_another_statuss_slow_hook_keeps_its_run(tmp_path,
     says so in the log, and the host hears its running after the earlier statuses."""
     _quick_bound(monkeypatch, 2.0)
     desk = _desk(tmp_path)
-    hook = Hook(desk, hold="degraded", secs=4)
+    hook = Hook(desk, hold="degraded", secs=LONG)             # held until the enable has passed its bound
     try:
         desk.pm.running("owner").instance.health_reason = lambda: "x"
         desk.pm.tick()
@@ -220,6 +229,7 @@ def test_a_start_queued_behind_another_statuss_slow_hook_keeps_its_run(tmp_path,
         t0 = time.monotonic()
         got = desk.pm.enable("owner", operator="op")
         took = time.monotonic() - t0
+        hook.go.set()
         assert wait_for(lambda: hook.statuses()[-1:] == ["running"], LONG), hook.statuses()
         print(f"\nenable behind a held degraded: {got} after {took:.1f}s; heard {hook.statuses()}")
         assert got == "running" and desk.pm.running("owner") is not None
@@ -337,8 +347,7 @@ def test_tick_returns_at_once_while_a_slow_hook_drains_a_stream(tmp_path):
     entered, release = threading.Event(), threading.Event()
     try:
         run = desk.pm.running("owner")
-        run._stop.set()
-        time.sleep(run.poll_s + .3)                                # only the test's ticks probe
+        quiet_probes(run)                                          # only the test's ticks probe
         n = iter(range(10 ** 6))
         run.instance.health_reason = lambda: f"n{next(n)}"
         heard, threads, inside = [], set(), [0]
@@ -386,7 +395,7 @@ def test_resume_does_not_wait_behind_an_enable_whose_hook_is_slow(tmp_path):
     desk = _desk(tmp_path)
     try:
         desk.pm.disable("owner", operator="op")
-        hook = Hook(desk, hold="running", secs=5)
+        hook = Hook(desk, hold="running", secs=2 * LIVENESS_S)
         t = threading.Thread(target=desk.pm.enable, args=("owner",), kwargs={"operator": "op"})
         t.start()
         assert hook.entered.wait(LONG)
@@ -395,8 +404,9 @@ def test_resume_does_not_wait_behind_an_enable_whose_hook_is_slow(tmp_path):
         took = time.monotonic() - t0
         hook.go.set()
         t.join(LONG)
-        print(f"\nresume while enable's running is in a 5 s hook: {got} in {took:.2f}s")
-        assert got == "running" and took < 1
+        print(f"\nresume while enable's running is in a {2 * LIVENESS_S:g} s hook: {got} in {took:.2f}s")
+        assert got == "running"
+        inside_hold(took, 2 * LIVENESS_S, "resume()")
     finally:
         hook.go.set()
         desk.close()
@@ -493,7 +503,7 @@ def test_a_manager_dropped_without_close_is_collected_and_its_teller_thread_ends
 
 def test_close_tells_what_is_queued_within_a_bound_and_logs_what_is_left(tmp_path, caplog):
     desk = _desk(tmp_path)
-    hook = Hook(desk, hold="degraded", secs=30)
+    hook = Hook(desk, hold="degraded", secs=2 * LIVENESS_S)
     try:
         desk.pm.running("owner").instance.health_reason = lambda: "x"
         desk.pm.tick()
@@ -503,7 +513,9 @@ def test_close_tells_what_is_queued_within_a_bound_and_logs_what_is_left(tmp_pat
         took = time.monotonic() - t0
         logged = [r.getMessage() for r in caplog.records if "not told by the close" in r.getMessage()]
         print(f"\nclose returned after {took:.1f}s; logged {logged}")
-        assert 4 < took < 8 and logged == ["status of owner: 1 status(es) not told by the close"]
+        inside_hold(took, 2 * LIVENESS_S, "close()")      # its own bound is about 5 s: the hook's hold is the margin
+        at_least(took, 4.0, "close()")
+        assert logged == ["status of owner: 1 status(es) not told by the close"]
     finally:
         hook.go.set()
 
@@ -527,6 +539,7 @@ def test_a_hook_that_restarts_its_plugin_is_not_held_by_its_own_tell(tmp_path):
         desk.pm.tick()
         assert wait_for(lambda: len(took) == 2, LONG)
         print(f"\nresume from the hook: {took[0]} in {took[1]:.2f}s")
-        assert took[0] == "running" and took[1] < 1
+        assert took[0] == "running"
+        inside_hold(took[1], 15.0, "resume() from the hook")      # the start's own bound is 15 s
     finally:
         desk.close()

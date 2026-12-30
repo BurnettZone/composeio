@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import socket
 import threading
-import time
 from datetime import timedelta
 
 from composebus.bus import ComposeIOBus
@@ -16,7 +15,7 @@ from compose_plugins.reqhost import RequestHost
 from compose_plugins.requests import Owner, utc_now
 from compose_plugins.runner import SubprocessPlugin, _Writer
 
-from reqrep_helpers import LONG, VERB, Bench, TOwner
+from reqrep_helpers import LIVENESS_S, LONG, VERB, Bench, Clock, TOwner
 from wave2_helpers import wait_for
 
 
@@ -74,33 +73,40 @@ def test_a_request_after_close_is_not_delivered_at_once():
     host = _host()
     host.register_owner(TOwner())
     host.close()
-    t = time.monotonic()
-    out = host.request("harness:a", VERB, {}, request_id="after",
-                       deadline=utc_now() + timedelta(seconds=30)).result(1)
+    future = host.request("harness:a", VERB, {}, request_id="after",
+                          deadline=utc_now() + timedelta(seconds=30))
+    assert future.done(), "the call on a closed host waited for something"     # at once: by order
+    out = future.result(0)
     assert (out.outcome, out.reason) == ("refusal", "not-delivered"), out
-    assert time.monotonic() - t < 1.0
     assert host._thread is None or not host._thread.is_alive()   # no thread started for it
 
 
 # ---- an answer is late by its arrival ------------------------------------------------- #
 class _Late(Owner):
+    """Answers 5 ms after the deadline: the clock the host reads is the test's, and this moves it there."""
     verb = VERB
 
+    def __init__(self, clock):
+        self.clock = clock
+        super().__init__()
+
     def handle(self, request):
-        time.sleep(max(0.0, (request.deadline - utc_now()).total_seconds() + 0.005))
+        self.clock.now = request.deadline + timedelta(milliseconds=5)
         return {"late": True}
 
 
-def test_an_answer_arriving_5_ms_after_the_deadline_is_refused_on_the_real_clock():
+def test_an_answer_arriving_5_ms_after_the_deadline_is_refused():
     """SCEN-REQREP-DEADLINE-KEPT-UNCHANGED: the ending is decided at d and no later. An owner's
     answer that arrives 5 ms after d is never ``answer``, however late the dispatch thread looks
-    (an earlier build accepted 40 of 40)."""
+    (an earlier build accepted 40 of 40). The host's clock is the test's (``host.wall``), which
+    the owner moves to d + 5 ms, so no real time is left to beat."""
     host = _host()
-    host.register_owner(_Late())
+    clock = host.wall = Clock()
+    host.register_owner(_Late(clock))
     outs = [host.request("harness:a", VERB, {}, request_id=f"r{i}",
-                         deadline=utc_now() + timedelta(milliseconds=150)).result(5)
+                         deadline=clock() + timedelta(milliseconds=150)).result(LIVENESS_S)
             for i in range(10)]
-    time.sleep(0.1)
+    assert wait_for(lambda: host.counts()["unmatched-answers"] == 10, LIVENESS_S), host.counts()
     host._call(lambda: None)
     counts = host.counts()
     host.close()
@@ -292,12 +298,11 @@ def test_a_request_past_its_deadline_before_handle_is_dropped_and_counted():
     late = b.request("late", deadline=b.clock() + timedelta(seconds=1))
     b.settle()
     b.step(2.0)                                       # late's deadline falls while it waits
-    assert late.result(5).outcome == "timeout"
+    assert late.result(LIVENESS_S).outcome == "timeout"
     owner.release.set()
     assert first.result(LONG).outcome == "answer"     # the started one finished
-    time.sleep(0.3)
+    assert wait_for(lambda: owner.counts()["expired"] == 1, LIVENESS_S), owner.counts()
     assert [r.request_id for r in owner.handled] == ["first"]
-    assert owner.counts()["expired"] == 1, owner.counts()
     b.close()
 
 
@@ -309,11 +314,11 @@ def test_no_stale_request_runs_after_close():
     for i in range(5):
         host.request("harness:a", VERB, {}, request_id=f"w{i}",
                      deadline=utc_now() + timedelta(seconds=30))
-    assert wait_for(lambda: owner.handled, 5)
+    assert wait_for(lambda: owner.handled, LIVENESS_S)
     host._call(lambda: None)
     host.close()
     owner.release.set()
-    owner._worker.join(2)
+    owner._worker.join(LIVENESS_S)
     assert not owner._worker.is_alive()               # the worker ended with the running one
     assert [r.request_id for r in owner.handled] == ["w0"]
 

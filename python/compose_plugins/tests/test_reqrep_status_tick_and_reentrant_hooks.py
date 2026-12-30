@@ -20,7 +20,7 @@ from compose_plugins.reqhost import RequestHost
 from compose_plugins.requests import to_ms, utc_now
 from compose_plugins.runner import InprocessPlugin
 
-from reqrep_helpers import LONG, VERB, Bench, Desk, TOwner
+from reqrep_helpers import LIVENESS_S, LONG, VERB, Bench, Desk, TOwner
 from wave2_helpers import wait_for
 
 
@@ -132,7 +132,7 @@ def test_a_status_told_late_is_followed_by_stopped_when_stop_overtook_it():
     tick = _held_tick(run, sink)
     stopper = threading.Thread(target=run.stop, daemon=True)
     stopper.start()
-    stopper.join(1.0)          # before the fix stop() waits for the lock the tick holds
+    stopper.join(LIVENESS_S)   # before the fix stop() waits for the lock the tick holds
     sink.go.set()
     tick.join(LONG)
     stopper.join(LONG)
@@ -151,7 +151,7 @@ def test_two_ticks_the_host_hears_the_later_status_last():
     run.instance.health_reason = lambda: None
     second = threading.Thread(target=run.tick, daemon=True)
     second.start()
-    second.join(1.0)           # before the fix it waits for the lock the first tick holds
+    second.join(LIVENESS_S)    # before the fix it waits for the lock the first tick holds
     sink.go.set()
     tick.join(LONG)
     second.join(LONG)

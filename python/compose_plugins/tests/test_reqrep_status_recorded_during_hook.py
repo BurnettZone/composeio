@@ -1,6 +1,6 @@
 """Is a change RECORDED while the host's hook holds an earlier status of the same run?
 Public surface only (tick, status, request, resume). Also a stale probe with a pending request."""
-import threading, time
+import threading
 from datetime import timedelta
 import pytest
 from common import *
@@ -54,7 +54,7 @@ def test_a_recovery_while_the_hook_holds_failed(tmp_path):
 def test_stale_probe_ends_a_healthy_pending_request(tmp_path):
     desk = desk_(tmp_path, mode="silent")
     run = desk.pm.running("owner")
-    run._stop.set(); time.sleep(run.poll_s + .3)          # only the two ticks below probe
+    quiet_probes(run)                                     # only the two ticks below probe
     f = desk.request("p", deadline=desk.pm.wall() + timedelta(seconds=300))
     desk.settle()
     entered, go, first = threading.Event(), threading.Event(), [True]
@@ -66,7 +66,7 @@ def test_stale_probe_ends_a_healthy_pending_request(tmp_path):
     run.instance.health_reason = hr
     t = threading.Thread(target=desk.pm.tick, daemon=True); t.start()
     assert entered.wait(10)
-    x = threading.Thread(target=desk.pm.tick, daemon=True); x.start(); x.join(3)
+    x = threading.Thread(target=desk.pm.tick, daemon=True); x.start(); x.join(LIVENESS_S)
     go.set(); t.join(20); x.join(20); desk.settle()
     got = f.done() and (f.result().outcome, f.result().reason)
     print(f"\nolder probe finished last: status {desk.pm.status('owner')[:60]}; pending request {got}")

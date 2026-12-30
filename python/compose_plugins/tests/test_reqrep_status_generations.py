@@ -21,7 +21,7 @@ import pytest
 
 from compose_plugins.runner import InprocessPlugin
 
-from reqrep_helpers import LONG, VERB, Desk
+from reqrep_helpers import LONG, VERB, Desk, quiet_probes
 from wave2_helpers import told, wait_for
 
 
@@ -227,11 +227,9 @@ def test_an_ending_submitted_late_ends_no_request_of_a_newer_run(tmp_path):
     hand-off to the dispatch thread is held back until the operator has resumed and the new run
     holds a pending request, which it does not end."""
     from datetime import timedelta
-    import time
     desk = _desk(tmp_path)
     old = desk.pm.running("owner")
-    old._stop.set()                                    # only the tick below probes
-    time.sleep(old.poll_s + 0.3)
+    quiet_probes(old)                                  # only the tick below probes
     desk.settle()                                      # the dispatch thread is there
     real, entered, go = desk.pm._submit, threading.Event(), threading.Event()
 

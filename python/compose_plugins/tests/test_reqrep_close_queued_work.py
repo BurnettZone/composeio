@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 import time
 
-from reqrep_helpers import LONG, VERB
+from reqrep_helpers import LIVENESS_S, LONG, VERB
 from wave2_helpers import wait_for
 
 from test_reqrep_close_from_callbacks import Rig
@@ -46,4 +46,4 @@ def test_an_answer_queued_before_an_off_thread_close_is_delivered():
     go.set()
     closer.join(15)
     r.owner.release.set()
-    assert r.futs["x"].result(1).outcome == "answer", r.futs["x"].result(1)
+    assert r.futs["x"].result(LIVENESS_S).outcome == "answer", r.futs["x"].result(LIVENESS_S)

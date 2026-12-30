@@ -495,6 +495,91 @@ def within_s(limit: float, start: float) -> bool:
     return time.monotonic() - start <= limit
 
 
-__all__ = ["Bench", "Clock", "Collector", "DROP", "Desk", "LINK_BYTES", "LONG", "Raw", "SCALE", "T0",
-           "TOwner", "VERB", "asked", "gone", "link_capacity", "manifest", "package",
-           "pinned_socketpair", "quick_start_bound", "within_s"]
+# --------------------------------------------------------------------------- #
+# Real time in the tests of request and reply: the approved places for a margin.
+#
+# A test of this family never compares a reading of a clock with a margin under load. The
+# comparison is made in one of the helpers below, or it is not made (guard:
+# test_reqrep_no_wall_clock_margin.py, which fails on any other). The classes:
+#   A  a scene set up by real time: judge by the order the test OBSERVED (stamps it recorded, a
+#      state it waited for), and count the trials that qualified (:class:`Trials`).
+#   B  the host's own judgement of time: the host's clock is the test's (``host.wall = Clock()``,
+#      ``Bench``; a ``Desk`` frozen with ``desk.pm.wall = desk.clock``), so nothing is left to
+#      beat. A frozen clock also proves "ended at once, not at its deadline": nothing can end
+#      by a deadline that never comes.
+#   C  a liveness bound (``result(10)``, ``join(30)``): a limit that ends a hang, not a margin;
+#      any limit of LIVENESS_S or more.
+#   P  promptness: a call must not wait out a hold that is real (a join, a hook the test holds
+#      for ``hold_s``): :func:`inside_hold`.
+# --------------------------------------------------------------------------- #
+LIVENESS_S = 30.0
+
+
+def inside_hold(took: float, hold_s: float, what: str = "the call") -> None:
+    """Class P. ``took`` seconds are the time ``what`` took while a hold of ``hold_s`` real seconds
+    stood in its way (a thread join of the host, a hook the test holds): it must have come back
+    inside half of that hold, so the margin is the hold the call avoids, not a number of the
+    test's own. Make ``hold_s`` as long as the test can afford to wait out when it is red."""
+    assert took < hold_s / 2, f"{what} took {took:.2f} s of a {hold_s:g} s hold it must not wait for"
+
+
+def at_least(took: float, wait_s: float, what: str = "the call") -> None:
+    """Class R. ``what`` waits ``wait_s`` seconds by its own design (a bound it gives up at): a load
+    can only make the wait longer, so this lower bound cannot fail red for want of time."""
+    assert took >= wait_s, f"{what} took {took:.2f} s, under the {wait_s:g} s it waits by design"
+
+
+def bounded_by_control(measured_ms: float, control_ms: float, allowed_ms: float,
+                       factor: float = 5.0) -> None:
+    """Class R. A latency the host is allowed ``allowed_ms`` ms, measured on a machine that the test
+    also measured: ``control_ms`` is how late a plain sleeping thread of the test woke, over the same
+    run. A busy machine delays both, so the bound grows by ``factor`` times what it did to the control."""
+    assert measured_ms <= allowed_ms + factor * control_ms, (measured_ms, control_ms, allowed_ms)
+
+
+def same_cost(many: float, few: float, factor: float = 5.0) -> None:
+    """Class R. Two timings taken one after the other, of work that should cost the same: the first
+    is at most ``factor`` times the second. Take each as the best of several runs, so that a busy
+    machine slows a run and not the best of them."""
+    assert many <= factor * few, (many, few)
+
+
+class Trials:
+    """Class A. The trials of a test that sets a scene up by real time, each judged by what it
+    observed: a trial whose precondition did not hold (the scene came late) is counted, not judged;
+    :meth:`verdict` fails the test when fewer than ``floor`` trials qualified, so it never passes
+    for want of any, and prints the counts."""
+
+    def __init__(self, what: str, floor: int):
+        self.what, self.floor = what, floor
+        self.qualified = self.ambiguous = 0
+
+    def count(self, qualifies: bool) -> bool:
+        if qualifies:
+            self.qualified += 1
+        else:
+            self.ambiguous += 1
+        return qualifies
+
+    @property
+    def enough(self) -> bool:
+        return self.qualified >= self.floor
+
+    def verdict(self) -> None:
+        print(f"{self.what}: qualifying {self.qualified}, ambiguous {self.ambiguous} "
+              f"(floor {self.floor})")
+        assert self.enough, (f"{self.what}: only {self.qualified} trials qualified "
+                             f"({self.ambiguous} ambiguous); the floor is {self.floor}")
+
+
+def quiet_probes(run) -> None:
+    """End the poll of an in-process run, and wait until no probe of it is still under way, so that
+    only the test's own ticks probe (a probe is under way while it has been asked for and not taken)."""
+    run._stop.set()
+    assert wait_for(lambda: run._newest == run._asked, LIVENESS_S), (run._newest, run._asked)
+
+
+__all__ = ["Bench", "Clock", "Collector", "DROP", "Desk", "LINK_BYTES", "LIVENESS_S", "LONG", "Raw",
+           "SCALE", "T0", "TOwner", "Trials", "VERB", "asked", "at_least", "bounded_by_control",
+           "gone", "inside_hold", "link_capacity", "manifest", "package", "pinned_socketpair",
+           "quick_start_bound", "quiet_probes", "same_cost", "within_s"]

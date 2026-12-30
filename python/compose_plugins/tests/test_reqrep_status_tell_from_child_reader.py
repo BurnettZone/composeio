@@ -11,13 +11,17 @@ def frame(tmp_path, name, obj):
     return str(p)
 
 
-def slow_on(desk, prefix, secs, raise_=False):
+def slow_on(desk, prefix, secs, raise_=False, go=None):
+    """A hook slow on ``prefix``: for ``secs``, or, with ``go``, until the test sets it."""
     entered, seen = threading.Event(), []
     def hook(domain, status):
         seen.append((status[:45], threading.current_thread().name))
         if status.startswith(prefix):
             entered.set()
-            time.sleep(secs)
+            if go is not None:
+                go.wait(2 * LIVENESS_S)
+            else:
+                time.sleep(secs)
             if raise_:
                 raise RuntimeError("hook raised")
     desk.host.publish_status = hook
@@ -28,20 +32,23 @@ def test_slow_reader_hook_then_child_killed(tmp_path):
     desk = desk_(tmp_path, level="subprocess", mode="silent")
     f = desk.request("p", deadline=desk.pm.wall() + timedelta(seconds=60))
     assert wait_for(lambda: desk.lines("owner", "handle"), 30)
-    entered, seen = slow_on(desk, "degraded", 5)
+    go = threading.Event()
+    entered, seen = slow_on(desk, "degraded", 0, go=go)
     run = desk.pm.running("owner")
     desk.do("owner", wait=False, raw=frame(tmp_path, "d", {"_ctl": "degraded", "reason": "a"}))
     assert entered.wait(30)
     os.kill(run.pid, signal.SIGKILL)
     t0 = time.time()
-    time.sleep(1.5)
+    # recorded while the hook still holds (it is let go below): the order, not a time
+    wait_for(lambda: desk.pm.status("owner").startswith("failed") and f.done(), LIVENESS_S)
     st, done = desk.pm.status("owner"), f.done()
+    go.set()                    # held until here: the recording was not delayed by it
     r2 = desk.pm.resume("owner")
     restarted = desk.pm.running("owner") is not run
     r = f.result(30)
     print(f"\nSLOWREADER-KILL: 1.5s after kill: status={st[:30]!r} pending done={done}; resume returned {r2[:30]!r} "
           f"restarted={restarted}; request ended {r.outcome} {r.reason} after {time.time()-t0:.1f}s; thread={seen[0][1]}")
-    time.sleep(5)
+    go.set()
     desk.close()
     assert st.startswith("failed") and done
 

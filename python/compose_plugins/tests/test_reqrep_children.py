@@ -362,11 +362,9 @@ def check_owner_message_bounds(d: Desk) -> None:
             _owner_message("r-f", outcome="relay"),
             _owner_message("r-g", stamped_by="plugin:printer", verb="other", v=2,
                            text="mine", reached=True)]
-    start = time.monotonic()
     d.do("owner1", say=[["replies/plugin/asker1", m] for m in sent]
          + [["replies/plugin/asker2", _owner_message("r-e")]])
     assert wait_for(lambda: len(replies(d, "asker1")) == 5, LONG)
-    assert time.monotonic() - start < 1.0 + 1.0
     d.settle()
     got = {k: v[0] for k, v in by_id(replies(d, "asker1")).items()}
     assert set(got) == {"r-a", "r-c", "r-d", "r-f", "r-g"}
@@ -398,13 +396,12 @@ def test_owner_failure_is_failed_taken_child(desk):
     """TEST-REQREP-OWNER-FAILURE-FAILED-TAKEN: a child owner's handle raises, and its library
     answers 65,537 bytes, which it sends as error."""
     d = desk()
+    d.pm.wall = d.clock             # frozen: no request can end by a deadline, so each ends by its failure
     d.add("raiser", {"answers": ["raises"]}, mode="raise", verb="raises")
     d.add("bigger", {"answers": ["too_big"]}, mode="big", verb="too_big")
     d.allowed.update({("harness:t", "raises"), ("harness:t", "too_big")})
     for verb in ("raises", "too_big"):
-        start = time.monotonic()
         out = d.request("r-1", verb).result(LONG)
-        assert time.monotonic() - start < 1.0 + 1.0
         assert (out.outcome, out.reason, out.reached, out.stops, out.text) == (
             "failed", "owner-error", True, False, FAILED_TEXT)
     assert d.pm.counts()["failed-taken"] == 2 and "handler-raised" not in d.pm.counts()
@@ -509,10 +506,9 @@ def test_one_dispatch_thread(desk, monkeypatch):
     timed = {}
     for rid, verb in (("i-down", "downverb"), ("i-busy", "held"), ("i-answer", VERB),
                       ("i-failed", "raises"), ("i-unknown", "nobody"), ("i-no", "secret")):
-        start = time.monotonic()
-        out = d.request(rid, verb).result(LONG)
-        timed[rid] = (out.outcome, out.reason, time.monotonic() - start)
-    assert timed["i-down"][2] < 1.0 and timed["i-busy"][2] < 1.0
+        out = d.request(rid, verb).result(LONG)     # the clock is frozen (ten_endings): ended by cause
+        timed[rid] = (out.outcome, out.reason)
+    assert timed["i-down"][:2] == ("refusal", "down") and timed["i-busy"][:2] == ("refusal", "busy")
     os.kill(d.pid("held"), signal.SIGKILL)
     assert [f.result(LONG).reason for f in held] == ["not-delivered"] * 2
     d.settle()
@@ -523,13 +519,12 @@ def test_one_dispatch_thread(desk, monkeypatch):
 
 
 def check_down_at_once(d: Desk) -> None:
+    d.pm.wall = d.clock             # frozen: "at once" is proved by an ending that no deadline can bring
     d.add("owner1", {"answers": [VERB]}, mode="answer", enable=False)
     d.allowed.add(("harness:t", VERB))
 
     def ask(rid):
-        start = time.monotonic()
         out = d.request(rid).result(LONG)
-        assert time.monotonic() - start < 1.0
         assert (out.outcome, out.reason) == ("refusal", "down"), (rid, out)
     ask("installed")
     assert d.pm.enable("owner1", operator="op") == "running"
@@ -572,10 +567,8 @@ def check_owner_exit(d: Desk) -> dict:
     assert wait_for(lambda: [getattr(ticket(d, "harness:t", r), "state", "")
                              for r in ("r-1", "r-2", "r-part", "r-4")] ==
                     ["written", "written", "writing", "queued"], LONG)
-    start = time.monotonic()
     os.kill(d.pid("owner1"), signal.SIGKILL)
-    outs = {rid: f.result(LONG) for rid, f in futures.items()}
-    assert time.monotonic() - start < 1.0 + 0.5
+    outs = {rid: f.result(LONG) for rid, f in futures.items()}      # the clock is frozen (stuck_owner)
     return outs
 
 

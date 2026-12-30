@@ -22,7 +22,7 @@ import pytest
 from compose_plugins import runner as R
 from compose_plugins.runner import InprocessPlugin
 
-from reqrep_helpers import LONG, VERB, Desk
+from reqrep_helpers import LIVENESS_S, LONG, VERB, Desk
 from wave2_helpers import wait_for
 
 
@@ -109,7 +109,7 @@ def test_the_host_hook_is_never_called_twice_at_once_for_one_domain(tmp_path):
     assert entered.wait(LONG)
     resume = threading.Thread(target=desk.pm.resume, args=("owner",), daemon=True)
     resume.start()
-    resume.join(3)
+    resume.join(3)           # a window to look through, not a margin: resume waits behind the held hook up to its own bound
     go.set()
     tick.join(LONG)
     resume.join(LONG)
@@ -150,7 +150,7 @@ def test_health_reason_is_asked_outside_the_plugins_lock():
     run.instance.health_reason = stop_from_the_probe
     tick = threading.Thread(target=run.tick, daemon=True)
     tick.start()
-    tick.join(5)
+    tick.join(LIVENESS_S)
     hung = tick.is_alive()
     print(f"\nlock held at the probe {seen}; tick hung {hung}; heard {heard}")
     assert seen == [False]
@@ -179,13 +179,13 @@ def test_subprocess_run_three_changes_heard_in_order_last_is_last():
     gates["degraded(b)"][0].set()                  # the second change's own tell may pass
     t2 = threading.Thread(target=run._set, args=("degraded(b)",), daemon=True)
     t2.start()
-    t2.join(3)
+    t2.join(LIVENESS_S)
     gates["degraded(b)"][0].clear()                # hold any later tell of b
     gates["degraded(a)"][1].set()
-    wait_for(lambda: gates["degraded(b)"][0].is_set() or not t1.is_alive(), 3)
+    wait_for(lambda: gates["degraded(b)"][0].is_set() or not t1.is_alive(), LIVENESS_S)
     t3 = threading.Thread(target=run._set, args=("running",), daemon=True)
     t3.start()
-    t3.join(3)
+    t3.join(LIVENESS_S)
     gates["degraded(b)"][1].set()
     t1.join(LONG)
     t3.join(LONG)

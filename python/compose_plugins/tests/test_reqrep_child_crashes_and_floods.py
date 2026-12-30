@@ -27,7 +27,7 @@ from composebus.bus import ComposeIOBus
 from compose_plugins.requests import json_size, request_namespace, utc_now, utc_text
 from compose_plugins.runner import frame_from_message
 
-from reqrep_helpers import PLUGIN, SCALE, VERB, Desk, TOwner
+from reqrep_helpers import LIVENESS_S, PLUGIN, SCALE, VERB, Desk, TOwner
 from wave2_helpers import wait_for
 
 import compose_plugins
@@ -57,18 +57,15 @@ def frame(ns, val, src="x", typ="state"):
 
 
 def resolved_within(futures, limit):
-    t = time.monotonic()
-    while time.monotonic() - t < limit:
-        if all(f.done() for f in futures):
-            return time.monotonic() - t
-        time.sleep(0.005)
-    return None
+    """Whether every future is done within ``limit`` seconds: a liveness bound, no more."""
+    return wait_for(lambda: all(f.done() for f in futures), limit)
 
 
 # --------------------------------------------------------------------------- #
 # 1. One ending: an owner crash mid-reply, a child killed with lines queued and half written
 # --------------------------------------------------------------------------- #
 def test_owner_crash_with_a_half_written_answer(desk, tmp_path):
+    desk.pm.wall = desk.clock       # frozen: the ending below cannot come from the request's deadline
     desk.add("owner", {"answers": [VERB]}, mode="block")
     desk.allowed.add(("harness:t", VERB))
     fut = desk.request("p1")
@@ -81,8 +78,7 @@ def test_owner_crash_with_a_half_written_answer(desk, tmp_path):
     desk.do("owner", raw=str(raw))
     pid = desk.pid("owner")
     os.kill(pid, signal.SIGKILL)
-    took = resolved_within([fut], 5)
-    assert took is not None and took <= 1.0, took
+    assert resolved_within([fut], LIVENESS_S)
     out = fut.result()
     assert (out.outcome, out.reason, out.reached) == ("failed", "owner-stopped", True), out
     desk.settle()
@@ -98,30 +94,41 @@ def test_an_owner_that_answers_and_dies_ends_the_request_once(desk, tmp_path):
     for i in range(5):
         f = desk.request(f"a{i}")
         outs.append(f)
-    resolved_within(outs, 10)
+    resolved_within(outs, LIVENESS_S)
     os.kill(desk.pid("owner"), signal.SIGKILL)
-    resolved_within(outs, 5)
+    resolved_within(outs, LIVENESS_S)
     desk.settle()
     kinds = [f.result().outcome for f in outs]
     c = desk.pm.counts()
     assert c["answered"] + c["failed-taken"] + c["not-delivered"] == 5, (c, kinds)
 
 
+def _ticket_states(desk):
+    return {k[1]: p.ticket.state for k, p in desk.pm._pending.items()}
+
+
+def _laid_out(desk):
+    """The three small lines written, the first big one being written, the last one queued."""
+    s = _ticket_states(desk)
+    return ([s.get(f"s{i}") for i in range(3)] == ["written"] * 3
+            and s.get("b0") == "writing" and s.get("b3") == "queued")
+
+
 def test_child_killed_with_lines_written_half_written_and_queued(desk):
+    desk.pm.wall = desk.clock       # frozen: the endings below cannot come from a deadline
     desk.add("owner", {"answers": [VERB]}, mode="silent")
     desk.allowed.add(("harness:t", VERB))
     desk.hang("owner")
     small = [desk.request(f"s{i}") for i in range(3)]
     big = [desk.request(f"b{i}", payload={"blob": "x" * 65000}) for i in range(4)]
     desk.settle()
-    time.sleep(0.5)
-    states = {k[1]: p.ticket.state for k, p in desk.pm._pending.items()}
+    wait_for(lambda: _laid_out(desk), LIVENESS_S)
+    states = _ticket_states(desk)
     print("ticket states before the kill:", states)
     assert [states[f"s{i}"] for i in range(3)] == ["written"] * 3, states
     assert states["b0"] == "writing" and states["b3"] == "queued", states
     os.kill(desk.pid("owner"), signal.SIGKILL)
-    took = resolved_within(small + big, 5)
-    assert took is not None and took <= 1.0, took
+    assert resolved_within(small + big, LIVENESS_S)
     got = {f.result().request_id: (f.result().outcome, f.result().reason) for f in small + big}
     print("endings:", got)
     want = {"s0": ("failed", "owner-stopped"), "s1": ("failed", "owner-stopped"),
@@ -209,7 +216,7 @@ def test_request_lines_survive_queue_pressure(tmp_path):
               d.pm.running("owner")._writer._commands)
         assert counts["events_dropped"] > 0
         os.kill(d.pid("owner"), signal.SIGCONT)
-        assert resolved_within(futs, 30) is not None
+        assert resolved_within(futs, LIVENESS_S)
         outs = [f.result() for f in futs]
         assert all(o.outcome == "answer" for o in outs), [(o.request_id, o.outcome) for o in outs]
         order = [x[1] for x in d.lines("owner", "handle")]
@@ -303,19 +310,25 @@ def test_plugin_manager_cycles_leak_nothing(tmp_path):
         d.allowed.add(("harness:t", VERB))
         n = 200 if cycle == 0 else 5
         futs = [d.request(f"r{i}") for i in range(n)]
-        assert resolved_within(futs, 60) is not None
+        assert resolved_within(futs, 60)
         assert all(f.result().outcome == "answer" for f in futs)
         assert len([t for t in threading.enumerate()
                     if t.name.startswith("request-dispatch-") and t not in before]) == 1
         d.close()
     gc.collect()
-    time.sleep(1.0)
+
+    def leftovers():
+        kids = {p.pid for p in proc.children(recursive=True) if p.is_running()
+                and p.status() != psutil.STATUS_ZOMBIE}
+        left = [t.name for t in threading.enumerate() if t.name.startswith(("request-dispatch",
+                                                                              "owner-"))
+                and t not in before]
+        return left, kids
+
+    wait_for(lambda: leftovers() == ([], kids0) and proc.num_fds() <= fds0 + 2
+             and threading.active_count() <= th0, LIVENESS_S)     # what the cycles left ends
     fds1, th1 = proc.num_fds(), threading.active_count()
-    kids1 = {p.pid for p in proc.children(recursive=True) if p.is_running()
-             and p.status() != psutil.STATUS_ZOMBIE}
-    left = [t.name for t in threading.enumerate() if t.name.startswith(("request-dispatch",
-                                                                          "owner-"))
-            and t not in before]
+    left, kids1 = leftovers()
     print("fds", fds0, "->", fds1, "threads", th0, "->", th1, "children", kids1 - kids0,
           "left", left)
     assert left == [] and (kids1 - kids0) == set()

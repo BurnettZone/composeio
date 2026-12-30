@@ -22,7 +22,7 @@ from compose_plugins.reqhost import HostLink, Peer, RequestHost
 from compose_plugins.requests import (Asker, Outcome, Owner, request_namespace, utc_now,
                                       utc_text)
 
-from reqrep_helpers import VERB, Bench, Collector, asked
+from reqrep_helpers import LIVENESS_S, VERB, Bench, Collector, asked
 from wave2_helpers import wait_for
 
 TEXT_UNSTAMPED = ("The host did not stamp this request, so it is not answered. You cannot repair "
@@ -139,8 +139,7 @@ def test_duplicate_and_non_owner_answers():
     assert asker.got == []
     assert b.host.counts()["verbs-publishes-refused"] == 3, b.host.counts()
     owner.release.set()
-    b.wait_handled(owner, 1)
-    time.sleep(0.2)
+    assert wait_for(lambda: b.host.counts()["answered"] == 1, LIVENESS_S), b.host.counts()
     b.settle()
     # now a second answer of the owner for the same request
     b.host._host_peer  # the owner's peer
@@ -162,7 +161,7 @@ def test_request_after_close_still_resolves():
     host.register_owner(SleepyOwner())
     f1 = host.request("harness:a", VERB, {}, request_id="before",
                       deadline=utc_now() + timedelta(seconds=30))
-    assert f1.result(5).outcome == "answer"
+    assert f1.result(LIVENESS_S).outcome == "answer"
     host.close()
     f2 = host.request("harness:a", VERB, {}, request_id="after",
                       deadline=utc_now() + timedelta(seconds=30))
@@ -195,7 +194,7 @@ def test_close_racing_requests_leaves_no_future_unresolved():
         time.sleep(0.02)
         stop.set()
         t.join()
-        wait_for(lambda: all(f.done() for f in futures), 5)   # close() has joined the thread
+        wait_for(lambda: all(f.done() for f in futures), LIVENESS_S)   # close() has joined the thread
         unresolved += sum(1 for f in futures if not f.done())
     assert unresolved == 0, f"{unresolved} futures never resolved around close()"
 
@@ -211,8 +210,8 @@ def test_owner_that_publishes_twice_reaches_asker_once():
     bus, host = _real_host()
     host.register_owner(Twice())
     asker = Asker(host.carry("harness:agent-7"))
-    out = asker.ask(VERB, {}, within_s=5)
-    time.sleep(0.2)
+    out = asker.ask(VERB, {}, within_s=LIVENESS_S)
+    assert wait_for(lambda: host.counts()["unmatched-answers"] == 1, LIVENESS_S), host.counts()
     host._call(lambda: None)
     assert out.outcome == "answer" and out.payload == {"n": 1}
     assert host.counts()["answered"] == 1 and host.counts()["unmatched-answers"] == 1
@@ -239,7 +238,7 @@ def test_carrier_stamps(carrier, ok):
     b.allow()
     fut = b.host.request(carrier, VERB, {}, request_id="c1",
                          deadline=b.clock() + timedelta(seconds=300))
-    out = fut.result(5)
+    out = fut.result(LIVENESS_S)
     if ok:
         assert out.outcome == "answer", out
         b.wait_handled(owner, 1)
@@ -362,12 +361,11 @@ def test_dispatch_thread_lazy_and_ended_by_close():
     host.counts()
     assert len(_threads("request-dispatch-")) == before
     f = host.request("harness:a", VERB, {}, request_id="x", deadline=utc_now() +
-                     timedelta(seconds=5))
-    assert f.result(5).reason == "unknown-verb"
+                     timedelta(seconds=LIVENESS_S))
+    assert f.result(LIVENESS_S).reason == "unknown-verb"
     assert len(_threads("request-dispatch-lazy")) == 1
     host.close()
-    time.sleep(0.2)
-    assert _threads("request-dispatch-lazy") == []
+    assert wait_for(lambda: _threads("request-dispatch-lazy") == [], LIVENESS_S)
 
 
 def test_twenty_cycles_and_two_hundred_requests_leak_nothing():
@@ -380,7 +378,7 @@ def test_twenty_cycles_and_two_hundred_requests_leak_nothing():
     bus, host = _real_host()
     host.register_owner(SleepyOwner())
     host.request("harness:a", VERB, {}, request_id="w", deadline=utc_now() +
-                 timedelta(seconds=5)).result(5)
+                 timedelta(seconds=LIVENESS_S)).result(LIVENESS_S)
     host.close()
     gc.collect()
     time.sleep(0.3)
@@ -392,19 +390,22 @@ def test_twenty_cycles_and_two_hundred_requests_leak_nothing():
         n = 200 if cycle == 0 else 10
         for i in range(n):
             if i % 2:
-                assert asker.ask(VERB, {}, within_s=5).outcome == "answer"
+                assert asker.ask(VERB, {}, within_s=LIVENESS_S).outcome == "answer"
             else:
                 assert host.request("harness:a", VERB, {}, request_id=f"c{cycle}-{i}",
-                                    deadline=utc_now() + timedelta(seconds=5)
-                                    ).result(5).outcome == "answer"
+                                    deadline=utc_now() + timedelta(seconds=LIVENESS_S)
+                                    ).result(LIVENESS_S).outcome == "answer"
         assert len([t for t in _threads("request-dispatch-main") if t not in before]) == 1
         host.close()
     gc.collect()
-    time.sleep(0.5)
+
+    def left_over():
+        return [t.name for t in threading.enumerate() if t.name.startswith((
+            "request-dispatch", "owner-")) and t not in before]
+    wait_for(lambda: not left_over() and proc.num_fds() <= fds0
+             and threading.active_count() <= th0, LIVENESS_S)       # what the cycles left ends
     fds1, th1 = proc.num_fds(), threading.active_count()
-    left = [t.name for t in threading.enumerate() if t.name.startswith(("request-dispatch",
-                                                                          "owner-"))
-            and t not in before]
+    left = left_over()
     print("fds", fds0, "->", fds1, "threads", th0, "->", th1, "left", left)
     assert left == []
     assert fds1 <= fds0

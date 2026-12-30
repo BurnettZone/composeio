@@ -23,7 +23,7 @@ from composebus.bus import ComposeIOBus
 from compose_plugins.reqhost import RequestHost
 from compose_plugins.requests import Owner, to_ms, utc_now
 
-from reqrep_helpers import LONG, VERB, Bench, TOwner
+from reqrep_helpers import LONG, VERB, Bench, TOwner, bounded_by_control
 from wave2_helpers import wait_for
 
 
@@ -400,16 +400,26 @@ def test_stamps_never_leak_and_every_future_ends_once_under_random_load(seed, er
     assert errors.texts() == [], errors.texts()
 
 
+def _wake_lateness(stop, overshoot_ms):
+    """The control of a latency measured on a loaded machine: how late a thread that only sleeps
+    5 ms wakes, each time, while the test runs."""
+    while not stop.is_set():
+        t = time.perf_counter()
+        time.sleep(0.005)
+        overshoot_ms.append((time.perf_counter() - t - 0.005) * 1e3)
+
+
 def test_endings_are_not_delayed_by_the_held_sweep_when_the_queue_has_room():
     """The sweep is held only by an arrival not yet run. With room in the hand-off queue no
     arrival waits long, so an ending should resolve within the poll (LOOK_S, 50 ms) plus
     scheduling of its d. Measures how late each timeout(taken) / not-delivered resolves on the
-    real clock, under 6 askers and the machine's own load."""
+    real clock, under 6 askers and the machine's own load, and bounds the 99th percentile by 500 ms
+    plus five times the 99th percentile of how late a plain sleeping thread woke meanwhile."""
     host = RequestHost(ComposeIOBus(bus_id="bus-main"), name="main")
     host.set_may_ask(2, lambda s, v, verified: True)
     owner = TOwner(mode="hang")
     host.register_owner(owner)
-    late = []
+    late, jitter = [], []
     lock = threading.Lock()
     stop = threading.Event()
 
@@ -426,6 +436,7 @@ def test_endings_are_not_delayed_by_the_held_sweep_when_the_queue_has_room():
             f.add_done_callback(done)
             time.sleep(0.005)
     threads = [threading.Thread(target=asker, args=(k,), daemon=True) for k in range(6)]
+    threads.append(threading.Thread(target=_wake_lateness, args=(stop, jitter), daemon=True))
     for th in threads:
         th.start()
     time.sleep(3)
@@ -438,10 +449,12 @@ def test_endings_are_not_delayed_by_the_held_sweep_when_the_queue_has_room():
     late.sort()
     n = len(late)
     p50, p99, worst = late[n // 2], late[int(n * 0.99)], late[-1]
-    print(f"\n{n} endings; lateness after d: p50 {p50:.1f} ms, p99 {p99:.1f} ms, worst {worst:.1f} ms")
+    control = sorted(jitter)[int(len(jitter) * 0.99)]
+    print(f"\n{n} endings; lateness after d: p50 {p50:.1f} ms, p99 {p99:.1f} ms, worst {worst:.1f} ms; "
+          f"a sleeping thread woke up to {control:.1f} ms late (p99)")
     assert n > 100
     assert min(late) >= 0, "an ending resolved before its deadline"
-    assert p99 < 500, (p50, p99, worst)
+    bounded_by_control(p99, control, 500.0)
 
 
 # ============================================================================================= #

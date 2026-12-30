@@ -2,7 +2,7 @@
 import threading, time
 from datetime import timedelta
 from compose_plugins.runner import InprocessPlugin
-from reqrep_helpers import LONG, VERB, Desk, quick_start_bound
+from reqrep_helpers import LIVENESS_S, LONG, VERB, Desk, quick_start_bound
 from wave2_helpers import wait_for
 
 
@@ -60,7 +60,7 @@ def test_old_runs_late_tell_after_resume(tmp_path):
     assert entered.wait(LONG)
     res = threading.Thread(target=desk.pm.resume, args=("owner",), daemon=True)
     res.start()
-    res.join(3)
+    res.join(3)      # a window to look through, not a margin: resume waits behind the held hook up to its own bound
     resumed_while_held = not res.is_alive()
     go.set()
     tick.join(LONG)
@@ -128,11 +128,11 @@ def test_three_changes_retell_overtaken(tmp_path):
     # second ticker takes b; its own tell is b, held below
     run.instance.health_reason = lambda: "b"
     gates["degraded(b)"][0].set()      # let the second ticker's own tell pass
-    t2 = threading.Thread(target=run.tick, daemon=True); t2.start(); t2.join(3)
+    t2 = threading.Thread(target=run.tick, daemon=True); t2.start(); t2.join(LIVENESS_S)
     gates["degraded(b)"][0].clear()    # now hold t1's retell of b
     gates["degraded(a)"][1].set()
     assert gates["degraded(b)"][0].wait(LONG)
-    st = threading.Thread(target=run.stop, daemon=True); st.start(); st.join(3)
+    st = threading.Thread(target=run.stop, daemon=True); st.start(); st.join(LIVENESS_S)
     gates["degraded(b)"][1].set()
     t1.join(LONG); st.join(LONG)
     print(f"\nheard {heard}")
