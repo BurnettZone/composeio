@@ -1639,6 +1639,27 @@ class RenderApp:
             c.fill_rect(0, 0, W, H)
             c.set_fill_color(0, 0, 0, 0)   # clear the gradient override
 
+    def _frame_done(self) -> None:
+        """End a frame: clear the dirty flag and the pending damage, but NEVER
+        strand an update ([CXC-R-DAMAGE-NO-LOST-UPDATE]).
+
+        ``schedule_update`` runs on a bus thread and does ``put`` THEN
+        ``_dirty = True``; a frame drains only what was queued when it began and
+        draws for milliseconds.  An update queued after that snapshot would
+        otherwise be left in the queue with the flag clear, and the run loop
+        (``if self._dirty``) would idle until some other update dirtied it.
+
+        The order here is the proof: the flag is cleared FIRST, the queue is
+        looked at SECOND.  A producer's ``put`` that precedes the look is seen by
+        it; one that follows the look sets the flag after it (put < set), so the
+        flag survives.  Re-checking the queue (not clearing the flag later) keeps
+        the flag meaning "a frame is owed" and leaves on-thread marks of this
+        frame, already painted, spent."""
+        self._damage = DamageRegion()
+        self._dirty = False
+        if not self._update_queue.empty():
+            self._dirty = True
+
     def render_frame(self) -> None:
         """One FULL layout+draw+present pass (public for tests/embedding).
 
@@ -1651,8 +1672,7 @@ class RenderApp:
         self._layout()
         self._draw()
         self.canvas.present()
-        self._dirty = False
-        self._damage = DamageRegion()
+        self._frame_done()
 
     def render_dirty(self) -> None:
         """Render + present ONLY the damaged region ([CXC-R-DAMAGE]) — the
@@ -1677,8 +1697,7 @@ class RenderApp:
             else:
                 self.canvas.present_partial(
                     [(r.x, r.y, r.w, r.h) for r in regions])
-        self._dirty = False
-        self._damage = DamageRegion()
+        self._frame_done()
 
     def _draw_partial(self, damage: DamageRegion):
         """Raster ONLY the *damage* rects and return the presented Rects
@@ -1749,10 +1768,9 @@ class RenderApp:
         self._layout()
         self._draw()
         self.canvas.present()
-        self._dirty = False
         # A deterministic full frame clears any scoped damage the ticks
         # accumulated ([CXC-R-DAMAGE]); this path always paints everything.
-        self._damage = DamageRegion()
+        self._frame_done()
 
     def tick(self, t: float) -> List[tuple]:
         """ONE headless tick at logical time *t* seconds ([CXC-HW-RUNTIME]
@@ -1797,7 +1815,7 @@ class RenderApp:
         if record is not None:
             self._record_declared_inputs(record)
             self.last_tick_record = record
-        self._dirty = False
+        self._frame_done()
         return published
 
     def _record_declared_inputs(self, record: dict) -> None:
