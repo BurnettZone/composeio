@@ -116,6 +116,10 @@ char* config_cache_load(size_t* out_len);
 uint32_t config_cache_age_boots(void);
 /* Bumped once per boot by config_source(); exposed for the staleness badge. */
 uint32_t config_boot_count(void);
+#ifdef CXC_NO_FLASH_WRITES_AFTER_PANEL
+/* Before the panel starts: boot count, and removal of the old stored scene (see config_source.cpp). */
+void config_boot_prepare(void);
+#endif
 
 /* True when the scene now on the glass came out of the cache and therefore
  * MUST carry a visible staleness indication.  A stale panel and a working
