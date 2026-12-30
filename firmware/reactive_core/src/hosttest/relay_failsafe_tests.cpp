@@ -219,6 +219,31 @@ static void test_loss_zero_long_loss_opens_nothing() {
     }
 }
 
+/* The two keys are read each for its own connect: mixed keys, at 300 and at 0. */
+static void test_mixed_keys_each_for_its_own_connect() {
+    for (int loss = 0; loss < 2; loss++) {
+        const int ll = loss ? 0 : 300;
+        Rig a; a.spec.link_loss_off_s = ll;
+        a.spec.stored_speed_at_start = StoredSpeed::Apply; a.spec.stored_speed_at_return = StoredSpeed::Open;
+        a.start(0); a.connect(10 * SEC);
+        a.arrive("medium", 20 * SEC, ArrivalOrigin::Stored); a.run(20 * SEC + 300);
+        FCHECK(pin_closed(25) && closed_count() == 1, "start apply, return open: the first connect applies a stored speed");
+        a.up_until(99 * SEC); a.connect(100 * SEC);
+        FCHECK(a.ra.settling(100 * SEC + 20), "start apply, return open: the reconnect holds the second lock");
+        a.arrive("high", 100 * SEC + 20, ArrivalOrigin::Stored); a.run(100 * SEC + 400);
+        FCHECK(closed_count() == 0, "start apply, return open: a different stored speed at the reconnect opens every relay");
+        Rig b; b.spec.link_loss_off_s = ll;
+        b.spec.stored_speed_at_start = StoredSpeed::Open; b.spec.stored_speed_at_return = StoredSpeed::Apply;
+        b.start(0); b.connect(10 * SEC);
+        b.arrive("medium", 20 * SEC, ArrivalOrigin::Stored); b.run(20 * SEC + 300);
+        FCHECK(closed_count() == 0, "start open, return apply: the first connect holds a stored speed out");
+        b.set("medium", 30 * SEC); b.up_until(99 * SEC); b.connect(100 * SEC);
+        b.arrive("high", 100 * SEC + 20, ArrivalOrigin::Stored); b.run(100 * SEC + 400);
+        FCHECK(pin_closed(26) && closed_count() == 1 && g.violations == 0,
+               "start open, return apply: a different stored speed at the reconnect is applied");
+    }
+}
+
 /* the old behaviour is now link_loss_off_s 0 plus `apply`, `apply` */
 static void test_old_behaviour_when_rules_off() {
     Rig r; r.spec.stored_speed_at_start = StoredSpeed::Apply; r.spec.stored_speed_at_return = StoredSpeed::Apply; r.spec.link_loss_off_s = 0; r.start(0);
@@ -969,6 +994,7 @@ int relay_failsafe_tests(int* out_checks) {
     test_start_open();
     test_start_default_not_closed();
     test_old_behaviour_when_rules_off();
+    test_mixed_keys_each_for_its_own_connect();
     test_loss_zero_return_open_holds();
     test_loss_zero_return_apply_applies();
     test_loss_zero_long_loss_opens_nothing();
