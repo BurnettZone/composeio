@@ -37,3 +37,14 @@ CONFIG_LCD_RGB_RESTART_IN_VSYNC=y
 CONFIG_FREERTOS_USE_TRACE_FACILITY=y
 CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
 CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER=y
+
+# Bounce-buffer refill deadline (the 20-line refill must end in 1624 us): the
+# refill reads the PSRAM framebuffer through the data cache while the drawing
+# loop fights it for the same cache and PSRAM.  Measured on the board, 5 min
+# each, ~4,500 panel refreshes: -Og + 32 B lines: about 1 refill in 270 to 1000
+# late; 64 B lines + -O2: none late once the scene runs (3 in the first 30 s
+# after boot), the picture takes 360 ms instead of 456 ms.  Both lines are
+# needed here AND in sdkconfig.qualia_display (an existing sdkconfig wins over
+# the defaults).
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
