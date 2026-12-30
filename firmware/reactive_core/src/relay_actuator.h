@@ -99,7 +99,8 @@ public:
      * link_up   : a broker connection was made and its subscribes sent.  The
      *             rule for this connect asks for stored speeds to be kept
      *             out (the first connect after a start: stored_speed_at_start: open;
-     *             a later one: link_loss_off_s > 0).  Then (1) a speed marked
+     *             a later one: stored_speed_at_return: open; link_loss_off_s
+     *             plays no part).  Then (1) a speed marked
      *             Stored or Unknown (on_arrival) is the broker's copy at any
      *             time, and (2) as a second lock, so is any speed that arrives
      *             in the next retained_settle_ms, marked or not (a bridge or a

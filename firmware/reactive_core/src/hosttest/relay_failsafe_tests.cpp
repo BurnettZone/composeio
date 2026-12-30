@@ -154,13 +154,15 @@ static void test_start_default_not_closed() {
     r.spec.stored_speed_at_start = StoredSpeed::Apply;
     r.start(500);
     r.run(5000);
-    FCHECK(pin_closed(33), "old behaviour (rule off): the default is closed");
+    FCHECK(pin_closed(33), "stored_speed_at_start apply: the default is closed");
 }
 
-/* link_loss_off_s 0 turns the link-loss rule off, and with it the filter of an
- * `open` return: a stored speed at a reconnect is applied (README, spec).  The
- * first connect after a start still follows stored_speed_at_start. */
-static void test_loss_zero_return_open_filters_nothing() {
+/* link_loss_off_s 0 turns off only the opening of the relays for a lost link.
+ * Whether a stored speed at a reconnect is filtered follows
+ * stored_speed_at_return alone: with `open` it is held out, with the second
+ * lock, also at 0.  The first connect after a start follows
+ * stored_speed_at_start. */
+static void test_loss_zero_return_open_holds() {
     Rig r; r.spec.link_loss_off_s = 0; r.start(0);
     r.connect(1 * SEC);
     r.arrive("low", 10 * SEC, ArrivalOrigin::Stored);
@@ -169,25 +171,61 @@ static void test_loss_zero_return_open_filters_nothing() {
     r.set("medium", 20 * SEC);
     FCHECK(pin_closed(25), "loss 0: a new speed closes its relay");
     r.connect(60 * SEC);
-    FCHECK(!r.ra.settling(60 * SEC + 20), "loss 0, return open: no second lock at the reconnect");
-    r.arrive("high", 60 * SEC + 20, ArrivalOrigin::Stored);
+    FCHECK(r.ra.settling(60 * SEC + 20), "loss 0, return open: the second lock holds at the reconnect");
+    r.arrive("medium", 60 * SEC + 20, ArrivalOrigin::Stored);
     r.run(60 * SEC + 400);
-    FCHECK(pin_closed(26) && closed_count() == 1 && g.violations == 0,
-           "loss 0, return open: a stored speed at a reconnect IS applied (the rule is off)");
-    Rig q; q.start(0);                             /* link_loss_off_s 300: the same input is held out */
-    q.connect(1 * SEC); q.set("medium", 20 * SEC); q.connect(60 * SEC);
+    FCHECK(pin_closed(25) && closed_count() == 1, "loss 0, return open: an equal stored speed changes nothing");
+    r.arrive("high", 60 * SEC + 500, ArrivalOrigin::Stored);
+    r.run(60 * SEC + 900);
+    FCHECK(closed_count() == 0 && !r.ra.sequencing(), "loss 0, return open: a different stored speed opens every relay");
+    /* the second lock: a speed inside the window is held out, also unmarked */
+    Rig w; w.spec.link_loss_off_s = 0; w.start(0);
+    w.connect(1 * SEC); w.set("medium", 10 * SEC); w.connect(60 * SEC);
+    w.speed("high", 60 * SEC + 100); w.run(60 * SEC + 500);
+    FCHECK(closed_count() == 0 && !w.ra.sequencing(), "loss 0, return open: a speed inside the window (second lock) is held out");
+    w.up_until(60 * SEC + 3200);
+    w.arrive("high", 60 * SEC + 3200, ArrivalOrigin::Live); w.run(60 * SEC + 3400);
+    FCHECK(pin_closed(26) && closed_count() == 1 && g.violations == 0, "loss 0, return open: only a new speed closes a relay");
+    Rig q; q.start(0);                             /* link_loss_off_s 300: the same input */
+    q.connect(1 * SEC); q.set("medium", 10 * SEC); q.connect(60 * SEC);
     FCHECK(q.ra.settling(60 * SEC + 20), "loss 300, return open: the second lock holds at the reconnect");
     q.arrive("high", 60 * SEC + 20, ArrivalOrigin::Stored);
     q.run(60 * SEC + 400);
     FCHECK(closed_count() == 0, "loss 300, return open: a different stored speed opens every relay");
 }
 
+/* The twin: at 0 with stored_speed_at_return `apply`, a stored speed at a
+ * reconnect is applied through break-before-make. */
+static void test_loss_zero_return_apply_applies() {
+    Rig r; r.spec.link_loss_off_s = 0; r.spec.stored_speed_at_return = StoredSpeed::Apply; r.start(0);
+    r.connect(1 * SEC); r.set("medium", 20 * SEC);
+    r.up_until(59 * SEC); r.connect(60 * SEC);
+    FCHECK(!r.ra.settling(60 * SEC + 20), "loss 0, return apply: no second lock at the reconnect");
+    r.arrive("high", 60 * SEC + 20, ArrivalOrigin::Stored);
+    r.run(60 * SEC + 400);
+    FCHECK(pin_closed(26) && closed_count() == 1, "loss 0, return apply: a different stored speed at a reconnect is applied (one relay closed)");
+    FCHECK(g.violations == 0, "loss 0, return apply: motor rule held (break-before-make)");
+}
+
+/* At 0 a long lost link opens nothing, whatever the return key says. */
+static void test_loss_zero_long_loss_opens_nothing() {
+    for (int v = 0; v < 2; v++) {
+        Rig r; r.spec.link_loss_off_s = 0;
+        r.spec.stored_speed_at_return = v ? StoredSpeed::Apply : StoredSpeed::Open;
+        r.start(0); r.connect(1 * SEC); r.set("medium", 10 * SEC);
+        r.ra.link_seen(11 * SEC);
+        FCHECK(!r.ra.link_check(11 * SEC + 24 * 3600 * SEC), "loss 0: a day without the link opens nothing");
+        FCHECK(pin_closed(25) && closed_count() == 1, "loss 0: the relay stays closed after a long lost link");
+    }
+}
+
+/* the old behaviour is now link_loss_off_s 0 plus `apply`, `apply` */
 static void test_old_behaviour_when_rules_off() {
-    Rig r; r.spec.stored_speed_at_start = StoredSpeed::Apply; r.spec.link_loss_off_s = 0; r.start(0);
+    Rig r; r.spec.stored_speed_at_start = StoredSpeed::Apply; r.spec.stored_speed_at_return = StoredSpeed::Apply; r.spec.link_loss_off_s = 0; r.start(0);
     r.connect(10 * SEC);
     r.speed("medium", 10 * SEC + 20);
     r.run(10 * SEC + 200);
-    FCHECK(pin_closed(25), "rules off: a speed at connect closes (as before)");
+    FCHECK(pin_closed(25), "loss 0, apply, apply: a speed at connect closes (the old behaviour)");
     r.ra.link_seen(11 * SEC);
     FCHECK(!r.ra.link_check(11 * SEC + 3600 * SEC), "link_loss_off_s 0: never opens");
     FCHECK(pin_closed(25), "link_loss_off_s 0: relay still closed");
@@ -674,12 +712,12 @@ static void test_stored_copy_any_time() {
     FCHECK(closed_count() == 0 && !q.ra.sequencing(), "reconnect: late stored copy that differs opens everything");
     FCHECK(g.violations == 0, "motor rule held (stored copies)");
 
-    /* rules off: nothing is filtered, a stored copy is applied as before */
-    Rig o; o.spec.stored_speed_at_start = StoredSpeed::Apply; o.spec.link_loss_off_s = 0; o.start(0);
+    /* loss 0 plus apply, apply: the old behaviour, nothing is filtered */
+    Rig o; o.spec.stored_speed_at_start = StoredSpeed::Apply; o.spec.stored_speed_at_return = StoredSpeed::Apply; o.spec.link_loss_off_s = 0; o.start(0);
     o.connect(10 * SEC);
     o.arrive("medium", 20 * SEC, ArrivalOrigin::Stored);
     o.run(20 * SEC + 300);
-    FCHECK(pin_closed(25), "rules off: a stored copy closes (the old behaviour)");
+    FCHECK(pin_closed(25), "loss 0, apply, apply: a stored copy closes (the old behaviour)");
 }
 
 static void test_second_lock_and_the_hole() {
@@ -879,11 +917,11 @@ static void test_hepa_d_six_minutes_lost() {
     f.arrive("medium", 480 * SEC, ArrivalOrigin::Live); f.run(480 * SEC + 200);
     FCHECK(pin_closed(25) && closed_count() == 1 && g.violations == 0, "fan (d): a new speed closes");
 
-    /* the link-loss rule off, the key on: the reconnect still applies a stored copy */
+    /* link_loss_off_s 0, the key on: the reconnect applies a stored copy */
     Rig z; hepa(z); z.spec.link_loss_off_s = 0; z.start(0); z.connect(1 * SEC); z.set("medium", 10 * SEC);
     z.up_until(100 * SEC); z.connect(101 * SEC);
     z.arrive("high", 102 * SEC, ArrivalOrigin::Stored); z.run(102 * SEC + 200);
-    FCHECK(pin_closed(26) && closed_count() == 1, "hepa (d): rule off, key on: a stored copy at a reconnect is applied");
+    FCHECK(pin_closed(26) && closed_count() == 1, "hepa (d): loss 0, key on: a stored copy at a reconnect is applied");
 }
 
 static void test_hepa_e_unreadable_mark_after_restart() {
@@ -931,7 +969,9 @@ int relay_failsafe_tests(int* out_checks) {
     test_start_open();
     test_start_default_not_closed();
     test_old_behaviour_when_rules_off();
-    test_loss_zero_return_open_filters_nothing();
+    test_loss_zero_return_open_holds();
+    test_loss_zero_return_apply_applies();
+    test_loss_zero_long_loss_opens_nothing();
     test_link_loss_edges();
     test_same_speed_again();
     test_retained_at_reconnect();

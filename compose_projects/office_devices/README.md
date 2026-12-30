@@ -82,20 +82,21 @@ mosquitto_pub -h mqtt-broker.local \
 
 `val` ∈ `off | low | medium | high`. An unknown value is withheld (relays untouched).
 
-## Fail-safe: a lost link and a restart never leave a relay closed
+## Fail-safe: with the defaults, a lost link and a restart never leave a relay closed
 
 The relays switch a motor on mains, so four settings in the `relay_actuator:` block keep
 a relay from being closed by anything but a new speed, unless a block says `apply`. A block
 that names none of them gets the defaults shown. The two devices set them differently, on
 purpose (owner's decision, 2026-12-30): the fan keeps the defaults; the air filter returns
-to its last speed after a restart and after the 5-minute off.
+to its last speed after a restart and at every reconnect (after a short loss and after the
+5-minute off).
 
 | key | default | `office_fan` | `office_hepa` | meaning |
 |---|---|---|---|---|
-| `link_loss_off_s` | `300` | `300` | `300` | After this many seconds without a broker connection every owned relay is open. Where `stored_speed_at_return` is `open`, the link coming back does not close one: only a new speed does. `0` = off: no relay is opened for a lost link, and an `open` return filters nothing. A link that returns within the time changes nothing. |
+| `link_loss_off_s` | `300` | `300` | `300` | After this many seconds without a broker connection every owned relay is open. Where `stored_speed_at_return` is `open`, the link coming back does not close one: only a new speed does. `0` = off: no relay is opened for a lost link (what a return does follows `stored_speed_at_return` alone). A link that returns within the time changes nothing. |
 | `stored_speed_at_start` | `open` | `open` | `apply` | What a stored speed (the one the broker holds) does at the first connect after a start (power cut, restart, watchdog reset, a live re-fetch, an update). `open`: it never closes a relay; every owned relay stays open until a new speed is set, and `default:` is not closed. `apply`: the speed the broker holds is applied (break-before-make) at the first connect, at any time after it (a restart returns to the last speed); with nothing stored the relays stay open at `default:`. |
 | `stored_speed_at_return` | `open` | `open` | `apply` | The same, at every later connect, after a short loss and after the link-loss off alike. `open`: a stored speed never closes a relay (an equal one changes nothing, a different one opens every relay). `apply`: the speed the broker holds is applied (open all, dead-time, then close the one relay), and nothing is held back by the second lock. |
-| `retained_settle_ms` | `3000` | `3000` | `3000` | A second lock. It applies only at a connect whose key is `open` (the first after a start when `stored_speed_at_start` is `open`; every later one when `stored_speed_at_return` is `open` and `link_loss_off_s` is above 0). At such a connect a speed that the broker sends with its "retained" flag set is its stored copy and never closes a relay, however late it comes (the board reads the flag of each message). On top of that, a speed that arrives within this long after such a connect is held back, flag or not (a bridge or broker that hands a stored copy over as if it were new). `0` = no second lock. |
+| `retained_settle_ms` | `3000` | `3000` | `3000` | A second lock. It applies only at a connect whose key is `open` (the first after a start when `stored_speed_at_start` is `open`; every later one when `stored_speed_at_return` is `open`, whatever `link_loss_off_s` is). At such a connect a speed that the broker sends with its "retained" flag set is its stored copy and never closes a relay, however late it comes (the board reads the flag of each message). On top of that, a speed that arrives within this long after such a connect is held back, flag or not (a bridge or broker that hands a stored copy over as if it were new). `0` = no second lock. |
 
 Each of the two stored-speed keys is exactly `open` or `apply`, in lower case. Any other
 value is a refused config (the board drives no relay from that file; the Python parser

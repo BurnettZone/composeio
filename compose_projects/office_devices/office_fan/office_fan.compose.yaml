@@ -44,7 +44,8 @@ relay_actuator:
   default: "off"                   # asserted at boot (fan starts OFF)
   # FAIL-SAFE (these are the values a block that names none of them gets).
   # After this many seconds without a broker connection every relay is open,
-  # and the link coming back does not close one; 0 turns the rule off.
+  # and the link coming back does not close one (stored_speed_at_return below);
+  # 0 turns the rule off: no relay is opened for a lost link.
   link_loss_off_s: 300
   # What a speed the broker holds (a stored speed) does at the first connect after
   # a start (power cut, restart, update).  open (the default) = it never closes a

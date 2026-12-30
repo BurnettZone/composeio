@@ -119,8 +119,9 @@ struct RelayActuatorSpec {
      * The relays switch a mains motor, so a lost link or a restart must never
      * leave one closed, and a stored speed must never close one on its own.
      *   link_loss_off_s        after this many seconds without a broker
-     *                          connection every owned relay is open (0 = off,
-     *                          the old behaviour).  Where stored_speed_at_return
+     *                          connection every owned relay is open (0 = off:
+     *                          no relay is opened for a lost link; it does not
+     *                          change what a return key does).  Where stored_speed_at_return
      *                          is `open`, the return does not close one: only a
      *                          NEW speed does.
      *   stored_speed_at_start  `open` (default) or `apply`: what a stored speed
@@ -136,8 +137,6 @@ struct RelayActuatorSpec {
      *                          closes a relay (equal to the running one:
      *                          nothing; a different one opens every relay).
      *                          apply: it is applied through break-before-make.
-     *                          With link_loss_off_s 0 an `open` return filters
-     *                          nothing (that rule is off).
      *   retained_settle_ms     a second lock, at a connect whose key is `open`
      *                          only: a speed that arrives this long after the
      *                          connect or less is held back as the broker's

@@ -639,7 +639,7 @@ static void applyConfig() {
         g_relay.set_sink(relaySink, nullptr);
         g_relay.configure(&g_cfg.relay, millis());
         tapClient.watch(true);       /* read the retain bit of every incoming PUBLISH */
-        g_relay.begin(millis());     /* open; the default is closed only if the rule is off */
+        g_relay.begin(millis());     /* open; the default is closed only with stored_speed_at_start: apply */
         startRelayFailsafe();
     }
 

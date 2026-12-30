@@ -84,17 +84,12 @@ void RelayActuator::link_up(uint32_t now_ms) {
     _connects++;
     _last_link = now_ms;
     /* which connects hand over a stored copy that must not close a relay:
-     * the first after a start (stored_speed_at_start: open), and every later
-     * one (stored_speed_at_return: open, and link_loss_off_s > 0), so that
-     * coming back never closes a relay. */
-    _filter = (_connects == 1)
-                  ? _spec->stored_speed_at_start == StoredSpeed::Open
-                  : _spec->link_loss_off_s > 0;
-    /* stored_speed_at_return: apply: at every later connect the stored speed
-     * is applied (through break-before-make), after a short loss as after the
-     * link-loss off.  Neither the flag nor the second lock keeps it out. */
-    if (_connects > 1 && _spec->stored_speed_at_return == StoredSpeed::Apply)
-        _filter = false;
+     * the first after a start follows stored_speed_at_start, every later one
+     * follows stored_speed_at_return.  `open` filters (and holds the second
+     * lock), `apply` does not.  link_loss_off_s plays no part here: it decides
+     * only whether a lost link opens the relays (link_check). */
+    _filter = ((_connects == 1) ? _spec->stored_speed_at_start
+                                : _spec->stored_speed_at_return) == StoredSpeed::Open;
     _settling = _filter;
     _settle_from = now_ms;
 }

@@ -40,7 +40,8 @@ Validation:
   * each ``states`` row has a ``value`` and a ``pin`` (``none``/absent -> all open);
     a state that energizes a pin NOT in ``pins`` is an error (break-before-make
     must own every pin it can close).
-  * ``link_loss_off_s`` is an int 0..86400 (0 = off, default 300),
+  * ``link_loss_off_s`` is an int 0..86400 (default 300; 0 = off: no relay is
+    opened for a lost link; it does not change what a return key does),
     ``retained_settle_ms`` an int 0..60000 (default 3000; a speed the broker
     sends with its retained flag set is a stored copy at any time, this is a
     second lock for the first moments after a connect whose key is ``open``):
