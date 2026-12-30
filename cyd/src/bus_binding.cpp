@@ -389,7 +389,14 @@ static bool store_record(BindTier t, const BindRecord* r, StoreMode mode) {
             same = str_key_equals(h, t, "name", r->cur.name) && str_key_equals(h, t, "mqtt", r->cur.mqtt) &&
                    str_key_equals(h, t, "store", r->cur.store) && str_key_equals(h, t, "docs", r->cur.docs);
         if (same) {
+            /* nothing to erase or set.  The commit is still asked for (the library's commit writes no page: it only reports a
+             * failure of an earlier write), so a store whose keys went in but whose commit failed is not taken for stored. */
+            esp_err_t ce = nvs_commit(h);
             nvs_close(h);
+            if (ce != ESP_OK) {
+                ESP_LOGE(TAG, "nvs commit failed (%s) — binding NOT stored", esp_err_to_name(ce));
+                return false;
+            }
             ESP_LOGI(TAG, "binding record unchanged — nothing written");
             return true;
         }

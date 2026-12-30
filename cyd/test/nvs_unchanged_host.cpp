@@ -2,8 +2,8 @@
 //
 // The five stores a bus command makes: the binding (a cached binding on the other tier, and a repeated binding), its revert,
 // the confirm of a trial, the config source and the transport.  Each is run twice with the same value (for the revert and the
-// confirm: the store already holds the record the call would leave) and the second run must make NO nvs_set_*, NO
-// nvs_erase_key and NO nvs_commit.  bus_binding.cpp, bus_binding_core.cpp, config_source.cpp and bus_transport_select.cpp
+// confirm: the store already holds the record the call would leave) and the second run must make NO nvs_set_* and NO
+// nvs_erase_key (a selection also no nvs_commit).  bus_binding.cpp, bus_binding_core.cpp, config_source.cpp and bus_transport_select.cpp
 // are compiled unchanged against the NVS stand-in (test/nvs_stubs/nvs_sim.cpp).  A green run says nothing about the real
 // flash library or a board; the picture a flash write shifts is a board measure (see the spec node).
 #include <cstdio>
@@ -99,11 +99,13 @@ static void setup_trial() {
     bus_binding_note_store_vacuous("bus");
     g_reboots = 0;
 }
-// writes made since `before`: sets, erases and commits
+// writes made since `before`: sets and erases (the library's commit writes no page; the binding store still asks for one, to
+// see an earlier failed commit, the selections ask for none: see commits_since)
 static int writes_since(const NvsSimStats& before) {
     NvsSimStats a = nvs_sim_stats();
-    return (a.sets - before.sets) + (a.erases - before.erases) + (a.commits - before.commits);
+    return (a.sets - before.sets) + (a.erases - before.erases);
 }
+static int commits_since(const NvsSimStats& before) { return nvs_sim_stats().commits - before.commits; }
 struct Key { std::string k; int type; std::string v; };
 // every key of the tier with its type: what a call left in the store
 static std::vector<Key> snapshot() {
@@ -193,7 +195,7 @@ static void case_config_source() {
     check(nvs_sim_stats().sets >= 1, "(the first one wrote)");
     NvsSimStats s = nvs_sim_stats();
     check(config_source_set_selection("bus"), "same selection accepted");
-    check(writes_since(s) == 0, "config_source: the same selection again: 0 NVS writes");
+    check(writes_since(s) == 0 && commits_since(s) == 0, "config_source: the same selection again: 0 NVS writes, 0 commits");
     s = nvs_sim_stats();
     check(config_source_set_selection("cached") && writes_since(s) > 0, "a changed selection writes");
     std::string v;
@@ -206,7 +208,7 @@ static void case_transport() {
     check(bus_transport_set_selection("uart"), "first selection stored");
     NvsSimStats s = nvs_sim_stats();
     check(bus_transport_set_selection("uart"), "same selection accepted");
-    check(writes_since(s) == 0, "transport: the same selection again: 0 NVS writes");
+    check(writes_since(s) == 0 && commits_since(s) == 0, "transport: the same selection again: 0 NVS writes, 0 commits");
     s = nvs_sim_stats();
     check(bus_transport_set_selection("can") && writes_since(s) > 0, "a changed selection writes");
     std::string v;
