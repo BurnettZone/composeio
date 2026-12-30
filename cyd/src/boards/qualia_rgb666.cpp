@@ -332,8 +332,9 @@ public:
      * cur_fb_index flip (+ any cache writeback the driver needs).  We
      * then wait one vsync so the previous front buffer is no longer
      * being scanned when the caller reuses it as the next back buffer
-     * (CONFIG_LCD_RGB_RESTART_IN_VSYNC=y restarts the DMA from the new
-     * index at vsync). */
+     * (with bounce buffers the refill switches to the new index when the
+     * frame wraps; the driver also restarts the DMA at vsync after a stall,
+     * see sdkconfig.qualia.defaults). */
     bool present_scanout(uint16_t* fb) override {
         if (!_panel || (fb != _fbs[0] && fb != _fbs[1]) || !fb) return false;
         if (s_vsync_sem) xSemaphoreTake(s_vsync_sem, 0);   /* clear stale */
