@@ -23,6 +23,7 @@
  */
 
 #include "board_profile.h"
+#include "sdkconfig.h"
 #include "qualia_panel.h"
 
 #include <cstring>
@@ -187,6 +188,12 @@ static bool send_panel_init(QualiaExpanderBus& bus) {
 /* Display driver: LCD_CAM RGB panel scanning a PSRAM framebuffer      */
 /* ------------------------------------------------------------------ */
 
+/* The swap latch below needs the drawing loop (app_main) and the refill
+ * interrupts on ONE core: see the comment at present_scanout(). */
+#if !CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0
+#error "qualia swap latch: app_main must be pinned to core 0 (CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0), where the panel and its interrupts are created"
+#endif
+
 /* Swap latch for the zero-copy swap: present_scanout() flips esp_lcd's
  * cur_fb_index and then waits for on_frame_buf_complete.  With bounce
  * buffers the refill takes the new index only when its position wraps
@@ -344,7 +351,19 @@ public:
      * can come before the wrap.)  Order: flip, then clear the stale
      * event, then wait; an event between flip and clear is dropped and
      * the wait takes one frame more, which is safe.  Timeout: above two
-     * panel frames (65 ms each). */
+     * panel frames (65 ms each).
+     * Why no event can fall between the driver taking the index and
+     * giving the semaphore while this clears it: the refill runs in the
+     * GDMA EOF interrupt (gdma.c:924, tx interrupt allocated when
+     * esp_lcd_new_rgb_panel registers the EOF callback, rgb panel .c:981)
+     * and, after a restart, in the LCD vsync interrupt (rgb panel .c:342);
+     * esp_intr_alloc puts both on the core that creates the panel
+     * (intr_alloc.c:580), app_main on core 0, and this loop also runs in
+     * app_main (pinned: CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0, checked at
+     * compile time above).  An interrupt cannot be interleaved with this
+     * task on its own core, so take-index and give are one step to it.
+     * If the drawing loop ever moves to another core, wait for TWO events
+     * instead (the first may belong to the old index). */
     bool present_scanout(uint16_t* fb) override {
         if (!_panel || (fb != _fbs[0] && fb != _fbs[1]) || !fb) return false;
         esp_lcd_panel_draw_bitmap(_panel, 0, 0, kQualiaWidth, kQualiaHeight,
