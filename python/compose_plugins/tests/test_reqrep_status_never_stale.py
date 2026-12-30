@@ -21,7 +21,7 @@ def _sick(run):
 
 def _ask(desk, rid):
     f = desk.request(rid, deadline=desk.pm.wall() + timedelta(seconds=4))
-    r = f.result(20)
+    r = f.result(LIVENESS_S)
     return (r.outcome, r.reason)
 
 

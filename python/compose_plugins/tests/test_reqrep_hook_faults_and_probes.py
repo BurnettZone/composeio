@@ -40,28 +40,36 @@ def _quiet_call(fn, *a):
 
 
 def test_slow_hook_delays_the_end_of_a_crashed_childs_request(tmp_path):
+    """A child is killed while the host's hook holds its degraded status: its request still ends
+    failed(owner-stopped) while the hook is held. The request's deadline is far (300 s), and the
+    hook holds longer than the test waits, so the ending can come neither from the deadline nor
+    from the hook letting go."""
     desk = desk_(tmp_path, level="subprocess", mode="silent")
-    f = desk.request("p", deadline=desk.pm.wall() + timedelta(seconds=15))
-    assert wait_for(lambda: desk.lines("owner", "handle"), 30)
-    entered, go = threading.Event(), threading.Event()
+    f = desk.request("p", deadline=desk.pm.wall() + timedelta(seconds=300))
+    assert wait_for(lambda: desk.lines("owner", "handle"), LIVENESS_S)
+    entered, go, left = threading.Event(), threading.Event(), threading.Event()
     def hook(domain, status):
         if status.startswith("degraded"):
-            entered.set(); go.wait(30)
+            entered.set(); go.wait(4 * LIVENESS_S)          # held past every wait of the test
+            left.set()
     desk.host.publish_status = hook
     p = tmp_path / "deg"; p.write_bytes(b'{"_ctl":"degraded","reason":"a"}\n')
     run = desk.pm.running("owner")
     other = threading.Thread(target=desk.pm._set_status, args=("owner", "degraded(x)"), daemon=True)
     other.start()
-    assert entered.wait(30)
-    os.kill(run.pid, signal.SIGKILL)
-    assert wait_for(lambda: desk.pm.status("owner").startswith("failed"), 20)
-    done = wait_for(f.done, LIVENESS_S)         # ended while the hook is still held (go is set below)
-    end = f.result(5) if done else None
-    go.set(); other.join(20)
-    r = f.result(40)
-    print(f"\nslow hook: ended while hook held {done} ({end and (end.outcome, end.reason)}); finally {r.outcome} {r.reason}")
-    desk.close()
-    assert done
+    try:
+        assert entered.wait(LIVENESS_S)
+        os.kill(run.pid, signal.SIGKILL)
+        failed = wait_for(lambda: desk.pm.status("owner").startswith("failed"), LIVENESS_S)
+        done = wait_for(f.done, LIVENESS_S)
+        end = (f.result(0).outcome, f.result(0).reason) if done else None
+        held = not left.is_set()                              # the hook still holds degraded
+    finally:
+        go.set(); other.join(LIVENESS_S)
+        desk.close()
+    print(f"\nslow hook: failed {failed}; ended while the hook held {done and held}: {end}")
+    assert failed and held, (failed, held)
+    assert end == ("failed", "owner-stopped"), end
 
 
 def test_delayed_failed_ends_a_request_of_the_recovered_run(tmp_path):
@@ -109,7 +117,7 @@ def test_older_probe_taken_after_a_newer_one(tmp_path):
     quiet_probes(run)
     first[0] = True; entered.clear()
     t = threading.Thread(target=run.tick, daemon=True); t.start()
-    assert entered.wait(10)
+    assert entered.wait(LIVENESS_S)
     x = threading.Thread(target=run.tick, daemon=True); x.start(); x.join(LIVENESS_S)
     go.set(); t.join(20); x.join(20)
     print(f"\ntwo probes: newer finished first; status {desk.pm.status('owner')[:60]}")

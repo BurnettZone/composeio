@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import socket
 import threading
+import time
 from datetime import timedelta
 
 from composebus.bus import ComposeIOBus
@@ -15,7 +16,7 @@ from compose_plugins.reqhost import RequestHost
 from compose_plugins.requests import Owner, utc_now
 from compose_plugins.runner import SubprocessPlugin, _Writer
 
-from reqrep_helpers import LIVENESS_S, LONG, VERB, Bench, Clock, TOwner
+from reqrep_helpers import LIVENESS_S, LONG, VERB, Bench, Clock, TOwner, bounded_by_control, control_s
 from wave2_helpers import wait_for
 
 
@@ -69,13 +70,23 @@ def test_owed_endings_count_in_queue_bytes_only_and_past_it_the_link_is_stuck():
 # ---- request() after close() --------------------------------------------------------- #
 def test_a_request_after_close_is_not_delivered_at_once():
     """API-REQREP-LIBRARY ``future``: every outcome resolves it; a closed host resolves a
-    request at once as refusal(not-delivered), never a future that waits forever."""
+    request at once as refusal(not-delivered), never a future that waits forever. "At once" is
+    bounded by the control, the same call on an open host (it returns as soon as it has handed
+    the request on), and the 1 s these tests promise."""
+    open_ = _host()
+    open_.register_owner(TOwner())
+    n = iter(range(3))
+    control = control_s(lambda: open_.request("harness:a", VERB, {}, request_id=f"c{next(n)}",
+                                              deadline=utc_now() + timedelta(seconds=30)))
+    open_.close()
     host = _host()
     host.register_owner(TOwner())
     host.close()
+    start = time.monotonic()
     future = host.request("harness:a", VERB, {}, request_id="after",
                           deadline=utc_now() + timedelta(seconds=30))
-    assert future.done(), "the call on a closed host waited for something"     # at once: by order
+    bounded_by_control(time.monotonic() - start, control, 1.0, "request() on a closed host")
+    assert future.done(), "the call on a closed host returned a future it had not resolved"
     out = future.result(0)
     assert (out.outcome, out.reason) == ("refusal", "not-delivered"), out
     assert host._thread is None or not host._thread.is_alive()   # no thread started for it

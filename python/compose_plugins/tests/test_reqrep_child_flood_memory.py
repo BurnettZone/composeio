@@ -143,7 +143,7 @@ def test_reading_a_one_big_ending_behind_waiting_states_is_delivered():
     got = []
     _drain_t = threading.Thread(target=_drain, args=(b, got), daemon=True)
     _drain_t.start()
-    assert wait_for(lambda: len(got) == 5, 10), len(got)
+    assert wait_for(lambda: len(got) == 5, LIVENESS_S), len(got)
     print(f"\nbefore the ending: bytes waiting {waiting_before[0]}, owed {waiting_before[1]}; "
           f"stuck {stuck_after_one}; lines read {len(got)}")
     w.close()

@@ -498,43 +498,84 @@ def within_s(limit: float, start: float) -> bool:
 # --------------------------------------------------------------------------- #
 # Real time in the tests of request and reply: the approved places for a margin.
 #
-# A test of this family never compares a reading of a clock with a margin under load. The
-# comparison is made in one of the helpers below, or it is not made (guard:
-# test_reqrep_no_wall_clock_margin.py, which fails on any other). The classes:
+# A test of this family compares a reading of a clock with a margin of time only in one of the
+# helpers below. The guard (test_reqrep_no_wall_clock_margin.py) fails on such a comparison
+# outside them IN THE SHAPES IT FOLLOWS, which its docstring lists, with the shapes it does not
+# see; a comparison in a shape it does not follow passes it. The classes:
 #   A  a scene set up by real time: judge by the order the test OBSERVED (stamps it recorded, a
 #      state it waited for), and count the trials that qualified (:class:`Trials`).
 #   B  the host's own judgement of time: the host's clock is the test's (``host.wall = Clock()``,
 #      ``Bench``; a ``Desk`` frozen with ``desk.pm.wall = desk.clock``), so nothing is left to
-#      beat. A frozen clock also proves "ended at once, not at its deadline": nothing can end
-#      by a deadline that never comes.
-#   C  a liveness bound (``result(10)``, ``join(30)``): a limit that ends a hang, not a margin;
-#      any limit of LIVENESS_S or more.
-#   P  promptness: a call must not wait out a hold that is real (a join, a hook the test holds
-#      for ``hold_s``): :func:`inside_hold`.
+#      beat. A frozen clock proves only that an ending did NOT come from the request's deadline;
+#      it does not prove the ending was prompt. Promptness is class P.
+#   C  a liveness bound (``result(LIVENESS_S)``, ``join(LIVENESS_S)``): a limit that ends a hang,
+#      not a margin; any limit of LIVENESS_S or more.
+#   P  promptness ("at once", "does not wait"): a real-time bound made load-proof by a CONTROL
+#      measured in the same test (:func:`control_s`, :func:`bounded_by_control`). The figure
+#      allowed (1 s where a test says "at once") is the promise of THESE TESTS' text; no
+#      specification in the .lts corpus states it. :func:`inside_hold` only says "did not wait
+#      out the hold", and is never the only bound where a smaller one is promised.
+#   R  a ratio or a lower bound of timings (:func:`at_least`, :func:`same_cost`).
 # --------------------------------------------------------------------------- #
 LIVENESS_S = 30.0
 
 
+def control_s(path, runs: int = 3, setup=None) -> float:
+    """Class P. The CONTROL of a promptness bound: the best of ``runs`` timings, in seconds, of
+    ``path()`` (``path(setup())`` when ``setup`` is given: only ``path`` is timed), the same path
+    as the one the test times, taken in the same run with nothing held and nothing wrong. A busy
+    machine slows the control as it slows the path; the best of three keeps one stall of the
+    control from widening the bound."""
+    best = None
+    for _ in range(runs):
+        args = () if setup is None else (setup(),)
+        start = time.monotonic()
+        path(*args)
+        took = time.monotonic() - start
+        best = took if best is None else min(best, took)
+    return best
+
+
+def dispatch_close_control() -> float:
+    """The control of close() made on a host's own dispatch thread (class P): the same call, on the
+    dispatch thread of a host with an owner and nothing pending or queued, best of three."""
+    def setup():
+        host = RequestHost(ComposeIOBus(bus_id="bus-control"), name="control")
+        host.register_owner(TOwner())
+        return host
+
+    def path(host):
+        done = threading.Event()
+        assert host._submit(lambda: (host.close(), done.set()))
+        assert done.wait(LIVENESS_S), "close() on an idle dispatch thread did not return"
+    return control_s(path, setup=setup)
+
+
 def inside_hold(took: float, hold_s: float, what: str = "the call") -> None:
-    """Class P. ``took`` seconds are the time ``what`` took while a hold of ``hold_s`` real seconds
-    stood in its way (a thread join of the host, a hook the test holds): it must have come back
-    inside half of that hold, so the margin is the hold the call avoids, not a number of the
-    test's own. Make ``hold_s`` as long as the test can afford to wait out when it is red."""
+    """Class P, the weaker half. ``took`` seconds are the time ``what`` took while a hold of
+    ``hold_s`` real seconds stood in its way (a thread join of the host, a hook the test holds):
+    it came back inside half of that hold, so it did not wait the hold out. It says nothing of a
+    smaller promise: pair it with :func:`bounded_by_control` wherever the test promises one."""
     assert took < hold_s / 2, f"{what} took {took:.2f} s of a {hold_s:g} s hold it must not wait for"
+
+
+def bounded_by_control(took: float, control: float, allowed: float, what: str = "the call",
+                       factor: float = 5.0) -> None:
+    """Class P (and R). ``took`` is the time ``what`` took; ``control`` the time the same path took
+    in the same run with nothing held or wrong (:func:`control_s`, or a control the test measures
+    itself), in the same unit; ``allowed`` the figure the test promises (1 s for "at once": the
+    tests' own promise, see the block above). A busy machine slows both, so the bound is
+    ``allowed + factor * control``; a fault that adds more than ``allowed`` to the path, on a
+    machine where the control is small, is red."""
+    limit = allowed + factor * control
+    assert took <= limit, (f"{what} took {took:.3f}, over {allowed:g} + {factor:g} x its "
+                           f"control {control:.3f} = {limit:.3f}")
 
 
 def at_least(took: float, wait_s: float, what: str = "the call") -> None:
     """Class R. ``what`` waits ``wait_s`` seconds by its own design (a bound it gives up at): a load
     can only make the wait longer, so this lower bound cannot fail red for want of time."""
     assert took >= wait_s, f"{what} took {took:.2f} s, under the {wait_s:g} s it waits by design"
-
-
-def bounded_by_control(measured_ms: float, control_ms: float, allowed_ms: float,
-                       factor: float = 5.0) -> None:
-    """Class R. A latency the host is allowed ``allowed_ms`` ms, measured on a machine that the test
-    also measured: ``control_ms`` is how late a plain sleeping thread of the test woke, over the same
-    run. A busy machine delays both, so the bound grows by ``factor`` times what it did to the control."""
-    assert measured_ms <= allowed_ms + factor * control_ms, (measured_ms, control_ms, allowed_ms)
 
 
 def same_cost(many: float, few: float, factor: float = 5.0) -> None:
@@ -581,5 +622,6 @@ def quiet_probes(run) -> None:
 
 __all__ = ["Bench", "Clock", "Collector", "DROP", "Desk", "LINK_BYTES", "LIVENESS_S", "LONG", "Raw",
            "SCALE", "T0", "TOwner", "Trials", "VERB", "asked", "at_least", "bounded_by_control",
-           "gone", "inside_hold", "link_capacity", "manifest", "package", "pinned_socketpair",
-           "quick_start_bound", "quiet_probes", "same_cost", "within_s"]
+           "control_s", "dispatch_close_control", "gone", "inside_hold", "link_capacity",
+           "manifest", "package", "pinned_socketpair", "quick_start_bound", "quiet_probes",
+           "same_cost", "within_s"]

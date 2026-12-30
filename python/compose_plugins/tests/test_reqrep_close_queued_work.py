@@ -19,7 +19,7 @@ def test_close_on_the_dispatch_thread_runs_no_stale_request_afterwards():
         r.ask(f"p{i}")
     assert wait_for(lambda: len(r.owner.handled) == 1, LONG)
     r.ask("c", "no_such_verb", "harness:c").add_done_callback(r.close_now)
-    assert r.closed.wait(10)
+    assert r.closed.wait(LIVENESS_S)
     r.owner.release.set()
     time.sleep(0.5)
     assert len(r.owner.handled) == 1, [q.request_id for q in r.owner.handled]
@@ -42,7 +42,7 @@ def test_an_answer_queued_before_an_off_thread_close_is_delivered():
     pub.join(5)
     closer = threading.Thread(target=r.host.close, daemon=True)
     closer.start()
-    assert wait_for(lambda: r.host._closed, 5)
+    assert wait_for(lambda: r.host._closed, LIVENESS_S)
     go.set()
     closer.join(15)
     r.owner.release.set()

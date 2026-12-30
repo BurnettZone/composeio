@@ -111,7 +111,7 @@ def test_answer_after_the_wall_deadline_is_not_an_answer():
         b.wait_handled(owner, 1)
         b.clock.step(2.0)                  # the deadline has fallen; the host has not looked yet
         owner.release.set()                # the owner answers now, after d
-        out = fut.result(10)
+        out = fut.result(LIVENESS_S)
         if out.outcome == "answer":
             accepted_late += 1
         b.close()
@@ -166,7 +166,7 @@ def test_request_after_close_still_resolves():
     f2 = host.request("harness:a", VERB, {}, request_id="after",
                       deadline=utc_now() + timedelta(seconds=30))
     try:
-        out = f2.result(3)
+        out = f2.result(LIVENESS_S)
     except Exception as exc:              # concurrent.futures.TimeoutError
         pytest.fail(f"a request after close() is never resolved: {type(exc).__name__}")
     assert isinstance(out, Outcome)

@@ -17,7 +17,8 @@ from composebus.bus import ComposeIOBus
 from compose_plugins.reqhost import RequestHost
 from compose_plugins.requests import to_ms, utc_now, utc_text
 
-from reqrep_helpers import LONG, VERB, Clock, TOwner, inside_hold
+from reqrep_helpers import (LIVENESS_S, LONG, VERB, Clock, TOwner, bounded_by_control,
+                            dispatch_close_control, inside_hold)
 from wave2_helpers import wait_for
 
 
@@ -75,19 +76,21 @@ class Rig:
         self.closed.set()
 
     def check(self, errors, after=True):
-        assert self.closed.wait(15), "close() on the dispatch thread never returned"
-        assert wait_for(lambda: not self.host._thread.is_alive(), 10), "dispatch thread lives"
+        assert self.closed.wait(LIVENESS_S), "close() on the dispatch thread never returned"
+        assert wait_for(lambda: not self.host._thread.is_alive(), LIVENESS_S), "dispatch thread lives"
         inside_hold(self.took[0], 5.0, "close() on the dispatch thread")   # it never joins: 5 s is the join it avoids
-        assert wait_for(lambda: all(f.done() for f in self.futs.values()), 5), \
+        bounded_by_control(self.took[0], dispatch_close_control(), 1.0, "close() on the dispatch thread")
+        assert wait_for(lambda: all(f.done() for f in self.futs.values()), LIVENESS_S), \
             {k: f.done() for k, f in self.futs.items()}
         assert all(n == 1 for n in self.ends.values()) and len(self.ends) == len(self.futs), self.ends
         assert self.host._pending == {} and self.host._arrivals == {}
         if after:
             late = self.ask("after-close")
-            assert (late.result(1).outcome, late.result(1).reason) == ("refusal", "not-delivered")
+            got = late.result(LIVENESS_S)
+            assert (got.outcome, got.reason) == ("refusal", "not-delivered"), got
             assert self.host._arrivals == {}
         self.owner.release.set()          # after the table checks: its late answer is dropped
-        assert wait_for(lambda: self.host._arrivals == {}, 5)
+        assert wait_for(lambda: self.host._arrivals == {}, LIVENESS_S)
         assert errors == [], errors
         return {k: (f.result(0).outcome, f.result(0).reason) for k, f in self.futs.items()}
 
@@ -185,9 +188,9 @@ def test_off_thread_close_while_a_callback_makes_inline_hand_offs(errors):
     assert inside.wait(LONG)
     closer = threading.Thread(target=r.host.close, daemon=True)
     closer.start()
-    assert wait_for(lambda: r.host._closed, 5)
+    assert wait_for(lambda: r.host._closed, LIVENESS_S)
     go.set()
-    closer.join(15)
+    closer.join(LIVENESS_S)
     assert not closer.is_alive()
     r.closed.set()
     r.took.append(0.0)
@@ -224,22 +227,22 @@ def test_second_close_with_a_full_queue(order, errors, monkeypatch):
     r.ask("c", "no_such_verb", "harness:c").add_done_callback(cb)
     assert inside.wait(LONG)
     ts = _flood(r)
-    assert wait_for(lambda: r.host._jobs.full(), 10)
+    assert wait_for(lambda: r.host._jobs.full(), LIVENESS_S)
     other = threading.Thread(target=r.host.close, daemon=True)
     if order == "off_first":
         other.start()                       # holds or waits for the submit lock, queue full
         time.sleep(0.3)
     go.set()
-    assert between.wait(15), "the on-thread close hung"
+    assert between.wait(LIVENESS_S), "the on-thread close hung"
     if order == "on_first":
         other.start()                       # the queue is still full, the thread not yet out
         time.sleep(0.3)
     go2.set()
     if order != "on_twice":
-        other.join(20)
+        other.join(LIVENESS_S)
         assert not other.is_alive(), "the second close() hung"
     for t in ts:
-        t.join(15)
+        t.join(LIVENESS_S)
         assert not t.is_alive(), "a submitter hung"
     r.check(errors)
 
@@ -260,7 +263,7 @@ def test_a_queued_call_from_another_thread_is_served_when_the_thread_closes_itse
     waiter.start()
     time.sleep(0.2)
     go.set()
-    waiter.join(10)
+    waiter.join(LIVENESS_S)
     assert not waiter.is_alive(), "register_owner() hung"
     r.check(errors)
     other.close()
@@ -292,7 +295,7 @@ def test_an_answer_already_queued_when_close_comes(where, errors):
     if where == "off_thread":
         t = threading.Thread(target=r.host.close, daemon=True)
         t.start()
-        assert wait_for(lambda: r.host._closed, 5)
+        assert wait_for(lambda: r.host._closed, LIVENESS_S)
     go.set()
     if t:
         t.join(15)
@@ -335,7 +338,7 @@ def test_close_repeated_past_jobs_max(first, monkeypatch):
     r = Rig()
     if first == "on_dispatch":
         r.ask("c", "no_such_verb", "harness:c").add_done_callback(r.close_now)
-        assert r.closed.wait(10) or r.futs["c"].done()
+        assert r.closed.wait(LIVENESS_S) or r.futs["c"].done()
     else:
         r.host.close()
     count = []

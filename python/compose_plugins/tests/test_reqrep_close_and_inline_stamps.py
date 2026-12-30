@@ -19,7 +19,8 @@ from composebus.bus import ComposeIOBus
 from compose_plugins.reqhost import RequestHost
 from compose_plugins.requests import to_ms, utc_now
 
-from reqrep_helpers import LIVENESS_S, LONG, VERB, Bench, TOwner, inside_hold
+from reqrep_helpers import (LIVENESS_S, LONG, VERB, Bench, TOwner, bounded_by_control,
+                            dispatch_close_control, inside_hold)
 from wave2_helpers import wait_for
 
 
@@ -80,7 +81,10 @@ def test_an_inline_hand_off_gives_the_running_job_its_own_stamp_back():
 def test_close_on_the_dispatch_thread_ends_what_is_pending_and_queued_and_never_waits():
     """With room in the queue, close() from a done-callback returns at once, its pending
     requests end timeout(taken) once each, the hand-offs queued behind end not-delivered, a request
-    after it is not-delivered at once, and the dispatch thread ends with no table or stamp left."""
+    after it is not-delivered at once, and the dispatch thread ends with no table or stamp left.
+    "At once" is bounded by the control (close() on an idle host's dispatch thread) and the 1 s
+    these tests promise."""
+    control = dispatch_close_control()
     host = RequestHost(ComposeIOBus(bus_id="bus-main"), name="main")
     host.set_may_ask(2, lambda s, v, verified: True)
     owner = TOwner(mode="hang")
@@ -104,14 +108,16 @@ def test_close_on_the_dispatch_thread_ends_what_is_pending_and_queued_and_never_
         f.add_done_callback(lambda f: ends.append(f))
     go.set()
     assert wait_for(lambda: "s" in took, LONG)
-    assert wait_for(lambda: not host._thread.is_alive(), 10)
+    assert wait_for(lambda: not host._thread.is_alive(), LIVENESS_S)
     after = host.request("harness:a", VERB, {}, request_id="after", deadline=deadline)
     owner.release.set()
     got = [(f.result(LIVENESS_S).outcome, f.result(LIVENESS_S).reason) for f in pend + behind]
     inside_hold(took["s"], 5.0, "close() on the dispatch thread")     # the 5 s join it must not wait for
+    bounded_by_control(took["s"], control, 1.0, "close() on the dispatch thread")
     assert got == [("timeout", "taken")] * 2 + [("refusal", "not-delivered")] * 3, got
     assert len(ends) == 5, len(ends)
-    assert (after.result(1).outcome, after.result(1).reason) == ("refusal", "not-delivered")
+    assert (after.result(LIVENESS_S).outcome, after.result(LIVENESS_S).reason) == (
+        "refusal", "not-delivered")
     assert host._pending == {} and host._arrivals == {}
 
 
@@ -144,7 +150,7 @@ def test_a_hand_off_half_made_when_the_dispatch_thread_closes_is_still_ended():
     time.sleep(0.3)                          # the late submitter holds the lock, inside put
     go.set()
     late.join(LONG)
-    assert wait_for(lambda: not host._thread.is_alive(), 10)
+    assert wait_for(lambda: not host._thread.is_alive(), LIVENESS_S)
     assert box["f"].done(), "a hand-off put while the closed dispatch thread stopped is never ended"
     assert (box["f"].result().outcome, box["f"].result().reason) == ("refusal", "not-delivered")
 
@@ -165,8 +171,9 @@ def test_a_done_callback_that_close_runs_may_call_close_again():
     futs[0].add_done_callback(lambda _f: (calls.append(1), host.close()))
     closer = threading.Thread(target=host.close, daemon=True)
     closer.start()
-    closer.join(15)
+    closer.join(LIVENESS_S)
     owner.release.set()
     assert not closer.is_alive(), "close() hung in a done-callback that calls close()"
     assert calls == [1]
-    assert [(f.result(1).outcome, f.result(1).reason) for f in futs] == [("timeout", "taken")] * 3
+    got = [(f.result(LIVENESS_S).outcome, f.result(LIVENESS_S).reason) for f in futs]
+    assert got == [("timeout", "taken")] * 3, got

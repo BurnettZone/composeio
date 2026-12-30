@@ -23,7 +23,7 @@ from composebus.bus import ComposeIOBus
 from compose_plugins.reqhost import RequestHost
 from compose_plugins.requests import Owner, to_ms, utc_now
 
-from reqrep_helpers import LONG, VERB, Bench, TOwner, bounded_by_control
+from reqrep_helpers import LIVENESS_S, LONG, VERB, Bench, TOwner, bounded_by_control
 from wave2_helpers import wait_for
 
 
@@ -264,7 +264,7 @@ def test_close_during_a_held_sweep_resolves_everything_once_and_leaves_no_stamp(
     except Exception as exc:                 # noqa: BLE001
         raised = exc
     took = time.monotonic() - t
-    assert wait_for(lambda: not host._thread.is_alive(), 20)
+    assert wait_for(lambda: not host._thread.is_alive(), LIVENESS_S)
     owner.release.set()
     unresolved = [n for n, f in futs if not f.done()]
     outs = {n: (f.result().outcome, f.result().reason) for n, f in futs if f.done()}
@@ -319,8 +319,8 @@ def test_close_from_a_done_callback_while_the_hand_off_queue_is_full():
     assert wait_for(lambda: host._jobs.full(), 30), host._jobs.qsize()
     time.sleep(0.2)
     go.set()
-    ok = closed.wait(20)
-    ended = wait_for(lambda: not host._thread.is_alive(), 10)
+    ok = closed.wait(LIVENESS_S)
+    ended = wait_for(lambda: not host._thread.is_alive(), LIVENESS_S)
     for th in threads:
         th.join(10)
     stuck = [th for th in threads if th.is_alive()]
@@ -380,7 +380,7 @@ def _fuzz_once(seed):
     stop.set()
     for th in threads:
         th.join(15)
-    assert wait_for(lambda: not host._thread.is_alive(), 20)
+    assert wait_for(lambda: not host._thread.is_alive(), LIVENESS_S)
     unresolved = sum(1 for _, f in futs if not f.done())
     twice = sum(1 for c in calls.values() if c > 1)
     return dict(seed=seed, futures=len(futs), unresolved=unresolved, twice=twice,

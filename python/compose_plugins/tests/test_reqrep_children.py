@@ -18,7 +18,8 @@ import pytest
 
 from compose_plugins import reqhost
 from compose_plugins.requests import FAILED_TEXT, Outcome, json_size, request_namespace, utc_text
-from reqrep_helpers import LONG, VERB, Collector, Desk, TOwner, asked
+from reqrep_helpers import (LIVENESS_S, LONG, VERB, Collector, Desk, TOwner, asked, bounded_by_control,
+                            control_s)
 from test_reqrep_core import SPEC_TEXTS
 from wave2_helpers import TestHost, wait_for
 
@@ -320,7 +321,7 @@ def check_hung_watcher(make) -> None:
     assert psutil.Process().memory_info().rss - rss < 192 * 1024 * 1024
     for key in ("answered", "busy", "not-delivered", "timeout-taken"):
         assert d.pm.counts()[key] == quiet.pm.counts()[key]
-    assert wait_for(lambda: d.pm.status("watcher").startswith("failed"), 20), \
+    assert wait_for(lambda: d.pm.status("watcher").startswith("failed"), LIVENESS_S), \
         d.pm.status("watcher")
 
 
@@ -356,15 +357,18 @@ def check_owner_message_bounds(d: Desk) -> None:
     for rid in rids:
         say_request(d, "asker1", rid)
     assert wait_for(lambda: d.pm.owner_load(VERB)[0] == 7, LONG)
+    control = control_s(lambda: d.do("owner1"))      # the same link's round trip, nothing said
     sent = [_owner_message("r-a", 256 * 1024), _owner_message("r-b", 256 * 1024 + 1),
             _owner_message("r-c", payload={"b": "x" * (65536 - 8)}),
             _owner_message("r-d", payload={"b": "x" * (65537 - 8)}),
             _owner_message("r-f", outcome="relay"),
             _owner_message("r-g", stamped_by="plugin:printer", verb="other", v=2,
                            text="mine", reached=True)]
+    start = time.monotonic()
     d.do("owner1", say=[["replies/plugin/asker1", m] for m in sent]
          + [["replies/plugin/asker2", _owner_message("r-e")]])
     assert wait_for(lambda: len(replies(d, "asker1")) == 5, LONG)
+    bounded_by_control(time.monotonic() - start, control, 2.0, "the endings of the owner's messages")
     d.settle()
     got = {k: v[0] for k, v in by_id(replies(d, "asker1")).items()}
     assert set(got) == {"r-a", "r-c", "r-d", "r-f", "r-g"}
@@ -400,8 +404,11 @@ def test_owner_failure_is_failed_taken_child(desk):
     d.add("raiser", {"answers": ["raises"]}, mode="raise", verb="raises")
     d.add("bigger", {"answers": ["too_big"]}, mode="big", verb="too_big")
     d.allowed.update({("harness:t", "raises"), ("harness:t", "too_big")})
+    control = control_s(lambda: d.do("raiser"))      # the link's round trip, nothing wrong
     for verb in ("raises", "too_big"):
+        start = time.monotonic()
         out = d.request("r-1", verb).result(LONG)
+        bounded_by_control(time.monotonic() - start, control, 2.0, f"the ending of {verb}")
         assert (out.outcome, out.reason, out.reached, out.stops, out.text) == (
             "failed", "owner-error", True, False, FAILED_TEXT)
     assert d.pm.counts()["failed-taken"] == 2 and "handler-raised" not in d.pm.counts()
@@ -503,12 +510,17 @@ def test_one_dispatch_thread(desk, monkeypatch):
     d.allowed.update({("harness:t", v) for v in (VERB, "held", "raises", "downverb", "nobody")})
     held = [d.request(f"i-held-{n}", "held") for n in range(2)]      # its queue (of 2) is full
     d.settle()
+    n = iter(range(3))
+    control = control_s(lambda: d.request(f"i-control-{next(n)}", VERB).result(LONG))  # answered
     timed = {}
     for rid, verb in (("i-down", "downverb"), ("i-busy", "held"), ("i-answer", VERB),
                       ("i-failed", "raises"), ("i-unknown", "nobody"), ("i-no", "secret")):
+        start = time.monotonic()
         out = d.request(rid, verb).result(LONG)     # the clock is frozen (ten_endings): ended by cause
-        timed[rid] = (out.outcome, out.reason)
+        timed[rid] = (out.outcome, out.reason, time.monotonic() - start)
     assert timed["i-down"][:2] == ("refusal", "down") and timed["i-busy"][:2] == ("refusal", "busy")
+    bounded_by_control(timed["i-down"][2], control, 1.0, "refusal(down)")
+    bounded_by_control(timed["i-busy"][2], control, 1.0, "refusal(busy)")
     os.kill(d.pid("held"), signal.SIGKILL)
     assert [f.result(LONG).reason for f in held] == ["not-delivered"] * 2
     d.settle()
@@ -519,15 +531,22 @@ def test_one_dispatch_thread(desk, monkeypatch):
 
 
 def check_down_at_once(d: Desk) -> None:
-    d.pm.wall = d.clock             # frozen: "at once" is proved by an ending that no deadline can bring
+    """refusal(down) at once: the host's clock is frozen, so no ending comes from a deadline, and
+    each is bounded by the control, the same request answered while the owner runs."""
+    d.pm.wall = d.clock
     d.add("owner1", {"answers": [VERB]}, mode="answer", enable=False)
     d.allowed.add(("harness:t", VERB))
+    took = {}
 
     def ask(rid):
+        start = time.monotonic()
         out = d.request(rid).result(LONG)
         assert (out.outcome, out.reason) == ("refusal", "down"), (rid, out)
+        took[rid] = time.monotonic() - start
     ask("installed")
     assert d.pm.enable("owner1", operator="op") == "running"
+    n = iter(range(3))
+    control = control_s(lambda: d.request(f"control-{next(n)}").result(LONG))
     d.pm.disable("owner1", operator="op")
     ask("stopped")
     d.pm.enable("owner1", operator="op")
@@ -537,7 +556,9 @@ def check_down_at_once(d: Desk) -> None:
     ask("failed")
     d.pm._set_status("owner1", "degraded(a test)")          # not running is down
     ask("degraded")
-    assert not d.lines("owner1", "handle")
+    assert [x[1] for x in d.lines("owner1", "handle")] == [f"control-{i}" for i in range(3)]
+    for rid, t in took.items():
+        bounded_by_control(t, control, 1.0, f"refusal(down) of the {rid} owner")
 
 
 def test_down_is_at_once(desk):
@@ -553,22 +574,30 @@ def test_scen_down_owner(desk):
 # --------------------------------------------------------------------------- #
 # The exit of an owner process
 # --------------------------------------------------------------------------- #
-def stuck_owner(d: Desk, domain: str = "owner1", mode: str = "answer") -> None:
+def stuck_owner(d: Desk, domain: str = "owner1", mode: str = "answer") -> float:
+    """A frozen host clock and an owner child that hangs; the result is the control of the
+    child's link, its round trip before the hang (:func:`control_s`)."""
     d.pm.wall = d.clock
     d.add(domain, {"answers": [VERB]}, mode=mode)
     d.allowed.add(("harness:t", VERB))
+    control = control_s(lambda: d.do(domain))
     d.hang(domain)
+    return control
 
 
 def check_owner_exit(d: Desk) -> dict:
-    stuck_owner(d)
+    """The owner's process exits with requests written, written in part and queued: each ends at
+    once (bounded by the link's control; the frozen clock rules out a deadline)."""
+    control = stuck_owner(d)
     futures = {rid: d.request(rid, payload=payload) for rid, payload in (
         ("r-1", {}), ("r-2", {}), ("r-part", {"b": "x" * 65000}), ("r-4", {}))}
     assert wait_for(lambda: [getattr(ticket(d, "harness:t", r), "state", "")
                              for r in ("r-1", "r-2", "r-part", "r-4")] ==
                     ["written", "written", "writing", "queued"], LONG)
+    start = time.monotonic()
     os.kill(d.pid("owner1"), signal.SIGKILL)
-    outs = {rid: f.result(LONG) for rid, f in futures.items()}      # the clock is frozen (stuck_owner)
+    outs = {rid: f.result(LONG) for rid, f in futures.items()}
+    bounded_by_control(time.monotonic() - start, control, 1.5, "the endings at the owner's exit")
     return outs
 
 

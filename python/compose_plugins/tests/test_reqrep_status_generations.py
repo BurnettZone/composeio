@@ -21,7 +21,7 @@ import pytest
 
 from compose_plugins.runner import InprocessPlugin
 
-from reqrep_helpers import LONG, VERB, Desk, quiet_probes
+from reqrep_helpers import LIVENESS_S, LONG, VERB, Desk, quiet_probes
 from wave2_helpers import told, wait_for
 
 
@@ -216,7 +216,7 @@ def test_a_run_without_the_managers_teller_tells_its_sink_outside_its_lock(kind)
         go = lambda: run._set("running")                       # noqa: E731
     t = threading.Thread(target=go, daemon=True)
     t.start()
-    t.join(5)
+    t.join(LIVENESS_S)
     print(f"\n{kind}: hung {t.is_alive()}; heard {heard}")
     assert not t.is_alive(), "the sink was called under the run's lock"
     assert heard == ["running"] if kind == "inprocess" else heard == ["running", "degraded(b)"]

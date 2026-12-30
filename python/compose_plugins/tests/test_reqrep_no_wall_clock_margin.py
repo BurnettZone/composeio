@@ -1,121 +1,384 @@
 """Structural guard for the tests of request and reply: no comparison of a clock's reading with a
-margin of time, except in the helpers that are approved for it.
+margin of time, and no short wait whose outcome is asserted, in the SHAPES LISTED BELOW, except
+in the helpers approved for it.
 
 A test that sets a scene up by real time and then compares a reading with a margin
 (``t0 < d - timedelta(milliseconds=100)``, ``took < 1.0``) fails on a loaded machine for a reason
 that is not the property it tests. The classes (see ``reqrep_helpers``): A, judge by the order the
 test observed, ``Trials``; B, the host's clock is the test's (``host.wall``); C, a liveness limit
-of ``LIVENESS_S`` or more; P, ``inside_hold``; R, ``at_least`` and ``same_cost``. The helpers named
-in ``APPROVED`` hold the only comparisons of that kind.
+of ``LIVENESS_S`` or more; P, promptness, ``bounded_by_control`` with a control measured in the
+same test (and ``inside_hold`` for "did not wait out the hold"); R, ``at_least`` and ``same_cost``.
 
-The guard parses every ``test_reqrep_*.py`` and ``reqrep_helpers.py`` and reports, as file:line, each
-comparison that holds a reading of the real clock (``time.monotonic()``, ``time.perf_counter()``,
-``time.time()``, ``utc_now()``, ``datetime.now()``, or a name or a call that carries one) and a
-margin: a number other than 0 below ``LIVENESS_S``, a ``timedelta`` of less than ``LIVENESS_S``, or a
-name that is not one of the liveness limits. A reading compared with another reading (``t1 < d``) is
-an order, not a margin, and passes. What it does not see: a sleep that a later assertion relies on
-(the tests wait for the state instead, ``wait_for``), and a margin held in a name it cannot follow.
+It parses every ``test_reqrep_*.py`` and ``reqrep_helpers.py``: every function and method, and the
+statements of the module and of class bodies outside them. It names, as file:line:
+
+1. A comparison (``< <= > >=``) of a READING with a MARGIN. A reading is a call of ``monotonic``,
+   ``perf_counter``, ``time``, the ``_ns`` forms (in nanoseconds), ``utc_now`` or ``datetime.now``,
+   called through ``time.``, through any name ``import time as ...`` binds, or as a bare name
+   (``from time import monotonic as mono`` included); a call of a function of the same file that
+   returns one; and what carries one: arithmetic on it (``-``, ``to_ms``, ``.total_seconds()``,
+   ``max``/``min``/``sum``, ``sorted``), a name assigned one (``=``, ``+=``, ``:=``), and an element of
+   a container that was given one, followed by its key or index (``x[k] = t``, ``x.append(t)``,
+   ``x.attr = t``, a tuple or list literal): ``r["n"]`` is not a reading when only ``r["t"]`` was
+   given one. Multiplying or dividing a reading by a number scales it (``* 1000`` is milliseconds,
+   ``_ns`` nanoseconds), and the margin is judged in that unit. A margin is a number other than 0
+   below LIVENESS_S (in the reading's unit), a name bound in the file to such a number
+   (``CEILING = 1.0``), an expression of numbers and such names (``LIVENESS_S / 100``), a
+   ``timedelta`` of constants totalling under LIVENESS_S seconds (``minutes=5`` is not; one with an
+   argument that is not a constant is), or a name the guard cannot follow that is named like one
+   (``limit``, ``timeout``, ``_s``...). A bare ``LONG``, ``BOUND`` or ``LIVENESS_S`` is a liveness
+   limit. A reading against a reading of the same unit (``t1 < d``) is an order, not a margin;
+   against one of another unit (``many <= 5 * few``) it is a ratio of timings, and is named.
+2. A WAIT WITH A SHORT LIMIT whose outcome decides the test: ``.result(x)`` or ``.exception(x)``
+   anywhere (it raises when ``x`` passes); ``.wait(x)``, ``wait_for(pred, x)`` or ``.wait_for(pred, x)``
+   inside an ``assert`` (not under ``not``), or assigned to a name a later ``assert`` holds; and
+   ``.join(x)`` of a name a later ``assert`` holds (``assert not th.is_alive()``). ``x`` is a margin
+   as above, in seconds.
+
+The approved helpers, by file (``APPROVED``), are the only places either shape may stand.
+
+NOT SEEN (a shape here passes the guard; the tests were read for them instead):
+- a ``sleep`` that a later assertion relies on (the tests wait for the state, ``wait_for``);
+- a reading carried through a name bound by a ``for`` loop, a ``with``, a comprehension's own
+  variable, a function's parameter, or an attribute of another object set in another function;
+- a reading made by a call the guard does not know (a test's fake ``Clock``, ``desk.pm.wall()``,
+  ``timed_publish``'s stamps unless returned by a function of the same file);
+- a margin passed into a helper (``inside_hold(took, 1.0)``, ``bounded_by_control(.., 0.01)``),
+  a margin built by a call (``float(s)``, ``min(a, 1.0)`` on the margin side), or a margin of a
+  name bound in another file;
+- a wait other than those in 2 (``queue.get(timeout=1)``, ``select``, ``sock.settimeout``), and a
+  wait in 2 whose outcome is asserted through another name or in another function.
 """
 from __future__ import annotations
 
 import ast
+import operator
 import re
 from pathlib import Path
 
 import pytest
 
-from reqrep_helpers import LIVENESS_S
+from reqrep_helpers import LIVENESS_S, LONG
 
 HERE = Path(__file__).parent
-#: the helpers that may hold such a comparison: those of reqrep_helpers.py, and ``until`` of
-#: test_reqrep_lateness_close_and_accounting.py, which spins until a time and asserts nothing
-APPROVED = frozenset({"inside_hold", "at_least", "same_cost", "within_s", "Trials", "until"})
-READINGS = {"monotonic", "perf_counter", "time", "monotonic_ns", "utc_now"}
-ARITHMETIC = {"to_ms", "max", "min", "abs", "float", "int", "round", "sum", "total_seconds", "timestamp"}
+#: the helpers that may hold such a comparison, by the file that defines them: those of
+#: reqrep_helpers.py, and ``until`` of test_reqrep_lateness_close_and_accounting.py, which spins
+#: until a time and asserts nothing. A function of the same name in another file is scanned.
+APPROVED = {
+    "reqrep_helpers.py": frozenset({"inside_hold", "at_least", "same_cost", "within_s",
+                                    "bounded_by_control", "control_s"}),
+    "test_reqrep_lateness_close_and_accounting.py": frozenset({"until"}),
+}
+ANY = "*"                       # an element of a container whose key the guard does not know
+READINGS = {"monotonic": 1.0, "perf_counter": 1.0, "time": 1.0, "utc_now": 1.0,
+            "monotonic_ns": 1e9, "perf_counter_ns": 1e9, "time_ns": 1e9}
+ARITHMETIC = {"to_ms", "abs", "float", "int", "round", "total_seconds", "timestamp"}
+REDUCING = {"max", "min", "sum"}
+SHAPING = {"sorted", "list", "tuple", "reversed"}
+FILLING = {"append", "add", "insert", "extend", "__setitem__"}
 LIMITS = {"LONG", "BOUND", "LIVENESS_S"}
+KNOWN = {"LIVENESS_S": LIVENESS_S, "LONG": LONG}
 MARGIN_NAME = re.compile(r"limit|margin|bound|slack|within|timeout|tolerance|budget|secs|seconds|_ms$|_s$")
 ORDERING = (ast.Lt, ast.LtE, ast.Gt, ast.GtE)
+FOLD = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
+        ast.FloorDiv: operator.floordiv}
+TIMEDELTA_S = {"weeks": 604800.0, "days": 86400.0, "hours": 3600.0, "minutes": 60.0, "seconds": 1.0,
+               "milliseconds": 1e-3, "microseconds": 1e-6}
+MAX_PATH = 4                    # a container nested deeper than this is followed no further
 
 
-def _is_reading_call(node: ast.AST) -> bool:
-    if not isinstance(node, ast.Call):
-        return False
-    func = node.func
-    if isinstance(func, ast.Attribute):
-        if func.attr == "now":                                 # datetime.now(...)
-            return True
-        return func.attr in READINGS and isinstance(func.value, ast.Name) and func.value.id == "time"
-    return isinstance(func, ast.Name) and func.id in READINGS
+def _merge(into: dict, paths: dict) -> bool:
+    grew = False
+    for path, scale in paths.items():
+        if len(path) <= MAX_PATH and scale > into.get(path, 0.0):
+            into[path], grew = scale, True
+    return grew
 
 
-def _names_in(node: ast.AST) -> "set[str]":
-    return {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+def _key(node: ast.AST):
+    return node.value if isinstance(node, ast.Constant) else ANY
 
 
-def _targets(node: ast.AST) -> "list[str]":
-    """The names an assignment, or an ``x.append(...)`` / ``x[k] = ...``, puts a value into."""
-    out = []
-    for t in getattr(node, "targets", None) or [getattr(node, "target", None)]:
-        base = t
-        while isinstance(base, (ast.Subscript, ast.Attribute)):
-            base = base.value
-        out += [n.id for n in ast.walk(base) if isinstance(n, ast.Name)] if base is not None else []
+def _strip(paths: dict, key) -> dict:
+    """The paths of ``x[key]`` given those of ``x``: a whole reading stays one (its subscript is
+    taken as a reading), an element given one under ``key`` (or under a key not known) becomes one."""
+    out: dict = {}
+    for path, scale in paths.items():
+        if path == ():
+            _merge(out, {(): scale})
+        elif path[0] == ANY or key == ANY or path[0] == key:
+            _merge(out, {path[1:]: scale})
     return out
 
 
-def _carries_call(node: ast.Call, tainted: "set[str]", returns: "set[str]") -> bool:
-    """A call carries a reading when it is one, calls a function of the module that returns one, or
-    is arithmetic on one (``to_ms``, ``max``, ``.total_seconds()``): not any other call."""
-    func = node.func
-    if _is_reading_call(node):
-        return True
-    name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
-    if name in returns and isinstance(func, ast.Name):
-        return True
-    args = [*node.args, *(k.value for k in node.keywords)]
-    if isinstance(func, ast.Attribute) and name in ARITHMETIC:
-        args.append(func.value)
-    return name in ARITHMETIC and any(_carries(a, tainted, returns) for a in args)
+def _prefixed(paths: dict, key) -> dict:
+    return {(key, *path): scale for path, scale in paths.items()}
 
 
-def _carries(node: ast.AST, tainted: "set[str]", returns: "set[str]") -> bool:
-    """Whether ``node`` is a reading of the clock: a call of one, a name that carries one, or
-    arithmetic, a subscript, a tuple or a conditional of those. A future, a count or a result of
-    some other call is not."""
+def _number(node: ast.AST, consts: dict):
+    """The value of a number, a name bound to one, or arithmetic of those; None otherwise."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) \
+            and not isinstance(node.value, bool):
+        return float(node.value)
     if isinstance(node, ast.Name):
-        return node.id in tainted
-    if isinstance(node, ast.Call):
-        return _carries_call(node, tainted, returns)
-    if isinstance(node, (ast.Subscript, ast.Attribute)):
-        return _carries(node.value, tainted, returns)
-    if isinstance(node, (ast.BinOp, ast.UnaryOp, ast.Tuple, ast.List, ast.IfExp, ast.Starred)):
-        return any(_carries(c, tainted, returns) for c in ast.iter_child_nodes(node)
-                   if not isinstance(c, (ast.operator, ast.unaryop, ast.expr_context)))
-    return False
+        return consts.get(node.id)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        value = _number(node.operand, consts)
+        return None if value is None else -value
+    if isinstance(node, ast.BinOp) and type(node.op) in FOLD:
+        left, right = _number(node.left, consts), _number(node.right, consts)
+        divides = isinstance(node.op, (ast.Div, ast.FloorDiv))
+        if left is not None and right is not None and not (divides and right == 0):
+            return FOLD[type(node.op)](left, right)
+    return None
 
 
-def _taint(fn: ast.AST, returns: "set[str]") -> "set[str]":
-    """The names of ``fn`` (and of what it holds) that carry a reading of the clock."""
-    tainted: "set[str]" = set()
-    grew = True
-    while grew:
-        grew = False
-        for n in ast.walk(fn):
-            value, names = None, []
-            if isinstance(n, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
-                value, names = n.value, _targets(n)
-            elif (isinstance(n, ast.Expr) and isinstance(n.value, ast.Call)
-                  and isinstance(n.value.func, ast.Attribute)
-                  and n.value.func.attr in {"append", "add", "__setitem__"}):
-                value = ast.Tuple(elts=list(n.value.args), ctx=ast.Load())
-                names = [x.id for x in ast.walk(n.value.func.value) if isinstance(x, ast.Name)]
-            if value is not None and _carries(value, tainted, returns) and not set(names) <= tainted:
-                tainted |= set(names)
-                grew = True
-    return tainted
+def _small(node: ast.AST, limit: float, consts: dict) -> bool:
+    if isinstance(node, ast.Name) and node.id in LIMITS:
+        return False                                           # a liveness limit by name
+    value = _number(node, consts)
+    return value is not None and 0 < abs(value) < limit
 
 
-def _functions(tree: ast.AST) -> "list[ast.AST]":
+def _timedelta_margin(node: ast.Call, consts: dict) -> bool:
+    """A ``timedelta(...)`` of less than LIVENESS_S seconds; one the guard cannot add up is one."""
+    total = 0.0
+    parts = [("days", a) for a in node.args[:1]] + [("seconds", a) for a in node.args[1:2]]
+    parts += [(kw.arg, kw.value) for kw in node.keywords]
+    for unit, value in parts:
+        number = _number(value, consts)
+        if number is None or unit not in TIMEDELTA_S:
+            return True
+        total += number * TIMEDELTA_S[unit]
+    return 0 < total < LIVENESS_S
+
+
+def _call_name(node: ast.Call) -> str:
+    func = node.func
+    return func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+
+
+class Module:
+    """What one file says about clocks: the names that read one, the functions that return one, and
+    the names bound to a number."""
+
+    def __init__(self, tree: ast.Module):
+        self.clocks = dict(READINGS)              # bare names that read a clock, with their unit
+        self.modules = {"time"}                   # names the time module is bound to
+        self.consts = dict(KNOWN)
+        self.returns: dict = {}
+        for node in ast.walk(tree):
+            self._import(node)
+        for node in tree.body:
+            self._constant(node, self.consts)
+        self._returning(tree)
+
+    def _import(self, node: ast.AST) -> None:
+        if isinstance(node, ast.Import):
+            self.modules |= {a.asname for a in node.names if a.name == "time" and a.asname}
+        elif isinstance(node, ast.ImportFrom) and node.module == "time":
+            self.clocks.update({a.asname or a.name: READINGS[a.name] for a in node.names
+                                if a.name in READINGS})
+
+    @staticmethod
+    def _constant(node: ast.AST, consts: dict) -> None:
+        if isinstance(node, ast.Assign):
+            value = _number(node.value, consts)
+            names = [t.id for t in node.targets if isinstance(t, ast.Name) and t.id not in LIMITS]
+            if value is not None:
+                consts.update(dict.fromkeys(names, value))
+
+    def _returning(self, tree: ast.Module) -> None:
+        grew = True
+        while grew:
+            grew = False
+            for fn in functions(tree):
+                env = self.env(fn)
+                scales = [self.paths(r.value, env).get(()) for r in ast.walk(fn)
+                          if isinstance(r, ast.Return) and r.value is not None]
+                best = max([s for s in scales if s] or [0.0])
+                if best > self.returns.get(fn.name, 0.0):
+                    self.returns[fn.name], grew = best, True
+
+    # ---- what carries a reading ------------------------------------------------------------ #
+    def reading_call(self, node: ast.Call):
+        func = node.func
+        if isinstance(func, ast.Attribute):
+            if func.attr == "now":                             # datetime.now(...)
+                return 1.0
+            if isinstance(func.value, ast.Name) and func.value.id in self.modules:
+                return READINGS.get(func.attr)
+            return None
+        if isinstance(func, ast.Name):
+            return self.clocks.get(func.id) or self.returns.get(func.id)
+        return None
+
+    def paths(self, node: ast.AST, env: dict) -> dict:
+        """{path: unit} of the readings ``node`` holds; path () is ``node`` itself."""
+        method = getattr(self, "_p_" + type(node).__name__, None)
+        return method(node, env) if method is not None else {}
+
+    def _p_Name(self, node, env):
+        return dict(env.get(node.id, {}))
+
+    def _p_Call(self, node, env):
+        scale = self.reading_call(node)
+        if scale:
+            return {(): scale}
+        name, args = _call_name(node), [*node.args, *(k.value for k in node.keywords)]
+        if isinstance(node.func, ast.Attribute):
+            args.append(node.func.value)
+        if name in SHAPING and node.args:
+            return self.paths(node.args[0], env)
+        whole = [s for a in args for p, s in self.paths(a, env).items()
+                 if p == () or (name in REDUCING and p[:1] == (ANY,))]
+        return {(): max(whole)} if whole and name in ARITHMETIC | REDUCING else {}
+
+    def _p_Subscript(self, node, env):
+        return _strip(self.paths(node.value, env), _key(node.slice))
+
+    def _p_Attribute(self, node, env):
+        return _strip(self.paths(node.value, env), "." + node.attr)
+
+    def _p_BinOp(self, node, env):
+        left, right = self.paths(node.left, env).get(()), self.paths(node.right, env).get(())
+        factor = _number(node.right, self.consts)
+        if isinstance(node.op, (ast.Mult, ast.Div)) and left and factor:
+            return {(): left * factor if isinstance(node.op, ast.Mult) else left / factor}
+        factor = _number(node.left, self.consts)
+        if isinstance(node.op, ast.Mult) and right and factor:
+            return {(): right * factor}
+        scales = [s for s in (left, right) if s]
+        return {(): max(scales)} if scales else {}
+
+    def _p_UnaryOp(self, node, env):
+        return self.paths(node.operand, env)
+
+    def _p_IfExp(self, node, env):
+        out = self.paths(node.body, env)
+        _merge(out, self.paths(node.orelse, env))
+        return out
+
+    def _p_Tuple(self, node, env):
+        out: dict = {}
+        for i, elt in enumerate(node.elts):
+            _merge(out, _prefixed(self.paths(elt, env), i))
+        return out
+
+    _p_List = _p_Tuple
+
+    def _p_ListComp(self, node, env):
+        return _prefixed(self.paths(node.elt, env), ANY)
+
+    _p_GeneratorExp = _p_SetComp = _p_ListComp
+
+    def _p_Dict(self, node, env):
+        out: dict = {}
+        for key, value in zip(node.keys, node.values):
+            if key is not None:
+                _merge(out, _prefixed(self.paths(value, env), _key(key)))
+        return out
+
+    def _p_NamedExpr(self, node, env):
+        return self.paths(node.value, env)
+
+    _p_Starred = _p_NamedExpr
+
+    # ---- where a reading goes -------------------------------------------------------------- #
+    def env(self, fn: ast.AST) -> dict:
+        """{name: {path: unit}}: the names of ``fn`` (and of what it holds) that carry a reading."""
+        env: dict = {}
+        grew = True
+        while grew:
+            grew = False
+            for node in ast.walk(fn):
+                for name, paths in self._binds(node, env):
+                    grew = _merge(env.setdefault(name, {}), paths) or grew
+        return env
+
+    def _binds(self, node: ast.AST, env: dict):
+        if isinstance(node, ast.Assign):
+            paths = self.paths(node.value, env)
+            return [b for t in node.targets for b in self._bind(t, paths)]
+        if isinstance(node, (ast.AugAssign, ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+            return self._bind(node.target, self.paths(node.value, env))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                and node.func.attr in FILLING and node.args:
+            return self._bind(node.func.value, self._filled(node, env))
+        return []
+
+    def _filled(self, node: ast.Call, env: dict) -> dict:
+        """The paths ``x.append(v)`` (and add, insert, extend, __setitem__) gives ``x``."""
+        attr, args = node.func.attr, node.args
+        if attr == "__setitem__" and len(args) == 2:
+            return _prefixed(self.paths(args[1], env), _key(args[0]))
+        if attr == "extend":
+            return {(ANY, *p[1:]): s for p, s in self.paths(args[0], env).items() if p}
+        return _prefixed(self.paths(args[-1], env), ANY)
+
+    def _bind(self, target: ast.AST, paths: dict) -> list:
+        if not paths:
+            return []
+        if isinstance(target, ast.Name):
+            return [(target.id, paths)]
+        if isinstance(target, ast.Subscript):
+            return self._bind(target.value, _prefixed(paths, _key(target.slice)))
+        if isinstance(target, ast.Attribute):
+            return self._bind(target.value, _prefixed(paths, "." + target.attr))
+        if isinstance(target, (ast.Tuple, ast.List)):
+            return [b for i, elt in enumerate(target.elts) for b in self._bind(elt, _strip(paths, i))]
+        if isinstance(target, ast.Starred):
+            return self._bind(target.value, paths)
+        return []
+
+    # ---- shape 1: a reading compared with a margin ---------------------------------------- #
+    def margin(self, node: ast.AST, limit: float, env: dict) -> bool:
+        if isinstance(node, ast.Name):
+            return _small(node, limit, self.consts) or self._unfollowed(node, env)
+        if _number(node, self.consts) is not None:
+            return _small(node, limit, self.consts)
+        if isinstance(node, ast.Call) and _call_name(node) == "timedelta":
+            return _timedelta_margin(node, self.consts)
+        if isinstance(node, ast.Subscript):
+            return self.margin(node.value, limit, env)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Mult, ast.Div)):
+            return any(self.margin(side, limit, env) for side in (node.left, node.right)
+                       if _number(side, self.consts) is None)        # a factor is a unit
+        return any(self.margin(c, limit, env) for c in ast.iter_child_nodes(node)
+                   if isinstance(c, ast.expr))
+
+    def _unfollowed(self, node: ast.Name, env: dict) -> bool:
+        """A name that is neither a reading nor a liveness limit, named like a margin."""
+        return (() not in env.get(node.id, {}) and node.id not in LIMITS
+                and MARGIN_NAME.search(node.id.lower()) is not None)
+
+    def margin_compare(self, node: ast.Compare, env: dict) -> bool:
+        if not any(isinstance(op, ORDERING) for op in node.ops):
+            return False                                       # an equality is no margin
+        operands = [node.left, *node.comparators]
+        units = [s for s in (self.paths(o, env).get(()) for o in operands) if s]
+        if not units:
+            return False
+        if len(units) > 1 and max(units) != min(units):
+            return True                                        # a ratio of two timings
+        return any(self.margin(o, LIVENESS_S * max(units), env) for o in operands)
+
+    # ---- shape 2: a short wait whose outcome is asserted ---------------------------------- #
+    def short_wait(self, node: ast.Call):
+        """("raises" | "wait" | "join", the limit's node) of a wait with a short limit, or None."""
+        name, kws = _call_name(node), {k.arg: k.value for k in node.keywords}
+        kind = {"result": "raises", "exception": "raises", "wait": "wait", "join": "join",
+                "wait_for": "wait"}.get(name)
+        if kind is None or (name != "wait_for" and not isinstance(node.func, ast.Attribute)):
+            return None
+        at = 1 if name == "wait_for" else 0
+        limit = node.args[at] if len(node.args) > at else kws.get("timeout")
+        if limit is None or not _small(limit, LIVENESS_S, self.consts):
+            return None
+        return kind, limit
+
+
+def functions(tree: ast.AST) -> "list[ast.AST]":
     """The functions that are not inside another function (a nested one sees its enclosing names)."""
     out: "list[ast.AST]" = []
 
@@ -129,75 +392,79 @@ def _functions(tree: ast.AST) -> "list[ast.AST]":
     return out
 
 
-def _returning_readings(tree: ast.AST) -> "set[str]":
-    """The functions of the module that return a reading (``took = clock() - start; return took``)."""
-    returns: "set[str]" = set()
-    grew = True
-    while grew:
-        grew = False
-        for fn in _functions(tree):
-            tainted = _taint(fn, returns)
-            if fn.name not in returns and any(
-                    isinstance(r, ast.Return) and r.value is not None
-                    and _carries(r.value, tainted, returns) for r in ast.walk(fn)):
-                returns.add(fn.name)
-                grew = True
-    return returns
+def outside_functions(tree: ast.Module) -> ast.Module:
+    """The statements of the module and of its class bodies that are not in a function."""
+    body: list = []
+
+    def visit(stmts: list) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.ClassDef):
+                visit(stmt.body)
+            elif not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                body.append(stmt)
+    visit(tree.body)
+    return ast.Module(body=body, type_ignores=[])
 
 
-def _small_number(node: ast.AST) -> bool:
-    return (isinstance(node, ast.Constant) and isinstance(node.value, (int, float))
-            and not isinstance(node.value, bool) and 0 < abs(node.value) < LIVENESS_S)
+def _asserted(fn: ast.AST) -> "tuple[set[int], list[ast.Assert]]":
+    """(ids of the calls an assert holds positively, the asserts in line order)."""
+    asserts = sorted((n for n in ast.walk(fn) if isinstance(n, ast.Assert)), key=lambda a: a.lineno)
+    negated = {id(n.operand) for a in asserts for n in ast.walk(a.test)
+               if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not)}
+    held = {id(n) for a in asserts for n in ast.walk(a.test)
+            if isinstance(n, ast.Call) and id(n) not in negated}
+    return held, asserts
 
 
-def _small_timedelta(node: ast.AST) -> bool:
-    """A ``timedelta(...)`` of less than LIVENESS_S seconds (any ``milliseconds``, ``microseconds``)."""
-    if not (isinstance(node, ast.Call) and getattr(node.func, "id", getattr(node.func, "attr", ""))
-            == "timedelta"):
-        return False
-    for kw in node.keywords:
-        value = kw.value.value if isinstance(kw.value, ast.Constant) else None
-        if kw.arg != "seconds" or not isinstance(value, (int, float)) or value < LIVENESS_S:
-            return True
-    return any(_small_number(a) for a in node.args)
+def _names_after(asserts: list, lineno: int) -> "set[str]":
+    return {n.id for a in asserts if a.lineno > lineno for n in ast.walk(a.test) if isinstance(n, ast.Name)}
 
 
-def _margin_in(node: ast.AST) -> bool:
-    return any(_small_number(n) or _small_timedelta(n) for n in ast.walk(node))
+def _assigned(fn: ast.AST) -> dict:
+    """{id of a call: the names an assignment of it binds}."""
+    out: dict = {}
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            out[id(node.value)] = {n.id for t in node.targets for n in ast.walk(t) if isinstance(n, ast.Name)}
+    return out
 
 
-def _unfollowed_name(node: ast.AST, tainted: "set[str]") -> bool:
-    """A bare name that is neither a reading nor one of the liveness limits: a margin we cannot see."""
-    return (isinstance(node, ast.Name) and node.id not in tainted and node.id not in LIMITS
-            and MARGIN_NAME.search(node.id.lower()) is not None)
-
-
-def _margin_compare(node: ast.Compare, tainted: "set[str]", returns: "set[str]") -> bool:
-    if not any(isinstance(op, ORDERING) for op in node.ops):
-        return False                                           # an equality is no margin
-    operands = [node.left, *node.comparators]
-    readings = [o for o in operands if _carries(o, tainted, returns)]
-    if not readings:
-        return False
-    if any(_margin_in(o) for o in operands):
+def _wait_decides(kind: str, call: ast.Call, held: set, after: set, bound: set) -> bool:
+    if kind == "raises":
         return True
-    return any(_unfollowed_name(o, tainted) for o in operands if o not in readings)
+    if kind == "wait":
+        return id(call) in held or bool(bound & after)
+    base = call.func.value
+    return isinstance(base, ast.Name) and base.id in after          # join, then an assert on it
+
+
+def _short_waits(module: Module, fn: ast.AST) -> dict:
+    held, asserts = _asserted(fn)
+    assigned = _assigned(fn)
+    found: dict = {}
+    for node in ast.walk(fn):
+        wait = module.short_wait(node) if isinstance(node, ast.Call) else None
+        if wait is not None and _wait_decides(wait[0], node, held, _names_after(asserts, node.lineno),
+                                              assigned.get(id(node), set())):
+            found[node.lineno] = f"{ast.unparse(node)} (a wait of {ast.unparse(wait[1])} s, asserted)"
+    return found
 
 
 def violations(source: str, filename: str = "<source>") -> "list[str]":
-    """``file:line`` and the text of each comparison of a reading with a margin, outside the
-    helpers in APPROVED."""
+    """``file:line`` and the text of each finding of the two shapes, outside the helpers APPROVED
+    for ``filename``."""
     tree = ast.parse(source)
-    returns = _returning_readings(tree)
+    module = Module(tree)
+    approved = APPROVED.get(Path(filename).name, frozenset())
     found: "dict[int, str]" = {}
-    for fn in _functions(tree):
-        if fn.name in APPROVED:
+    for fn in [*functions(tree), outside_functions(tree)]:
+        if getattr(fn, "name", None) in approved:
             continue
-        tainted = _taint(fn, returns)
-        for n in ast.walk(fn):
-            if isinstance(n, ast.Compare) and _margin_compare(n, tainted, returns):
-                found[n.lineno] = f"{filename}:{n.lineno}: {ast.unparse(n)}"
-    return [found[k] for k in sorted(found)]
+        env = module.env(fn)
+        found.update({n.lineno: ast.unparse(n) for n in ast.walk(fn)
+                      if isinstance(n, ast.Compare) and module.margin_compare(n, env)})
+        found.update(_short_waits(module, fn))
+    return [f"{filename}:{k}: {found[k]}" for k in sorted(found)]
 
 
 def _scanned() -> "list[Path]":
@@ -207,16 +474,22 @@ def _scanned() -> "list[Path]":
 
 
 def test_no_reqrep_test_compares_a_clock_reading_with_a_margin():
-    """The tests of request and reply hold no comparison of a reading of the real clock with a
-    margin outside the approved helpers (``APPROVED``): file:line of each is named."""
+    """The tests of request and reply hold neither shape of the module text outside the approved
+    helpers (``APPROVED``): file:line of each is named."""
     found = [v for p in _scanned() for v in violations(p.read_text(), p.name)]
     assert not found, "a clock reading is compared with a margin of time:\n  " + "\n  ".join(found)
 
 
 PLANTED = '''
 import time
+import time as clock_module
+from time import monotonic as mono
 from datetime import timedelta
 from reqrep_helpers import LIVENESS_S
+
+CEILING = 1.0
+t_mod = time.monotonic()
+assert time.monotonic() - t_mod < 1.0
 
 
 def test_planted_elapsed_margin():
@@ -250,9 +523,63 @@ def took_of_something():
     return time.monotonic() - s
 
 
-def inside_hold(took, hold_s):
-    assert took < 2.5
+def test_planted_milliseconds():
+    t = time.monotonic()
+    assert (time.monotonic() - t) * 1000 < 500
+
+
+def test_planted_nanoseconds():
+    s = time.monotonic_ns()
+    assert time.monotonic_ns() - s < 1_000_000_000
+
+
+def test_planted_aliased_clocks():
+    s, u = mono(), clock_module.perf_counter()
+    assert mono() - s < 1.0
+    assert clock_module.perf_counter() - u < 2.0
+
+
+def test_planted_constant_and_expression():
+    t = time.monotonic()
+    assert time.monotonic() - t < CEILING
+    assert time.monotonic() - t < LIVENESS_S / 100
+
+
+def test_planted_ratio(many_of, few_of):
+    many, few = took_of_something(), took_of_something()
+    assert many <= 5 * few
+
+
+def test_planted_sorted_took():
+    t = time.monotonic()
+    took = [time.monotonic() - t]
+    assert sorted(took)[0] < 1.0
+
+
+def test_planted_short_waits(f, ev, th):
+    assert f.result(0.5)
+    assert ev.wait(0.5)
+    ok = ev.wait(0.25)
+    assert ok
+    th.join(1)
+    assert not th.is_alive()
+
+
+def inside_hold(t):
+    assert time.monotonic() - t < 2.5          # an approved name, outside reqrep_helpers.py
 '''
+
+PLANTED_LINES = {
+    "assert time.monotonic() - t_mod < 1.0", "assert time.monotonic() - t < 1.0",
+    "assert took <= 1.0 + 0.5", "assert t0 < d - timedelta(milliseconds=100)",
+    "while time.monotonic() - t < limit:", "assert took_of_something() < 3",
+    "assert (time.monotonic() - t) * 1000 < 500", "assert time.monotonic_ns() - s < 1_000_000_000",
+    "assert mono() - s < 1.0", "assert clock_module.perf_counter() - u < 2.0",
+    "assert time.monotonic() - t < CEILING", "assert time.monotonic() - t < LIVENESS_S / 100",
+    "assert sorted(took)[0] < 1.0", "assert many <= 5 * few", "assert f.result(0.5)", "assert ev.wait(0.5)",
+    "ok = ev.wait(0.25)", "th.join(1)",
+    "assert time.monotonic() - t < 2.5          # an approved name, outside reqrep_helpers.py",
+}
 
 CLEAN = '''
 import time
@@ -268,32 +595,60 @@ def test_an_order_is_not_a_margin(d):
         pass
 
 
-def test_a_liveness_limit_is_not_a_margin():
+def test_a_liveness_limit_is_not_a_margin(f, th):
     t = time.monotonic()
     assert time.monotonic() - t < 120
     assert time.monotonic() - t < LONG
+    assert time.monotonic() - t < 2 * LIVENESS_S
+    assert f.result(LIVENESS_S) and f.result(0)
+    th.join(LONG)
+    assert not th.is_alive()
 
 
 def test_a_count_is_not_a_clock(rows):
     assert len(rows) < 3
+
+
+def test_a_long_timedelta_is_not_a_margin(d):
+    assert utc_now() < d + timedelta(minutes=5)
+    assert utc_now() < d + timedelta(hours=1, seconds=1)
+
+
+def test_a_count_beside_a_stamp_is_not_a_reading(rows, r):
+    rows.append((time.monotonic(), 2))
+    assert rows[0][1] < 3
+    t = time.monotonic()
+    r["t"] = t
+    assert r["n"] < 3
+
+
+def test_a_wait_whose_outcome_is_not_asserted(ev, th):
+    assert not ev.wait(0.5)
+    th.join(1)
+    ev.wait(0.2)
+
+
+def same_cost(t):
+    assert time.monotonic() - t < 1.0          # approved in reqrep_helpers.py only: see below
 '''
 
 
 def test_the_guard_names_each_planted_margin():
-    """Negative control: the scan above is not decoration. Each planted margin is found, by
-    line, and the approved helper in the same source is not."""
+    """Negative control: the scan above is not decoration. Each planted shape is found, by line;
+    the approved helper's name in a file that is not reqrep_helpers.py is scanned too."""
     found = violations(PLANTED, "planted.py")
     lines = sorted(int(v.split(":")[1]) for v in found)
-    want = [i + 1 for i, text in enumerate(PLANTED.splitlines()) if text.strip() in {
-        "assert time.monotonic() - t < 1.0", "assert took <= 1.0 + 0.5",
-        "assert t0 < d - timedelta(milliseconds=100)", "while time.monotonic() - t < limit:",
-        "assert took_of_something() < 3"}]
+    want = [i + 1 for i, text in enumerate(PLANTED.splitlines()) if text.strip() in PLANTED_LINES]
     assert lines == want, (found, want)
-    assert not any("2.5" in v for v in found), found
+    assert len(want) == len(PLANTED_LINES), "a planted line is not in the source"
 
 
-def test_the_guard_passes_an_order_and_a_liveness_limit():
-    assert violations(CLEAN, "clean.py") == []
+def test_the_guard_passes_an_order_a_liveness_limit_and_what_is_no_reading():
+    """The other half: what is not a margin is not named, and an approved helper is skipped where
+    it is approved, and only there."""
+    found = violations(CLEAN, "clean.py")
+    assert [v.split(":", 2)[2].strip() for v in found] == ["time.monotonic() - t < 1.0"], found
+    assert violations(CLEAN, "reqrep_helpers.py") == []
 
 
 @pytest.mark.parametrize("path", _scanned(), ids=lambda p: p.name)

@@ -17,7 +17,8 @@ import pytest
 from compose_plugins import reqhost
 from compose_plugins.requests import (FAILED_TEXT, TEXTS, Asker, Outcome, RequestHost,
                                       json_size, request_namespace, utc_text)
-from reqrep_helpers import DROP, LONG, T0, VERB, Bench, Clock, TOwner, asked, same_cost
+from reqrep_helpers import (DROP, LONG, T0, VERB, Bench, Clock, TOwner, asked, bounded_by_control,
+                            control_s, same_cost)
 from wave2_helpers import TestHost, wait_for
 
 NS = request_namespace(VERB)
@@ -655,12 +656,31 @@ def test_scen_late_and_duplicate_answers(bench):
     check_one_ending_only(bench())
 
 
+def answered_control(b: Bench, verb: str = "control_verb") -> float:
+    """The control of a promptness bound on a bench (class P): a request of a peer to an owner
+    that answers, sent and its reply received, with nothing wrong; the best of three."""
+    b.owner(verb)
+    b.allow("*", verb)
+    raw, n = b.raw("harness:agent-8"), iter(range(3))
+
+    def path():
+        want = len(raw.got) + 1
+        raw.send(f"c-{next(n)}", verb)
+        assert wait_for(lambda: len(raw.got) == want, LONG), raw.got
+    return control_s(path)
+
+
 def check_owner_failure(b: Bench) -> None:
+    """Each owner failure ends failed(owner-error) at once: the bench's clock is frozen, so no
+    deadline ends one, and the three endings are bounded by the answered control and the 1.5 s
+    this test promises."""
     raw = b.raw()
     b.allow()
     for mode, verb in (("raise", "raises"), ("big", "too_big"), ("hang", "errs")):
         b.owner(verb, mode=mode)
         b.allow("*", verb)
+    control = answered_control(b)
+    start = time.monotonic()
     raw.send("r-1", "raises")
     raw.send("r-2", "too_big")
     raw.send("r-3", "errs")
@@ -668,6 +688,7 @@ def check_owner_failure(b: Bench) -> None:
     b.host.carry("host:main").publish(raw.link.reply_to, {
         "v": 1, "request_id": "r-3", "to": "harness:agent-7", "verb": "errs", "outcome": "error"})
     assert wait_for(lambda: len(raw.got) == 3, LONG)       # no deadline can fall: the bench's clock is frozen
+    bounded_by_control(time.monotonic() - start, control, 1.0 + 0.5, "the owner-error endings")
     outs = [Outcome.from_message(m) for m in raw.got]
     assert {(o.outcome, o.reason, o.reached, o.stops, o.text) for o in outs} == {
         ("failed", "owner-error", True, False, FAILED_TEXT)}
@@ -1040,15 +1061,21 @@ def test_scen_one_ask_one_outcome(bench):
 # REQ-REQREP-OWNER-QUEUE (in-process owner)
 # --------------------------------------------------------------------------- #
 def check_busy_by_count(b: Bench) -> None:
+    """The 257th request is refused busy at once: bounded by the control, the same send and decision
+    with room in the queue (the first three of the 256), and the 1 s this test promises."""
     b.owner(mode="hang")
     b.allow()
     raw = b.raw()
-    for i in range(256):
+    n = iter(range(3))
+    control = control_s(lambda: (raw.send(f"r-{next(n):04d}"), b.settle()))
+    for i in range(3, 256):
         raw.send(f"r-{i:04d}")
     b.settle()
     assert b.host.owner_load(VERB)[0] == 256 and not raw.got
+    start = time.monotonic()
     raw.send("r-0256")
-    b.settle()                                  # decided on the dispatch thread, with no clock to wait for
+    b.settle()                                  # decided on the dispatch thread
+    bounded_by_control(time.monotonic() - start, control, 1.0, "refusal(busy)")
     assert raw.outcomes() == [("refusal", "busy")] and b.host.owner_load(VERB)[0] == 256
 
 

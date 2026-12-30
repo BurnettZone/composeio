@@ -22,7 +22,7 @@ def _held(tmp_path, hold):
     run.instance.health_reason = hr
     def change(v):
         say[0] = v
-        x = threading.Thread(target=desk.pm.tick, daemon=True); x.start(); x.join(5)
+        x = threading.Thread(target=desk.pm.tick, daemon=True); x.start(); x.join(LIVENESS_S)
         assert not x.is_alive()
     t = threading.Thread(target=run.tick, daemon=True); t.start()
     assert entered.wait(30)
@@ -45,7 +45,7 @@ def test_a_recovery_while_the_hook_holds_failed(tmp_path):
     desk, run, change, go = _held(tmp_path, "failed(health_reason raised RuntimeError: boom)")
     change("running")
     status = desk.pm.status("owner")
-    r = desk.request("r", deadline=desk.pm.wall() + timedelta(seconds=4)).result(20)
+    r = desk.request("r", deadline=desk.pm.wall() + timedelta(seconds=4)).result(LIVENESS_S)
     print(f"\nrun is running again (run._last={run._last}); manager status {status[:30]}; request {r.outcome} {r.reason}")
     go.set(); desk.close()
     assert status == "running" and r.outcome == "answer"
@@ -65,7 +65,7 @@ def test_stale_probe_ends_a_healthy_pending_request(tmp_path):
         return None
     run.instance.health_reason = hr
     t = threading.Thread(target=desk.pm.tick, daemon=True); t.start()
-    assert entered.wait(10)
+    assert entered.wait(LIVENESS_S)
     x = threading.Thread(target=desk.pm.tick, daemon=True); x.start(); x.join(LIVENESS_S)
     go.set(); t.join(20); x.join(20); desk.settle()
     got = f.done() and (f.result().outcome, f.result().reason)

@@ -71,12 +71,12 @@ def test_manager_close_on_the_dispatch_thread_while_a_status_change_waits(room, 
     gate = _close_from_a_callback(desk, box)
     if not room:
         _flood(desk, 30)
-        assert wait_for(lambda: desk.pm._jobs.full(), 10)
+        assert wait_for(lambda: desk.pm._jobs.full(), LIVENESS_S)
     _turn_failed(run, "status-tick")
-    assert wait_for(lambda: desk.pm.status("owner").startswith("failed"), 5)
+    assert wait_for(lambda: desk.pm.status("owner").startswith("failed"), LIVENESS_S)
     time.sleep(0.2)
     gate.set()
-    returned = wait_for(lambda: "closed" in box, 20)
+    returned = wait_for(lambda: "closed" in box, LIVENESS_S)
     ended = returned and wait_for(lambda: not desk.pm._thread.is_alive(), 10)
     print(f"\nclose returned {returned}; on the dispatch thread {box.get('closed')}; "
           f"thread ended {ended}; queue {desk.pm._jobs.qsize()}")
@@ -188,7 +188,7 @@ def test_a_may_ask_hook_that_asks_again_with_the_same_request_id_leaves_nothing_
     asked = []
     host.set_may_ask(2, hook)
     ask("outer")
-    assert wait_for(lambda: all(f.done() for f in futs.values()), 5), futs
+    assert wait_for(lambda: all(f.done() for f in futs.values()), LIVENESS_S), futs
     got = {k: (f.result().outcome, f.result().reason) for k, f in futs.items()}
     load = host.owner_load(VERB)
     owner.release.set()
@@ -210,7 +210,7 @@ def test_close_called_again_and_again_returns_each_time(first, monkeypatch):
         fut.add_done_callback(lambda _f: host.close())
     else:
         host.close()
-    assert wait_for(lambda: not host.dispatch_thread.is_alive(), 10)
+    assert wait_for(lambda: not host.dispatch_thread.is_alive(), LIVENESS_S)
     count = []
     again = threading.Thread(target=lambda: [count.append(host.close()) for _ in range(12)],
                              daemon=True)
@@ -232,7 +232,7 @@ def test_a_request_id_already_pending_is_bad_request_before_may_ask_is_asked():
     b.allowed.clear()
     again = b.request("dup")
     b.settle()
-    got = (again.result(1).outcome, again.result(1).reason)
+    got = (again.result(LIVENESS_S).outcome, again.result(LIVENESS_S).reason)
     owner.release.set()
     ended = first.result(LONG).outcome
     b.close()

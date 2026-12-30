@@ -27,7 +27,8 @@ from composebus.bus import ComposeIOBus
 from compose_plugins.requests import json_size, request_namespace, utc_now, utc_text
 from compose_plugins.runner import frame_from_message
 
-from reqrep_helpers import LIVENESS_S, PLUGIN, SCALE, VERB, Desk, TOwner
+from reqrep_helpers import (LIVENESS_S, PLUGIN, SCALE, VERB, Desk, TOwner, bounded_by_control,
+                            control_s)
 from wave2_helpers import wait_for
 
 import compose_plugins
@@ -61,6 +62,14 @@ def resolved_within(futures, limit):
     return wait_for(lambda: all(f.done() for f in futures), limit)
 
 
+def ended_at_once(futures, start, control):
+    """Every future is done (a liveness wait), and the time from ``start`` (the kill) to the last
+    of them is bounded by ``control`` (the child link's round trip, :func:`control_s`) and the
+    1 s these tests promise for "at once" (reqrep_helpers, class P)."""
+    assert resolved_within(futures, LIVENESS_S)
+    bounded_by_control(time.monotonic() - start, control, 1.0, "the endings after the kill")
+
+
 # --------------------------------------------------------------------------- #
 # 1. One ending: an owner crash mid-reply, a child killed with lines queued and half written
 # --------------------------------------------------------------------------- #
@@ -75,10 +84,12 @@ def test_owner_crash_with_a_half_written_answer(desk, tmp_path):
                                         "payload": {"x": 1}})[:-20]     # no newline
     raw = tmp_path / "half.bin"
     raw.write_bytes(half)
+    control = control_s(lambda: desk.do("owner"))      # the link's round trip, nothing wrong
     desk.do("owner", raw=str(raw))
     pid = desk.pid("owner")
+    start = time.monotonic()
     os.kill(pid, signal.SIGKILL)
-    assert resolved_within([fut], LIVENESS_S)
+    ended_at_once([fut], start, control)
     out = fut.result()
     assert (out.outcome, out.reason, out.reached) == ("failed", "owner-stopped", True), out
     desk.settle()
@@ -118,6 +129,7 @@ def test_child_killed_with_lines_written_half_written_and_queued(desk):
     desk.pm.wall = desk.clock       # frozen: the endings below cannot come from a deadline
     desk.add("owner", {"answers": [VERB]}, mode="silent")
     desk.allowed.add(("harness:t", VERB))
+    control = control_s(lambda: desk.do("owner"))      # the link's round trip, before the hang
     desk.hang("owner")
     small = [desk.request(f"s{i}") for i in range(3)]
     big = [desk.request(f"b{i}", payload={"blob": "x" * 65000}) for i in range(4)]
@@ -127,8 +139,9 @@ def test_child_killed_with_lines_written_half_written_and_queued(desk):
     print("ticket states before the kill:", states)
     assert [states[f"s{i}"] for i in range(3)] == ["written"] * 3, states
     assert states["b0"] == "writing" and states["b3"] == "queued", states
+    start = time.monotonic()
     os.kill(desk.pid("owner"), signal.SIGKILL)
-    assert resolved_within(small + big, LIVENESS_S)
+    ended_at_once(small + big, start, control)
     got = {f.result().request_id: (f.result().outcome, f.result().reason) for f in small + big}
     print("endings:", got)
     want = {"s0": ("failed", "owner-stopped"), "s1": ("failed", "owner-stopped"),
@@ -159,7 +172,7 @@ def test_child_request_with_forged_stamp_fields(desk, extra, want):
     desk.add("asker", {"asks": [VERB]})
     desk.do("asker", say=[[request_namespace(VERB), now_body("f1", **extra)]])
     assert wait_for(lambda: [x for x in desk.lines("asker", "saw")
-                             if x[1] == "replies/plugin/asker"], 20), desk.lines("asker")
+                             if x[1] == "replies/plugin/asker"], LIVENESS_S), desk.lines("asker")
     saw = [x for x in desk.lines("asker", "saw") if x[1] == "replies/plugin/asker"]
     time.sleep(0.3)
     saw = [x for x in desk.lines("asker", "saw") if x[1] == "replies/plugin/asker"]
@@ -186,7 +199,7 @@ def test_child_raw_frames_forged_src_and_event_type(desk, tmp_path):
     raw.write_bytes(ev + st)
     before = desk.pm.link_counts("asker")["publishes_refused"]
     desk.do("asker", raw=str(raw))
-    assert wait_for(lambda: owner.handled, 20)
+    assert wait_for(lambda: owner.handled, LIVENESS_S)
     time.sleep(0.3)
     assert [r.request_id for r in owner.handled] == ["src1"]
     assert owner.handled[0].stamped_by == "plugin:asker"        # the frame's src is not read
@@ -237,10 +250,10 @@ def test_child_request_of_256_kib_and_one_over(desk):
     desk.pm.register_owner(owner)
     desk.add("asker", {"asks": [VERB]})
     desk.do("asker", say=[[request_namespace(VERB), _padded("w1", 256 * 1024)]])
-    assert wait_for(lambda: owner.handled, 20), desk.pm.counts()
+    assert wait_for(lambda: owner.handled, LIVENESS_S), desk.pm.counts()
     c0 = desk.pm.counts()
     desk.do("asker", say=[[request_namespace(VERB), _padded("w2", 256 * 1024 + 1)]])
-    assert wait_for(lambda: desk.pm.counts()["no-reply"] == c0["no-reply"] + 1, 20), \
+    assert wait_for(lambda: desk.pm.counts()["no-reply"] == c0["no-reply"] + 1, LIVENESS_S), \
         desk.pm.counts()
     time.sleep(0.3)
     assert [r.request_id for r in owner.handled] == ["w1"]
@@ -258,7 +271,7 @@ def test_prescan_still_runs_first_on_a_request_line(desk):
     print("structural-heavy line size:", json_size(body))
     before = desk.pm.link_counts("asker")["publishes_refused"]
     desk.do("asker", say=[[request_namespace(VERB), body]])
-    assert wait_for(lambda: desk.pm.link_counts("asker")["publishes_refused"] == before + 1, 20)
+    assert wait_for(lambda: desk.pm.link_counts("asker")["publishes_refused"] == before + 1, LIVENESS_S)
     time.sleep(0.3)
     assert owner.handled == []
 
@@ -282,7 +295,7 @@ def test_hello_world_of_contract_0_1_runs_unchanged(tmp_path, level):
         for _ in range(3):
             d.bus.publish_event("plugins/hello_world/ping", "ping", {}, source="test")
             time.sleep(0.2)
-        assert wait_for(lambda: len(pongs) >= 3, 20), pongs
+        assert wait_for(lambda: len(pongs) >= 3, LIVENESS_S), pongs
         run = d.pm.running("hello_world")
         assert getattr(run, "reply_to", None) is None
         assert "request_link" not in (getattr(run, "given", {}) or {})

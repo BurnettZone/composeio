@@ -43,7 +43,8 @@ from compose_plugins.lifecycle import DispatchThreadRefused, _DomainLock
 from compose_plugins.reqhost import RequestHost
 from compose_plugins.requests import Asker, request_namespace
 
-from reqrep_helpers import LONG, VERB, Desk, TOwner, asked
+from reqrep_helpers import (LIVENESS_S, LONG, VERB, Desk, TOwner, asked, bounded_by_control,
+                            control_s)
 from wave2_helpers import wait_for
 
 BOUND = 10.0    # disable() returns well within it, or the call it waited for never ended
@@ -351,7 +352,7 @@ def test_a_caller_that_waits_for_room_in_the_full_queue_holds_no_lock_of_the_hos
             callers.append(threading.Thread(target=lambda n=n: late.append(desk.request(f"w{n}")),
                                             daemon=True))
             callers[-1].start()
-            assert wait_for(lambda: _waits_in_put(callers[-1]), 5), \
+            assert wait_for(lambda: _waits_in_put(callers[-1]), LIVENESS_S), \
                 "the second caller waits for something other than room: a lock the first holds"
         assert not desk.pm._submit_lock.locked(), "a caller holds the submit lock while it waits"
         go_hook.set()
@@ -508,7 +509,8 @@ def test_a_disabled_in_process_plug_in_that_kept_its_request_link_may_not_ask(tm
 def test_the_plug_in_lock():
     """The lock by itself: the dispatch thread is refused at once whenever another thread holds it,
     and takes it when it is free (re-entrant there too); any other thread waits as for a held
-    lock."""
+    lock. "At once" is bounded by the control, the dispatch thread taking the FREE lock, and the
+    2 s this test promises."""
     dispatch: "list[threading.Thread]" = []
     lock = _DomainLock("p", lambda: threading.current_thread() in dispatch)
     assert lock.acquire() and lock.acquire()          # re-entrant
@@ -523,9 +525,14 @@ def test_the_plug_in_lock():
         except DispatchThreadRefused as exc:
             outcome[key] = exc
 
-    held = threading.Thread(target=as_dispatch, args=("held",), daemon=True)
-    held.start()
-    held.join(BOUND)         # a thread that waited for the held lock would not be done: no outcome
+    def on_dispatch(key):
+        thread = threading.Thread(target=as_dispatch, args=(key,), daemon=True)
+        start = time.monotonic()
+        thread.start()
+        thread.join(BOUND)
+        return time.monotonic() - start
+
+    took = on_dispatch("held")
     assert isinstance(outcome.get("held"), DispatchThreadRefused), \
         f"the dispatch thread waited for the held lock: {outcome}"
     other: dict = {}
@@ -535,10 +542,10 @@ def test_the_plug_in_lock():
     assert other == {"got": False}, "another thread waits; it is not let in"
     lock.release()
     lock.release()
-    free = threading.Thread(target=as_dispatch, args=("free",), daemon=True)
-    free.start()
-    free.join(5)
-    assert outcome.get("free") == "took it"
+    n = iter(range(3))
+    control = control_s(lambda: on_dispatch(f"free-{next(n)}"))
+    assert [outcome.get(f"free-{i}") for i in range(3)] == ["took it"] * 3, outcome
+    bounded_by_control(took, control, 2.0, "the refusal of the held lock")
     assert lock.acquire(timeout=1)
     lock.release()
     with pytest.raises(RuntimeError):
@@ -613,6 +620,11 @@ def test_a_hook_that_disables_a_plug_in_whose_stop_waits_on_the_dispatch_thread(
         desk.allowed.add(("plugin:p", OTHER))
         inst = desk.pm.running("p").instance
         plain, in_stop = inst.stop, []
+        n = iter(range(3))
+        if waits == "asker":          # the control: the same wait off the dispatch thread, answered
+            control = control_s(lambda: inst.asker.ask(OTHER, {}, within_s=30))
+        else:
+            control = control_s(lambda: getattr(desk.request(f"c{next(n)}", OTHER), waits)())
 
         def stop():
             started = time.monotonic()
@@ -640,7 +652,7 @@ def test_a_hook_that_disables_a_plug_in_whose_stop_waits_on_the_dispatch_thread(
                           "dispatch thread for an outcome only that thread can give"
         assert got == ["stopped"], got
         assert len(in_stop) == 2 and isinstance(in_stop[0], DispatchThreadWaitRefused), in_stop
-        # refused at once, or never: done.wait(BOUND) above ended (a wait that was not refused has no end)
+        bounded_by_control(in_stop[1], control, 2.0, "the refusal of the wait")
         assert in_stop[0].host == desk.pm.name and "REFUSED" in str(in_stop[0])
         assert desk.pm.state("p") == "disabled"
         later = desk.request("later", OTHER).result(BOUND)   # off the dispatch thread: a wait
