@@ -33,8 +33,11 @@ relay_actuator:
   default: "off"                   # quote "off": unquoted off/on are YAML booleans
   # FAIL-SAFE.  This air filter differs from office_fan on purpose (owner's
   # decision 2026-12-30): after a restart and at every reconnect (after a short
-  # loss and after the 5-minute off) it returns to its last speed.  After this many seconds without a broker connection
-  # every relay is open; 0 turns the rule off: no relay is opened for a lost link.
+  # loss and after the 5-minute off) it returns to its last STORED speed: publish every
+  # speed, off included, with -r, or the older stored speed comes back at the next
+  # reconnect.  After this many seconds without a broker connection (counted from when
+  # the board notices the loss) every relay is open; 0 turns the rule off: no relay is
+  # opened for a lost link.
   link_loss_off_s: 300
   # apply = after a start (power cut, restart, update) the speed the broker
   # still holds (published with -r) is applied at the first connect, at any

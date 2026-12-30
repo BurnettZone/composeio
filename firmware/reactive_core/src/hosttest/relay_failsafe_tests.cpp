@@ -952,7 +952,7 @@ static void test_reconnect_twice() {
 
 /* --- office_hepa: link_loss_off_s 300, stored_speed_at_start apply,
  *     stored_speed_at_return apply ------------------------------------------ */
-/* (owner's decision 2026-12-30: the air filter returns to its last speed after
+/* (owner's decision 2026-12-30: the air filter returns to its last stored speed after
  * a restart and goes off after 5 min without a link.)  What the code does in
  * each case is pinned here; as chosen for this device on 2026-12-30, with
  * stored_speed_at_return: apply the stored speed is applied at every reconnect, after

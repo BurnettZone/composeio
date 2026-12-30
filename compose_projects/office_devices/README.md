@@ -72,15 +72,23 @@ already sets `MQTT_PORT=1883` and `BUS_STORAGE_URL=$COMPOSEIO_FW_STORAGE_URL`.
 
 ## 3. Drive it (any bus peer — human or Intelligence)
 
-Publish a speed as a ComposeBus state message (global scope):
+Publish a speed as a ComposeBus state message (global scope). Publish every speed with
+`-r` (retained), `off` included:
 
 ```sh
-mosquitto_pub -h mqtt-broker.local \
+mosquitto_pub -h mqtt-broker.local -r \
   -t 'composeio/global/office_fan/speed' \
   -m '{"ns":"office_fan/speed","type":"state","val":"medium","scope":"global"}'
 ```
 
 `val` ∈ `off | low | medium | high`. An unknown value is withheld (relays untouched).
+
+On `office_hepa` every speed, `off` included, must be published with `-r`. The board
+returns to the last speed the broker has **stored**; a speed published without `-r` is not
+stored, so the older stored speed comes back at the next reconnect (for example a `high`
+that was stored, then a live `off` without `-r`: after a short loss the filter starts again
+at `high`). On `office_fan` a stored speed is never applied (see the fail-safe section), so
+`-r` does no harm there: it only keeps the stored copy equal to the running speed.
 
 ## Fail-safe: with the defaults, a lost link and a restart never leave a relay closed
 
@@ -88,15 +96,28 @@ The relays switch a motor on mains, so four settings in the `relay_actuator:` bl
 a relay from being closed by anything but a new speed, unless a block says `apply`. A block
 that names none of them gets the defaults shown. The two devices set them differently, on
 purpose (owner's decision, 2026-12-30): the fan keeps the defaults; the air filter returns
-to its last speed after a restart and at every reconnect (after a short loss and after the
+to its last stored speed after a restart and at every reconnect (after a short loss and after the
 5-minute off).
 
 | key | default | `office_fan` | `office_hepa` | meaning |
 |---|---|---|---|---|
-| `link_loss_off_s` | `300` | `300` | `300` | After this many seconds without a broker connection every owned relay is open. Where `stored_speed_at_return` is `open`, the link coming back does not close one: only a new speed does. `0` = off: no relay is opened for a lost link (what a return does follows `stored_speed_at_return` alone). A link that returns within the time changes nothing. |
+| `link_loss_off_s` | `300` | `300` | `300` | A whole number 0..86400. After this many seconds without a broker connection every owned relay is open. Where `stored_speed_at_return` is `open`, the link coming back does not close one: only a new speed does. `0` = off: no relay is opened for a lost link (what a return does follows `stored_speed_at_return` alone). A link that returns within the time: the running speed stays, unless the broker then hands over a different stored speed, which opens every relay under `open` (the fan) and is applied under `apply` (the air filter). The 5 minutes count from when the board notices the loss: on a silent loss (a cable pulled, a router switched off) the MQTT library's keepalive can add about 30 s, so a relay can stay closed for about 5 min 30 s. |
 | `stored_speed_at_start` | `open` | `open` | `apply` | What a stored speed (the one the broker holds) does at the first connect after a start (power cut, restart, watchdog reset, a live re-fetch, an update). `open`: it never closes a relay; every owned relay stays open until a new speed is set, and `default:` is not closed. `apply`: the speed the broker holds is applied (break-before-make) at the first connect, at any time after it (a restart returns to the last speed); with nothing stored the relays stay open at `default:`. |
 | `stored_speed_at_return` | `open` | `open` | `apply` | The same, at every later connect, after a short loss and after the link-loss off alike. `open`: a stored speed never closes a relay (an equal one changes nothing, a different one opens every relay). `apply`: the speed the broker holds is applied (open all, dead-time, then close the one relay), and nothing is held back by the second lock. |
-| `retained_settle_ms` | `3000` | `3000` | `3000` | A second lock. It applies only at a connect whose key is `open` (the first after a start when `stored_speed_at_start` is `open`; every later one when `stored_speed_at_return` is `open`, whatever `link_loss_off_s` is). At such a connect a speed that the broker sends with its "retained" flag set is its stored copy and never closes a relay, however late it comes (the board reads the flag of each message). On top of that, a speed that arrives within this long after such a connect is held back, flag or not (a bridge or broker that hands a stored copy over as if it were new). `0` = no second lock. |
+| `retained_settle_ms` | `3000` | `3000` | `3000` | A whole number 0..60000. A second lock. It applies only at a connect whose key is `open` (the first after a start when `stored_speed_at_start` is `open`; every later one when `stored_speed_at_return` is `open`, whatever `link_loss_off_s` is). At such a connect a speed that the broker sends with its "retained" flag set is its stored copy and never closes a relay, however late it comes (the board reads the flag of each message). On top of that, a speed that arrives within this long after such a connect is held back, flag or not (a bridge or broker that hands a stored copy over as if it were new). `0` = no second lock. |
+
+`link_loss_off_s`, `retained_settle_ms` and `dead_time_ms` (0..60000, default 80) are each a plain
+whole decimal number in range: digits only, without quotes, sign, point, underscore or leading zero.
+Anything else (`0.4`, `-0.4`, `nan`, `5m`, `1_000`, `off`, an empty value, a list, a quoted
+number) is a refused config, never read as 0 or as the default; a missing key is the default.
+
+A speed that arrived just before the link dropped, while its relay was still waiting for the
+dead time, is not a new speed at the return: at every reconnect after the first, a relay that
+was waiting to close is cancelled and every relay is open (both keys). The same speed sent
+again then closes its relay.
+
+If the board cannot create the task or the lock of the 5-minute rule, it says so on the
+serial line, waits a second and restarts; no relay is driven until then.
 
 Each of the two stored-speed keys is exactly `open` or `apply`, in lower case. Any other
 value is a refused config (the board drives no relay from that file; the Python parser
