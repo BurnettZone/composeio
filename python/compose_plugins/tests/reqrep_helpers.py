@@ -18,6 +18,7 @@ import itertools
 import json
 import os
 import signal
+import socket
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -29,12 +30,19 @@ from pydantic import BaseModel
 
 from composebus.bus import ComposeIOBus
 from compose_plugins.lifecycle import PluginManager
+from compose_plugins.runner import make_socketpair
 from compose_plugins.requests import Asker, Owner, RequestHost, request_namespace, utc_text
 from phost_helpers import end, hang, read_lines
 from wave2_helpers import TestHost, wait_for
 
 LONG = 60.0
 VERB = "decision_file"
+#: What an AF_UNIX link of a child takes in, in each direction, before the host's writer has to wait for the
+#: child to read. The tests that stop a child (SIGSTOP) and then count which requests are ``written``, ``writing``
+#: or ``queued`` are made for a link of about this size; the kernel's own default is 8 KiB on macOS and 208 KiB on
+#: Linux (net.core.wmem_default), so a test that left the size to the kernel passed on one and failed on the
+#: other. ``Desk`` pins it; a test of its own link does the same (``test_reqrep_writer_queue_limit.py``).
+LINK_BYTES = 8192
 #: the repository's knob for the long run (``test_bounds_fuzz.py``): FUZZ_SCALE times the trials,
 #: seeds and cycles of the sweeps of request and reply; the default run is 1, the long run 20
 SCALE = int(os.environ.get("FUZZ_SCALE", "1"))
@@ -349,8 +357,34 @@ def package(root: Path, data: dict) -> Path:
     return top
 
 
+def pinned_socketpair() -> "tuple[socket.socket, socket.socket]":
+    """``runner.make_socketpair()`` with both ends held to LINK_BYTES, whatever the kernel's default is."""
+    host_end, child_end = make_socketpair()
+    for end_ in (host_end, child_end):
+        end_.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, LINK_BYTES)
+        end_.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, LINK_BYTES)
+    return host_end, child_end
+
+
+def link_capacity(socketpair=pinned_socketpair) -> int:
+    """The bytes that ``socketpair()``'s host end takes in while its far end reads nothing."""
+    host_end, child_end = socketpair()
+    try:
+        host_end.setblocking(False)
+        total = 0
+        while True:
+            try:
+                total += host_end.send(b"x" * 4096)
+            except BlockingIOError:
+                return total
+    finally:
+        host_end.close()
+        child_end.close()
+
+
 class Desk:
-    """A PluginManager over a test host, with real children and the collector."""
+    """A PluginManager over a test host, with real children and the collector. The links of its
+    children are held to LINK_BYTES (see there)."""
 
     _tags = itertools.count(1)
 
@@ -358,6 +392,7 @@ class Desk:
         self.root = Path(root)
         self.host = host or TestHost(self.root / "state", level)
         self.pm = PluginManager(self.host, **pm_kw)
+        self.pm._link_limits["socketpair"] = pinned_socketpair
         self.bus = self.host.bus()
         self.collector = Collector(self.bus)
         self.clock = Clock(datetime.now(timezone.utc).replace(microsecond=0))
@@ -460,5 +495,6 @@ def within_s(limit: float, start: float) -> bool:
     return time.monotonic() - start <= limit
 
 
-__all__ = ["Bench", "Clock", "Collector", "DROP", "Desk", "LONG", "Raw", "SCALE", "T0", "TOwner",
-           "VERB", "asked", "gone", "manifest", "package", "quick_start_bound", "within_s"]
+__all__ = ["Bench", "Clock", "Collector", "DROP", "Desk", "LINK_BYTES", "LONG", "Raw", "SCALE", "T0",
+           "TOwner", "VERB", "asked", "gone", "link_capacity", "manifest", "package",
+           "pinned_socketpair", "quick_start_bound", "within_s"]

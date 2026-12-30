@@ -129,38 +129,62 @@ def test_an_answer_is_not_delayed_by_a_hook_that_holds_a_childs_degraded(tmp_pat
 @pytest.mark.parametrize("level", ["inprocess", "subprocess"])
 def test_a_hook_past_the_bound_on_a_starts_running_fails_the_start_and_stops_it_cleanly(
         tmp_path, monkeypatch, level):
-    """The start's bound (here 2 s) on a hook that takes 4 s: the start fails as a failed tell
-    (TimeoutError), the run is stopped with a stop (the child exits by itself, code 0), never
-    killed for a missing handshake, and the host still hears running, then stopped, in order."""
-    _quick_bound(monkeypatch, 2.0)
+    """A hook that still holds a start's ``running`` at the start's bound: the start fails as a
+    failed tell (TimeoutError), the run is stopped with a stop (the child exits by itself, code 0),
+    never killed for a missing handshake, and the host still hears running, then stopped, in order.
+
+    What it asserts is that ORDER, never a wall-clock margin, which a loaded machine can break
+    (DEFECT-PR-128-LAYER-1-COMPOSE-51B03F): the hook holds ``running`` until the test lets it go,
+    after the enable has failed; the start's wait for that tell begins only once the hook holds it
+    (``_heard``, wrapped below), with a bound then too short to matter, so it ends with the hook
+    still in it on any machine. A child's handshake has ``LONG``, and so does every other wait.
+    The product's own bound (15 s) is not changed."""
+    _quick_bound(monkeypatch, LONG)          # a child's handshake: it ends when the child is up
     desk = _desk(tmp_path, level)
+    hook = None
     try:
         desk.pm.disable("owner", operator="op")
+        # the disable's own ``stopped`` is told by the plug-in's teller thread, after disable has
+        # returned: let it be told first, so the hook below hears only what the enable starts
+        assert wait_for(lambda: desk.host.statuses[-1:] == [("owner", "stopped")], LONG), \
+            desk.host.statuses
         runs = []
-        hook = Hook(desk, hold="running", secs=4)
+        hook = Hook(desk, hold="running", secs=LONG)           # held until hook.go, set below
         real = hook.__call__
 
         def note(domain, status):
             runs.append(desk.pm.running("owner"))
             real(domain, status)
         desk.host.publish_status = note
-        t0 = time.monotonic()
-        with pytest.raises(TimeoutError):
+        heard, first = L.PluginManager._heard, [True]
+
+        def heard_once_the_hook_holds(self, domain, start, record=False):
+            if start is not None and first[0]:
+                first[0] = False
+                assert hook.entered.wait(LONG), "the host's hook never took the start's status"
+                monkeypatch.setattr(start[0], "start_timeout", 0.2, raising=False)
+            return heard(self, domain, start, record)
+        monkeypatch.setattr(L.PluginManager, "_heard", heard_once_the_hook_holds)
+        with pytest.raises(TimeoutError) as failed:
             desk.pm.enable("owner", operator="op")
-        took = time.monotonic() - t0
+        # the failed tell at the run's own bound (not a handshake's timeout, not the default 15 s)
+        assert str(failed.value) == "publish_status took the start's status for more than 0.2s", \
+            failed.value
         run = runs[0]
         assert desk.pm.running("owner") is None and desk.pm.status("owner") == "stopped"
         assert desk.pm.state("owner") == "enabled"
+        assert hook.statuses() == ["running"]                  # still held: stopped waits behind
+        hook.go.set()
         if level == "subprocess":
-            assert run.proc.wait(10) == 0, run.proc.returncode      # stopped, not killed
+            assert run.proc.wait(LONG) == 0, run.proc.returncode    # stopped, not killed
             assert run.status == "stopped"
         assert wait_for(lambda: hook.statuses()[-1:] == ["stopped"], LONG), hook.statuses()
-        print(f"\n{level}: enable failed after {took:.1f}s; heard {hook.statuses()}")
-        # the start fails at its 2 s bound, not at the default 15 s; the rest of the 10 s is room
-        # for the probe and the child to start on a slow machine
-        assert hook.statuses() == ["running", "stopped"] and took < 10
+        print(f"\n{level}: enable failed while the hook held running; heard {hook.statuses()}")
+        assert hook.statuses() == ["running", "stopped"]
         assert desk.pm.resume("owner") == "running"            # nothing was left half-started
     finally:
+        if hook is not None:
+            hook.go.set()
         desk.close()
 
 

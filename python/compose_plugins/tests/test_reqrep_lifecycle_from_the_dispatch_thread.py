@@ -467,9 +467,15 @@ def test_a_start_on_the_dispatch_thread_that_cannot_stop_its_run_says_what_it_di
         assert told.wait(LONG), "the enable on the dispatch thread never started the plug-in"
         t, res = _disable_in_a_thread(desk)
         lock = desk.pm._lock("owner")
-        assert wait_for(lambda: _held_by_another_thread(lock), LONG)
+        # the ORDER this test is about, not a race it usually wins (DEFECT-PR-128-LAYER-1-COMPOSE-
+        # 51B03F): when ``told`` is set the enable may still hold the lock itself, so "held by
+        # another thread" alone was often the dispatch thread's own hold. Wait until the DISABLE
+        # holds it and waits for the dispatch thread in RequestHost._call (its stop ends the
+        # plug-in's requests there): it then holds it until the enable, failed, is refused it.
+        assert wait_for(lambda: lock._owner == t.ident and _in_function(t, "_call"), LONG), \
+            "the disable never held the plug-in's lock while waiting for the dispatch thread"
         go_raise.set()
-        t.join(BOUND)
+        t.join(LONG)
         assert not t.is_alive() and res == ["stopped"]
         assert len(got) == 1 and isinstance(got[0], DispatchThreadRefused), got
         refused = got[0]
