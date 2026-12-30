@@ -315,30 +315,43 @@ def test_scen_bcc_held_queue(rig, request):
     wire_slow_handler_keeps_beating(request.getfixturevalue("wire"))
 
 
-def test_scen_bcc_retained_reassert(wire):
+@pytest.mark.parametrize("proxy_delay_s", [0.0, 0.02], ids=["direct", "slow-hop"])
+def test_scen_bcc_retained_reassert(wire, proxy_delay_s):
+    # `slow-hop` holds each packet app-1 sends, as a loaded machine does: a peer that talks to the
+    # broker directly then outruns app-1, which is the order this scenario must not depend on.
+    import time
+    wire.proxy.delay_s = proxy_delay_s
     c = wire.started("app-1")
     got = []
-    c.subscribe("ra/b", lambda m: got.append(surface.field(m, "val")))
-    c.subscribe("ra/c", lambda m: got.append(surface.field(m, "val")))
+    c.subscribe("ra/b", lambda m: got.append((surface.field(m, "val"), surface.field(m, "retained"))))
+    c.subscribe("ra/c", lambda m: got.append((surface.field(m, "val"), surface.field(m, "retained"))))
     c.publish_state("ra/a", "mine-a")
     c.publish_state("ra/b", "mine-b")
     c.publish_state("ra/c", "mine-c")
+    # The broker holds app-1's three values before the other client publishes: so it has app-1's
+    # filters too (sent before them on the same link), and the other's `ra/b` is newer than app-1's
+    # and reaches app-1 live. Were it stored first, app-1 would read it as a retained copy older
+    # than its own `mine-b`, and reasserting `mine-b` would then be right.
+    landed = wire.peer(listen="composeio/global/ra/#")
+    wait_until(lambda: [v["val"] for n in ("ra/a", "ra/b", "ra/c") for v, _ in landed.on(n)]
+               == ["mine-a", "mine-b", "mine-c"], what="the broker to hold app-1's three values")
+    landed.close()
+    wire.peers.remove(landed)
     other = wire.peer()
     other.publish("ra/b", state("ra/b", "theirs", src="other"), retain=True)
-    wait_until(lambda: "theirs" in got, what="the other client's live message")
+    wait_until(lambda: ("theirs", False) in got, what="the other client's live message")
     wire.proxy.refuse = True
     wire.proxy.cut()
     other.close()
     wire.peers.remove(other)
     wire.broker.stop()
-    wire.broker.start()
+    wire.broker.start()                     # the fixture's broker keeps nothing over a restart
     # Meanwhile, while app-1 is away, a second client publishes `ra/c` (the scenario's `b`).
     meanwhile = wire.peer()
     meanwhile.publish("ra/c", state("ra/c", "theirs-c", src="other-2"), retain=True)
     wire.proxy.refuse = False
     wait_until(lambda: c.counters()["connects"] == 2, timeout=40, what="the second connection")
 
-    import time
     second = wire.proxy.connections[-1]
     # The reassert waits for the resubscription's retained copies: let it reach the broker before
     # the probe asks the broker what it holds (a probe there first sees the live copy, retain 0).
@@ -351,6 +364,8 @@ def test_scen_bcc_retained_reassert(wire):
     value, retained = probe.on("ra/a")[-1]
     assert retained and value["val"] == "mine-a"
     assert probe.on("_device/app-1/health")[-1][0]["val"]["online"] is True
+    # app-1 sent no `ra/b` after the reconnect (the wire), and the broker holds none (its view).
+    assert not [f for n, f in second.packets if n == "PUBLISH" and f["topic"].endswith("/ra/b")]
     assert probe.on("ra/b") == []
     assert c.counters()["connects"] == 2
     # The value published meanwhile is the broker's still, and app-1 never sent `ra/c` again.

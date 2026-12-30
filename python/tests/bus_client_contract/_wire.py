@@ -1,8 +1,10 @@
 """A recording TCP proxy in front of the repository's real test broker, and a raw MQTT peer.
 
 The proxy records what the client under test SENDS (CONNECT, PUBLISH, SUBSCRIBE, DISCONNECT), so a
-wire scenario judges the bytes and not the client's own account of them.  It can refuse, cut and
-answer as a 3.1.1-only broker.
+wire scenario judges the bytes and not the client's own account of them.  It can refuse, cut,
+answer as a 3.1.1-only broker, and hold each packet the client sends for `delay_s` before passing
+it on (a slow hop, as a loaded machine makes one: a peer that talks to the broker directly then
+outruns the client under test).
 """
 from __future__ import annotations
 
@@ -136,6 +138,7 @@ class Proxy:
         self.connections = []
         self.refuse = False
         self.refuse_v5 = False
+        self.delay_s = 0.0          # held before each packet the client sends is passed on
         self._socks = []
         self._lock = threading.Lock()
         self._server = socket.socket()
@@ -222,6 +225,8 @@ class Proxy:
                 if self.refuse_v5 and level == 5:
                     client.sendall(b"\x20\x02\x00\x01")     # 3.1.1: unacceptable version
                     return buf, None
+            if self.delay_s:
+                time.sleep(self.delay_s)
             up.sendall(packet)
         return buf, level
 

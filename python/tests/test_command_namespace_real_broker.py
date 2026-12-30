@@ -42,7 +42,9 @@ class _Broker:
     def __init__(self, work):
         self.port = _free_port()
         self.conf = work / "mosquitto.conf"
-        self.conf.write_text(f"listener {self.port} 127.0.0.1\nallow_anonymous true\n")
+        # Nothing kept over a restart, said rather than left to the default: a restart loses every
+        # retained value, which the reassert scenarios depend on.
+        self.conf.write_text(f"listener {self.port} 127.0.0.1\nallow_anonymous true\npersistence false\n")
         self.proc = None
 
     def start(self):
