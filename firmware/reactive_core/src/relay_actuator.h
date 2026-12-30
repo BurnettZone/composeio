@@ -104,6 +104,9 @@ public:
      *             time, and (2) as a second lock, so is any speed that arrives
      *             in the next retained_settle_ms, marked or not (a bridge or a
      *             broker that hands a copy over as if it were live).
+     *             With resume_after_link_loss, a connect after the link-loss
+     *             rule has fired asks for nothing to be kept out: the stored
+     *             speed is applied.
      * link_seen : the connection was seen up (call on every pass of loop()).
      *             A pass more than kStallMs after the last one restarts the
      *             settle window, so a stall inside the window cannot turn a

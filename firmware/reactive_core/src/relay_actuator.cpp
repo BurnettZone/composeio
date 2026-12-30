@@ -88,6 +88,12 @@ void RelayActuator::link_up(uint32_t now_ms) {
      * (link_loss_off_s), so that coming back never closes a relay. */
     _filter = (_connects == 1) ? _spec->start_open_until_new
                                : _spec->link_loss_off_s > 0;
+    /* resume_after_link_loss: a return after the link-loss rule has switched
+     * the relays off hands over the stored speed, and it is applied (the
+     * relays were opened by the rule, not by a person).  A return before the
+     * rule fired is filtered as above. */
+    if (_connects > 1 && _expired && _spec->resume_after_link_loss)
+        _filter = false;
     _settling = _filter;
     _settle_from = now_ms;
 }

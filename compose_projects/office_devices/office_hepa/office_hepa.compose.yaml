@@ -3,7 +3,8 @@
 # (Output Tier 1 — break-before-make relay bank).
 #
 # IDENTICAL board + firmware to office_fan (ESP32-WROOM-32E integrated 4-relay,
-# env:office_hepa) — only the device id + namespace differ.  A generic
+# env:office_hepa) — only the device id, the namespace and the start_open_until_new
+# setting differ (see FAIL-SAFE below).  A generic
 # reactive_core firmware GETs THIS file from the bus asset store at boot by
 # device id and self-configures its relay HAL.  Reflash-free reconfigure: edit,
 # PUT, then publish truthy to `_device/office_hepa/restart` for a live re-fetch
@@ -30,17 +31,27 @@ relay_actuator:
   active_high: true
   dead_time_ms: 80
   default: "off"                   # quote "off": unquoted off/on are YAML booleans
-  # FAIL-SAFE (these are the values a block that names none of them gets).
-  # After this many seconds without a broker connection every relay is open,
-  # and the link coming back does not close one; 0 turns the rule off.
+  # FAIL-SAFE.  This air filter differs from office_fan on purpose (owner's
+  # decision 2026-12-30): after a restart and after the 5-minute off it returns
+  # to its last speed.  After this many seconds without a broker connection
+  # every relay is open; 0 turns the rule off.
   link_loss_off_s: 300
-  # After any start (power cut, restart, update) every relay stays open until
-  # a NEW speed is set; the speed the broker still holds is not new.
-  start_open_until_new: true
+  # false = after a start (power cut, restart, update) the speed the broker
+  # still holds (published with -r) is applied at the first connect, at any
+  # time after it; with nothing stored the relays stay open ("off").  office_fan
+  # sets true here: it stays open until a speed is newly set.
+  start_open_until_new: false
   # A speed the broker hands over with its "retained" flag set is its stored
-  # copy, at any time, and never closes a relay. As a second lock, any speed
-  # that arrives within this many ms of a connect is held back too (0 = off).
+  # copy and, at every connect AFTER the first, never closes a relay (except
+  # the return after the 5-minute off, see resume_after_link_loss); as a second
+  # lock a speed that arrives within this many ms of such a connect is held
+  # back too (0 = off).  Neither applies to the first connect after a start
+  # while start_open_until_new is false.
   retained_settle_ms: 3000
+  # true = after the 5-minute off, a return applies the speed the broker holds,
+  # so the filter starts again by itself at its last speed.  office_fan leaves
+  # it false: it stays off until a speed is newly set.
+  resume_after_link_loss: true
   pins: [mcu.GPIO32, mcu.GPIO33, mcu.GPIO25, mcu.GPIO26]
   states:
     - {value: "off",  pin: none}        # RY1..RY4 all open

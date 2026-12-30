@@ -26,6 +26,7 @@ Schema (top-level, sibling of ``audio_cover:``)::
       link_loss_off_s: 300             # fail-safe: open every relay after 5 min without the broker
       start_open_until_new: true       # fail-safe: after a start, open until a NEW speed
       retained_settle_ms: 3000         # second lock: a speed this soon after a connect is held back
+      resume_after_link_loss: false    # true: after the 5-min off, a return applies the stored speed
       pins: [mcu.GPIO32, mcu.GPIO33, mcu.GPIO25, mcu.GPIO26]   # ALL owned relays
       states:                          # enum value -> energized relay pin
         - {value: off,    pin: none}   # pin-less state: all relays open
@@ -46,6 +47,9 @@ Validation:
     connect): the fail-safe rules that keep a relay from being closed
     by a lost link, a start, or a speed the broker only stored (see the C++
     ``RelayActuatorSpec``; a block that names none of them gets the defaults).
+  * ``resume_after_link_loss`` a bool (default false): true = after the link-loss
+    rule has opened the relays, a return applies the speed the broker then hands
+    over; false = only a new speed closes a relay.
   * ``dead_time_ms`` >= 0; ``active_high`` is a bool; ``default`` (if given) names
     a declared state.
 
@@ -127,6 +131,7 @@ class RelayActuator:
     link_loss_off_s: int = 300
     start_open_until_new: bool = True
     retained_settle_ms: int = 3000
+    resume_after_link_loss: bool = False
 
     def pin_for(self, value: str) -> Optional[int]:
         """The energized pin for ``value`` (-1 = all open), or None if unknown."""
@@ -158,6 +163,15 @@ def _parse_failsafe(block: dict) -> Tuple[int, bool, int]:
             f"relay_actuator: start_open_until_new must be a bool, got {start_open!r}")
     return (_int_in_range(block, "link_loss_off_s", 300, 86400), start_open,
             _int_in_range(block, "retained_settle_ms", 3000, 60000))
+
+
+def _parse_resume(block: dict) -> bool:
+    """``resume_after_link_loss``: a bool, default false."""
+    resume = block.get("resume_after_link_loss", False)
+    if not isinstance(resume, bool):
+        raise RelayActuatorError(
+            f"relay_actuator: resume_after_link_loss must be a bool, got {resume!r}")
+    return resume
 
 
 def _parse_pins(block: dict) -> List[int]:
@@ -257,6 +271,7 @@ def parse_relay_actuator(block: Any) -> RelayActuator:
         link_loss_off_s=link_loss_off_s,
         start_open_until_new=start_open_until_new,
         retained_settle_ms=retained_settle_ms,
+        resume_after_link_loss=_parse_resume(block),
     )
 
 

@@ -418,11 +418,15 @@ static void test_config_lowering() {
     FCHECK(c.relay.link_loss_off_s == 300, "default link_loss_off_s is 300");
     FCHECK(c.relay.start_open_until_new, "default start_open_until_new is on");
     FCHECK(c.relay.retained_settle_ms == 3000, "default retained_settle_ms is 3000");
+    FCHECK(!c.relay.resume_after_link_loss, "default resume_after_link_loss is off");
 
     text = std::string(base) + "  link_loss_off_s: 60\n  start_open_until_new: false\n  retained_settle_ms: 1500\n";
     c = controller_config_parse(text.c_str(), text.size());
     FCHECK(c.ok() && c.relay.link_loss_off_s == 60 && !c.relay.start_open_until_new &&
            c.relay.retained_settle_ms == 1500, "named keys are read");
+    text = std::string(base) + "  resume_after_link_loss: true\n";
+    c = controller_config_parse(text.c_str(), text.size());
+    FCHECK(c.ok() && c.relay.resume_after_link_loss, "resume_after_link_loss: true is read");
 
     text = std::string(base) + "  link_loss_off_s: 0\n";
     c = controller_config_parse(text.c_str(), text.size());
@@ -679,6 +683,142 @@ static void test_reconnect_twice() {
     FCHECK(pin_closed(33) && closed_count() == 1, "two quick reconnects with equal copies: the fan keeps its speed");
 }
 
+/* --- office_hepa: link_loss_off_s 300, start_open_until_new false,
+ *     resume_after_link_loss true ------------------------------------------ */
+/* (owner's decision 2026-12-30: the air filter returns to its last speed after
+ * a restart and goes off after 5 min without a link.)  What the code does in
+ * each case is pinned here; (d) is the owner's ruling of 2026-12-30: after the
+ * 5-minute off the stored speed comes back by itself (the fan does not). */
+
+namespace {
+void hepa(Rig& r) {
+    r.spec.link_loss_off_s = 300; r.spec.start_open_until_new = false;
+    r.spec.resume_after_link_loss = true;
+}
+/* the failsafe task's check every 500 ms with no link pass in between */
+void no_link_until(Rig& r, uint32_t t) {
+    for (uint32_t x = r.pass_t + 500; x <= t; x += 500) { r.at(x); r.ra.link_check(x); }
+    r.at(t);
+}
+}  // namespace
+
+static void test_hepa_a_restart_with_stored_speed() {
+    for (uint32_t late : {1 * SEC, 12 * SEC}) {
+        Rig r; hepa(r); r.start(0);
+        FCHECK(closed_count() == 0, "hepa (a): at start every relay is open");
+        r.connect(10 * SEC);
+        r.up_until(10 * SEC + late);
+        r.arrive("medium", 10 * SEC + late, ArrivalOrigin::Stored);
+        r.run(10 * SEC + late + 200);
+        FCHECK(pin_closed(25) && closed_count() == 1,
+               late == 1 * SEC ? "hepa (a): stored speed 1 s after the connect is applied"
+                               : "hepa (a): stored speed 12 s after the connect is applied");
+        FCHECK(g.violations == 0, "hepa (a): motor rule held");
+    }
+    /* nothing stored: stays open (default off) */
+    Rig n; hepa(n); n.start(0); n.connect(10 * SEC); n.up_until(40 * SEC);
+    FCHECK(closed_count() == 0, "hepa (a): nothing stored: relays stay open");
+    /* the fan keeps the other rule: same input, nothing applied */
+    Rig f; f.start(0); f.connect(10 * SEC);
+    f.arrive("medium", 11 * SEC, ArrivalOrigin::Stored); f.run(11 * SEC + 200);
+    FCHECK(closed_count() == 0, "hepa (a): and the fan, with the same input, stays open");
+}
+
+static void test_hepa_b_no_broker_for_ten_minutes() {
+    Rig r; hepa(r); r.start(0);
+    no_link_until(r, 600 * SEC);
+    FCHECK(closed_count() == 0, "hepa (b): ten minutes without a broker: relays open");
+    r.connect(600 * SEC);
+    r.arrive("medium", 601 * SEC, ArrivalOrigin::Stored);
+    r.run(601 * SEC + 200);
+    FCHECK(pin_closed(25) && closed_count() == 1, "hepa (b): the connect after ten minutes applies the stored speed");
+    r.up_until(700 * SEC);
+    r.arrive("medium", 700 * SEC, ArrivalOrigin::Live);
+    FCHECK(pin_closed(25) && closed_count() == 1 && g.violations == 0, "hepa (b): and a repeat changes nothing");
+}
+
+static void test_hepa_c_two_minutes_lost() {
+    Rig r; hepa(r); r.start(0); r.connect(1 * SEC); r.set("medium", 10 * SEC);
+    r.up_until(100 * SEC);
+    no_link_until(r, 220 * SEC);
+    FCHECK(pin_closed(25) && closed_count() == 1, "hepa (c): 2 min without a link: relay still closed");
+    r.connect(220 * SEC);
+    r.arrive("medium", 221 * SEC, ArrivalOrigin::Stored);
+    r.run(221 * SEC + 200);
+    FCHECK(pin_closed(25) && closed_count() == 1, "hepa (c): reconnect, stored copy equal: the fan keeps its speed");
+    /* a stored copy that differs opens everything (it does not apply it) */
+    Rig d; hepa(d); d.start(0); d.connect(1 * SEC); d.set("medium", 10 * SEC);
+    d.up_until(100 * SEC); no_link_until(d, 220 * SEC); d.connect(220 * SEC);
+    d.arrive("high", 221 * SEC, ArrivalOrigin::Stored);
+    d.run(221 * SEC + 200);
+    FCHECK(closed_count() == 0, "hepa (c): reconnect, stored copy different: every relay opens");
+    d.up_until(225 * SEC);
+    d.arrive("high", 225 * SEC, ArrivalOrigin::Live);
+    d.run(225 * SEC + 200);
+    FCHECK(pin_closed(26) && closed_count() == 1 && g.violations == 0, "hepa (c): a new speed after the settle time closes");
+}
+
+static void test_hepa_d_six_minutes_lost() {
+    Rig r; hepa(r); r.start(0); r.connect(1 * SEC); r.set("medium", 10 * SEC);
+    r.up_until(100 * SEC);
+    no_link_until(r, 100 * SEC + 299 * SEC);
+    FCHECK(pin_closed(25), "hepa (d): 4 min 59 s without a link: still closed");
+    no_link_until(r, 100 * SEC + 360 * SEC);
+    FCHECK(closed_count() == 0, "hepa (d): 6 min without a link: every relay open (off)");
+    r.connect(460 * SEC);
+    r.arrive("medium", 461 * SEC, ArrivalOrigin::Stored);
+    r.run(461 * SEC + 200);
+    FCHECK(pin_closed(25) && closed_count() == 1, "hepa (d): after the off, the stored speed comes back by itself (1 s)");
+    FCHECK(g.violations == 0, "hepa (d): motor rule held (1 s)");
+
+    Rig l; hepa(l); l.start(0); l.connect(1 * SEC); l.set("high", 10 * SEC);
+    l.up_until(100 * SEC); no_link_until(l, 460 * SEC); l.connect(460 * SEC);
+    l.up_until(472 * SEC);
+    l.arrive("high", 472 * SEC, ArrivalOrigin::Stored);
+    l.run(472 * SEC + 200);
+    FCHECK(pin_closed(26) && closed_count() == 1, "hepa (d): and 12 s after the connect as well");
+    FCHECK(g.violations == 0, "hepa (d): motor rule held (12 s)");
+
+    /* the key does not turn the 5-min rule off: a second loss still opens it */
+    l.up_until(500 * SEC); no_link_until(l, 500 * SEC + 360 * SEC);
+    FCHECK(closed_count() == 0, "hepa (d): a second 6-min loss opens again");
+    l.connect(870 * SEC);
+    l.arrive("high", 871 * SEC, ArrivalOrigin::Stored); l.run(871 * SEC + 200);
+    FCHECK(pin_closed(26) && closed_count() == 1, "hepa (d): and the speed comes back again");
+
+    /* the fan (key false, the default): stays off until a new speed */
+    Rig f; f.start(0); f.connect(1 * SEC); f.set("medium", 10 * SEC);
+    f.up_until(100 * SEC); no_link_until(f, 460 * SEC);
+    FCHECK(closed_count() == 0, "fan (d): 6 min without a link: every relay open");
+    f.connect(460 * SEC);
+    f.arrive("medium", 461 * SEC, ArrivalOrigin::Stored); f.run(461 * SEC + 200);
+    FCHECK(closed_count() == 0, "fan (d): the stored speed does NOT come back (1 s)");
+    f.up_until(472 * SEC);
+    f.arrive("medium", 472 * SEC, ArrivalOrigin::Stored); f.run(472 * SEC + 200);
+    FCHECK(closed_count() == 0, "fan (d): nor at 12 s: off until a new speed");
+    f.up_until(480 * SEC);
+    f.arrive("medium", 480 * SEC, ArrivalOrigin::Live); f.run(480 * SEC + 200);
+    FCHECK(pin_closed(25) && closed_count() == 1 && g.violations == 0, "fan (d): a new speed closes");
+
+    /* the key has no effect while the link-loss rule is off */
+    Rig z; hepa(z); z.spec.link_loss_off_s = 0; z.start(0); z.connect(1 * SEC);
+    FCHECK(z.ra.link_expired() == false, "hepa (d): rule off: never expired");
+}
+
+static void test_hepa_e_unreadable_mark_after_restart() {
+    Rig r; hepa(r); r.start(0); r.connect(10 * SEC);
+    r.up_until(12 * SEC);
+    r.arrive("medium", 12 * SEC, ArrivalOrigin::Unknown);
+    r.run(12 * SEC + 200);
+    FCHECK(pin_closed(25) && closed_count() == 1, "hepa (e): unreadable mark at the first connect after a restart: applied");
+    /* at a later connect an unreadable mark is a stored copy */
+    r.up_until(100 * SEC); r.connect(101 * SEC);
+    r.arrive("high", 105 * SEC, ArrivalOrigin::Unknown);
+    r.run(105 * SEC + 200);
+    FCHECK(closed_count() == 0, "hepa (e): unreadable mark at a reconnect: taken as stored, differs, opens");
+    FCHECK(g.violations == 0, "hepa (e): motor rule held");
+}
+
 static void test_wire_to_relay() {
     /* the whole path: bytes in two reads, a SUBACK first, the callback asks the
      * mark, the actuator decides */
@@ -721,6 +861,11 @@ int relay_failsafe_tests(int* out_checks) {
     test_second_lock_and_the_hole();
     test_reconnect_twice();
     test_wire_to_relay();
+    test_hepa_a_restart_with_stored_speed();
+    test_hepa_b_no_broker_for_ten_minutes();
+    test_hepa_c_two_minutes_lost();
+    test_hepa_d_six_minutes_lost();
+    test_hepa_e_unreadable_mark_after_restart();
     if (out_checks) *out_checks = fs_checks;
     return fs_fail;
 }
