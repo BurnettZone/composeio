@@ -42,6 +42,7 @@
 #include "config_fetch.h"        /* cyd/src via -I: device_id(), config_fetch() */
 #include "controller_config.h"
 #include "client_id.h"           /* MQTT client id from the whole MAC */
+#include "state_json.h"          /* size rule for the state message payload */
 #include "signal_conditioning.h"
 #include "relay_actuator.h"
 #include "retain_tap_client.h"   /* the socket with the MQTT framing watched: which PUBLISH is a stored copy */
@@ -93,6 +94,12 @@ static std::vector<uint32_t> g_next_sample;
 static std::vector<ConditionState> g_cond;
 
 static char moduleId[24] = "cio-ctrl-c3";
+/* The id is this prefix + 12 hex digits of the MAC.  One name for the assert
+ * and the call, so they cannot differ. */
+static const char CLIENT_ID_PREFIX[] = "cio-ctrl-";
+static_assert(sizeof(moduleId) >= sizeof(CLIENT_ID_PREFIX) + 12 &&
+              sizeof(CLIENT_ID_PREFIX) - 1 + 12 <= CLIENT_ID_MAX_LEN,
+              "moduleId must hold its prefix, 12 digits and the end of string");
 static bool wifiConnected = false;
 static bool configReady = false;
 static unsigned long lastReconnect = 0;
@@ -118,8 +125,16 @@ static void publishNumber(const char* ns, double value) {
     d["ts"] = millis() / 1000.0;
     d["scope"] = "global";
     d["seq"] = ++seq;
-    char payload[192];
-    serializeJson(d, payload, sizeof(payload));
+    char payload[STATE_PAYLOAD_CAP];
+    /* Measure first (state_json.h): a text that does not fit is never sent
+     * cut.  A number has no long part to shorten but its ns, so it is not sent. */
+    const size_t need = measureJson(d);
+    if (!state_json_fits(need, sizeof(payload))) {
+        Serial.printf("[pub] %s: %u bytes do not fit %u; not sent\n",
+                      ns, (unsigned)need, (unsigned)sizeof(payload));
+        return;
+    }
+    const size_t written = serializeJson(d, payload, sizeof(payload));
     char topic[96];
     snprintf(topic, sizeof(topic), "%s/global/%s", CIO_TOPIC_PREFIX, ns);
     /* RETAINED: a numeric slot is a DURABLE CURRENT FACT ("the lever is at
@@ -129,7 +144,7 @@ static void publishNumber(const char* ns, double value) {
      * why diagnosing this channel required a bridge log instead of a
      * one-line broker query.  A state namespace whose retained value cannot
      * be read is not really state. */
-    mqtt.publish(topic, payload, /*retained=*/true);
+    mqtt.publish(topic, (const uint8_t*)payload, (unsigned)written, /*retained=*/true);
 }
 
 /* --- Publish a string state (BusMessage JSON) — restart ack seam --------- */
@@ -143,8 +158,21 @@ static void publishString(const char* ns, const char* value) {
     d["ts"] = millis() / 1000.0;
     d["scope"] = "global";
     d["seq"] = ++seq;
-    char payload[192];
-    serializeJson(d, payload, sizeof(payload));
+    char payload[STATE_PAYLOAD_CAP];
+    /* Measure first (state_json.h).  A text that does not fit is never sent
+     * cut: a short valid answer goes instead, and the console says so. */
+    size_t need = measureJson(d);
+    if (!state_json_fits(need, sizeof(payload))) {
+        Serial.printf("[pub] %s: %u bytes do not fit %u; sending a short answer\n",
+                      ns, (unsigned)need, (unsigned)sizeof(payload));
+        d["val"] = "(answer too long)";
+        need = measureJson(d);
+        if (!state_json_fits(need, sizeof(payload))) {
+            Serial.printf("[pub] %s: still %u bytes; not sent\n", ns, (unsigned)need);
+            return;
+        }
+    }
+    const size_t written = serializeJson(d, payload, sizeof(payload));
     char topic[96];
     snprintf(topic, sizeof(topic), "%s/global/%s", CIO_TOPIC_PREFIX, ns);
     /* ⛔ NOT RETAINED, deliberately.  This seam carries the restart ACK —
@@ -153,7 +181,7 @@ static void publishString(const char* ns, const char* value) {
      * device had just restarted.  Retain is for "what IS", never for "what
      * HAPPENED": the same reasoning that makes publishNumber retained makes
      * this one not. */
-    mqtt.publish(topic, payload, /*retained=*/false);
+    mqtt.publish(topic, (const uint8_t*)payload, (unsigned)written, /*retained=*/false);
 }
 
 /* --- Reboot seam ([CXC-ER-REMOTE-RESTART]): flush the ack + hard reset,
@@ -731,9 +759,10 @@ void setup() {
 
     /* Client id from the WHOLE MAC (client_id.h): the low 16 bits of the efuse
      * value are the vendor part, shared by boards of one vendor block.  If it
-     * is refused (cannot happen with this prefix and buffer; the host tests pin
-     * it) moduleId keeps its default and the console says so. */
-    if (!client_id_build(moduleId, sizeof(moduleId), "cio-ctrl-", ESP.getEfuseMac()))
+     * is refused (cannot happen with this prefix and buffer: the static_assert
+     * at moduleId stops the build otherwise) moduleId keeps its default and the
+     * console says so. */
+    if (!client_id_build(moduleId, sizeof(moduleId), CLIENT_ID_PREFIX, ESP.getEfuseMac()))
         Serial.println("[id] client id refused; keeping the default");
 
     /* Remote config-reload control plane ([CXC-ER-REMOTE-RESTART]): install

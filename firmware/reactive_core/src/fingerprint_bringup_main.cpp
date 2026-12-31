@@ -641,8 +641,12 @@ static void mqttInit() {
 /* ONE non-blocking MQTT connect attempt.  On success (re)subscribes the three
  * device-addressed inbound topics and (re)publishes the retained announce. */
 static bool mqttConnectOnce() {
+    static const char CLIENT_ID_PREFIX[] = "cio-fp-s3-";   /* one name for the assert and the call */
     char clientId[32];
-    if (!client_id_build(clientId, sizeof(clientId), "cio-fp-s3-", ESP.getEfuseMac())) {
+    static_assert(sizeof(clientId) >= sizeof(CLIENT_ID_PREFIX) + 12 &&
+                  sizeof(CLIENT_ID_PREFIX) - 1 + 12 <= CLIENT_ID_MAX_LEN,
+                  "clientId must hold its prefix, 12 digits and the end of string");
+    if (!client_id_build(clientId, sizeof(clientId), CLIENT_ID_PREFIX, ESP.getEfuseMac())) {
         Serial.println("[mqtt] client id refused; not connecting");
         return false;
     }

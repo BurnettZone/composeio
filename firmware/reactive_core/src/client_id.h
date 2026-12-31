@@ -6,9 +6,13 @@
  * ESP.getEfuseMac() returns the MAC with its FIRST printed byte in the LOWEST
  * byte of the 64-bit value.  The old ids took `mac & 0xFFFF`: those 16 bits are
  * the first two printed bytes, the vendor part, so boards of one vendor block
- * got one id, took over each other's MQTT session and dropped each other's
- * messages as their own echo (`src` is compared with the id).  This builds the
- * id from all six bytes, in the printed order, 12 lower-case hex digits.
+ * got one id and took over each other's MQTT session.  In controller_main.cpp
+ * and main.cpp, which compare a message's `src` with their id, a board also
+ * dropped the other's messages as its own echo; the fingerprint program does
+ * not compare `src`.  This builds the id from all six bytes, in the printed
+ * order, 12 lower-case hex digits.  It checks its own sizes only: each caller
+ * checks at build time (static_assert) that its buffer holds its prefix, the
+ * 12 digits and the end; the tests here check this function on test buffers.
  */
 #pragma once
 

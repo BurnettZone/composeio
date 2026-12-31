@@ -8,6 +8,7 @@
  * out by hand, not computed by the code under test.
  */
 #include "../client_id.h"
+#include "../state_json.h"
 
 #include <cstdio>
 #include <cstring>
@@ -122,6 +123,55 @@ int client_id_tests(int* out_checks) {
             /* the default is still the string the board would keep */
             ICHECK(strcmp(buf, defaults[d]) == 0, "the default id is still there");
         }
+    }
+
+    /* 7. on success the id ends at its end of string and NOTHING after it is
+     * touched: a 40-byte buffer filled with 'Z', every byte after the end is
+     * still 'Z'.  Without this a write one byte past the end goes unseen unless
+     * a sanitizer is on. */
+    {
+        const char* prefixes[3] = {"cio-ctrl-", "cio-react-", "cio-fp-s3-"};
+        for (int k = 0; k < 3; ++k) {
+            char buf[40];
+            memset(buf, 'Z', sizeof buf);
+            ICHECK(client_id_build(buf, sizeof buf, prefixes[k], efuse_of(mA)), "ids build into 40 bytes");
+            const size_t total = strlen(prefixes[k]) + 12;
+            ICHECK(buf[total] == '\0', "the id ends exactly after its 12 digits");
+            bool tail_ok = true;
+            for (size_t i = total + 1; i < sizeof buf; ++i) if (buf[i] != 'Z') tail_ok = false;
+            ICHECK(tail_ok, "no byte after the end of the id is written");
+        }
+        /* a buffer of exactly the id and its end, with 'Z' after it */
+        char two[32];
+        memset(two, 'Z', sizeof two);
+        ICHECK(client_id_build(two, 22, "cio-ctrl-", efuse_of(mA)), "exact fit builds");
+        bool after_ok = true;
+        for (size_t i = 22; i < sizeof two; ++i) if (two[i] != 'Z') after_ok = false;
+        ICHECK(two[21] == '\0' && after_ok, "exact fit: the end is at byte 21 and nothing after it is written");
+    }
+
+    /* 8. the size rule of the state message (state_json.h) */
+    {
+        /* the reviewer's example: ns "_device/dual-throttle/status" (28),
+         * val "bus=maker cached (global; per-device pinned) (UNKNOWN KEY IGNORED)" (66),
+         * id "cio-ctrl-00005e0053a1" (21), ts "95.123" (6), seq "9" (1): 194 bytes
+         * as ArduinoJson writes it.  The old 192-byte buffer cut it. */
+        const size_t example = state_json_len(28, 66, 21, 6, 1);
+        ICHECK(example == 194, "the reviewer's example is 194 bytes");
+        ICHECK(!state_json_fits(example, 192), "194 bytes do not fit 192: never sent cut");
+        ICHECK(state_json_fits(example, STATE_PAYLOAD_CAP), "194 bytes fit the payload buffer of the firmware");
+        /* the longest answer with the longest id fits, with its end */
+        ICHECK(CLIENT_ID_MAX_LEN == 31, "the longest id is 31 bytes");
+        ICHECK(STATE_JSON_FIXED == 72, "the message without its variable parts is 72 bytes");
+        ICHECK(STATE_JSON_WORST == 72 + 38 + 95 + 31 + 11 + 10, "the longest answer is the sum of its parts");
+        ICHECK(state_json_fits(STATE_JSON_WORST, STATE_PAYLOAD_CAP), "the longest answer fits the payload buffer");
+        ICHECK(!state_json_fits(STATE_JSON_WORST, STATE_JSON_WORST), "no room for the end of string: does not fit");
+        ICHECK(state_json_fits(STATE_JSON_WORST, STATE_JSON_WORST + 1), "one byte for the end: fits");
+        ICHECK(!state_json_fits(0, 0), "a buffer of 0 bytes holds nothing");
+        /* the old id (4 hex, 13 bytes) needs 8 bytes less than the new one (21) */
+        ICHECK(state_json_len(28, 66, 21, 6, 1) - state_json_len(28, 66, 13, 6, 1) == 8, "the new id costs 8 bytes");
+        /* the answers of the other two programs with their longest id (22) */
+        ICHECK(state_json_fits(state_json_len(38, 95, 22, 11, 10), STATE_PAYLOAD_CAP), "longest answer with a 22-byte id fits");
     }
 
     if (out_checks) *out_checks += ci_checks;
