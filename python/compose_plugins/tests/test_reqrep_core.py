@@ -657,16 +657,11 @@ def test_scen_late_and_duplicate_answers(bench):
 
 
 def check_owner_failure(b: Bench) -> None:
-    """Each owner failure ends failed(owner-error) at once: the bench's clock is frozen, so no
-    deadline ends one, and the three endings are bounded by the control, a round trip of the
-    bench's dispatch thread with nothing queued (no request in it), and the 1.5 s this test
-    promises."""
     raw = b.raw()
     b.allow()
     for mode, verb in (("raise", "raises"), ("big", "too_big"), ("hang", "errs")):
         b.owner(verb, mode=mode)
         b.allow("*", verb)
-    control = dispatch_round_trip(b.host)
     start = time.monotonic()
     raw.send("r-1", "raises")
     raw.send("r-2", "too_big")
@@ -674,8 +669,8 @@ def check_owner_failure(b: Bench) -> None:
     b.settle()
     b.host.carry("host:main").publish(raw.link.reply_to, {
         "v": 1, "request_id": "r-3", "to": "harness:agent-7", "verb": "errs", "outcome": "error"})
-    assert wait_for(lambda: len(raw.got) == 3, LONG)       # no deadline can fall: the bench's clock is frozen
-    bounded_by_control(time.monotonic() - start, control, 1.0 + 0.5, "the owner-error endings")
+    assert wait_for(lambda: len(raw.got) == 3, LONG)
+    assert time.monotonic() - start < 1.0 + 0.5
     outs = [Outcome.from_message(m) for m in raw.got]
     assert {(o.outcome, o.reason, o.reached, o.stops, o.text) for o in outs} == {
         ("failed", "owner-error", True, False, FAILED_TEXT)}

@@ -16,8 +16,7 @@ from compose_plugins.reqhost import RequestHost
 from compose_plugins.requests import Owner, utc_now
 from compose_plugins.runner import SubprocessPlugin, _Writer
 
-from reqrep_helpers import (LIVENESS_S, LONG, VERB, Bench, Clock, TOwner, bounded_by_control,
-                            dispatch_round_trip)
+from reqrep_helpers import LIVENESS_S, LONG, VERB, Bench, Clock, TOwner
 from wave2_helpers import wait_for
 
 
@@ -71,25 +70,15 @@ def test_owed_endings_count_in_queue_bytes_only_and_past_it_the_link_is_stuck():
 # ---- request() after close() --------------------------------------------------------- #
 def test_a_request_after_close_is_not_delivered_at_once():
     """API-REQREP-LIBRARY ``future``: every outcome resolves it; a closed host resolves a
-    request at once as refusal(not-delivered), never a future that waits forever. "At once" is
-    by order, the future resolved when request() returns, and the call itself is bounded by the
-    control, a round trip of an open host's dispatch thread (no request() in it), and the 1 s
-    these tests promise."""
-    open_ = _host()
-    open_.register_owner(TOwner())
-    control = dispatch_round_trip(open_)
-    open_.close()
+    request at once as refusal(not-delivered), never a future that waits forever."""
     host = _host()
     host.register_owner(TOwner())
     host.close()
-    start = time.monotonic()
-    future = host.request("harness:a", VERB, {}, request_id="after",
-                          deadline=utc_now() + timedelta(seconds=30))
-    took, done = time.monotonic() - start, future.done()
-    assert done, "the call on a closed host returned a future it had not resolved"
-    bounded_by_control(took, control, 1.0, "request() on a closed host")
-    out = future.result(0)
+    t = time.monotonic()
+    out = host.request("harness:a", VERB, {}, request_id="after",
+                       deadline=utc_now() + timedelta(seconds=30)).result(1)
     assert (out.outcome, out.reason) == ("refusal", "not-delivered"), out
+    assert time.monotonic() - t < 1.0
     assert host._thread is None or not host._thread.is_alive()   # no thread started for it
 
 

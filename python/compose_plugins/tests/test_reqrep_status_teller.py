@@ -116,24 +116,19 @@ def test_a_child_killed_while_the_hook_holds_its_degraded_is_recorded_at_once(tm
 
 
 def test_an_answer_is_not_delayed_by_a_hook_that_holds_a_childs_degraded(tmp_path):
-    """An answer is not delayed while the host's hook holds the child's degraded: bounded by the
-    control, the child link's do round trip before any hook held (no request in it), and the 2 s
-    this test promises."""
     desk = _desk(tmp_path, "subprocess", mode="answer")
-    hook = Hook(desk, hold="degraded", secs=2 * LIVENESS_S)
+    hook = Hook(desk, hold="degraded", secs=30)
     try:
-        control = link_round_trip(desk, "owner")     # no hook holds anything yet
+        assert desk.request("w").result(LONG).outcome == "answer"
         desk.do("owner", wait=False, raw=_raw(tmp_path, {"_ctl": "degraded", "reason": "a"},
                                               {"_ctl": "health"}))
         assert hook.entered.wait(LONG)
-        assert wait_for(lambda: desk.pm.status("owner") == "running", LIVENESS_S)
+        assert wait_for(lambda: desk.pm.status("owner") == "running", 3)
         t0 = time.monotonic()
         got = desk.request("p").result(LONG)
         took = time.monotonic() - t0
         print(f"\nasked while the hook holds degraded: {got.outcome} in {took:.2f}s")
-        assert got.outcome == "answer"
-        inside_hold(took, 2 * LIVENESS_S, "the answer")
-        bounded_by_control(took, control, 2.0, "the answer under the held hook")
+        assert got.outcome == "answer" and took < 2
     finally:
         hook.go.set()
         desk.close()

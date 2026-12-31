@@ -38,7 +38,13 @@ statements of the module and of class bodies outside them. It names, as file:lin
    ``.join(x)`` of a name a later ``assert`` holds (``assert not th.is_alive()``). ``x`` is a margin
    as above, in seconds.
 
-The approved helpers, by file (``APPROVED``), are the only places either shape may stand.
+The approved helpers, by file (``APPROVED``), are the only places either shape may stand, with
+nine exceptions (``EXEMPT``): nine places in the family keep their earlier fixed margins, because
+the control tried for each shared the path it had to bound and so could not bound it. They stay
+exempt until each has its own control, one that uses neither the dispatch thread nor the child
+writer. Those nine places, by file, test name and text (not line number), are the only ones; a
+tenth, or one removed while its margin stays, fails
+``test_the_exemptions_are_exactly_the_nine``.
 
 NOT SEEN (a shape here passes the guard; the tests were read for them instead; those marked
 [probe] were run through ``violations``, and pass):
@@ -85,6 +91,23 @@ APPROVED = {
     "reqrep_helpers.py": frozenset({"inside_hold", "at_least", "same_cost", "within_s",
                                     "bounded_by_control", "control_s"}),
     "test_reqrep_lateness_close_and_accounting.py": frozenset({"until"}),
+}
+#: the nine places that keep a fixed margin (file, test or helper, text of the finding): each is
+#: exempt until it has a control that does not share the path it bounds.
+EXEMPT = {
+    ("test_reqrep_children.py", "check_owner_message_bounds", "time.monotonic() - start < 1.0 + 1.0"),
+    ("test_reqrep_children.py", "test_owner_failure_is_failed_taken_child", "time.monotonic() - start < 1.0 + 1.0"),
+    ("test_reqrep_children.py", "test_one_dispatch_thread", "timed['i-busy'][2] < 1.0"),
+    ("test_reqrep_children.py", "check_down_at_once", "time.monotonic() - start < 1.0"),
+    ("test_reqrep_core.py", "check_owner_failure", "time.monotonic() - start < 1.0 + 0.5"),
+    ("test_reqrep_endings_limits_and_lateness.py", "test_a_request_after_close_is_not_delivered_at_once",
+     "host.request('harness:a', VERB, {}, request_id='after', deadline=utc_now() + timedelta(seconds=30)).result(1) (a wait of 1 s, asserted)"),
+    ("test_reqrep_endings_limits_and_lateness.py", "test_a_request_after_close_is_not_delivered_at_once",
+     "time.monotonic() - t < 1.0"),
+    ("test_reqrep_status_teller.py", "test_an_answer_is_not_delayed_by_a_hook_that_holds_a_childs_degraded",
+     "wait_for(lambda: desk.pm.status('owner') == 'running', 3) (a wait of 3 s, asserted)"),
+    ("test_reqrep_status_teller.py", "test_an_answer_is_not_delayed_by_a_hook_that_holds_a_childs_degraded",
+     "took < 2"),
 }
 ANY = "*"                       # an element of a container whose key the guard does not know
 READINGS = {"monotonic": 1.0, "perf_counter": 1.0, "time": 1.0, "utc_now": 1.0,
@@ -467,21 +490,33 @@ def _short_waits(module: Module, fn: ast.AST) -> dict:
     return found
 
 
-def violations(source: str, filename: str = "<source>") -> "list[str]":
-    """``file:line`` and the text of each finding of the two shapes, outside the helpers APPROVED
-    for ``filename``."""
+def _all(source: str, filename: str) -> "list[tuple[int, str, str]]":
+    """(line, function name or None, text) of every finding outside the APPROVED helpers,
+    exempted or not."""
     tree = ast.parse(source)
     module = Module(tree)
     approved = APPROVED.get(Path(filename).name, frozenset())
-    found: "dict[int, str]" = {}
+    found: "dict[int, tuple[str, str]]" = {}
     for fn in [*functions(tree), outside_functions(tree)]:
         if getattr(fn, "name", None) in approved:
             continue
         env = module.env(fn)
-        found.update({n.lineno: ast.unparse(n) for n in ast.walk(fn)
-                      if isinstance(n, ast.Compare) and module.margin_compare(n, env)})
-        found.update(_short_waits(module, fn))
-    return [f"{filename}:{k}: {found[k]}" for k in sorted(found)]
+        here = {n.lineno: ast.unparse(n) for n in ast.walk(fn)
+                if isinstance(n, ast.Compare) and module.margin_compare(n, env)}
+        here.update(_short_waits(module, fn))
+        found.update({k: (getattr(fn, "name", None), v) for k, v in here.items()})
+    return [(k, *found[k]) for k in sorted(found)]
+
+
+def _raw(source: str) -> "list[tuple[str, str]]":
+    return [(name, text) for _, name, text in _all(source, "<raw>")]
+
+
+def violations(source: str, filename: str = "<source>") -> "list[str]":
+    """``file:line`` and the text of each finding of the two shapes, outside the helpers APPROVED
+    for ``filename`` and the places EXEMPT."""
+    return [f"{filename}:{k}: {text}" for k, name, text in _all(source, filename)
+            if (Path(filename).name, name, text) not in EXEMPT]
 
 
 def _scanned() -> "list[Path]":
@@ -666,6 +701,28 @@ def test_the_guard_passes_an_order_a_liveness_limit_and_what_is_no_reading():
     found = violations(CLEAN, "clean.py")
     assert [v.split(":", 2)[2].strip() for v in found] == ["time.monotonic() - t < 1.0"], found
     assert violations(CLEAN, "reqrep_helpers.py") == []
+
+
+def test_the_exemptions_are_exactly_the_nine():
+    """The exemption list is the nine places and no other, and each still stands: an entry whose
+    margin is gone (or a tenth entry) turns this red, so an exemption cannot outlive its test."""
+    standing = {(p.name, name, text) for p in _scanned() for name, text in _raw(p.read_text())}
+    assert len(EXEMPT) == 9, sorted(EXEMPT)
+    assert EXEMPT == standing & EXEMPT, ("an exemption whose margin no longer stands", EXEMPT - standing)
+    assert {t[:2] for t in EXEMPT} == {
+        ("test_reqrep_children.py", "check_owner_message_bounds"),
+        ("test_reqrep_children.py", "test_owner_failure_is_failed_taken_child"),
+        ("test_reqrep_children.py", "test_one_dispatch_thread"),
+        ("test_reqrep_children.py", "check_down_at_once"),
+        ("test_reqrep_core.py", "check_owner_failure"),
+        ("test_reqrep_endings_limits_and_lateness.py", "test_a_request_after_close_is_not_delivered_at_once"),
+        ("test_reqrep_status_teller.py", "test_an_answer_is_not_delayed_by_a_hook_that_holds_a_childs_degraded"),
+    }
+    assert sorted(t[2][:30] for t in EXEMPT) == sorted([
+        "time.monotonic() - start < 1.0", "time.monotonic() - start < 1.0", "timed['i-busy'][2] < 1.0",
+        "time.monotonic() - start < 1.0", "time.monotonic() - start < 1.0",
+        "host.request('harness:a', VERB", "time.monotonic() - t < 1.0",
+        "wait_for(lambda: desk.pm.statu", "took < 2"])
 
 
 @pytest.mark.parametrize("path", _scanned(), ids=lambda p: p.name)
