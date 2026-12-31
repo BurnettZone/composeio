@@ -59,6 +59,7 @@ import os
 import re
 import sys
 import time
+from collections.abc import Iterator
 from datetime import datetime
 
 # [CXC-IH-5A] the ONE carried-identity rewrite, reused by reference (never re-implemented). Both
@@ -113,6 +114,37 @@ _TERMINAL_TASK_STATUSES = frozenset({
     "completed", "failed", "killed", "stopped", "cancelled", "canceled",
     "error", "aborted", "timeout", "timed_out",
 })
+
+
+# [CXC-IC-STREAMS chip-lifecycle invariant (3)] a chip the publisher still holds open is re-asserted
+# this often; far inside the widgets' STALE_S (1800s) backstop, which is for a LOST `done` only.
+HEARTBEAT_S = 300.0
+HEARTBEAT_MAX_RUN_S = 86400.0   # stop re-asserting a chip open this long: a LOST done must still age out (longest seen: 8.4h)
+_AGENT_INFO_CAP = 256   # remembered (type, desc) per agentId, so a RESUMED agent can reopen its chip
+_CLOSED_CAP = 512       # remembered ids of chips that already ended, so no later record reopens one
+# cheap prefilter for the restart replay: only lines that can move subagent state are parsed
+_REPLAY_NEEDLES = (b"task-notification", b"task_status", b'"Agent"', b'"Task"', b"resumedAgentId",
+                   b"async_launched")
+
+
+_NOTIF_BLOCK = re.compile(r"<task-notification>.*?</task-notification>", re.S)
+
+
+def _notification_blocks(text: str) -> list[str]:
+    """Every `<task-notification>` in a record's text (one record may carry several); a block the
+    harness left unclosed is taken whole."""
+    blocks = _NOTIF_BLOCK.findall(text)
+    return blocks or [text]
+
+
+def _text_of(content) -> str:
+    """The plain text of a record's text carrier: a string, or a list of `text` blocks."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(b.get("text", "") for b in content
+                       if isinstance(b, dict) and b.get("type") == "text")
+    return ""
 
 
 def _xml_tag(text: str, name: str) -> str | None:
@@ -227,6 +259,12 @@ class TranscriptPublisher:
         # later task_status record (keyed by taskId == agentId) addresses the SAME chip the
         # tool_use path opened — no double chip. ([SPEC:CXC-IC-STREAMS] task_status recovery, IC-C21)
         self._agent_to_tool: dict[str, str] = {}
+        # agentId -> {type, desc, model}: remembered AFTER the chip closes, so a SendMessage that
+        # RESUMES the agent can reopen a chip with the right label ([CXC-IC-STREAMS] invariant (2)).
+        self._agent_info: dict[str, dict] = {}
+        # ids of chips that ENDED (bounded): a later task_status `running` or a repeated resume result
+        # must never reopen a finished chip ([CXC-IC-STREAMS] exactly-once, invariant (1)/(2)).
+        self._closed: dict[str, None] = {}
         self._turn = 0
         # Inferred-avatar state: a bounded rolling window of (epoch_ts, category) recent activity,
         # and the LAST published expression (the change-gate — we publish only on transition).
@@ -247,6 +285,8 @@ class TranscriptPublisher:
             return self._process_result_bearing(entry, ts)
         if t == "attachment":
             return self._process_attachment(entry, ts)
+        if t == "queue-operation":
+            return self._process_queue_operation(entry, ts)
         return []
 
     # -- inferred avatar expression -------------------------------------------
@@ -358,7 +398,9 @@ class TranscriptPublisher:
                 sa["model"] = model
             events.append((NS_SUBAGENTS, sa))
             if tid:
-                self._pending_subagents[tid] = {"type": sub_type, "desc": desc, "ts_start": ts}
+                self._pending_subagents[tid] = {"type": sub_type, "desc": desc, "ts_start": ts,
+                                                "beat": ts if ts is not None else time.time(),
+                                                "model": model}
         return events
 
     def _process_result_bearing(self, entry: dict, ts: float | None) -> list[tuple[str, dict]]:
@@ -371,13 +413,9 @@ class TranscriptPublisher:
         # text-block content) carrying the ORIGINAL dispatch `<tool-use-id>` + a terminal
         # `<status>`. Reduce it to `status:"done"` for that chip. (The immediate async-launch
         # ACK handled below is NOT this — it must never close the chip.)
-        notif_text = content if isinstance(content, str) else None
-        if notif_text is None and isinstance(content, list):
-            notif_text = "".join(
-                b.get("text", "") for b in content
-                if isinstance(b, dict) and b.get("type") == "text")
+        notif_text = _text_of(content)
         if notif_text and _TASK_NOTIF_TAG in notif_text:
-            events += self._on_task_notification(notif_text, ts)
+            events += self._on_notifications(notif_text, ts)
 
         blocks = content if isinstance(content, list) else []
         tokens = _extract_subagent_tokens(entry)
@@ -391,33 +429,62 @@ class TranscriptPublisher:
         for block in blocks:
             if not isinstance(block, dict) or block.get("type") != "tool_result":
                 continue
-            tid = block.get("tool_use_id") or ""
-            # tool activity done (we publish only THAT it finished, never the result CONTENT).
-            pend = self._pending_tools.pop(tid, None)
-            if pend is not None:
-                dur = _dur(pend.get("ts_start"), ts)
-                events.append((NS_ACTIVITY, {"tool": pend["tool"], "target": pend["target"],
-                                             "phase": "done", "id": tid, "dur_s": dur,
-                                             "ts": _now_ms(ts)}))
-            if async_ack:
-                # Learn agentId -> ORIGINAL tool-use-id so a later task_status record (keyed by
-                # taskId == agentId) resolves to THIS chip, never a duplicate ([CXC-IC-STREAMS]
-                # task_status recovery, IC-C21). The subagent is still RUNNING — never close its
-                # chip on the ACK.
-                agent_id = tur.get("agentId") if isinstance(tur, dict) else None
-                if agent_id and tid:
-                    self._agent_to_tool[str(agent_id)] = tid
-                continue
-            # subagent completion (synchronous tool_result path).
-            sub = self._pending_subagents.pop(tid, None)
-            if sub is not None:
-                dur = _dur(sub.get("ts_start"), ts)
-                sa = {"type": sub["type"], "desc": sub["desc"], "status": "done", "id": tid,
-                      "dur_s": dur, "ts": _now_ms(ts)}
-                if tokens is not None:
-                    sa["tokens"] = tokens
-                events.append((NS_SUBAGENTS, sa))
+            events += self._on_result_block(block, tur, async_ack, tokens, ts)
         return events
+
+    def _on_result_block(self, block: dict, tur: object, async_ack: bool, tokens: int | None,
+                         ts: float | None) -> list[tuple[str, dict]]:
+        """One `tool_result` block: the tool's end, then a resume ACK, an async ACK or a synchronous completion."""
+        tid = block.get("tool_use_id") or ""
+        events = self._end_tool_activity(tid, ts)
+        resumed = tur.get("resumedAgentId") if isinstance(tur, dict) else None
+        if resumed and tid:
+            # the SendMessage's tool_result is the resume ACK, NOT a completion: never fall through
+            # to the synchronous-completion reduction below, which would close the chip it just opened.
+            return events + self._on_resume(str(resumed), tid, ts)
+        if async_ack:
+            self._learn_async_agent(tur, tid)
+            return events
+        return events + self._on_sync_completion(tid, tur, tokens, ts)
+
+    def _end_tool_activity(self, tid: str, ts: float | None) -> list[tuple[str, dict]]:
+        # tool activity done (we publish only THAT it finished, never the result CONTENT).
+        pend = self._pending_tools.pop(tid, None)
+        if pend is None:
+            return []
+        dur = _dur(pend.get("ts_start"), ts)
+        return [(NS_ACTIVITY, {"tool": pend["tool"], "target": pend["target"],
+                               "phase": "done", "id": tid, "dur_s": dur, "ts": _now_ms(ts)})]
+
+    def _learn_async_agent(self, tur: object, tid: str) -> None:
+        # Learn agentId -> ORIGINAL tool-use-id so a later task_status record (keyed by
+        # taskId == agentId) resolves to THIS chip, never a duplicate ([CXC-IC-STREAMS]
+        # task_status recovery, IC-C21). The subagent is still RUNNING — never close its
+        # chip on the ACK.
+        agent_id = tur.get("agentId") if isinstance(tur, dict) else None
+        if agent_id and tid:
+            self._agent_to_tool[str(agent_id)] = tid
+            sub0 = self._pending_subagents.get(tid)
+            if sub0 is not None:
+                self._remember_agent(str(agent_id), sub0)
+
+    def _on_sync_completion(self, tid: str, tur: object, tokens: int | None,
+                            ts: float | None) -> list[tuple[str, dict]]:
+        # subagent completion (synchronous tool_result path).
+        sub = self._pending_subagents.pop(tid, None)
+        if sub is None:
+            return []
+        self._mark_closed(tid)
+        agent_id = tur.get("agentId") if isinstance(tur, dict) else None
+        if agent_id:    # a SYNCHRONOUS agent can be resumed too: keep its label
+            self._remember_agent(str(agent_id), sub)
+            self._mark_closed(str(agent_id))    # task_status keys it by agentId: no reopen
+        dur = _dur(sub.get("ts_start"), ts)
+        sa = {"type": sub["type"], "desc": sub["desc"], "status": "done", "id": tid,
+              "dur_s": dur, "ts": _now_ms(ts)}
+        if tokens is not None:
+            sa["tokens"] = tokens
+        return [(NS_SUBAGENTS, sa)]
 
     def _process_attachment(self, entry: dict, ts: float | None) -> list[tuple[str, dict]]:
         """[SPEC:CXC-IC-STREAMS] task_status RECOVERY leg (IC-C21). The harness emits a
@@ -434,6 +501,12 @@ class TranscriptPublisher:
         keyed by `taskId`; a TERMINAL status resolves the chip to `done`. A terminal for an agent we
         never opened emits nothing (no phantom `done`)."""
         att = entry.get("attachment")
+        if isinstance(att, dict) and att.get("type") == "queued_command":
+            # a task-notification delivered MID-TURN is written as this record, with NO `user` record.
+            text = _text_of(att.get("prompt"))
+            if text.lstrip().startswith(_TASK_NOTIF_TAG):    # human text that merely QUOTES one is not one
+                return self._on_notifications(text, ts)
+            return []
         if not isinstance(att, dict) or att.get("type") != "task_status":
             return []
         task_id = str(att.get("taskId") or "").strip()
@@ -448,6 +521,8 @@ class TranscriptPublisher:
         if status in _TERMINAL_TASK_STATUSES:
             sub = self._pending_subagents.pop(chip_id, None)
             self._agent_to_tool.pop(task_id, None)
+            self._mark_closed(chip_id)
+            self._mark_closed(task_id)
             if sub is None:
                 return []   # never opened a chip for this agent -> no phantom done
             dur = _dur(sub.get("ts_start"), ts)
@@ -458,12 +533,130 @@ class TranscriptPublisher:
             return [(NS_SUBAGENTS, sa)]
         # non-terminal (running): RECOVERY. Only OPEN a chip when none is tracked — the tool_use
         # dispatch path owns a witnessed agent, so this is a no-op in the common (no-restart) case.
-        if chip_id in self._pending_subagents:
-            return []
-        self._pending_subagents[chip_id] = {"type": sub_type, "desc": desc, "ts_start": ts}
+        if chip_id in self._pending_subagents or chip_id in self._closed:
+            return []       # tracked already, or it ENDED: a `running` record after the end opens nothing
+        self._pending_subagents[chip_id] = {"type": sub_type, "desc": desc, "ts_start": ts,
+                                            "beat": ts if ts is not None else time.time()}
+        self._remember_agent(task_id, self._pending_subagents[chip_id])
         sa = {"type": sub_type, "desc": desc, "status": "dispatched", "id": chip_id,
               "ts": _now_ms(ts)}
         return [(NS_SUBAGENTS, sa)]
+
+    def _process_queue_operation(self, entry: dict, ts: float | None) -> list[tuple[str, dict]]:
+        """A `queue-operation` `enqueue` record is where the harness first writes a queued
+        `<task-notification>` (text in `content`). `remove` repeats it and is not a carrier."""
+        if entry.get("operation") != "enqueue":
+            return []
+        text = _text_of(entry.get("content"))
+        if text.lstrip().startswith(_TASK_NOTIF_TAG):        # human text that merely QUOTES one is not one
+            return self._on_notifications(text, ts)
+        return []
+
+    def _remember_agent(self, agent_id: str, sub: dict) -> None:
+        self._agent_info.pop(agent_id, None)
+        self._agent_info[agent_id] = {"type": sub.get("type", "agent"), "desc": sub.get("desc", ""),
+                                      "model": sub.get("model")}
+        while len(self._agent_info) > _AGENT_INFO_CAP:
+            self._agent_info.pop(next(iter(self._agent_info)))
+
+    def _mark_closed(self, chip_id: str) -> None:
+        self._closed.pop(chip_id, None)
+        self._closed[chip_id] = None
+        while len(self._closed) > _CLOSED_CAP:
+            self._closed.pop(next(iter(self._closed)))
+
+    def _on_resume(self, agent_id: str, tool_use_id: str, ts: float | None) -> list[tuple[str, dict]]:
+        """[CXC-IC-STREAMS invariant (2)] a SendMessage that RESUMED a finished agent: open a running chip
+        keyed by the SendMessage's own tool-use-id (the id its eventual notification will carry). A
+        repeated result for a resume that already ended opens nothing; and an agent cannot be in two
+        running periods, so a chip still open for it (its end was lost) is closed first."""
+        if tool_use_id in self._pending_subagents or tool_use_id in self._closed:
+            return []
+        events: list[tuple[str, dict]] = []
+        old_id = self._agent_to_tool.get(agent_id)
+        old = self._pending_subagents.pop(old_id, None) if old_id else None
+        if old is not None:
+            self._mark_closed(old_id)
+            events.append((NS_SUBAGENTS, {"type": old["type"], "desc": old["desc"], "status": "done",
+                                          "id": old_id, "dur_s": _dur(old.get("ts_start"), ts),
+                                          "ts": _now_ms(ts)}))
+        info = self._agent_info.get(agent_id, {})
+        sub_type = info.get("type", "agent")
+        desc = info.get("desc", "")
+        self._pending_subagents[tool_use_id] = {
+            "type": sub_type, "desc": desc, "ts_start": ts,
+            "beat": ts if ts is not None else time.time(), "model": info.get("model")}
+        self._agent_to_tool[agent_id] = tool_use_id
+        sa = {"type": sub_type, "desc": desc, "status": "dispatched", "id": tool_use_id,
+              "ts": _now_ms(ts)}
+        if info.get("model"):
+            sa["model"] = info["model"]
+        events.append((NS_SUBAGENTS, sa))
+        return events
+
+    # -- liveness heartbeat + restart replay ------------------------------------------------
+
+    def liveness_events(self, now: float) -> list[tuple[str, dict]]:
+        """[CXC-IC-STREAMS invariant (3)] re-assert every chip still held open, at most every
+        HEARTBEAT_S. `el` (elapsed seconds) makes each beat a distinct value, which the bus would
+        otherwise absorb as a repeat."""
+        out: list[tuple[str, dict]] = []
+        for cid, sub in self._pending_subagents.items():
+            last = sub.get("beat")
+            if last is None:
+                sub["beat"] = last = sub.get("ts_start") or now
+            if now - last < HEARTBEAT_S:
+                continue
+            if sub.get("ts_start") is not None and now - sub["ts_start"] > HEARTBEAT_MAX_RUN_S:
+                continue    # beyond any real run: let the widgets' STALE_S backstop sweep it
+            sub["beat"] = now
+            sa = {"type": sub.get("type", "agent"), "desc": sub.get("desc", ""),
+                  "status": "dispatched", "id": cid, "ts": _now_ms(sub.get("ts_start")),
+                  "el": round(now - (sub.get("ts_start") or now), 1)}
+            if sub.get("model"):
+                sa["model"] = sub["model"]
+            out.append((NS_SUBAGENTS, sa))
+        return out
+
+    def recover_from_file(self, path: str, upto: int | None = None,
+                          now: float | None = None) -> list[tuple[str, dict]]:
+        """[CXC-IC-STREAMS invariant (4)] the tailer seeks to END, so rebuild the open-subagent state from
+        the history it skips: ONE read-only pass through a throwaway publisher (the SAME reducer), over the
+        bytes before `upto`, one record at a time (memory stays flat on a 500 MB transcript); adopt only the
+        subagent state; return a running event per open chip. A line is parsed only if it can move subagent
+        state: it holds a dispatch, notification, task_status or resume marker, OR it is a `tool_result`
+        naming a dispatch that is still open (a synchronous completion or a rejected dispatch is a result
+        line, not a notification). A torn last line, a non-JSON line and a record of unexpected shape are
+        skipped. A chip dispatched more than HEARTBEAT_MAX_RUN_S before `now` is not published (the heartbeat
+        would not keep it either). Narration/activity/avatar/turn state is untouched."""
+        now = time.time() if now is None else now
+        replay = _replay_history(path, upto)
+        self._agent_to_tool.update(replay._agent_to_tool)
+        self._agent_info.update(replay._agent_info)
+        for cid in replay._closed:
+            self._mark_closed(cid)
+        out: list[tuple[str, dict]] = []
+        for cid, sub in replay._pending_subagents.items():
+            if cid in self._pending_subagents:
+                continue
+            started = sub.get("ts_start")
+            if started is not None and now - started > HEARTBEAT_MAX_RUN_S:
+                continue    # beyond any real run: a lost done, not a running chip
+            self._pending_subagents[cid] = sub
+            sa = {"type": sub.get("type", "agent"), "desc": sub.get("desc", ""),
+                  "status": "dispatched", "id": cid, "ts": _now_ms(started),
+                  "el": round(now - (started if started is not None else now), 1)}
+            if sub.get("model"):
+                sa["model"] = sub["model"]
+            out.append((NS_SUBAGENTS, sa))
+        return out
+
+    def _on_notifications(self, text: str, ts: float | None) -> list[tuple[str, dict]]:
+        """One record may carry several `<task-notification>` blocks: reduce each."""
+        out: list[tuple[str, dict]] = []
+        for block in _notification_blocks(text):
+            out += self._on_task_notification(block, ts)
+        return out
 
     def _on_task_notification(self, text: str, ts: float | None) -> list[tuple[str, dict]]:
         """Reduce a harness `<task-notification>` — the async-subagent completion signal — to a
@@ -474,15 +667,47 @@ class TranscriptPublisher:
         phantom chip). The dispatch→notification span is the chip's real running duration."""
         tid = _xml_tag(text, "tool-use-id") or ""
         status = (_xml_tag(text, "status") or "").strip().lower()
-        if not tid or (status and status not in _TERMINAL_TASK_STATUSES):
+        if not tid or status not in _TERMINAL_TASK_STATUSES:    # no status is not a terminal status
             return []
         sub = self._pending_subagents.pop(tid, None)
         if sub is None:
             return []
+        self._mark_closed(tid)
         dur = _dur(sub.get("ts_start"), ts)
         sa = {"type": sub["type"], "desc": sub["desc"], "status": "done", "id": tid,
               "dur_s": dur, "ts": _now_ms(ts)}
         return [(NS_SUBAGENTS, sa)]
+
+
+def _replay_lines(path: str, upto: int | None) -> Iterator[bytes]:
+    """The non-blank lines of `path` before byte `upto` (all when None), one at a time; the last may be torn."""
+    left = upto
+    with open(path, "rb") as fh:
+        while left is None or left > 0:
+            raw = fh.readline() if left is None else fh.readline(left)
+            if not raw:
+                return
+            if left is not None:
+                left -= len(raw)
+            if raw.strip():
+                yield raw
+
+
+def _replay_history(path: str, upto: int | None) -> "TranscriptPublisher":
+    """A throwaway publisher fed the lines of `path` that can move subagent state (see recover_from_file)."""
+    replay = TranscriptPublisher()
+    open_ids: list[bytes] = []
+    for raw in _replay_lines(path, upto):
+        relevant = any(n in raw for n in _REPLAY_NEEDLES) or (
+            b'"tool_result"' in raw and any(i in raw for i in open_ids))
+        if not relevant:
+            continue
+        try:
+            replay.process_entry(json.loads(raw))
+        except Exception:       # torn tail, non-JSON, or a record of unexpected shape: skip it
+            continue
+        open_ids = [k.encode() for k in replay._pending_subagents]
+    return replay
 
 
 def _now_ms(ts: float | None) -> int:
@@ -595,7 +820,13 @@ class _Relay:
             av = self.pub.avatar_event(now)
             if av:
                 self.emit_avatar(av)
+        self.beat(now)
         self.renew()
+
+    def beat(self, now: float) -> None:
+        """[CXC-IC-STREAMS invariant (3)] re-assert running chips so the STALE_S sweep never takes a live one."""
+        for ns, payload in self.pub.liveness_events(now):
+            self.emit(ns, payload)
 
     def busy_tick(self) -> None:
         # New activity just landed — re-classify against it and publish on change. The same
@@ -606,6 +837,7 @@ class _Relay:
         av = self.pub.avatar_event(now)
         if av:
             self.emit_avatar(av)
+        self.beat(now)
         self.renew()   # R3: a transcript that never reaches EOF never runs `_idle`
 
 
@@ -619,6 +851,18 @@ def _idle_hook(stop, idle_guarded):
             raise _Stopped()
         idle_guarded()
     return _idle
+
+
+def _recover_into(relay: "_Relay", jsonl_path: str, upto: int, now: float | None = None) -> None:
+    """[CXC-IC-STREAMS invariant (4)] publish a running chip for each subagent the history before `upto`
+    left unfinished. Best-effort: a read failure is logged, never fatal to the tail."""
+    try:
+        events = relay.pub.recover_from_file(jsonl_path, upto, now)
+    except Exception as e:      # the replay is best-effort: whatever it raises, the tail still starts
+        sys.stderr.write(f"[transcript_publisher] restart replay skipped: {e}\n")
+        return
+    for namespace, payload in events:
+        relay.emit(namespace, payload)
 
 
 def _relay_line(line: str, relay: "_Relay", busy) -> None:
@@ -681,7 +925,9 @@ def run(jsonl_path: str, intelligence_id: str, mqtt_url: str, from_start: bool =
                      f"{{{_feeds_text(intelligence_id, namespace_by_id)}}}\n")
     with open(jsonl_path, "r", encoding="utf-8", errors="replace") as fh:
         if not from_start:
-            fh.seek(0, os.SEEK_END)  # only NEW turns — never re-publish the 57MB history
+            _end = fh.seek(0, os.SEEK_END)  # only NEW turns — never re-publish the 57MB history
+            # ...but rebuild which subagents are still RUNNING from what we skip ([CXC-IC-STREAMS] (4)).
+            _recover_into(relay, jsonl_path, _end)
         relay.last_avatar = time.time()
         _idle_guarded = source_bus.guarded_tick(relay.idle_tick, name=SRC, bus=b)
         _busy_guarded = source_bus.guarded_tick(relay.busy_tick, name=SRC, bus=b)
@@ -704,6 +950,66 @@ def run(jsonl_path: str, intelligence_id: str, mqtt_url: str, from_start: bool =
 
 
 # ── Selftest (synthetic entries; no broker) ─────────────────
+def _selftest_chip_lifecycle() -> int:
+    """Group (r) of the selftest, kept apart from `_selftest` (a function over the limits may not grow)."""
+    failures: list[str] = []
+
+    def check(cond, msg):
+        if not cond:
+            failures.append(msg)
+            sys.stderr.write(f"FAIL: {msg}\n")
+
+    # ── (r) chip-lifecycle carriers / resume / heartbeat ([SPEC:CXC-IC-STREAMS], IC-C29) ──
+    # Full parametrized guard: python/tests/render/test_subagent_chip_carriers.py. Synthetic ids only.
+    def _n(tu, st):
+        return (f"<task-notification>\n<task-id>aR</task-id>\n<tool-use-id>{tu}</tool-use-id>\n"
+                f"<status>{st}</status>\n</task-notification>")
+
+    def _open_r():
+        pr = TranscriptPublisher()
+        pr.process_entry({"type": "assistant", "timestamp": "2026-01-01T10:00:00Z", "message": {
+            "content": [{"type": "tool_use", "id": "toolu_R", "name": "Agent",
+                         "input": {"description": "synthetic r", "subagent_type": "general-purpose"}}]}})
+        pr.process_entry({"type": "user", "timestamp": "2026-01-01T10:00:01Z",
+                          "toolUseResult": {"isAsync": True, "status": "async_launched", "agentId": "aR"},
+                          "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_R",
+                                                   "content": "ok"}]}})
+        return pr
+
+    for label, rec in (
+            ("queue-operation", {"type": "queue-operation", "operation": "enqueue",
+                                 "timestamp": "2026-01-01T10:05:00Z", "content": _n("toolu_R", "killed")}),
+            ("attachment/queued_command", {"type": "attachment", "timestamp": "2026-01-01T10:05:00Z",
+                                           "attachment": {"type": "queued_command",
+                                                          "prompt": _n("toolu_R", "killed")}})):
+        evr = [p for n, p in _open_r().process_entry(rec) if n == NS_SUBAGENTS]
+        check(len(evr) == 1 and evr[0]["status"] == "done" and evr[0]["id"] == "toolu_R",
+              f"(r1) a terminal task-notification in a {label} record must close the chip: {evr}")
+    pr2 = _open_r()
+    pr2.process_entry({"type": "queue-operation", "operation": "enqueue",
+                       "timestamp": "2026-01-01T10:05:00Z", "content": _n("toolu_R", "completed")})
+    evr = [p for n, p in pr2.process_entry({
+        "type": "user", "timestamp": "2026-01-01T10:20:00Z",
+        "toolUseResult": {"success": True, "resumedAgentId": "aR"},
+        "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_S", "content": "ok"}]}})
+        if n == NS_SUBAGENTS]
+    check(len(evr) == 1 and evr[0]["status"] == "dispatched" and evr[0]["id"] == "toolu_S"
+          and evr[0]["desc"] == "synthetic r",
+          f"(r2) a SendMessage resume must reopen a running chip keyed by its own tool-use-id: {evr}")
+    hb = _open_r().liveness_events(_iso_to_epoch("2026-01-01T10:00:00Z") + HEARTBEAT_S + 1)
+    check(len(hb) == 1 and hb[0][1]["status"] == "dispatched" and "el" in hb[0][1],
+          f"(r3) a still-open chip must be re-asserted every HEARTBEAT_S: {hb}")
+
+    if failures:
+        sys.stderr.write(f"\n{len(failures)} FAILURE(S)\n")
+        return 1
+    sys.stdout.write("PASS: TranscriptPublisher selftest group (r), the 18th: "
+                     "[CXC-IC-STREAMS carriers/resume/heartbeat / IC-C29] a terminal task-notification closes its chip "
+                     "from a queue-operation or attachment/queued_command record (not only a user record); a SendMessage "
+                     "resume reopens a running chip; an open chip is re-asserted every HEARTBEAT_S\n")
+    return 0
+
+
 def _selftest() -> int:
     failures: list[str] = []
 
@@ -1183,7 +1489,7 @@ def _classify_file(jsonl_path: str) -> int:
 
 def main(argv: list[str], *, bus=None, stop=None) -> int:
     if "--selftest" in argv:
-        return _selftest()
+        return _selftest() or _selftest_chip_lifecycle()
     # arg parsing (minimal)
     def opt(flag, default=None):
         return argv[argv.index(flag) + 1] if flag in argv else default
