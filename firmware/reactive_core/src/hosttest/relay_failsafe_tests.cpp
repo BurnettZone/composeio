@@ -715,6 +715,23 @@ static void test_config_numbers_are_strict() {
     ControllerConfig c = controller_config_parse(text.c_str(), text.size());
     FCHECK(c.ok() && c.relay.link_loss_off_s == 300 && c.relay.retained_settle_ms == 3000 && c.relay.dead_time_ms == 80,
            "a missing key is the default");
+    /* a quote in a comment, or in another key's name, is not a quoted number */
+    text = std::string(base) + "  link_loss_off_s: 60  # was \"300\" before, then '5m'\n";
+    c = controller_config_parse(text.c_str(), text.size());
+    FCHECK(c.ok() && c.relay.link_loss_off_s == 60, "a quote in a comment after a plain number is not a quoted number");
+    text = std::string(base) + "  # dead_time_ms: \"80\"\n  dead_time_ms: 90\n";
+    c = controller_config_parse(text.c_str(), text.size());
+    FCHECK(c.ok() && c.relay.dead_time_ms == 90, "a commented-out quoted number is not read");
+    text = std::string(base) + "  my_dead_time_ms: \"x\"\n  xlink_loss_off_s: '5'\n";
+    c = controller_config_parse(text.c_str(), text.size());
+    FCHECK(c.ok() && c.relay.dead_time_ms == 80 && c.relay.link_loss_off_s == 300,
+           "another key whose name ends in one of the three is not read as it");
+    text = std::string(base) + "  link_loss_off_s : \"60\"\n";
+    c = controller_config_parse(text.c_str(), text.size());
+    FCHECK(!c.ok(), "a quoted number after a blank before the colon is refused");
+    text = std::string(base) + "  link_loss_off_s:\t'60'\n";
+    c = controller_config_parse(text.c_str(), text.size());
+    FCHECK(!c.ok(), "a single-quoted number after a tab is refused");
 }
 
 static void test_check_once() {

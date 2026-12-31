@@ -321,7 +321,6 @@ YamlNode* YamlDoc::parse_value(const char* s) {
     size_t len = rtrim_len(s, strlen(s));
     if (len >= 2 && (s[0] == '"' || s[0] == '\'') && s[len - 1] == s[0]) {
         n->scalar = arena_strndup(s + 1, len - 2);
-        n->quoted = true;
     } else {
         n->scalar = arena_strndup(s, len);
     }
@@ -329,14 +328,12 @@ YamlNode* YamlDoc::parse_value(const char* s) {
 }
 
 /* Reads one flow scalar token, stopping at , ] } : at depth 0. */
-const char* YamlDoc::parse_flow_scalar(const char*& s, bool* quoted) {
+const char* YamlDoc::parse_flow_scalar(const char*& s) {
     s = skip_ws(s);
-    if (quoted) *quoted = false;
     const char* start = s;
     char quote = 0;
     if (*s == '\'' || *s == '"') {
         quote = *s;
-        if (quoted) *quoted = true;
         start = ++s;
         while (*s && *s != quote) s++;
         const char* out = arena_strndup(start, (size_t)(s - start));
@@ -364,7 +361,7 @@ YamlNode* YamlDoc::parse_flow(const char*& s) {
                 item = parse_flow(s);
             } else {
                 item = new_node(YamlNode::Type::Scalar);
-                if (item) item->scalar = parse_flow_scalar(s, &item->quoted);
+                if (item) item->scalar = parse_flow_scalar(s);
             }
             if (!item || (item->type == YamlNode::Type::Scalar && !item->scalar)) {
                 return nullptr;
@@ -392,7 +389,7 @@ YamlNode* YamlDoc::parse_flow(const char*& s) {
                 val = parse_flow(s);
             } else {
                 val = new_node(YamlNode::Type::Scalar);
-                if (val) val->scalar = parse_flow_scalar(s, &val->quoted);
+                if (val) val->scalar = parse_flow_scalar(s);
             }
             if (!val || (val->type == YamlNode::Type::Scalar && !val->scalar)) {
                 return nullptr;

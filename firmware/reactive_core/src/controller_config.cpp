@@ -61,14 +61,16 @@ static bool parse_stored_speed(const YamlNode* block, const char* key,
 /* A whole-number key of the `relay_actuator:` block: absent = keep `out` (the
  * default); otherwise an unquoted plain decimal number, digits only (no sign, no
  * point, no exponent, no underscore, no leading zero, no hex), 0..hi.  Anything
- * else (a fraction, `nan`, `5m`, `off`, a quoted number, an empty value, a list,
- * a number out of range) = false: the config is refused, never read as 0 or as
- * the default.  The Python parser (relay_actuator.py) gives the same verdicts. */
+ * else (a fraction, `nan`, `5m`, `off`, an empty value, a list, a number out of
+ * range) = false: the config is refused, never read as 0 or as the default.  A
+ * quoted number is refused by relay_numbers_quoted below (the parser does not tell
+ * a quoted scalar from a plain one).  The Python parser (relay_actuator.py) gives
+ * the same verdicts. */
 static bool parse_whole_number(const YamlNode* block, const char* key, int hi,
                                int& out) {
     const YamlNode* n = block->get(key);
     if (!n) return true;
-    if (n->type != YamlNode::Type::Scalar || !n->scalar || n->quoted) return false;
+    if (n->type != YamlNode::Type::Scalar || !n->scalar) return false;
     const char* s = n->scalar;
     const size_t len = strlen(s);
     if (len == 0 || len > 9) return false;
@@ -260,6 +262,49 @@ ControllerConfig controller_config_from_yaml(const YamlNode* root) {
     return cfg;
 }
 
+/* True when one of the three numeric keys of the `relay_actuator:` block is
+ * written with a quote (`link_loss_off_s: "300"`, also inside a flow block).
+ * yaml_min keeps no mark of a quote, and a quoted number is refused like any
+ * other thing that is not a plain whole decimal number, so the text is read: one
+ * line at a time, a comment (a `#` at the start or after a blank, outside
+ * quotes) cut off, then each key as a whole word followed by `:` and a quote. */
+static bool relay_numbers_quoted(const char* text, size_t len) {
+    static const char* const kKeys[3] = {"link_loss_off_s", "retained_settle_ms",
+                                         "dead_time_ms"};
+    size_t i = 0;
+    while (i < len) {
+        size_t j = i;
+        while (j < len && text[j] != '\n') j++;
+        /* the line is text[i..e): cut at a comment outside quotes */
+        size_t e = i;
+        char quote = 0;
+        for (; e < j; e++) {
+            const char c = text[e];
+            if (quote) { if (c == quote) quote = 0; continue; }
+            if (c == '"' || c == '\'') { quote = c; continue; }
+            if (c == '#' && (e == i || text[e - 1] == ' ' || text[e - 1] == '\t')) break;
+        }
+        for (const char* key : kKeys) {
+            const size_t kl = strlen(key);
+            for (size_t p = i; p + kl <= e; p++) {
+                if (memcmp(text + p, key, kl) != 0) continue;
+                if (p > i) {
+                    const char b = text[p - 1];
+                    if (b != ' ' && b != '\t' && b != '{' && b != ',') continue;
+                }
+                size_t q = p + kl;
+                while (q < e && (text[q] == ' ' || text[q] == '\t')) q++;
+                if (q >= e || text[q] != ':') continue;
+                q++;
+                while (q < e && (text[q] == ' ' || text[q] == '\t')) q++;
+                if (q < e && (text[q] == '"' || text[q] == '\'')) return true;
+            }
+        }
+        i = j + 1;
+    }
+    return false;
+}
+
 ControllerConfig controller_config_parse(const char* text, size_t len) {
     YamlDoc doc;
     const YamlNode* root = doc.parse(text, len);
@@ -271,5 +316,12 @@ ControllerConfig controller_config_parse(const char* text, size_t len) {
     }
     /* from_yaml COPIES every string into std::string, so the config is safe
      * after this transient YamlDoc arena is destroyed on return. */
-    return controller_config_from_yaml(root);
+    ControllerConfig cfg = controller_config_from_yaml(root);
+    if (cfg.ok() && cfg.relay.present && relay_numbers_quoted(text, len)) {
+        ControllerConfig bad;
+        bad.error = "relay_actuator: link_loss_off_s, retained_settle_ms and "
+                    "dead_time_ms must be plain whole numbers, not quoted";
+        return bad;
+    }
+    return cfg;
 }
