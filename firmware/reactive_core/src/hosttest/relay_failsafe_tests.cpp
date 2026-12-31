@@ -1333,6 +1333,29 @@ static void test_settle_window_stays_shut_after_the_wrap() {
     FCHECK(!s.ra.settling(40 * SEC + 10), "a stall after the window does not reopen it");
 }
 
+/* --- the settle window is held open by link_seen up to its last millisecond --- */
+
+static void test_settle_window_lasts_its_whole_time_under_link_seen() {
+    /* the shell calls link_seen on every pass of loop().  Every pass through the
+     * window must leave it open until the settle time is over: a window that
+     * ended at half its time would let a stored copy through as a new speed. */
+    Rig r; r.start(0);
+    r.connect(10 * SEC);
+    r.up_until(10 * SEC + 2999);                       /* link_seen every 250 ms, then at 2999 */
+    FCHECK(r.ra.settling(10 * SEC + 2999), "link_seen on every pass: the window is open at 2999 ms");
+    r.speed("low", 10 * SEC + 2999);
+    r.run(10 * SEC + 3200);
+    FCHECK(closed_count() == 0, "2999 ms, link_seen on every pass: a speed is still held out");
+
+    Rig s; s.start(0);
+    s.connect(10 * SEC);
+    s.up_until(10 * SEC + 3000);
+    FCHECK(!s.ra.settling(10 * SEC + 3000), "link_seen on every pass: the window is over at 3000 ms");
+    s.speed("low", 10 * SEC + 3000);
+    s.run(10 * SEC + 3200);
+    FCHECK(pin_closed(33) && closed_count() == 1, "3000 ms, link_seen on every pass: a speed is new");
+}
+
 /* --- polarity ----------------------------------------------------------- */
 
 static void test_active_low() {
@@ -1397,6 +1420,7 @@ int relay_failsafe_tests(int* out_checks) {
     test_dead_time_across_the_wrap();
     test_active_low();
     test_settle_window_stays_shut_after_the_wrap();
+    test_settle_window_lasts_its_whole_time_under_link_seen();
     test_config_numbers_are_strict();
     if (out_checks) *out_checks = fs_checks;
     return fs_fail;
