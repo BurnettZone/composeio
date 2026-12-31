@@ -41,6 +41,8 @@
 #include "reactive_core.h"
 #include "actuator_hal.h"
 #include "board.h"
+#include "client_id.h"           /* MQTT client id from the whole MAC */
+#include "state_json.h"          /* size rule for the state message payload */
 
 /* The config-FETCHED controller tier ([CXC-ER-DEVICE]) provides its OWN
  * setup()/loop() in controller_main.cpp.  When that tier is selected
@@ -84,6 +86,12 @@ static ReactiveCore core;
 static ActuatorHal hal;
 
 static char moduleId[24] = "cio-reactive-c3";
+/* The id is this prefix + 12 hex digits of the MAC.  One name for the assert
+ * and the call, so they cannot differ. */
+static const char CLIENT_ID_PREFIX[] = "cio-react-";
+static_assert(sizeof(moduleId) >= sizeof(CLIENT_ID_PREFIX) + 12 &&
+              sizeof(CLIENT_ID_PREFIX) - 1 + 12 <= CLIENT_ID_MAX_LEN,
+              "moduleId must hold its prefix, 12 digits and the end of string");
 static bool wifiConnected = false;
 static unsigned long lastReconnect = 0;
 static const unsigned long kReconnectMs = 5000;
@@ -106,11 +114,21 @@ static void publishState(const char* ns, const DslValue& v) {
     doc["scope"] = "global";
     doc["seq"] = ++seq;
 
-    char payload[256];
-    serializeJson(doc, payload, sizeof(payload));
+    char payload[STATE_PAYLOAD_CAP];
+    /* state_json_write() (state_json.h): a text that does not fit is never sent
+     * cut; the short answer goes instead, and the console says so.  0 = not sent. */
+    bool shortened = false;
+    const size_t written = state_json_write(doc, payload, sizeof(payload), "(answer too long)", &shortened);
+    if (written == 0) {
+        Serial.printf("[pub] %s: does not fit %u bytes, even short; not sent\n",
+                      ns, (unsigned)sizeof(payload));
+        return;
+    }
+    if (shortened) Serial.printf("[pub] %s: did not fit %u bytes; sent a short answer\n",
+                                 ns, (unsigned)sizeof(payload));
     char topic[96];
     snprintf(topic, sizeof(topic), "%s/global/%s", CIO_TOPIC_PREFIX, ns);
-    mqtt.publish(topic, payload);
+    mqtt.publish(topic, (const uint8_t*)payload, (unsigned)written);
 }
 
 static void describeValue(const DslValue& v, char* buf, size_t n) {
@@ -291,9 +309,8 @@ void setup() {
                   board_profile().name);
 
     /* Distinct client id — two peers sharing one get rc=7-kicked. */
-    uint64_t mac = ESP.getEfuseMac();
-    snprintf(moduleId, sizeof(moduleId), "cio-react-%04x",
-             (unsigned)(mac & 0xFFFF));
+    if (!client_id_build(moduleId, sizeof(moduleId), CLIENT_ID_PREFIX, ESP.getEfuseMac()))
+        Serial.println("[id] client id refused; keeping the default");
 
     board_outputs_init();
 
