@@ -291,7 +291,7 @@ def test_restart_replay_is_wired_into_the_relay(tmp_path, monkeypatch):
 
 
 # =================================================================================================
-# FIX ROUND 2 (QA report c775008c): every finding has a test here.  Records are synthetic.
+# Replay, heartbeat, resume and notification behaviour of the subagent chip carriers.  Records are synthetic.
 # =================================================================================================
 
 def sync_result(tuid="toolu_A", agent="agentA0001", ts=T1):
@@ -327,7 +327,7 @@ def live_and_replay(tmp_path, entries, now=NOW):
     return sorted(live._pending_subagents), sorted(p["id"] for ns, p in ev)
 
 
-# ---- QA finding 1: the replay reaches every end shape the live path reads --------------------------
+# ---- replay: it reaches every end shape the live path reads --------------------------
 
 END_SHAPES = {
     "synchronous-completion": [dispatch(), sync_result()],
@@ -368,7 +368,7 @@ def test_replay_does_not_parse_lines_that_cannot_move_subagent_state(tmp_path, m
     assert len(seen) < 10                                           # 2 relevant lines, not 52
 
 
-# ---- QA finding 2: the cap and the worst-case lifetime are in the spec exactly as the code does them ---
+# ---- spec: the heartbeat cap and the worst-case lifetime match the code exactly ---
 
 SPEC = Path(__file__).resolve().parents[3] / "corpora" / "platform-specs" / "34-composeux-intelligence-console.lts"
 
@@ -392,7 +392,7 @@ def test_spec_constants_equal_the_code_constants():
     assert tp.HEARTBEAT_S == 300.0 and tp.HEARTBEAT_MAX_RUN_S == 86400.0
 
 
-# ---- QA finding 3: every wiring the change depends on has a test that goes red without it ------------
+# ---- wiring: each hook the change depends on has a test that goes red without it ------------
 
 class _CaptureBus:
     def __init__(self):
@@ -547,7 +547,7 @@ def test_closed_chip_memory_is_bounded(monkeypatch):
     assert len(pub._closed) == 3
 
 
-# ---- QA finding 4: a finished chip is never reopened ---------------------------------------------
+# ---- a finished chip is never reopened ---------------------------------------------
 
 def test_task_status_running_after_the_notification_does_not_reopen_the_chip():
     pub = opened(tp.TranscriptPublisher())
@@ -578,7 +578,7 @@ def test_a_genuine_resume_after_a_finished_chip_still_reopens_it():
     assert [(e["id"], e["status"]) for e in ev] == [("toolu_S", "dispatched")]
 
 
-# ---- QA finding 5: a resumed SYNCHRONOUS agent keeps its label ------------------------------------
+# ---- a resumed SYNCHRONOUS agent keeps its label ------------------------------------
 
 def test_resume_of_a_synchronous_agent_inherits_type_and_desc():
     pub = tp.TranscriptPublisher()
@@ -588,7 +588,7 @@ def test_resume_of_a_synchronous_agent_inherits_type_and_desc():
     assert reopened["desc"] == "Synthetic job A" and reopened["type"] == "general-purpose"
 
 
-# ---- QA finding 6: the other ways to a wrong chip ----------------------------------------------
+# ---- other ways a chip could go wrong (resume, notification and quoted-text cases) ----------------
 
 def test_resume_while_the_original_end_was_lost_closes_the_old_chip():
     """P6: the agent cannot be in two running periods; resuming it ends the one whose notification was lost."""
@@ -632,7 +632,7 @@ def test_two_notifications_in_one_record_close_both_chips(carrier):
     assert sorted((e["id"], e["status"]) for e in ev) == [("toolu_A", "done"), ("toolu_B", "done")]
 
 
-# ---- QA finding 7: replay memory, error handling, age ---------------------------------------------
+# ---- replay: memory use, error handling and age limit ---------------------------------------------
 
 def test_replay_streams_the_file_and_never_reads_it_whole(tmp_path, monkeypatch):
     f = tmp_path / "big.jsonl"
@@ -700,7 +700,7 @@ def test_replay_does_not_publish_a_chip_older_than_the_heartbeat_cap(tmp_path):
     assert [p["id"] for ns, p in inside] == ["toolu_A"]
 
 
-# ---- QA finding 8: a replayed chip carries its elapsed time from the first publish --------------
+# ---- a replayed chip carries its elapsed time from the first publish --------------
 
 def test_replayed_chip_carries_elapsed_seconds(tmp_path):
     f = tmp_path / "s.jsonl"
@@ -709,7 +709,7 @@ def test_replayed_chip_carries_elapsed_seconds(tmp_path):
     assert [p["el"] for ns, p in ev] == [1234.0]
 
 
-# ---- QA round 2, finding 6: test gaps (no behaviour change) ------------------------------------
+# ---- replay and notification edge cases: task tool name, dispatch model, whitespace, emit failure ----
 
 def test_replay_opens_a_chip_for_an_unfinished_dispatch_under_the_task_tool_name(tmp_path):
     """The `Task` name must reach the replay: with no result the chip is open, with a result it is not."""
