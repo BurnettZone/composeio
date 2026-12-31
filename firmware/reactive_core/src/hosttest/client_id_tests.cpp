@@ -36,6 +36,8 @@ static std::string id_of(const char* prefix, const uint8_t b[6], size_t cap = 32
     return std::string(buf);
 }
 
+int state_json_tests(int* out_checks);   /* hosttest/state_json_tests.cpp, run from here */
+
 int client_id_tests(int* out_checks) {
     const uint8_t mA[6] = {0x00, 0x00, 0x5E, 0x00, 0x53, 0xA1};
     const uint8_t mB[6] = {0x00, 0x00, 0x5E, 0x00, 0x53, 0xA2};  /* last byte only differs */
@@ -174,6 +176,7 @@ int client_id_tests(int* out_checks) {
         ICHECK(state_json_fits(state_json_len(38, 95, 22, 11, 10), STATE_PAYLOAD_CAP), "longest answer with a 22-byte id fits");
     }
 
+    ci_fail += state_json_tests(&ci_checks);
     if (out_checks) *out_checks += ci_checks;
     if (ci_fail == 0)
         printf("   [client_id] %d checks, 0 failed\n", ci_checks);

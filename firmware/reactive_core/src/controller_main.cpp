@@ -126,15 +126,15 @@ static void publishNumber(const char* ns, double value) {
     d["scope"] = "global";
     d["seq"] = ++seq;
     char payload[STATE_PAYLOAD_CAP];
-    /* Measure first (state_json.h): a text that does not fit is never sent
-     * cut.  A number has no long part to shorten but its ns, so it is not sent. */
-    const size_t need = measureJson(d);
-    if (!state_json_fits(need, sizeof(payload))) {
-        Serial.printf("[pub] %s: %u bytes do not fit %u; not sent\n",
-                      ns, (unsigned)need, (unsigned)sizeof(payload));
+    /* state_json_write() (state_json.h) measures first and writes only a text that
+     * fits.  A number has no long part to shorten but its ns, so no short answer:
+     * a result of 0 is "do not send". */
+    const size_t written = state_json_write(d, payload, sizeof(payload), nullptr);
+    if (written == 0) {
+        Serial.printf("[pub] %s: does not fit %u bytes; not sent\n",
+                      ns, (unsigned)sizeof(payload));
         return;
     }
-    const size_t written = serializeJson(d, payload, sizeof(payload));
     char topic[96];
     snprintf(topic, sizeof(topic), "%s/global/%s", CIO_TOPIC_PREFIX, ns);
     /* RETAINED: a numeric slot is a DURABLE CURRENT FACT ("the lever is at
@@ -159,20 +159,17 @@ static void publishString(const char* ns, const char* value) {
     d["scope"] = "global";
     d["seq"] = ++seq;
     char payload[STATE_PAYLOAD_CAP];
-    /* Measure first (state_json.h).  A text that does not fit is never sent
-     * cut: a short valid answer goes instead, and the console says so. */
-    size_t need = measureJson(d);
-    if (!state_json_fits(need, sizeof(payload))) {
-        Serial.printf("[pub] %s: %u bytes do not fit %u; sending a short answer\n",
-                      ns, (unsigned)need, (unsigned)sizeof(payload));
-        d["val"] = "(answer too long)";
-        need = measureJson(d);
-        if (!state_json_fits(need, sizeof(payload))) {
-            Serial.printf("[pub] %s: still %u bytes; not sent\n", ns, (unsigned)need);
-            return;
-        }
+    /* state_json_write() (state_json.h): a text that does not fit is never sent
+     * cut; the short answer goes instead, and the console says so.  0 = not sent. */
+    bool shortened = false;
+    const size_t written = state_json_write(d, payload, sizeof(payload), "(answer too long)", &shortened);
+    if (written == 0) {
+        Serial.printf("[pub] %s: does not fit %u bytes, even short; not sent\n",
+                      ns, (unsigned)sizeof(payload));
+        return;
     }
-    const size_t written = serializeJson(d, payload, sizeof(payload));
+    if (shortened) Serial.printf("[pub] %s: did not fit %u bytes; sent a short answer\n",
+                                 ns, (unsigned)sizeof(payload));
     char topic[96];
     snprintf(topic, sizeof(topic), "%s/global/%s", CIO_TOPIC_PREFIX, ns);
     /* ⛔ NOT RETAINED, deliberately.  This seam carries the restart ACK —

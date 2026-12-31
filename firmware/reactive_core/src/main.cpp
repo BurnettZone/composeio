@@ -115,19 +115,17 @@ static void publishState(const char* ns, const DslValue& v) {
     doc["seq"] = ++seq;
 
     char payload[STATE_PAYLOAD_CAP];
-    /* Measure first (state_json.h): a text that does not fit is never sent cut. */
-    size_t need = measureJson(doc);
-    if (!state_json_fits(need, sizeof(payload))) {
-        Serial.printf("[pub] %s: %u bytes do not fit %u; sending a short answer\n",
-                      ns, (unsigned)need, (unsigned)sizeof(payload));
-        doc["val"] = "(answer too long)";
-        need = measureJson(doc);
-        if (!state_json_fits(need, sizeof(payload))) {
-            Serial.printf("[pub] %s: still %u bytes; not sent\n", ns, (unsigned)need);
-            return;
-        }
+    /* state_json_write() (state_json.h): a text that does not fit is never sent
+     * cut; the short answer goes instead, and the console says so.  0 = not sent. */
+    bool shortened = false;
+    const size_t written = state_json_write(doc, payload, sizeof(payload), "(answer too long)", &shortened);
+    if (written == 0) {
+        Serial.printf("[pub] %s: does not fit %u bytes, even short; not sent\n",
+                      ns, (unsigned)sizeof(payload));
+        return;
     }
-    const size_t written = serializeJson(doc, payload, sizeof(payload));
+    if (shortened) Serial.printf("[pub] %s: did not fit %u bytes; sent a short answer\n",
+                                 ns, (unsigned)sizeof(payload));
     char topic[96];
     snprintf(topic, sizeof(topic), "%s/global/%s", CIO_TOPIC_PREFIX, ns);
     mqtt.publish(topic, (const uint8_t*)payload, (unsigned)written);
