@@ -317,7 +317,10 @@ static bool load_record(BindTier t, BindRecord* r) {
  *    `state` Reverting, from which moment the record reads as that same binding out of the previous-binding keys (a tier that holds
  *    a Trial the board does not run keeps its own previous binding there, and reads as it after a stop); then `seq`,
  *    the bookkeeping keys that differ, and the keys of the new binding; then `state` (Trial, or Confirmed for a cached
- *    binding) LAST; then the commit.  Nothing is erased.  A stop before the last `state` write leaves the old binding whole,
+ *    binding) LAST; then the commit.  Nothing is erased.  Over a tier whose `state` key is absent or Empty (decided by what the key
+ *    holds, not by `prev`) `state` Reverting is NOT written: until `state` is written last such a tier reads as no record, for
+ *    this firmware and for every older one; a commit that fails puts `state` back to Empty there, to Reverting elsewhere.
+ *    A stop before the last `state` write leaves the old binding whole,
  *    and the tier reads as before (a tier that held none reads as Empty); a stop at the commit that fails (not a power cut)
  *    writes `state` Reverting again, best effort, so that the keys already in do not stand as the new binding; a power cut
  *    after the last `state` write leaves the new binding whole.  The bookkeeping keys (reverts, deny, tfp, why) are those of
@@ -356,9 +359,11 @@ static bool load_record(BindTier t, BindRecord* r) {
  * so if the trial fails the board reverts to the mix; if it is confirmed the board runs on the whole binding it asked for.
  * The way back is that command, left to be confirmed, or the button's erase of the tier.  The host test
  * `native_bus_binding_nvs` does not run the older code; the case was run by hand, with main's code against a store cut in
- * a revert.  Nothing here changes it: older firmware cannot be taught the value.  A stopped command now leaves such a
- * record too, where it used to leave a tier with no `state` key, so any stopped command followed by a downgrade is
- * affected (the downgrade procedure owes a check of the record's state). */
+ * a revert.  Nothing here changes it: older firmware cannot be taught the value.  A stopped command over a tier that holds a
+ * record (a `state` key that is not Empty) now leaves such a record too, so such a stopped command followed by a downgrade is
+ * affected (the downgrade procedure owes a check of the record's state).  Over a tier that reads as no record (no `state` key,
+ * or Empty) a command writes no `state` before its last write, so a stopped one leaves the tier as it was and older firmware
+ * finds no record there, as before the command; this is what the `no_record` test in store_record is for. */
 enum class StoreMode : uint8_t { Command, Confirm, Revert };
 static bool store_record(BindTier t, const BindRecord* r, StoreMode mode) {
     ensure_nvs();
@@ -371,6 +376,16 @@ static bool store_record(BindTier t, const BindRecord* r, StoreMode mode) {
     keyname(k, sizeof(k), t, "state");
     esp_err_t e = ESP_OK;
     bool last_state_written = false;   /* every write is in; only the commit is left */
+    /* What the KEY holds decides, not the addresses and not whether `prev` is empty: a tier whose `state` key is absent or Empty (0)
+     * reads as no record, for this firmware and for every older one (any state but Empty is a stored binding on the current keys
+     * there).  A command must not write `state` Reverting over such a tier: until `state` is written last, the half-written keys
+     * would read as a binding for the older firmware.  A stored Confirmed record with empty addresses (read as Empty here) and a
+     * stored Reverting record with an empty `prev` hold a state other than Empty: they get Reverting first, as every record does. */
+    bool no_record = false;
+    if (mode == StoreMode::Command) {
+        uint8_t cur = 0;
+        no_record = nvs_get_u8(h, k, &cur) != ESP_OK || cur == (uint8_t)BindState::Empty;
+    }
     if (mode == StoreMode::Revert) {
         /* The revert's first write: from here the record reads as `prev`, so a stop in the middle of the binding keys is
          * never read as a trial on a mix. */
@@ -393,7 +408,7 @@ static bool store_record(BindTier t, const BindRecord* r, StoreMode mode) {
     STORE_STEP(nvs_set_string(h, t, "pdocs",  r->prev.docs));
     /* A command: the previous-binding keys now hold the binding the tier held, so `state` Reverting makes the record read as it
      * while `seq` and the keys of the new binding are written; nothing is erased. */
-    if (mode == StoreMode::Command) STORE_STEP(nvs_set_state(h, k, BindState::Reverting));
+    if (mode == StoreMode::Command && !no_record) STORE_STEP(nvs_set_state(h, k, BindState::Reverting));
     STORE_STEP(nvs_set_num(h, t, "seq",     r->seq));
     if (mode != StoreMode::Revert) {
         STORE_STEP(nvs_set_num(h, t, "reverts", r->reverts));
@@ -420,9 +435,12 @@ static bool store_record(BindTier t, const BindRecord* r, StoreMode mode) {
     last_state_written = (e == ESP_OK);
     STORE_STEP(nvs_commit(h));
 #undef STORE_STEP
-    /* A command whose commit failed: the keys are in, so the new binding would stand.  `state` Reverting reads as the old one
-     * (best effort: a power cut that took the commit takes this write too, and then the new binding is whole). */
-    if (e != ESP_OK && last_state_written && mode == StoreMode::Command) nvs_set_state(h, k, BindState::Reverting);
+    /* A command whose commit failed: the keys are in, so the new binding would stand.  `state` is put back to what read as the
+     * old one: Empty for a tier that read as no record, Reverting for the others (best effort: a power cut that took the commit
+     * takes this write too, and then the new binding is whole).  Only after the last `state` write: a write that failed before
+     * it has not put the new `state` in, and a state written then would lose the old binding. */
+    if (e != ESP_OK && last_state_written && mode == StoreMode::Command)
+        nvs_set_state(h, k, no_record ? BindState::Empty : BindState::Reverting);
     nvs_close(h);
     if (e != ESP_OK) {
         ESP_LOGE(TAG, "nvs write failed (%s) — binding NOT stored",
@@ -432,14 +450,16 @@ static bool store_record(BindTier t, const BindRecord* r, StoreMode mode) {
     return true;
 }
 
-/* Erase every key of one tier (the escape-hatch clear). */
+/* Erase every key of one tier (the escape-hatch clear).  `state` goes FIRST: from then on the tier reads as no record, whatever
+ * of its keys are left, so a power cut during the erase leaves the next start on the next tier or the compiled address, never on
+ * an address with an empty part (the keys of the binding go before `state` in the other order). */
 static void erase_tier(BindTier t) {
     ensure_nvs();
     nvs_handle_t h;
     if (nvs_open(CXC_NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) return;
     static const char* kFields[] = {
-        "name","mqtt","store","docs","pname","pmqtt","pstore","pdocs",
-        "state","seq","reverts","why","deny","tfp" };
+        "state","name","mqtt","store","docs","pname","pmqtt","pstore","pdocs",
+        "seq","reverts","why","deny","tfp" };
     char k[16];
     for (size_t i = 0; i < sizeof(kFields) / sizeof(kFields[0]); i++) {
         keyname(k, sizeof(k), t, kFields[i]);
@@ -570,8 +590,8 @@ static uint32_t measure_hatch_hold(void) {
  *    A stored revert ends the trial (s_trial_active) under the flag: a proof that arrives after it finds no trial.
  *  - the flag is NOT given back when a restart follows (a revert that was stored, or whose record is gone): a command taken
  *    between the answer and the restart (which waits 50 ms on a board) would start to store, and the restart could land inside
- *    its store: the tier would have no `state` key, and the board, which said "reverted", would boot the compiled address
- *    instead of the binding before.  With the flag held that command is answered `busy`, writes nothing, and the next boot is
+ *    its store: a command cut at its commit leaves its whole new trial, and the board, which said "reverted", would boot
+ *    that trial instead of the binding before.  With the flag held that command is answered `busy`, writes nothing, and the next boot is
  *    what the answer said.  (The command path holds the flag over its own restart the same way.)  The flag is given back
  *    on every way out that does not restart: no trial left (confirmed meanwhile), or a store that failed (tried again). */
 #if BUS_BINDING_REVERT_ON_TICK

@@ -181,7 +181,8 @@ static void expect_not_stored(const char* what, unsigned want_source_after) {
     // (was: no state key is left.  A command that stops keeps the old binding and does not erase: what a stop leaves is `state`
     // Reverting at most, which reads as the binding before, here none; the restart below is the check that the tier reads as before)
     uint32_t st_left = 0;
-    check(!nvs_sim_get_num(TIER_NS, "bus.d.state", &st_left) || st_left == 3 || want_source_after != 1, "the tier holds no record, or one that reads as the binding before (state reverting)");
+    // (was: absent or Reverting; a failed commit puts `state` back to Empty over a tier that read as none)
+    check(!nvs_sim_get_num(TIER_NS, "bus.d.state", &st_left) || st_left == 0 || st_left == 3 || want_source_after != 1, "the tier holds no record, or one that reads as the binding before (state absent, Empty or reverting)");
     unsigned src; bool trial;
     restart_and_report(&src, &trial);
     check(src == want_source_after && !trial, "after a restart the board is on the address it had");
@@ -973,8 +974,9 @@ static void case_command_after_a_half_revert() {
 
 // --- a command that gets in while a stored revert answers or restarts, and whose store the restart cuts -----------------------
 // The revert is stored and the board is about to restart (50 ms on a board).  A command that is taken in that stretch starts
-// to store, and the restart can land inside its store: the tier has no `state` key (or holds the command's whole trial), and the
-// board, which said "reverted from beta", boots the compiled address or the command's trial, not the binding before.  The generated
+// to store, and the restart can land inside its store: a command cut before its last write leaves the tier reading as before (the
+// binding before), one cut at its commit holds the command's whole trial, and the board, which said "reverted from beta", would then
+// boot the command's trial, not the binding before.  The generated
 // gap runs let a second event run to its end, so they could not see it; the restart cuts it here, after each of its writes and at
 // its commit.  The flag covers the revert's answer and restart: the command is answered `busy`, writes nothing, and the next boot
 // is the binding before.
@@ -1276,8 +1278,8 @@ static void case_empty_record_from_an_older_version() {
 // restart landing after each of its writes (and at its commit), the case a second event that runs to its end cannot show:
 //   c  a whole command on the per-device tier   d  a whole command on the global tier   (gamma, delta)
 //   p  a partial command on the per-device tier  q  a partial command on the global tier
-// A command that is taken there starts to store, and the restart of the revert cuts it: the tier has no `state` key and the
-// board, which said "reverted", boots the compiled address.  The flag that covers every writer is therefore kept over the
+// A command that is taken there starts to store, and the restart of the revert cuts it: the cut leaves the tier as it was, or, at the
+// commit, the command's whole trial, and the board, which said "reverted", boots that trial.  The flag that covers every writer is therefore kept over the
 // revert's answer and restart, and the command is answered `busy`.
 // ---------------------------------------------------------------------------------------------------------------------
 static const char* COMPILED_TUPLE = "compiled|mqtt://192.0.2.10:1883|http://192.0.2.10:8420|http://192.0.2.10:8420";
@@ -1443,6 +1445,7 @@ static void keep_cell(int branch, int kind, int k) {
                 g_kctx = "branch " + std::to_string(branch) + " start " + std::to_string(kind) + "." + std::to_string(k) + " command " + (cmd ? "partial" : "whole") + (fk == 1 ? " fail@" : fk == 2 ? " cut@" : " fail-once@") + std::to_string(n);
                 keep_build(branch, kind, k);
                 KSnap s = ksnap(t, kind == 8);
+                uint32_t sv0 = 0; bool had_state = nvs_sim_get_num(TIER_NS, tkey(t, "state").c_str(), &sv0);   // a tier with no `state` key has no record: no seq is carried
                 clear_answers();
                 int f0 = store_failures();
                 if (fk == 1) nvs_sim_fail_after_sets(n); else if (fk == 2) nvs_sim_cut_after_sets(n); else nvs_sim_fail_one_set(n);
@@ -1487,7 +1490,7 @@ static void keep_cell(int branch, int kind, int k) {
                 if (armed) {
                     kcheck(g_reboots == 1, "the trial is restarted onto");
                     kcheck(said_seq() >= (int)s.seq + 1 && said_seq() == (int)seq_of(t), "seq: one more than what was stored by the stop, never back");
-                    kcheck(said_seq() >= (int)seq_stop + 1 || seq_stop == 0, "seq counts the tries that were begun");
+                    kcheck(said_seq() >= (int)seq_stop + 1 || seq_stop == 0 || !had_state, "seq counts the tries that were begun (on a tier that has a record)");
                     NextBoot b = next_boot();
                     kcheck(b.trial && b.name == (cmd ? "gamma" : "beta"), "the next start is a trial of the new binding");
                     bus_binding_note_store_vacuous("bus");
@@ -1577,8 +1580,11 @@ static void case_command_order_bookkeeping_and_seq() {
     nvs_sim_erase_key(TIER_NS, "bus.d.state");
     nvs_sim_log_clear();
     command(NS_DEV, LINE_BETA);
-    check(log_keys().find("state seq reverts deny tfp why name mqtt store docs state ") != std::string::npos,
-          "no state key: the latch keys are written after state (reverting) and seq, before the binding keys");
+    // (was: "state seq reverts deny tfp why name mqtt store docs state ": `state` Reverting before seq.  A tier with no `state` key reads as
+    // no record, and `state` is written once, last: until then older firmware would read the half-written keys as a binding)
+    std::string lk0 = log_keys(), want0 = "seq reverts deny tfp why name mqtt store docs state ";   // (the previous-binding keys of a tier with no record are empty: they may come first)
+    check(lk0.size() >= want0.size() && lk0.compare(lk0.size() - want0.size(), want0.size(), want0) == 0 && lk0.find("state ") == lk0.rfind("state "),
+          "no state key: the latch keys are written after seq, before the binding keys, and `state` once, last");
     check(latch_of('d') == "0/0/0/", "no state key: the old counters do not come back to life (zero)");
     // seq: a stop after its write, then a second try, is one higher than without the stop (accepted); it never goes back
     fresh(0); confirm_alpha();
@@ -1639,7 +1645,7 @@ static void no_record_cell(int branch, int kind) {
     if (kind == 0) kcheck(lk == "pname pmqtt pstore pdocs seq reverts deny tfp why name mqtt store docs state ", "no state key: the writes are the previous-binding keys, seq, the latch keys, the binding keys, and `state` once, last");
     if (kind == 2) kcheck(lk == "state seq reverts deny tfp why name mqtt store docs state ", "state Confirmed with empty addresses: `state` Reverting first, then seq, the latch keys, the binding keys, `state` last");
     if (kind == 0 || kind == 1 || kind == 3) kcheck(first_state == last_state && last_state + 6 == lk.size(), "a tier that reads as none: `state` is written once, and last");
-    if (kind == 1 || kind == 3) kcheck(lk.find("seq") < lk.find("name") && lk.find("name") != std::string::npos, "seq is written before the binding keys");
+    if ((kind == 1 || kind == 3) && branch < 2) kcheck(lk.find("seq") < lk.find(" name ") && lk.find(" name ") != std::string::npos, "seq is written before the binding keys");
     if (kind == 2) kcheck(first_state < last_state, "state Confirmed with empty addresses: `state` is written twice (Reverting, then the new one)");
     // the new binding, whole, for the comparison of a cut at the commit
     nr_build(branch, kind);
