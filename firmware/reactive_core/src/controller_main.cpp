@@ -41,6 +41,7 @@
 
 #include "config_fetch.h"        /* cyd/src via -I: device_id(), config_fetch() */
 #include "controller_config.h"
+#include "client_id.h"           /* MQTT client id from the whole MAC */
 #include "signal_conditioning.h"
 #include "relay_actuator.h"
 #include "retain_tap_client.h"   /* the socket with the MQTT framing watched: which PUBLISH is a stored copy */
@@ -728,9 +729,12 @@ void setup() {
     Serial.printf("build: %s %s  [CXC-HAL-CONDITION-RAILS]\n",
                   __DATE__, __TIME__);
 
-    uint64_t mac = ESP.getEfuseMac();
-    snprintf(moduleId, sizeof(moduleId), "cio-ctrl-%04x",
-             (unsigned)(mac & 0xFFFF));
+    /* Client id from the WHOLE MAC (client_id.h): the low 16 bits of the efuse
+     * value are the vendor part, shared by boards of one vendor block.  If it
+     * is refused (cannot happen with this prefix and buffer; the host tests pin
+     * it) moduleId keeps its default and the console says so. */
+    if (!client_id_build(moduleId, sizeof(moduleId), "cio-ctrl-", ESP.getEfuseMac()))
+        Serial.println("[id] client id refused; keeping the default");
 
     /* Remote config-reload control plane ([CXC-ER-REMOTE-RESTART]): install
      * the handler so a truthy `_device/<id>/restart` (or broadcast

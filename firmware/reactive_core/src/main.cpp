@@ -41,6 +41,7 @@
 #include "reactive_core.h"
 #include "actuator_hal.h"
 #include "board.h"
+#include "client_id.h"           /* MQTT client id from the whole MAC */
 
 /* The config-FETCHED controller tier ([CXC-ER-DEVICE]) provides its OWN
  * setup()/loop() in controller_main.cpp.  When that tier is selected
@@ -291,9 +292,8 @@ void setup() {
                   board_profile().name);
 
     /* Distinct client id — two peers sharing one get rc=7-kicked. */
-    uint64_t mac = ESP.getEfuseMac();
-    snprintf(moduleId, sizeof(moduleId), "cio-react-%04x",
-             (unsigned)(mac & 0xFFFF));
+    if (!client_id_build(moduleId, sizeof(moduleId), "cio-react-", ESP.getEfuseMac()))
+        Serial.println("[id] client id refused; keeping the default");
 
     board_outputs_init();
 

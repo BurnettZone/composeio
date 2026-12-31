@@ -51,6 +51,7 @@
 #include "fingerprint_mock.h"       /* the FUNCTIONAL mock — gated, see below */
 #endif
 #include "fingerprint_device.h"
+#include "client_id.h"           /* MQTT client id from the whole MAC */
 #include "bus_transport_select.h"
 #include "real_r503_hal.h"   /* the REAL R503 backend — ADDITIVE, opt-in */
 #include "fp_persist.h"       /* NVS (de)serialization of the device bridge */
@@ -641,8 +642,10 @@ static void mqttInit() {
  * device-addressed inbound topics and (re)publishes the retained announce. */
 static bool mqttConnectOnce() {
     char clientId[32];
-    uint64_t mac = ESP.getEfuseMac();
-    snprintf(clientId, sizeof(clientId), "cio-fp-s3-%04x", (unsigned)(mac & 0xFFFF));
+    if (!client_id_build(clientId, sizeof(clientId), "cio-fp-s3-", ESP.getEfuseMac())) {
+        Serial.println("[mqtt] client id refused; not connecting");
+        return false;
+    }
     Serial.printf("[mqtt] connect attempt to %s:%d as %s...\n", MQTT_BROKER, MQTT_PORT, clientId);
     if (!g_mqtt.connect(clientId)) {
         Serial.printf("[mqtt] connect failed (rc=%d)\n", g_mqtt.state());
