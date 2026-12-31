@@ -732,3 +732,23 @@ def test_a_notification_after_leading_whitespace_still_closes_the_chip(carrier):
     """The begin rule skips leading whitespace: the harness may pad the queued text."""
     pub = opened(tp.TranscriptPublisher())
     assert [p["status"] for p in feed(pub, [CARRIERS[carrier]("\n  " + notif(), T1)])] == ["done"]
+
+
+def test_recover_into_an_emit_failure_for_one_chip_drops_no_other(tmp_path, monkeypatch, capsys):
+    f = tmp_path / "two.jsonl"
+    _write(f, [dispatch("toolu_A", "Job A"), ack("toolu_A", "agentA0001"),
+               dispatch("toolu_B", "Job B"), ack("toolu_B", "agentB0001")])
+    _quiet_source_bus(monkeypatch)
+    sent = []
+
+    class _FlakyBus:
+        def publish_state(self, ns, payload, source=None):
+            if payload["id"] == "toolu_A":
+                raise RuntimeError("synthetic publish failure")
+            sent.append(payload["id"])
+
+    relay = tp._Relay(_FlakyBus(), tp.TranscriptPublisher(), "x", False)
+    tp._recover_into(relay, str(f), f.stat().st_size, now=NOW)     # must not raise
+    err = capsys.readouterr().err
+    assert sent == ["toolu_B"]
+    assert len([ln for ln in err.splitlines() if "restart replay" in ln]) == 1

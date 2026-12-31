@@ -862,7 +862,10 @@ def _recover_into(relay: "_Relay", jsonl_path: str, upto: int, now: float | None
         sys.stderr.write(f"[transcript_publisher] restart replay skipped: {e}\n")
         return
     for namespace, payload in events:
-        relay.emit(namespace, payload)
+        try:
+            relay.emit(namespace, payload)
+        except Exception as e:  # one chip failing to publish drops neither the others nor the tail
+            sys.stderr.write(f"[transcript_publisher] restart replay emit failed: {e}\n")
 
 
 def _relay_line(line: str, relay: "_Relay", busy) -> None:
