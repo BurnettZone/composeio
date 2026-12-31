@@ -50,6 +50,11 @@ bool g_cut_at_commit = false;
 int g_cut_after_erases = -1;   // power cut: after this many nvs_erase_key calls every write, erase and commit fails until the next power cycle
 int g_hatch_polls = 0;         // the escape-hatch button reads pressed for this many polls
 uint64_t g_delay_us = 0;       // time that vTaskDelay has passed (the hatch measures its hold with it)
+int g_erase_fail_at = -1, g_erase_fail_kind = 0;   // the (at+1)th nvs_erase_key from now fails: kind 1 and every one after it, 2 only it, 3 only it and then its page is dead
+int g_dead_page = -1, g_page_mod = 2, g_page_salt = 0;   // a dead page: its keys can be read but not changed (set, erase) until the next power cycle
+int g_open_fail_at = -1;       // the (at+1)th read-write nvs_open from now fails
+int g_commit_fail_at = -1;     // the (at+1)th nvs_commit from now fails, and every one after it
+int g_failed_opens = 0;
 std::vector<std::string> g_log;
 NvsSimStats g_stats;
 const char* g_base = nullptr;
@@ -73,6 +78,7 @@ size_t used() {
 size_t capacity() { return (size_t)(g_pages - 1) * 126; }
 std::string mk(const std::string& ns, const char* key) { return ns + "\x01" + key; }
 bool bad_name(const char* s) { return !s || !s[0]; }
+int page_of(const char* key) { int h = g_page_salt; for (const char* c = key; *c; c++) h += (unsigned char)*c; return h % g_page_mod; }
 esp_err_t check_set(nvs_handle_t h, const char* key, Hnd** out) {
     if (h == 0 || h > g_h.size() || !g_h[h - 1].open) return ESP_ERR_NVS_INVALID_HANDLE;
     *out = &g_h[h - 1];
@@ -86,6 +92,7 @@ esp_err_t put(nvs_handle_t h, const char* key, Val v) {
     esp_err_t e = check_set(h, key, &hd);
     if (e != ESP_OK) { g_stats.failed_sets++; return e; }
     if (g_dead) { g_stats.failed_sets++; return ESP_FAIL; }
+    if (g_dead_page >= 0 && page_of(key) == g_dead_page) { g_stats.failed_sets++; return ESP_FAIL; }
     if (g_cut_after == 0) { g_dead = true; g_stats.failed_sets++; return ESP_FAIL; }
     if (g_cut_after > 0) g_cut_after--;
     if (g_fail_after == 0) { g_stats.failed_sets++; return ESP_ERR_NVS_NOT_ENOUGH_SPACE; }
@@ -122,6 +129,10 @@ int nvs_sim_type(const char* ns, const char* key) { auto it = g_vals.find(mk(ns,
 esp_err_t nvs_open(const char* ns, nvs_open_mode_t mode, nvs_handle_t* h) {
     Probe probe;
     if (!g_init) return ESP_ERR_NVS_NOT_INITIALIZED;
+    if (mode == NVS_READWRITE) {
+        if (g_open_fail_at == 0) { g_failed_opens++; return ESP_FAIL; }
+        if (g_open_fail_at > 0) g_open_fail_at--;
+    }
     if (bad_name(ns) || strlen(ns) > 15) return ESP_ERR_NVS_INVALID_NAME;
     if (!g_ns.count(ns)) {
         if (mode == NVS_READONLY) return ESP_ERR_NVS_NOT_FOUND;
@@ -137,6 +148,8 @@ esp_err_t nvs_commit(nvs_handle_t h) {
     Probe probe;
     if (h == 0 || h > g_h.size() || !g_h[h - 1].open) return ESP_ERR_NVS_INVALID_HANDLE;
     if (!g_h[h - 1].rw) return ESP_ERR_NVS_READ_ONLY;
+    if (g_commit_fail_at == 0) { g_stats.failed_commits++; return ESP_FAIL; }
+    if (g_commit_fail_at > 0) g_commit_fail_at--;
     if (g_cut_at_commit) { g_cut_at_commit = false; g_dead = true; }
     if (g_fail_commit || g_dead) { g_stats.failed_commits++; return ESP_FAIL; }
     g_stats.commits++;
@@ -168,6 +181,10 @@ esp_err_t nvs_erase_key(nvs_handle_t h, const char* k) {
     if (e != ESP_OK) return e;
     if (g_cut_after_erases == 0) g_dead = true;
     if (g_cut_after_erases > 0) g_cut_after_erases--;
+    if (g_dead_page >= 0 && page_of(k) == g_dead_page) { g_stats.failed_erases++; return ESP_FAIL; }
+    if (g_erase_fail_at == 0 && g_erase_fail_kind == 1) { g_stats.failed_erases++; return ESP_FAIL; }
+    if (g_erase_fail_at == 0) { g_erase_fail_at = -1; if (g_erase_fail_kind == 3) g_dead_page = page_of(k); g_stats.failed_erases++; return ESP_FAIL; }
+    if (g_erase_fail_at > 0) g_erase_fail_at--;
     if (g_fail_erase || g_fail_erase_once || g_dead) { g_fail_erase_once = false; g_stats.failed_erases++; return ESP_FAIL; }
     g_stats.erases++;
     if (!g_vals.erase(mk(hd->ns, k))) return ESP_ERR_NVS_NOT_FOUND;
@@ -179,9 +196,9 @@ esp_err_t nvs_erase_key(nvs_handle_t h, const char* k) {
 void nvs_sim_reset(int pages) {
     g_vals.clear(); g_ns.clear(); g_h.clear();
     g_pages = pages; g_init = false; g_stats = NvsSimStats();
-    g_fail_after = -1; g_fail_one = -1; g_cut_after = -1; g_dead = false; g_fail_commit = false; g_fail_erase = false; g_fail_erase_once = false; g_cut_at_commit = false; g_cut_after_erases = -1; g_hatch_polls = 0; g_delay_us = 0; g_base = nullptr; g_depth = 0; g_log.clear(); g_timer = SimTimer(); g_init_err = ESP_OK; g_erase_calls = 0;
+    g_fail_after = -1; g_fail_one = -1; g_cut_after = -1; g_dead = false; g_fail_commit = false; g_fail_erase = false; g_fail_erase_once = false; g_cut_at_commit = false; g_cut_after_erases = -1; g_erase_fail_at = -1; g_dead_page = -1; g_open_fail_at = -1; g_commit_fail_at = -1; g_failed_opens = 0; g_hatch_polls = 0; g_delay_us = 0; g_base = nullptr; g_depth = 0; g_log.clear(); g_timer = SimTimer(); g_init_err = ESP_OK; g_erase_calls = 0;
 }
-void nvs_sim_power_cycle(void) { g_h.clear(); g_init = false; g_dead = false; g_cut_after = -1; g_fail_one = -1; g_fail_erase_once = false; g_cut_at_commit = false; g_cut_after_erases = -1; g_hatch_polls = 0; g_timer = SimTimer(); }
+void nvs_sim_power_cycle(void) { g_h.clear(); g_init = false; g_dead = false; g_cut_after = -1; g_fail_one = -1; g_fail_erase_once = false; g_cut_at_commit = false; g_cut_after_erases = -1; g_erase_fail_at = -1; g_dead_page = -1; g_open_fail_at = -1; g_commit_fail_at = -1; g_hatch_polls = 0; g_timer = SimTimer(); }
 bool nvs_sim_fill_blob(const char* ns, const char* key, size_t len) {
     g_ns[ns] = 1;
     Val v{4, 0, "", span(4, len)};
@@ -200,7 +217,7 @@ bool nvs_sim_get_str(const char* ns, const char* key, std::string* out) {
 void nvs_sim_fail_after_sets(int n) { g_fail_after = n; }
 void nvs_sim_fail_one_set(int n) { g_fail_one = n; }
 void nvs_sim_cut_after_sets(int n) { g_cut_after = n; g_dead = false; }
-void nvs_sim_clear_faults(void) { g_fail_after = -1; g_fail_one = -1; g_cut_after = -1; g_dead = false; g_fail_commit = false; g_fail_erase = false; g_fail_erase_once = false; g_cut_at_commit = false; g_cut_after_erases = -1; }
+void nvs_sim_clear_faults(void) { g_fail_after = -1; g_fail_one = -1; g_cut_after = -1; g_dead = false; g_fail_commit = false; g_fail_erase = false; g_fail_erase_once = false; g_cut_at_commit = false; g_cut_after_erases = -1; g_erase_fail_at = -1; g_dead_page = -1; g_open_fail_at = -1; g_commit_fail_at = -1; }
 void nvs_sim_fail_commit(bool on) { g_fail_commit = on; }
 void nvs_sim_cut_at_commit(void) { g_cut_at_commit = true; }
 void nvs_sim_fail_erase(bool on) { g_fail_erase = on; }
@@ -272,3 +289,9 @@ void nvs_sim_hatch_hold(int polls) { g_hatch_polls = polls; }
 int nvs_sim_hatch_poll(void) { if (g_hatch_polls > 0) { g_hatch_polls--; return 1; } return 0; }
 void nvs_sim_delay_ms(uint32_t ms) { g_delay_us += (uint64_t)ms * 1000ULL; }
 int64_t nvs_sim_time_us(void) { return (int64_t)(g_clock_us + g_delay_us); }
+
+// ---- added for the button's erase that fails ----
+void nvs_sim_erase_fault(int at, int kind, int page_mod, int page_salt) { g_erase_fail_at = at; g_erase_fail_kind = kind; g_page_mod = page_mod < 1 ? 1 : page_mod; g_page_salt = page_salt; g_dead_page = -1; }
+void nvs_sim_fail_rw_open_at(int n) { g_open_fail_at = n; }
+void nvs_sim_fail_commit_at(int n) { g_commit_fail_at = n; }
+int nvs_sim_failed_opens(void) { return g_failed_opens; }

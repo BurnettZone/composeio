@@ -1345,6 +1345,13 @@ static void kcheck(bool ok, const char* what) {
     e.first++;
     if (!ok) { e.second++; if (g_k_printed++ < 12) g_k_lines.push_back(std::string("  KEEP FAIL: ") + what + " | " + g_kctx); }
 }
+static NextBoot now_boot() {   // what the board runs now, without a restart
+    NextBoot b;
+    b.src = bus_binding_active_source(); b.trial = bus_binding_active_is_trial();
+    b.mqtt = bus_binding_active_mqtt(); b.store = bus_binding_active_store(); b.name = bus_binding_active_name();
+    b.timer = nvs_sim_timer_armed(); b.delay = nvs_sim_timer_delay_us();
+    return b;
+}
 static std::string k_view(const NextBoot& b) {
     return std::to_string(b.src) + (b.trial ? "T|" : "C|") + b.name + "|" + b.mqtt + "|" + b.store + (b.timer ? "|timer" : "|-");
 }
@@ -1777,6 +1784,8 @@ static void case_the_buttons_erase_cut_after_each_key() {
                     boot_with_button(hold ? 600 : 200, -1);
                     g_kctx = std::string("record ") + RN[rec] + " cut@" + std::to_string(n) + (other ? " other tier set" : " other tier empty") + (hold ? " long hold" : " short hold");
                     kcheck(!nvs_sim_has(TIER_NS, "bus.d.state") && (!hold || !nvs_sim_has(TIER_NS, "bus.g.state") || other == 0), "setup: the button's erase takes the tier's `state` key");
+                    kcheck(nvs_sim_dump(TIER_NS).find("bus.d.") == std::string::npos && (!hold || nvs_sim_dump(TIER_NS).find("bus.g.") == std::string::npos),
+                           "an uncut press leaves no key of the tier it cleared (the short press: the per-device tier; the long one: both)");
                     for (int k = 0; k <= 15; k++) {
                         erase_build(rec, n, other);
                         boot_with_button(hold ? 600 : 200, k);
@@ -1796,8 +1805,79 @@ static void case_the_buttons_erase_cut_after_each_key() {
     printf("   %d cut erases checked\n", g_k_runs);
     for (auto& e : g_k) { printf("   %6d runs, %5d failed: %s\n", e.second.first, e.second.second, e.first.c_str()); check(e.second.second == 0 && e.second.first > 0, e.first.c_str()); }
 }
+
+// ===== The button's erase that FAILS (no power cut): the next start is never on an address with a part missing ===================
+// A flash step that fails (an erase from step n on, an erase that fails once, an erase that fails once and leaves its page dead: the
+// keys of that page can be read but not changed until the restart; a failed open; a failed commit), in the short press and in the
+// long one, over each record, the other tier empty or set.  The next start must be one of: what it was before the press (the tier
+// whole), what it is after a press that worked (the next tier), or the compiled address.  And the board must not say it cleared the
+// tier when it did not: bus_binding_button_cleared() is true only when every erase of the press worked, and a failed press says so
+// in an error line.  What the board runs in that start (the compiled address) is the same either way.
+static void press_build(int rec, int n, bool other) { erase_build(rec, n, other); }
+static std::string press_view() { return k_view(next_boot()); }
+static void case_the_buttons_erase_fails() {
+    printf("-- the button's erase fails (no cut): the next start is whole, and the board does not say 'cleared' when it did not\n");
+    g_k.clear(); g_k_lines.clear(); g_k_printed = 0; g_k_runs = 0;
+    fflush(stdout);
+    int saved_out = dup(1);
+    int devnull = open("/dev/null", O_WRONLY);
+    dup2(devnull, 1);
+    close(devnull);
+    static const char* RN[5] = {"confirmed", "confirmed with a previous binding", "trial", "left by a stopped command over a confirmed one", "left by a first-ever command that stopped"};
+    static const char* FN[6] = {"erase fails from step", "erase fails once at step", "erase fails once at step, its page dead", "open fails at", "commit fails at", "?"};
+    struct F { int kind, mod, salt; };
+    static const F fs[] = {{1,2,0},{2,2,0},{3,2,0},{3,2,1},{3,3,0},{3,3,1},{3,3,2}};
+    for (int rec = 0; rec < 5; rec++) {
+        for (int n = 1; n < (rec >= 3 ? 14 : 2); n++) {
+            for (int other = 0; other < 2; other++) {
+                for (int hold = 0; hold < 2; hold++) {
+                    if (rec >= 3) { erase_build(rec, n, other); if (store_failures() == 0 && n > 1) continue; }
+                    // the three starts that are allowed: no press, a short press that worked, a long one that worked
+                    press_build(rec, n, other); std::string v0 = press_view();
+                    press_build(rec, n, other); boot_with_button(200, -1); std::string v1 = press_view();
+                    press_build(rec, n, other); boot_with_button(600, -1); std::string v2 = press_view();
+                    for (int fi = 0; fi < 7 + 2 + 2; fi++) {
+                        int kind = fi < 7 ? fs[fi].kind : fi < 9 ? 4 : 5;   // 0..6 erase faults; 7,8 open at 0,1; 9,10 commit at 0,1
+                        int steps = fi < 7 ? 15 : 1;
+                        for (int k = 0; k < steps; k++) {
+                            press_build(rec, n, other);
+                            nvs_sim_power_cycle();
+                            if (fi < 7) nvs_sim_erase_fault(k, fs[fi].kind, fs[fi].mod, fs[fi].salt);
+                            else if (fi < 9) nvs_sim_fail_rw_open_at(fi - 7);
+                            else nvs_sim_fail_commit_at(fi - 9);
+                            nvs_sim_hatch_hold(hold ? 600 : 200);
+                            int errs0 = g_host_log_error_count, fails0 = store_failures(), opens0 = nvs_sim_failed_opens();
+                            bus_binding_reset(); bus_binding_set_reboot(reboot_rec); bus_binding_boot_init(ID, 120); bus_binding_control_init(ID, publish_rec);
+                            bool faulted = store_failures() > fails0 || nvs_sim_failed_opens() > opens0;
+                            std::string ran = k_view(now_boot());
+                            bool said_cleared = bus_binding_button_cleared();
+                            int errs = g_host_log_error_count - errs0;
+                            std::string ctx = std::string("record ") + RN[rec] + " cut@" + std::to_string(n) + (other ? " other tier set" : " other tier empty") + (hold ? " long hold: " : " short hold: ")
+                                + (fi < 7 ? std::string(FN[fs[fi].kind - 1]) + " " + std::to_string(k) + (fs[fi].kind == 3 ? " pages " + std::to_string(fs[fi].mod) + "/" + std::to_string(fs[fi].salt) : "") : fi < 9 ? std::string(FN[3]) + " " + std::to_string(fi - 7) : std::string(FN[4]) + " " + std::to_string(fi - 9));
+                            (void)kind;
+                            g_kctx = ctx;
+                            std::string next = press_view();
+                            g_k_runs++;
+                            kcheck(next == v0 || next == v1 || (hold && next == v2), "the next start after a press whose flash step failed: the tier whole, the next tier, or the compiled address; never a part missing");
+                            kcheck(ran.find("|mqtt://192.0.2.10:1883|") != std::string::npos, "the start of the press itself is on the compiled address, failed or not");
+                            kcheck(said_cleared == !faulted, "the board says the tier was cleared only when every erase of the press worked");
+                            kcheck(faulted ? errs >= 1 : errs == 0, "a press whose flash step failed says so in an error line (and one that worked does not)");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fflush(stdout);
+    dup2(saved_out, 1);
+    close(saved_out);
+    for (auto& l : g_k_lines) printf("%s\n", l.c_str());
+    printf("   %d presses with a failing step checked\n", g_k_runs);
+    for (auto& e : g_k) { printf("   %6d runs, %5d failed: %s\n", e.second.first, e.second.second, e.first.c_str()); check(e.second.second == 0 && e.second.first > 0, e.first.c_str()); }
+}
 #else
 static void case_the_buttons_erase_cut_after_each_key() { printf("-- the button's erase: not in this setting (the controllers have no button)\n"); }
+static void case_the_buttons_erase_fails() { printf("-- the button's erase that fails: not in this setting (the controllers have no button)\n"); }
 #endif
 
 struct Gen {
@@ -2710,6 +2790,7 @@ static void cases_one_by_one() {
     case_command_order_bookkeeping_and_seq();
     case_cached_branch_keeps_the_binding_before();
     case_the_buttons_erase_cut_after_each_key();
+    case_the_buttons_erase_fails();
     case_adopt_with_room();
     case_store_full();
     case_store_nearly_full();
