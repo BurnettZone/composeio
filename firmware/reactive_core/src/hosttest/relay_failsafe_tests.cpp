@@ -701,6 +701,20 @@ static void test_config_numbers_are_strict() {
                               ": 300, states: [{value: low, pin: mcu.GPIO33}]}\n";
         f = controller_config_parse(flow_ok.c_str(), flow_ok.size());
         FCHECK(f.ok(), "the same flow block with a plain number is read");
+        /* the key right after `{`, and after a comma with no blank, in a flow block */
+        for (int shape = 0; shape < 2; shape++) {
+            const std::string head = "app:\n  id: x\nrelay_actuator: {";
+            const std::string tail = "pins: [mcu.GPIO33], states: [{value: low, pin: mcu.GPIO33}]}\n";
+            for (int quoted = 1; quoted >= 0; quoted--) {
+                const std::string val = quoted ? "'300'" : "300";
+                const std::string body = shape == 0
+                    ? std::string(key) + ": " + val + ", subscribes: x/speed, " + tail
+                    : std::string("subscribes: x/speed,") + key + ": " + val + "," + tail;
+                const std::string t = head + body;
+                ControllerConfig g2 = controller_config_parse(t.c_str(), t.size());
+                FCHECK(g2.ok() == !quoted, "a flow block: the key first after the brace or right after a comma is read like any other");
+            }
+        }
         /* the plain numbers are read; a missing key is the default */
         std::string text = std::string(base) + "  " + key + ": 120\n";
         ControllerConfig c = controller_config_parse(text.c_str(), text.size());
