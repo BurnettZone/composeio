@@ -40,3 +40,9 @@ void nvs_sim_init_error(esp_err_t e);     /* nvs_flash_init() returns this until
 int nvs_sim_erase_calls(void);            /* how many times nvs_flash_erase() was called since the last reset */
 int nvs_sim_type(const char* ns, const char* key);   /* 0 no key, 1 u8, 2 u32, 3 string: the type the key was written with */
 NvsSimStats nvs_sim_stats(void);
+bool nvs_sim_put_u8(const char* ns, const char* key, uint8_t v);   /* a u8 key written behind the code's back (a record an older version left) */
+void nvs_sim_cut_after_erases(int n);     /* a power cut: after n nvs_erase_key calls every write, erase and commit fails, until the next power cycle */
+void nvs_sim_hatch_hold(int polls);       /* the escape-hatch button reads pressed for this many polls (20 ms each in the stub's time) */
+int nvs_sim_hatch_poll(void);             /* used by the gpio stub */
+void nvs_sim_delay_ms(uint32_t ms);       /* used by the vTaskDelay stub */
+int64_t nvs_sim_time_us(void);            /* used by the esp_timer_get_time stub */

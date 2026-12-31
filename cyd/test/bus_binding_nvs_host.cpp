@@ -1438,14 +1438,14 @@ static void keep_cell(int branch, int kind, int k) {
             kcheck(a.latch == s.latch, "the latch (reverts, deny, tfp, why) is as before");
             kcheck(a.seq >= s.seq, "seq has not gone back");
         };
-        for (int fk = 1; fk <= 2; fk++) {
+        for (int fk = 1; fk <= 3; fk++) {   // 1: a write fails and so does every one after it; 2: a power cut; 3: a write fails ONCE, the next ones work
             for (int n = 0; n < 40; n++) {
-                g_kctx = "branch " + std::to_string(branch) + " start " + std::to_string(kind) + "." + std::to_string(k) + " command " + (cmd ? "partial" : "whole") + (fk == 1 ? " fail@" : " cut@") + std::to_string(n);
+                g_kctx = "branch " + std::to_string(branch) + " start " + std::to_string(kind) + "." + std::to_string(k) + " command " + (cmd ? "partial" : "whole") + (fk == 1 ? " fail@" : fk == 2 ? " cut@" : " fail-once@") + std::to_string(n);
                 keep_build(branch, kind, k);
                 KSnap s = ksnap(t, kind == 8);
                 clear_answers();
                 int f0 = store_failures();
-                if (fk == 1) nvs_sim_fail_after_sets(n); else nvs_sim_cut_after_sets(n);
+                if (fk == 1) nvs_sim_fail_after_sets(n); else if (fk == 2) nvs_sim_cut_after_sets(n); else nvs_sim_fail_one_set(n);
                 command(ns, line);
                 nvs_sim_clear_faults();
                 if (store_failures() == f0) { kcheck(n > 0, "setup: the command has more than one write"); break; }
@@ -1522,6 +1522,7 @@ static void keep_cell(int branch, int kind, int k) {
         kcheck(latch_of(t) == s.latch, "a cut at the commit: the latch is as before");
     }
 }
+static void case_a_tier_that_reads_as_none_keeps_reading_as_none(int branch);
 static void case_a_command_that_stops_keeps_the_old_binding(int branch) {
     printf("-- a command that stops half way keeps the old binding (branch %d: %s)\n", branch,
            branch == 0 ? "per-device tier" : branch == 1 ? "global tier, per-device Empty" : "global tier cached under a per-device binding");
@@ -1535,6 +1536,7 @@ static void case_a_command_that_stops_keeps_the_old_binding(int branch) {
         if (kind < 5 || kind == 8) { if (kind == 8 && branch != 2) continue; keep_cell(branch, kind, 0); }
         else for (int k = 0; k < 24; k++) { int r = keep_build(branch, kind, k); if (r == 2) break; if (r == 1) continue; keep_cell(branch, kind, k); }
     }
+    case_a_tier_that_reads_as_none_keeps_reading_as_none(branch);
     fflush(stdout);
     dup2(saved_out, 1);
     close(saved_out);
@@ -1592,6 +1594,117 @@ static void case_command_order_bookkeeping_and_seq() {
     command(NS_DEV, LINE_BETA);
     check(said_seq() == (int)seq0 + 1, "without a stop: one higher than the stored seq");
 }
+// ===== A tier that reads as no record keeps reading as none until `state` is written last  [CXC-REPOINT-COMMAND-KEEPS-OLD-BINDING] ====
+// Four starts of a tier: no `state` key; `state` Empty (0) with counters behind it; `state` Confirmed with empty addresses (an older
+// version's first-ever revert); `state` Reverting with an empty `prev`.  The first two read as no record, and so does the last one
+// (its `prev` is empty); a command must not write `state` Reverting over the first two, because the older firmware (any state but Empty
+// is a stored binding on the current keys) would then read a stopped command's half-written keys as the binding.  The decision is by
+// what the KEY holds, not by whether `prev` is empty: the third and the fourth need Reverting first (the third: written; the fourth:
+// already there).  Branches as in the sweep above.  Every cut and failure of each; the older firmware's reading of what is left.
+// ---------------------------------------------------------------------------------------------------------------------------------
+static bool old_firmware_finds_a_record(char t) {   // the rule of the firmware before 2026-12-28: any state but Empty is a stored binding on the current keys
+    uint32_t v = 0;
+    return nvs_sim_get_num(TIER_NS, tkey(t, "state").c_str(), &v) && v != 0;
+}
+static const char* NR_KIND[4] = {"no state key", "state Empty", "state Confirmed, empty addresses", "state Reverting, empty prev"};
+static void nr_build(int branch, int kind) {
+    const char* ns = branch == 0 ? NS_DEV : NS_ALL;
+    char t = branch == 0 ? 'd' : 'g';
+    fresh(0);
+    if (kind == 1) { command(ns, LINE_ALPHA); boot(); bus_binding_note_store_vacuous("bus"); clear_answers(); timer_fire(); boot(); }
+    if (kind == 2 || kind == 3) {
+        write_empty_confirmed_record(t);
+        if (kind == 3) nvs_sim_put_u8(TIER_NS, tkey(t, "state").c_str(), 3);
+        boot();
+    }
+    if (branch == 2) { command(NS_DEV, LINE_DELTA); boot(); bus_binding_note_store_vacuous("bus"); echo(); }
+    clear_answers();
+}
+static void no_record_cell(int branch, int kind) {
+    const char* ns = branch == 0 ? NS_DEV : NS_ALL;
+    char t = branch == 0 ? 'd' : 'g';
+    std::string base = "branch " + std::to_string(branch) + " start '" + NR_KIND[kind] + "'";
+    // the setup is what it says it is
+    nr_build(branch, kind);
+    { uint32_t v = 9; bool has = nvs_sim_get_num(TIER_NS, tkey(t, "state").c_str(), &v);
+      kcheck(kind == 0 ? !has : (has && v == (kind == 1 ? 0u : kind == 2 ? 1u : 3u)), "setup: the start is the one it says"); }
+    kcheck(tier_str(t) == "-", "setup: the start reads as no record");
+    // the writes in order, for the whole command
+    g_kctx = base + " order";
+    nr_build(branch, kind);
+    nvs_sim_log_clear();
+    command(ns, LINE_BETA);
+    std::string lk = log_keys();
+    size_t first_state = lk.find("state "), last_state = lk.rfind("state ");
+    if (kind == 0) kcheck(lk == "pname pmqtt pstore pdocs seq reverts deny tfp why name mqtt store docs state ", "no state key: the writes are the previous-binding keys, seq, the latch keys, the binding keys, and `state` once, last");
+    if (kind == 2) kcheck(lk == "state seq reverts deny tfp why name mqtt store docs state ", "state Confirmed with empty addresses: `state` Reverting first, then seq, the latch keys, the binding keys, `state` last");
+    if (kind == 0 || kind == 1 || kind == 3) kcheck(first_state == last_state && last_state + 6 == lk.size(), "a tier that reads as none: `state` is written once, and last");
+    if (kind == 1 || kind == 3) kcheck(lk.find("seq") < lk.find("name") && lk.find("name") != std::string::npos, "seq is written before the binding keys");
+    if (kind == 2) kcheck(first_state < last_state, "state Confirmed with empty addresses: `state` is written twice (Reverting, then the new one)");
+    // the new binding, whole, for the comparison of a cut at the commit
+    nr_build(branch, kind);
+    command(ns, LINE_BETA);
+    std::string newt = tier_str(t);
+    for (int cmd = 0; cmd < 2; cmd++) {
+        const char* line = K_LINES[cmd];
+        std::string ctx = base + (cmd ? " partial" : " whole");
+        nr_build(branch, kind);
+        KSnap s = ksnap(t);
+        auto after_stop = [&](const char* what) {
+            KSnap a = ksnap(t);
+            kcheck(a.view == s.view, "the next start is what it was before the command");
+            kcheck(a.tier == s.tier && a.tier == "-", "the tier still reads as no record");
+            kcheck(a.latch == s.latch, "the latch (reverts, deny, tfp, why) is as before");
+            kcheck(a.seq >= s.seq, "seq has not gone back");
+            if (kind <= 1) kcheck(!old_firmware_finds_a_record(t), "older firmware finds no record on the tier (state absent or Empty)");
+            (void)what;
+        };
+        for (int fk = 1; fk <= 3; fk++) {
+            for (int n = 0; n < 40; n++) {
+                g_kctx = ctx + (fk == 1 ? " fail@" : fk == 2 ? " cut@" : " fail-once@") + std::to_string(n);
+                nr_build(branch, kind);
+                clear_answers();
+                int f0 = store_failures();
+                if (fk == 1) nvs_sim_fail_after_sets(n); else if (fk == 2) nvs_sim_cut_after_sets(n); else nvs_sim_fail_one_set(n);
+                command(ns, line);
+                nvs_sim_clear_faults();
+                if (store_failures() == f0) { kcheck(n > 0, "setup: the command has more than one write"); break; }
+                kcheck(said("not stored") && g_reboots == 0, "a stopped command answers: not stored, no restart");
+                // the state of the keys as the stop left them, read before the boot, so that the older firmware's reading is of the store itself
+                if (kind <= 1) kcheck(!old_firmware_finds_a_record(t), "older firmware finds no record on the tier (state absent or Empty)");
+                after_stop("s");
+            }
+        }
+        // the commit fails: `state` goes back to what reads as none (Empty) for a tier that read as none, Reverting for the others
+        g_kctx = ctx + " commit fails";
+        nr_build(branch, kind);
+        clear_answers();
+        nvs_sim_fail_commit(true);
+        command(ns, line);
+        nvs_sim_clear_faults();
+        kcheck(said("not stored") && g_reboots == 0, "a failed commit answers: not stored, no restart");
+        { uint32_t v = 9; bool has = nvs_sim_get_num(TIER_NS, tkey(t, "state").c_str(), &v);
+          if (kind <= 1) kcheck(has && v == 0, "a failed commit: `state` is put back to Empty on a tier that read as none");
+          else if (kind == 2) kcheck(has && v == 3, "a failed commit: `state` is put back to Reverting on a Confirmed record with empty addresses");
+          else kcheck(has && v == 3, "a failed commit: `state` stays Reverting"); }
+        after_stop("c");
+        // the power is cut at the commit: every write is in, the new binding is whole
+        g_kctx = ctx + " cut at commit";
+        nr_build(branch, kind);
+        clear_answers();
+        nvs_sim_cut_at_commit();
+        command(ns, line);
+        nvs_sim_clear_faults();
+        kcheck(said("not stored") && g_reboots == 0, "a cut at the commit: not stored, no restart");
+        boot();
+        if (cmd == 0) kcheck(tier_str(t) == newt, "a cut at the commit: the new binding is stored whole");
+        kcheck(latch_of(t) == s.latch, "a cut at the commit: the latch is as before");
+    }
+}
+static void case_a_tier_that_reads_as_none_keeps_reading_as_none(int branch) {
+    for (int kind = 0; kind < 4; kind++) no_record_cell(branch, kind);
+}
+
 // the cached branch: prev = the binding the tier held, empty when it held none
 static void case_cached_branch_keeps_the_binding_before() {
     printf("-- the cached branch: the previous-binding keys hold the binding the tier held\n");
@@ -1602,6 +1715,84 @@ static void case_cached_branch_keeps_the_binding_before() {
     command(NS_ALL, LINE_BETA);
     check(said("cached") && tstr('g', "name") == "beta" && tstr('g', "pname").empty() && tstr('g', "pmqtt").empty(), "a global tier that held none: prev is empty");
 }
+
+// ===== The button's erase: `state` goes first, so a power cut during it never leaves an empty broker address ======================
+// The hatch (held 3 to 10 s at the start: the per-device tier is cleared; 10 s and more: both tiers) erases the keys of a tier one by one.
+// A cut after any of them must leave the next start on the next tier or the compiled address, or on the binding the tier still holds
+// whole, never on an address with an empty part.  Over a confirmed record (with and without a previous binding), a trial, a record that a
+// stopped command left (cut after each of its writes), and over a first-ever command that stopped; the other tier empty, or holding a
+// confirmed binding.  Only where the build has a button (env native_bus_binding_nvs); the controllers have none.
+// ---------------------------------------------------------------------------------------------------------------------------------
+#if defined(CXC_ESCAPE_HATCH_PIN) && CXC_ESCAPE_HATCH_PIN >= 0
+static void boot_with_button(int polls, int cut_after_erases) {   // a power-on with the button held for `polls` polls of 20 ms
+    nvs_sim_power_cycle();
+    nvs_sim_hatch_hold(polls);
+    if (cut_after_erases >= 0) nvs_sim_cut_after_erases(cut_after_erases);
+    bus_binding_reset();
+    bus_binding_set_reboot(reboot_rec);
+    bus_binding_boot_init(ID, 120);
+    bus_binding_control_init(ID, publish_rec);
+}
+static bool address_is_whole(const NextBoot& b) {
+    static const char* known[5] = {"mqtt://192.0.2.10:1883", A_MQTT, B_MQTT, "mqtt://192.0.2.40:1883", "mqtt://192.0.2.50:1883"};
+    for (const char* k : known) if (b.mqtt == k) return !b.store.empty() && !b.name.empty();
+    return false;
+}
+static void erase_build(int rec, int n, bool other) {
+    fresh(0);
+    if (other) { confirm_alpha(NS_ALL); command(NS_ALL, LINE_GAMMA); boot(); bus_binding_note_store_vacuous("bus"); echo(); clear_answers(); }
+    if (rec == 0) confirm_alpha(NS_DEV);
+    else if (rec == 1) { confirm_alpha(NS_DEV); command(NS_DEV, LINE_BETA); boot(); bus_binding_note_store_vacuous("bus"); echo(); clear_answers(); }
+    else if (rec == 2) { command(NS_DEV, LINE_ALPHA); }
+    else if (rec == 3 || rec == 4) {
+        if (rec == 3) confirm_alpha(NS_DEV);
+        nvs_sim_cut_after_sets(n);
+        command(NS_DEV, LINE_BETA);
+        nvs_sim_clear_faults();
+        clear_answers();
+    }
+}
+static void case_the_buttons_erase_cut_after_each_key() {
+    printf("-- the button's erase, cut after each key: never an empty address\n");
+    g_k.clear(); g_k_lines.clear(); g_k_printed = 0; g_k_runs = 0;
+    fflush(stdout);
+    int saved_out = dup(1);
+    int devnull = open("/dev/null", O_WRONLY);
+    dup2(devnull, 1);
+    close(devnull);
+    static const char* RN[5] = {"confirmed", "confirmed with a previous binding", "trial", "left by a stopped command over a confirmed one", "left by a first-ever command that stopped"};
+    for (int rec = 0; rec < 5; rec++) {
+        for (int n = 1; n < (rec >= 3 ? 14 : 2); n++) {
+            for (int other = 0; other < 2; other++) {
+                for (int hold = 0; hold < 2; hold++) {
+                    if (rec >= 3) { erase_build(rec, n, other); if (store_failures() == 0 && n > 1) continue; }
+                    // the press itself works: no cut, and the tier is gone
+                    erase_build(rec, n, other);
+                    boot_with_button(hold ? 600 : 200, -1);
+                    g_kctx = std::string("record ") + RN[rec] + " cut@" + std::to_string(n) + (other ? " other tier set" : " other tier empty") + (hold ? " long hold" : " short hold");
+                    kcheck(!nvs_sim_has(TIER_NS, "bus.d.state") && (!hold || !nvs_sim_has(TIER_NS, "bus.g.state") || other == 0), "setup: the button's erase takes the tier's `state` key");
+                    for (int k = 0; k <= 15; k++) {
+                        erase_build(rec, n, other);
+                        boot_with_button(hold ? 600 : 200, k);
+                        NextBoot b = next_boot();   // the next start: no button, the power is back
+                        g_kctx = std::string("record ") + RN[rec] + " cut@" + std::to_string(n) + (other ? " other tier set" : " other tier empty") + (hold ? " long hold" : " short hold") + " erase cut after " + std::to_string(k) + " keys";
+                        g_k_runs++;
+                        kcheck(address_is_whole(b), "the next start is on a whole address: the next tier, the compiled address, or what the tier still holds whole; never an empty part");
+                    }
+                }
+            }
+        }
+    }
+    fflush(stdout);
+    dup2(saved_out, 1);
+    close(saved_out);
+    for (auto& l : g_k_lines) printf("%s\n", l.c_str());
+    printf("   %d cut erases checked\n", g_k_runs);
+    for (auto& e : g_k) { printf("   %6d runs, %5d failed: %s\n", e.second.first, e.second.second, e.first.c_str()); check(e.second.second == 0 && e.second.first > 0, e.first.c_str()); }
+}
+#else
+static void case_the_buttons_erase_cut_after_each_key() { printf("-- the button's erase: not in this setting (the controllers have no button)\n"); }
+#endif
 
 struct Gen {
     std::vector<std::pair<TSnap, TSnap>> snaps;   // the store at EVERY restart of the last event
@@ -2512,6 +2703,7 @@ static void case_a_store_that_fails_at_each_put(bool tick_way) {
 static void cases_one_by_one() {
     case_command_order_bookkeeping_and_seq();
     case_cached_branch_keeps_the_binding_before();
+    case_the_buttons_erase_cut_after_each_key();
     case_adopt_with_room();
     case_store_full();
     case_store_nearly_full();

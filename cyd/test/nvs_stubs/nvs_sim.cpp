@@ -47,6 +47,9 @@ bool g_fail_commit = false, g_fail_erase = false;
 int g_fail_one = -1;       // only the set with this many sets before it fails
 bool g_fail_erase_once = false;
 bool g_cut_at_commit = false;
+int g_cut_after_erases = -1;   // power cut: after this many nvs_erase_key calls every write, erase and commit fails until the next power cycle
+int g_hatch_polls = 0;         // the escape-hatch button reads pressed for this many polls
+uint64_t g_delay_us = 0;       // time that vTaskDelay has passed (the hatch measures its hold with it)
 std::vector<std::string> g_log;
 NvsSimStats g_stats;
 const char* g_base = nullptr;
@@ -163,6 +166,8 @@ esp_err_t nvs_erase_key(nvs_handle_t h, const char* k) {
     Probe probe;
     Hnd* hd; esp_err_t e = check_set(h, k, &hd);
     if (e != ESP_OK) return e;
+    if (g_cut_after_erases == 0) g_dead = true;
+    if (g_cut_after_erases > 0) g_cut_after_erases--;
     if (g_fail_erase || g_fail_erase_once || g_dead) { g_fail_erase_once = false; g_stats.failed_erases++; return ESP_FAIL; }
     g_stats.erases++;
     if (!g_vals.erase(mk(hd->ns, k))) return ESP_ERR_NVS_NOT_FOUND;
@@ -174,9 +179,9 @@ esp_err_t nvs_erase_key(nvs_handle_t h, const char* k) {
 void nvs_sim_reset(int pages) {
     g_vals.clear(); g_ns.clear(); g_h.clear();
     g_pages = pages; g_init = false; g_stats = NvsSimStats();
-    g_fail_after = -1; g_fail_one = -1; g_cut_after = -1; g_dead = false; g_fail_commit = false; g_fail_erase = false; g_fail_erase_once = false; g_cut_at_commit = false; g_base = nullptr; g_depth = 0; g_log.clear(); g_timer = SimTimer(); g_init_err = ESP_OK; g_erase_calls = 0;
+    g_fail_after = -1; g_fail_one = -1; g_cut_after = -1; g_dead = false; g_fail_commit = false; g_fail_erase = false; g_fail_erase_once = false; g_cut_at_commit = false; g_cut_after_erases = -1; g_hatch_polls = 0; g_delay_us = 0; g_base = nullptr; g_depth = 0; g_log.clear(); g_timer = SimTimer(); g_init_err = ESP_OK; g_erase_calls = 0;
 }
-void nvs_sim_power_cycle(void) { g_h.clear(); g_init = false; g_dead = false; g_cut_after = -1; g_fail_one = -1; g_fail_erase_once = false; g_cut_at_commit = false; g_timer = SimTimer(); }
+void nvs_sim_power_cycle(void) { g_h.clear(); g_init = false; g_dead = false; g_cut_after = -1; g_fail_one = -1; g_fail_erase_once = false; g_cut_at_commit = false; g_cut_after_erases = -1; g_hatch_polls = 0; g_timer = SimTimer(); }
 bool nvs_sim_fill_blob(const char* ns, const char* key, size_t len) {
     g_ns[ns] = 1;
     Val v{4, 0, "", span(4, len)};
@@ -195,7 +200,7 @@ bool nvs_sim_get_str(const char* ns, const char* key, std::string* out) {
 void nvs_sim_fail_after_sets(int n) { g_fail_after = n; }
 void nvs_sim_fail_one_set(int n) { g_fail_one = n; }
 void nvs_sim_cut_after_sets(int n) { g_cut_after = n; g_dead = false; }
-void nvs_sim_clear_faults(void) { g_fail_after = -1; g_fail_one = -1; g_cut_after = -1; g_dead = false; g_fail_commit = false; g_fail_erase = false; g_fail_erase_once = false; g_cut_at_commit = false; }
+void nvs_sim_clear_faults(void) { g_fail_after = -1; g_fail_one = -1; g_cut_after = -1; g_dead = false; g_fail_commit = false; g_fail_erase = false; g_fail_erase_once = false; g_cut_at_commit = false; g_cut_after_erases = -1; }
 void nvs_sim_fail_commit(bool on) { g_fail_commit = on; }
 void nvs_sim_cut_at_commit(void) { g_cut_at_commit = true; }
 void nvs_sim_fail_erase(bool on) { g_fail_erase = on; }
@@ -254,3 +259,16 @@ bool nvs_sim_timer_fire(void) {
     g_timer.cb(g_timer.arg);
     return true;
 }
+
+// ---- added for the stopped-command tests ----
+bool nvs_sim_put_u8(const char* ns, const char* key, uint8_t v) {   // a record an older version left, written behind the code's back
+    g_ns[ns] = 1;
+    Val x{1, v, "", 1};
+    g_vals[mk(ns, key)] = x;
+    return true;
+}
+void nvs_sim_cut_after_erases(int n) { g_cut_after_erases = n; g_dead = false; }
+void nvs_sim_hatch_hold(int polls) { g_hatch_polls = polls; }
+int nvs_sim_hatch_poll(void) { if (g_hatch_polls > 0) { g_hatch_polls--; return 1; } return 0; }
+void nvs_sim_delay_ms(uint32_t ms) { g_delay_us += (uint64_t)ms * 1000ULL; }
+int64_t nvs_sim_time_us(void) { return (int64_t)(g_clock_us + g_delay_us); }

@@ -16,7 +16,8 @@ typedef struct {
     bool skip_unhandled_events;
 } esp_timer_create_args_t;
 
-static inline int64_t esp_timer_get_time() { return 0; }
+int64_t nvs_sim_time_us(void);
+static inline int64_t esp_timer_get_time() { return nvs_sim_time_us(); }
 esp_err_t esp_timer_create(const esp_timer_create_args_t* args, esp_timer_handle_t* h);
 esp_err_t esp_timer_start_once(esp_timer_handle_t h, uint64_t delay_us);
 esp_err_t esp_timer_stop(esp_timer_handle_t h);
