@@ -25,8 +25,8 @@
  *   sum 72 + 38 + 95 + 31 + 11 + 10 = 257, and 258 with the end of string.
  * STATE_PAYLOAD_CAP (264) is the size of every payload buffer that carries the
  * id; the static_assert below fails the build if it is ever smaller than that sum.
- * Not in the sum: a quote, a backslash or a control character is written as two
- * or six bytes, and main.cpp's demo/echo repeats any text it receives.  Those
+ * Not in the sum: a quote or a backslash is written as two bytes, a NUL as six,
+ * and main.cpp's demo/echo repeats any text it receives.  Those
  * texts can be longer than the sum; state_json_write() then sends the short
  * answer (or nothing), never a cut text.
  */
