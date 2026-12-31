@@ -60,9 +60,12 @@ Validation:
   * ``link_loss_off_s``, ``retained_settle_ms`` and ``dead_time_ms`` (0..60000, default 80) are each a plain whole
     decimal number: digits only, no quotes, sign, point, exponent, underscore, hex or leading zero (``0`` itself is
     fine), in range, or the block is refused.  ``0.4``, ``-0.4``, ``nan``, ``5m``, ``1_000``, ``off``, an empty value,
-    a list and a quoted number are all refused, as the on-device parser refuses them (the digits as written are
-    checked in :func:`check_relay_actuator_numbers`, which :func:`parse_compose_yaml` runs on the file text).  A key
-    that is not there is the default.
+    a list and a quoted number are all refused, as the on-device parser refuses them for the forms the host tests list
+    (the digits as written are checked in :func:`check_relay_actuator_numbers`, which :func:`parse_compose_yaml` runs
+    on the file text).  The two differ for a quoted key (``"link_loss_off_s": "0"``) and a quoted value on the next
+    line of a flow map (Python refuses, the board reads the number), and for a quoted value of one of the three keys
+    outside the relay block or in a comment after an apostrophe (the board refuses, Python accepts).  A key that is
+    not there is the default.
   * ``active_high`` is a bool (default true); ``default`` (if given) names a declared state.
 
 A scene WITHOUT a ``relay_actuator:`` block yields ``comp.relay_actuator is None``
@@ -180,7 +183,8 @@ def check_relay_actuator_numbers(text: str) -> None:
     """Refuse a number of the `relay_actuator:` block that is not a plain whole decimal number, as written.
 
     YAML reads ``1_000`` as 1000, ``0x10`` as 16, ``+5`` as 5, ``010`` as 8 and ``-0`` as 0; the on-device parser reads
-    the digits as written and refuses all of those, and so does this.  Quoted numbers, fractions, ``nan``, words, an
+    the digits as written and refuses all of those, and so does this (for the forms the host tests list; see the module
+    docstring for the known differences).  Quoted numbers, fractions, ``nan``, words, an
     empty value and a list are refused by the dict check as well; this one looks at the text, which the dict has lost.
     Only the keys of :data:`NUMBER_LIMITS`; a key that is not there is the default.
     """

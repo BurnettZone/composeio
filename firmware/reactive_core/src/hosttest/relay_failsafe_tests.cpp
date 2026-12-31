@@ -664,8 +664,10 @@ static void test_config_lowering() {
 }
 
 /* The three numbers are each a whole decimal number in range, or the config is
- * refused: the same verdict as the Python parser (python/tests/render/
- * test_relay_actuator.py has the same list).  A missing key is the default. */
+ * refused: the same verdict as the Python parser for every input of this list
+ * (python/tests/render/test_relay_actuator.py has the same list), not for every
+ * possible input; the known differences are named in controller_config.cpp at
+ * relay_numbers_quoted.  A missing key is the default. */
 static void test_config_numbers_are_strict() {
     const char* base =
         "app:\n  id: x\n"

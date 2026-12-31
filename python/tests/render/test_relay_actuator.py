@@ -169,7 +169,9 @@ def test_failsafe_keys_are_checked(key, value):
 
 NUMBER_KEYS = {"link_loss_off_s": 86400, "retained_settle_ms": 60000, "dead_time_ms": 60000}
 
-# The same list as relay_failsafe_tests.cpp (test_config_numbers_are_strict): same inputs, same verdict.
+# The same list as relay_failsafe_tests.cpp (test_config_numbers_are_strict): the same verdict for these inputs,
+# not for every possible input (a quoted key, a quoted value on the next line of a flow map, a quoted value outside
+# the relay block or in a comment after an apostrophe differ; see controller_config.cpp, relay_numbers_quoted).
 REFUSED_NUMBERS = [
     "0.4", "-0.4", "nan", ".nan", "5m", "1_000", "off", "on", "true", "false", "null", "~",
     '"300"', "'300'", '""', "300.0", "3e2", "0x10", "0b1", "+5", "010", "00", "-0", "-1",

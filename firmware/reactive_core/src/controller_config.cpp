@@ -65,7 +65,9 @@ static bool parse_stored_speed(const YamlNode* block, const char* key,
  * range) = false: the config is refused, never read as 0 or as the default.  A
  * quoted number is refused by relay_numbers_quoted below (the parser does not tell
  * a quoted scalar from a plain one).  The Python parser (relay_actuator.py) gives
- * the same verdicts. */
+ * the same verdict for the forms the host tests list (test_config_numbers_are_strict
+ * and python/tests/render/test_relay_actuator.py), not for every possible input:
+ * the known differences are named at relay_numbers_quoted below. */
 static bool parse_whole_number(const YamlNode* block, const char* key, int hi,
                                int& out) {
     const YamlNode* n = block->get(key);
@@ -267,7 +269,14 @@ ControllerConfig controller_config_from_yaml(const YamlNode* root) {
  * yaml_min keeps no mark of a quote, and a quoted number is refused like any
  * other thing that is not a plain whole decimal number, so the text is read: one
  * line at a time, a comment (a `#` at the start or after a blank, outside
- * quotes) cut off, then each key as a whole word followed by `:` and a quote. */
+ * quotes) cut off, then each key as a whole word followed by `:` and a quote.
+ * The whole text is read, not only the relay block, and that is why this and the
+ * Python parser differ.  Known differences, not tested as equal: a quoted key
+ * (`"link_loss_off_s": "0"`, in a block or a flow map) and a quoted value on the
+ * next line of a flow map are not seen here, so the board reads the number (0 = the
+ * rule off) and Python refuses; one of the three keys with a quoted value outside the
+ * relay block, or in a comment after an apostrophe, is refused here (the board
+ * drives nothing) and Python accepts it. */
 static bool relay_numbers_quoted(const char* text, size_t len) {
     static const char* const kKeys[3] = {"link_loss_off_s", "retained_settle_ms",
                                          "dead_time_ms"};

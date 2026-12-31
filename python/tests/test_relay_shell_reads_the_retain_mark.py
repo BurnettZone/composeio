@@ -11,8 +11,13 @@ hold only what no host test can:
     restarts), the task calls link_check under the lock, link_up comes after the subscribes, link_seen only while
     connected, begin is called, every call into the actuator holds the lock, and a configuration that arrives after the
     broker closes the connection so that the next connect subscribes to its names.
-A reshaping of the code that keeps those does not turn them red.  They read the code with comments and the text of
-strings taken out.
+These tests pin the text of the wiring as it stands, with comments and the text of strings taken out.  A harmless edit
+(a renamed lock variable, added braces, a re-indent, a debug print) can turn them red, and they do not catch every wrong
+wiring.  Three classes they miss: a wrong number or time (the task looking once an hour, `tick` given a time that is
+ahead, `link_seen` stamped ahead); a right call in the wrong place or run too often (`link_up` on every pass, a pin
+driven closed at the start, the restart after a failed task skipped); a lock that is named but does not do its job (one
+that is never released, or that reports success when it was not taken).  What would catch them is a host build of the
+shell against a fake broker, clock and lock.
 """
 from __future__ import annotations
 
