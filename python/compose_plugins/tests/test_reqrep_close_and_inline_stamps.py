@@ -20,7 +20,7 @@ from compose_plugins.reqhost import RequestHost
 from compose_plugins.requests import to_ms, utc_now
 
 from reqrep_helpers import (LIVENESS_S, LONG, VERB, Bench, TOwner, bounded_by_control,
-                            dispatch_close_control, inside_hold)
+                            dispatch_round_trip, inside_hold)
 from wave2_helpers import wait_for
 
 
@@ -82,13 +82,15 @@ def test_close_on_the_dispatch_thread_ends_what_is_pending_and_queued_and_never_
     """With room in the queue, close() from a done-callback returns at once, its pending
     requests end timeout(taken) once each, the hand-offs queued behind end not-delivered, a request
     after it is not-delivered at once, and the dispatch thread ends with no table or stamp left.
-    "At once" is bounded by the control (close() on an idle host's dispatch thread) and the 1 s
-    these tests promise."""
-    control = dispatch_close_control()
+    "At once" for close() is bounded by the control (a round trip of the host's dispatch thread
+    with nothing queued, before any request: no close() in it) and the 1 s these tests promise;
+    for the request after it, by order: its future is resolved when request() returns. Once the
+    dispatch thread has ended, every request before close() has ended (by order)."""
     host = RequestHost(ComposeIOBus(bus_id="bus-main"), name="main")
     host.set_may_ask(2, lambda s, v, verified: True)
     owner = TOwner(mode="hang")
     host.register_owner(owner)
+    control = dispatch_round_trip(host)
     deadline = to_ms(utc_now() + timedelta(seconds=60))
     pend = [host.request("harness:a", VERB, {}, request_id=f"p{i}", deadline=deadline)
             for i in range(2)]
@@ -109,8 +111,12 @@ def test_close_on_the_dispatch_thread_ends_what_is_pending_and_queued_and_never_
     go.set()
     assert wait_for(lambda: "s" in took, LONG)
     assert wait_for(lambda: not host._thread.is_alive(), LIVENESS_S)
+    ended = [f.done() for f in pend + behind]                 # by order: the thread has ended
     after = host.request("harness:a", VERB, {}, request_id="after", deadline=deadline)
+    after_done = after.done()                                 # by order: request() has returned
     owner.release.set()
+    assert after_done, "a request after close() was not resolved when request() returned"
+    assert ended == [True] * 5, f"requests not ended when the dispatch thread had ended: {ended}"
     got = [(f.result(LIVENESS_S).outcome, f.result(LIVENESS_S).reason) for f in pend + behind]
     inside_hold(took["s"], 5.0, "close() on the dispatch thread")     # the 5 s join it must not wait for
     bounded_by_control(took["s"], control, 1.0, "close() on the dispatch thread")
@@ -172,8 +178,10 @@ def test_a_done_callback_that_close_runs_may_call_close_again():
     closer = threading.Thread(target=host.close, daemon=True)
     closer.start()
     closer.join(LIVENESS_S)
+    ended = [f.done() for f in futs]                   # by order: close() resolves its table
     owner.release.set()
     assert not closer.is_alive(), "close() hung in a done-callback that calls close()"
     assert calls == [1]
+    assert ended == [True] * 3, f"futures not ended when close() returned: {ended}"
     got = [(f.result(LIVENESS_S).outcome, f.result(LIVENESS_S).reason) for f in futs]
     assert got == [("timeout", "taken")] * 3, got

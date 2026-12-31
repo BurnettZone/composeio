@@ -44,7 +44,7 @@ from compose_plugins.reqhost import RequestHost
 from compose_plugins.requests import Asker, request_namespace
 
 from reqrep_helpers import (LIVENESS_S, LONG, VERB, Desk, TOwner, asked, bounded_by_control,
-                            control_s)
+                            dispatch_round_trip, thread_round_trip)
 from wave2_helpers import wait_for
 
 BOUND = 10.0    # disable() returns well within it, or the call it waited for never ended
@@ -509,8 +509,8 @@ def test_a_disabled_in_process_plug_in_that_kept_its_request_link_may_not_ask(tm
 def test_the_plug_in_lock():
     """The lock by itself: the dispatch thread is refused at once whenever another thread holds it,
     and takes it when it is free (re-entrant there too); any other thread waits as for a held
-    lock. "At once" is bounded by the control, the dispatch thread taking the FREE lock, and the
-    2 s this test promises."""
+    lock. "At once" is bounded by the control, a start and join of a thread that does nothing (no
+    lock take in it), and the 2 s this test promises."""
     dispatch: "list[threading.Thread]" = []
     lock = _DomainLock("p", lambda: threading.current_thread() in dispatch)
     assert lock.acquire() and lock.acquire()          # re-entrant
@@ -542,10 +542,9 @@ def test_the_plug_in_lock():
     assert other == {"got": False}, "another thread waits; it is not let in"
     lock.release()
     lock.release()
-    n = iter(range(3))
-    control = control_s(lambda: on_dispatch(f"free-{next(n)}"))
-    assert [outcome.get(f"free-{i}") for i in range(3)] == ["took it"] * 3, outcome
-    bounded_by_control(took, control, 2.0, "the refusal of the held lock")
+    on_dispatch("free")
+    assert outcome.get("free") == "took it", outcome
+    bounded_by_control(took, thread_round_trip(), 2.0, "the refusal of the held lock")
     assert lock.acquire(timeout=1)
     lock.release()
     with pytest.raises(RuntimeError):
@@ -609,8 +608,10 @@ def test_a_hook_that_disables_a_plug_in_whose_stop_waits_on_the_dispatch_thread(
     """The plug-in's lock is FREE: a ``may_ask`` hook on the dispatch thread
     calls ``disable`` for a plug-in whose own ``stop()`` waits for an outcome that only that
     thread can give (a request's ``result()`` or ``exception()`` with no timeout, or an ask of
-    its own ``Asker``). The wait is refused at once with ``DispatchThreadWaitRefused``, the stop
-    goes on, the disable returns and the host still decides requests."""
+    its own ``Asker``). The wait is refused at once with ``DispatchThreadWaitRefused`` (bounded by
+    the control, a round trip of the dispatch thread with nothing queued: no wait and no request
+    in it, and the 2 s this test promises), the stop goes on, the disable returns and the host
+    still decides requests."""
     desk = Desk(tmp_path, level="inprocess")
     stuck = False
     try:
@@ -620,11 +621,7 @@ def test_a_hook_that_disables_a_plug_in_whose_stop_waits_on_the_dispatch_thread(
         desk.allowed.add(("plugin:p", OTHER))
         inst = desk.pm.running("p").instance
         plain, in_stop = inst.stop, []
-        n = iter(range(3))
-        if waits == "asker":          # the control: the same wait off the dispatch thread, answered
-            control = control_s(lambda: inst.asker.ask(OTHER, {}, within_s=30))
-        else:
-            control = control_s(lambda: getattr(desk.request(f"c{next(n)}", OTHER), waits)())
+        control = dispatch_round_trip(desk.pm)
 
         def stop():
             started = time.monotonic()

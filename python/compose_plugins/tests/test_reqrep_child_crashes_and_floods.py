@@ -28,7 +28,7 @@ from compose_plugins.requests import json_size, request_namespace, utc_now, utc_
 from compose_plugins.runner import frame_from_message
 
 from reqrep_helpers import (LIVENESS_S, PLUGIN, SCALE, VERB, Desk, TOwner, bounded_by_control,
-                            control_s)
+                            link_round_trip)
 from wave2_helpers import wait_for
 
 import compose_plugins
@@ -64,8 +64,10 @@ def resolved_within(futures, limit):
 
 def ended_at_once(futures, start, control):
     """Every future is done (a liveness wait), and the time from ``start`` (the kill) to the last
-    of them is bounded by ``control`` (the child link's round trip, :func:`control_s`) and the
-    1 s these tests promise for "at once" (reqrep_helpers, class P)."""
+    of them is bounded by ``control`` (the child link's do round trip, :func:`link_round_trip`: an order
+    written to the child and its reply in the child's file; the host's read of the child's death
+    and the endings it makes are not in it) and the 1 s these tests promise for "at once"
+    (reqrep_helpers, class P)."""
     assert resolved_within(futures, LIVENESS_S)
     bounded_by_control(time.monotonic() - start, control, 1.0, "the endings after the kill")
 
@@ -84,7 +86,7 @@ def test_owner_crash_with_a_half_written_answer(desk, tmp_path):
                                         "payload": {"x": 1}})[:-20]     # no newline
     raw = tmp_path / "half.bin"
     raw.write_bytes(half)
-    control = control_s(lambda: desk.do("owner"))      # the link's round trip, nothing wrong
+    control = link_round_trip(desk, "owner")      # the link's do round trip: no death read in it
     desk.do("owner", raw=str(raw))
     pid = desk.pid("owner")
     start = time.monotonic()
@@ -129,7 +131,7 @@ def test_child_killed_with_lines_written_half_written_and_queued(desk):
     desk.pm.wall = desk.clock       # frozen: the endings below cannot come from a deadline
     desk.add("owner", {"answers": [VERB]}, mode="silent")
     desk.allowed.add(("harness:t", VERB))
-    control = control_s(lambda: desk.do("owner"))      # the link's round trip, before the hang
+    control = link_round_trip(desk, "owner")      # the link's do round trip, before the hang
     desk.hang("owner")
     small = [desk.request(f"s{i}") for i in range(3)]
     big = [desk.request(f"b{i}", payload={"blob": "x" * 65000}) for i in range(4)]

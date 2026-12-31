@@ -6,8 +6,10 @@ A test that sets a scene up by real time and then compares a reading with a marg
 (``t0 < d - timedelta(milliseconds=100)``, ``took < 1.0``) fails on a loaded machine for a reason
 that is not the property it tests. The classes (see ``reqrep_helpers``): A, judge by the order the
 test observed, ``Trials``; B, the host's clock is the test's (``host.wall``); C, a liveness limit
-of ``LIVENESS_S`` or more; P, promptness, ``bounded_by_control`` with a control measured in the
-same test (and ``inside_hold`` for "did not wait out the hold"); R, ``at_least`` and ``same_cost``.
+of ``LIVENESS_S`` or more; P, promptness, by order (``future.done()`` right after the call) or
+``bounded_by_control`` with a neutral control measured in the same test, one that does not call the
+operation timed (and ``inside_hold`` for "did not wait out the hold"); R, ``at_least`` and
+``same_cost``. The guard checks none of this: it names the shapes below.
 
 It parses every ``test_reqrep_*.py`` and ``reqrep_helpers.py``: every function and method, and the
 statements of the module and of class bodies outside them. It names, as file:line:
@@ -22,8 +24,9 @@ statements of the module and of class bodies outside them. It names, as file:lin
    ``x.attr = t``, a tuple or list literal): ``r["n"]`` is not a reading when only ``r["t"]`` was
    given one. Multiplying or dividing a reading by a number scales it (``* 1000`` is milliseconds,
    ``_ns`` nanoseconds), and the margin is judged in that unit. A margin is a number other than 0
-   below LIVENESS_S (in the reading's unit), a name bound in the file to such a number
-   (``CEILING = 1.0``), an expression of numbers and such names (``LIVENESS_S / 100``), a
+   below LIVENESS_S (in the reading's unit), a name bound to such a number by a plain assignment
+   among the module's own statements (``CEILING = 1.0``), an expression of numbers and such names
+   (``LIVENESS_S / 100``), a
    ``timedelta`` of constants totalling under LIVENESS_S seconds (``minutes=5`` is not; one with an
    argument that is not a constant is), or a name the guard cannot follow that is named like one
    (``limit``, ``timeout``, ``_s``...). A bare ``LONG``, ``BOUND`` or ``LIVENESS_S`` is a liveness
@@ -37,17 +40,31 @@ statements of the module and of class bodies outside them. It names, as file:lin
 
 The approved helpers, by file (``APPROVED``), are the only places either shape may stand.
 
-NOT SEEN (a shape here passes the guard; the tests were read for them instead):
+NOT SEEN (a shape here passes the guard; the tests were read for them instead; those marked
+[probe] were run through ``violations``, and pass):
 - a ``sleep`` that a later assertion relies on (the tests wait for the state, ``wait_for``);
 - a reading carried through a name bound by a ``for`` loop, a ``with``, a comprehension's own
   variable, a function's parameter, or an attribute of another object set in another function;
 - a reading made by a call the guard does not know (a test's fake ``Clock``, ``desk.pm.wall()``,
   ``timed_publish``'s stamps unless returned by a function of the same file);
+- a clock bound to a name without a call (``c = time.monotonic``) [probe], and an aliased
+  ``timedelta`` (``from datetime import timedelta as td``) [probe];
 - a margin passed into a helper (``inside_hold(took, 1.0)``, ``bounded_by_control(.., 0.01)``),
-  a margin built by a call (``float(s)``, ``min(a, 1.0)`` on the margin side), or a margin of a
-  name bound in another file;
-- a wait other than those in 2 (``queue.get(timeout=1)``, ``select``, ``sock.settimeout``), and a
-  wait in 2 whose outcome is asserted through another name or in another function.
+  a margin built by a call (``float('1')`` [probe], ``min(a, 1.0)`` on the margin side), or a
+  margin of a name bound in another file;
+- a margin of a name bound otherwise than by a plain module-level assignment: inside a function
+  (``ceiling = 1.0``), in a class body (``K.CEILING``), by an annotated assignment
+  (``CEILING: float = 1.0``) or a tuple assignment (``CEILING, X = 1.0, 2``) [probe, all four];
+- a wait other than those in 2 (``queue.get(timeout=1)``, ``select``, ``sock.settimeout``); a wait
+  in 2 whose outcome is asserted through another name or in another function; one in an ``if``
+  test (``if not ev.wait(0.5): raise ...``), in an annotated assignment (``ok: bool = ev.wait(0.5)``),
+  inside a boolean expression (``ok = f and ev.wait(0.5)``), and the join of an attribute
+  (``host.th.join(1)`` then ``assert not host.th.is_alive()``) [probe, all four].
+
+NAMED THOUGH NO LOAD CAN FAIL THEM [probe]: a short wait expected to time out
+(``with pytest.raises(TimeoutError): f.result(0.5)``), and a stored short wait asserted false
+(``ok = ev.wait(0.5)`` then ``assert not ok``). No test of the family holds either today; one that
+did would fail this guard for a wait that cannot break under load.
 """
 from __future__ import annotations
 

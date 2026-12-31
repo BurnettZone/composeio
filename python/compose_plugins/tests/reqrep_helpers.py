@@ -510,22 +510,29 @@ def within_s(limit: float, start: float) -> bool:
 #      it does not prove the ending was prompt. Promptness is class P.
 #   C  a liveness bound (``result(LIVENESS_S)``, ``join(LIVENESS_S)``): a limit that ends a hang,
 #      not a margin; any limit of LIVENESS_S or more.
-#   P  promptness ("at once", "does not wait"): a real-time bound made load-proof by a CONTROL
-#      measured in the same test (:func:`control_s`, :func:`bounded_by_control`). The figure
-#      allowed (1 s where a test says "at once") is the promise of THESE TESTS' text; no
-#      specification in the .lts corpus states it. :func:`inside_hold` only says "did not wait
-#      out the hold", and is never the only bound where a smaller one is promised.
+#   P  promptness ("at once", "does not wait"): where the ending is decided on the caller's
+#      thread, by order (``future.done()`` right after the call returns, no clock); else a
+#      real-time bound with a CONTROL measured in the same test (:func:`bounded_by_control`).
+#      The control NEVER calls the operation the test calls prompt: it is a neutral operation
+#      of the same machinery (:func:`dispatch_round_trip`, :func:`thread_round_trip`, a plain
+#      sleep's overshoot; for a child, the link's ``do`` round trip, :func:`link_round_trip`,
+#      where the operation timed is not that round trip), so a fault that slows that operation
+#      every time is not in the control. The figure allowed (1 s where a test says "at once") is the promise of THESE
+#      TESTS' text; no specification in the .lts corpus states it. :func:`inside_hold` only
+#      says "did not wait out the hold", and is never the only bound where a smaller one is
+#      promised.
 #   R  a ratio or a lower bound of timings (:func:`at_least`, :func:`same_cost`).
 # --------------------------------------------------------------------------- #
 LIVENESS_S = 30.0
 
 
 def control_s(path, runs: int = 3, setup=None) -> float:
-    """Class P. The CONTROL of a promptness bound: the best of ``runs`` timings, in seconds, of
-    ``path()`` (``path(setup())`` when ``setup`` is given: only ``path`` is timed), the same path
-    as the one the test times, taken in the same run with nothing held and nothing wrong. A busy
-    machine slows the control as it slows the path; the best of three keeps one stall of the
-    control from widening the bound."""
+    """Class P. The best of ``runs`` timings, in seconds, of ``path()`` (``path(setup())`` when
+    ``setup`` is given: only ``path`` is timed), taken in the same run. ``path`` is the CONTROL
+    of a promptness bound and must not call the operation the test bounds (see the block
+    above): a fault that slows that operation every time would slow the control as much, and
+    the bound would grow with it. The best of three keeps one stall of the control from
+    widening the bound."""
     best = None
     for _ in range(runs):
         args = () if setup is None else (setup(),)
@@ -536,19 +543,39 @@ def control_s(path, runs: int = 3, setup=None) -> float:
     return best
 
 
-def dispatch_close_control() -> float:
-    """The control of close() made on a host's own dispatch thread (class P): the same call, on the
-    dispatch thread of a host with an owner and nothing pending or queued, best of three."""
-    def setup():
-        host = RequestHost(ComposeIOBus(bus_id="bus-control"), name="control")
-        host.register_owner(TOwner())
-        return host
+def dispatch_round_trip(host) -> float:
+    """Class P, a NEUTRAL control: the best of three round trips of ``host``'s own dispatch
+    thread with nothing queued (``host._call(lambda: None)``, what :meth:`Bench.settle` and
+    :meth:`Desk.settle` run), on an open host. It makes no request and no close, resume,
+    refusal, lock take or wait, so a fault that slows one of those every time is not in it; it
+    is the two thread hand-overs of the machinery the timed call also goes through."""
+    return control_s(lambda: host._call(lambda: None))
 
-    def path(host):
-        done = threading.Event()
-        assert host._submit(lambda: (host.close(), done.set()))
-        assert done.wait(LIVENESS_S), "close() on an idle dispatch thread did not return"
-    return control_s(path, setup=setup)
+
+def link_round_trip(desk: "Desk", domain: str) -> float:
+    """Class P, the control of a CHILD path: the best of three ``do`` round trips of ``domain``'s
+    link (an order written to the child, and its ``done`` line read back from the child's file),
+    polled every 2 ms so that the poll does not stand in for the link (:meth:`Desk.do` polls every
+    50 ms). It holds no request, answer, ending, nor read of the child's exit or stuck end, so it
+    is neutral for a timed call that is one of those; the child's own scheduling is in it."""
+    def path():
+        tag = desk.do(domain, wait=False)
+        give_up = time.monotonic() + LONG
+        while ["done", tag] not in desk.lines(domain):
+            assert time.monotonic() < give_up, desk.lines(domain)
+            time.sleep(0.002)
+    return control_s(path)
+
+
+def thread_round_trip() -> float:
+    """Class P, a NEUTRAL control for a timed call that is a thread's start and join: the best of
+    three starts and joins of a thread that does nothing."""
+    def path():
+        thread = threading.Thread(target=lambda: None, daemon=True)
+        thread.start()
+        thread.join(LIVENESS_S)
+        assert not thread.is_alive(), "a thread that does nothing did not end"
+    return control_s(path)
 
 
 def inside_hold(took: float, hold_s: float, what: str = "the call") -> None:
@@ -561,12 +588,14 @@ def inside_hold(took: float, hold_s: float, what: str = "the call") -> None:
 
 def bounded_by_control(took: float, control: float, allowed: float, what: str = "the call",
                        factor: float = 5.0) -> None:
-    """Class P (and R). ``took`` is the time ``what`` took; ``control`` the time the same path took
-    in the same run with nothing held or wrong (:func:`control_s`, or a control the test measures
-    itself), in the same unit; ``allowed`` the figure the test promises (1 s for "at once": the
-    tests' own promise, see the block above). A busy machine slows both, so the bound is
-    ``allowed + factor * control``; a fault that adds more than ``allowed`` to the path, on a
-    machine where the control is small, is red."""
+    """Class P (and R). ``took`` is the time ``what`` took; ``control`` a neutral control of the
+    same run, in the same unit, that does not call the operation timed (see the block above);
+    ``allowed`` the figure the test promises (1 s for "at once": the tests' own promise). The
+    bound is ``allowed + factor * control``. A fault that adds more than that to the operation
+    and not to the control is red. Where the control is near 0 (an in-process round trip: 0.000
+    to 0.001 s measured on an idle Mac), the bound is ``allowed`` of wall clock on one reading,
+    and a stall of more than ``allowed`` that falls on the timed call and not on the best of
+    the control's three fails it."""
     limit = allowed + factor * control
     assert took <= limit, (f"{what} took {took:.3f}, over {allowed:g} + {factor:g} x its "
                            f"control {control:.3f} = {limit:.3f}")
@@ -622,6 +651,6 @@ def quiet_probes(run) -> None:
 
 __all__ = ["Bench", "Clock", "Collector", "DROP", "Desk", "LINK_BYTES", "LIVENESS_S", "LONG", "Raw",
            "SCALE", "T0", "TOwner", "Trials", "VERB", "asked", "at_least", "bounded_by_control",
-           "control_s", "dispatch_close_control", "gone", "inside_hold", "link_capacity",
+           "control_s", "dispatch_round_trip", "gone", "inside_hold", "link_capacity", "link_round_trip",
            "manifest", "package", "pinned_socketpair", "quick_start_bound", "quiet_probes",
-           "same_cost", "within_s"]
+           "same_cost", "thread_round_trip", "within_s"]

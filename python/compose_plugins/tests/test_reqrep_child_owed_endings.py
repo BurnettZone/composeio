@@ -14,7 +14,7 @@ import pytest
 
 import reqrep_helpers as rh
 from compose_plugins.requests import Owner, request_namespace
-from reqrep_helpers import LIVENESS_S, PLUGIN, VERB, Desk, TOwner, bounded_by_control, control_s
+from reqrep_helpers import LIVENESS_S, PLUGIN, VERB, Desk, TOwner, bounded_by_control, link_round_trip
 from test_reqrep_child_crashes_and_floods import FLOOD, frame, now_body
 from wave2_helpers import wait_for
 
@@ -128,7 +128,7 @@ def test_stuck_child_that_also_owns_a_verb_ends_its_requests_at_once(tmp_path, c
     d.allowed.add(("harness:t", VERB))
     futs = [d.request(f"o{i}") for i in range(3)]
     assert wait_for(lambda: d.lines("both", "handle"), LIVENESS_S)
-    control = control_s(lambda: d.do("both"))
+    control = link_round_trip(d, "both")    # the link's do round trip: no stuck end read in it
     proc = psutil.Process()
     rss0 = proc.memory_info().rss
     tpl = frame(request_namespace(VERB), now_body("QQIDQQ")).decode()

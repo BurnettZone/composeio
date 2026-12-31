@@ -23,7 +23,7 @@ from compose_plugins.reqhost import RequestHost
 from compose_plugins.requests import Owner, to_ms, utc_now
 from compose_plugins.runner import _Writer
 from reqrep_helpers import (LIVENESS_S, SCALE, Clock, TOwner, Trials, bounded_by_control,
-                            control_s, inside_hold)
+                            dispatch_round_trip, inside_hold)
 from wave2_helpers import wait_for
 
 VERB = "decision_file"
@@ -390,25 +390,16 @@ def test_no_request_is_dropped_before_its_deadline(errors):
     assert not errors.records, errors.texts()
 
 
-def _idle_host():
-    """A host whose owner has answered one request and runs nothing: what close() is timed on as
-    the control of the test below."""
-    host = host_of()
-    host.register_owner(LogOwner())
-    host.request("harness:a", VERB, {}, request_id="i", deadline=utc_now() + timedelta(seconds=30)
-                 ).result(LIVENESS_S)
-    return host
-
-
 def test_close_stops_the_worker_after_the_running_request(errors):
-    """close() returns at once while a request runs (bounded by the control, close() of a host
-    with nothing running, and the 1 s these tests promise); it does not wait out the 5 s join;
-    nothing runs after the running one, and every request ends timeout(taken)."""
-    control = control_s(lambda host: host.close(), setup=_idle_host)
+    """close() returns at once while a request runs (bounded by the control, a round trip of the
+    host's dispatch thread with nothing queued, and the 1 s these tests promise); it does not wait
+    out the 5 s join; nothing runs after the running one, and every request has ended
+    timeout(taken) when close() returns."""
     gate = threading.Event()
     host = host_of()
     owner = LogOwner(gate)
     host.register_owner(owner)
+    control = dispatch_round_trip(host)                    # no close() in it
     d = utc_now() + timedelta(seconds=30)
     futs = [host.request("harness:a", VERB, {"gate": i == 0}, request_id=f"c{i}", deadline=d)
             for i in range(5)]
@@ -418,11 +409,13 @@ def test_close_stops_the_worker_after_the_running_request(errors):
     t = time.monotonic()
     host.close()
     took = time.monotonic() - t
+    ended = [f.done() for f in futs]                       # by order: close() resolves its table
     outs = [f.result(LIVENESS_S) for f in futs]
     gate.set()
     owner._worker.join(LIVENESS_S)
     inside_hold(took, 5.0, "close()")          # it joins the dispatch thread for 5 s at most
     bounded_by_control(took, control, 1.0, "close() with a request running")
+    assert ended == [True] * 5, f"futures not ended when close() returned: {ended}"
     assert not owner._worker.is_alive()
     assert [r[0] for r in owner.ran] == ["c0"], owner.ran
     assert [(o.outcome, o.reason) for o in outs] == [("timeout", "taken")] * 5, outs

@@ -18,7 +18,7 @@ from compose_plugins.reqhost import RequestHost
 from compose_plugins.requests import to_ms, utc_now, utc_text
 
 from reqrep_helpers import (LIVENESS_S, LONG, VERB, Clock, TOwner, bounded_by_control,
-                            dispatch_close_control, inside_hold)
+                            dispatch_round_trip, inside_hold)
 from wave2_helpers import wait_for
 
 
@@ -50,6 +50,7 @@ class Rig:
         self.host.set_may_ask(3, self._hook3)
         self.owner = TOwner(mode="hang")
         self.host.register_owner(self.owner)
+        self.control = dispatch_round_trip(self.host)   # the control of close(): no close() in it
         self.futs, self.ends, self.took = {}, {}, []
         self.closed = threading.Event()
 
@@ -79,13 +80,14 @@ class Rig:
         assert self.closed.wait(LIVENESS_S), "close() on the dispatch thread never returned"
         assert wait_for(lambda: not self.host._thread.is_alive(), LIVENESS_S), "dispatch thread lives"
         inside_hold(self.took[0], 5.0, "close() on the dispatch thread")   # it never joins: 5 s is the join it avoids
-        bounded_by_control(self.took[0], dispatch_close_control(), 1.0, "close() on the dispatch thread")
+        bounded_by_control(self.took[0], self.control, 1.0, "close() on the dispatch thread")
         assert wait_for(lambda: all(f.done() for f in self.futs.values()), LIVENESS_S), \
             {k: f.done() for k, f in self.futs.items()}
         assert all(n == 1 for n in self.ends.values()) and len(self.ends) == len(self.futs), self.ends
         assert self.host._pending == {} and self.host._arrivals == {}
         if after:
             late = self.ask("after-close")
+            assert late.done(), "a request after close() was not resolved when request() returned"
             got = late.result(LIVENESS_S)
             assert (got.outcome, got.reason) == ("refusal", "not-delivered"), got
             assert self.host._arrivals == {}

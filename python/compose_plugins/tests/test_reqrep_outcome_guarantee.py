@@ -156,7 +156,9 @@ def test_duplicate_and_non_owner_answers():
 
 def test_request_after_close_still_resolves():
     """API-REQREP-LIBRARY `future`: PluginManager/RequestHost.request never raises and EVERY
-    outcome resolves the future. After close() a request must still get one ending."""
+    outcome resolves the future. After close() a request must still get one ending, and gets it
+    at once: by order, the future is resolved when request() returns (a closed host decides it on
+    the caller's thread)."""
     bus, host = _real_host()
     host.register_owner(SleepyOwner())
     f1 = host.request("harness:a", VERB, {}, request_id="before",
@@ -165,6 +167,7 @@ def test_request_after_close_still_resolves():
     host.close()
     f2 = host.request("harness:a", VERB, {}, request_id="after",
                       deadline=utc_now() + timedelta(seconds=30))
+    assert f2.done(), "a request after close() was not resolved when request() returned"
     try:
         out = f2.result(LIVENESS_S)
     except Exception as exc:              # concurrent.futures.TimeoutError

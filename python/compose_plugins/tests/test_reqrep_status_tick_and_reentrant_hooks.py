@@ -232,6 +232,7 @@ def test_a_request_id_already_pending_is_bad_request_before_may_ask_is_asked():
     b.allowed.clear()
     again = b.request("dup")
     b.settle()
+    assert again.done(), "the duplicate was not ended when the dispatch thread had decided it"
     got = (again.result(LIVENESS_S).outcome, again.result(LIVENESS_S).reason)
     owner.release.set()
     ended = first.result(LONG).outcome

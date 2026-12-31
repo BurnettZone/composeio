@@ -19,7 +19,7 @@ import pytest
 from compose_plugins import reqhost
 from compose_plugins.requests import FAILED_TEXT, Outcome, json_size, request_namespace, utc_text
 from reqrep_helpers import (LIVENESS_S, LONG, VERB, Collector, Desk, TOwner, asked, bounded_by_control,
-                            control_s)
+                            dispatch_round_trip, link_round_trip)
 from test_reqrep_core import SPEC_TEXTS
 from wave2_helpers import TestHost, wait_for
 
@@ -357,7 +357,7 @@ def check_owner_message_bounds(d: Desk) -> None:
     for rid in rids:
         say_request(d, "asker1", rid)
     assert wait_for(lambda: d.pm.owner_load(VERB)[0] == 7, LONG)
-    control = control_s(lambda: d.do("owner1"))      # the same link's round trip, nothing said
+    control = link_round_trip(d, "owner1")      # the link's do round trip: no owner message in it
     sent = [_owner_message("r-a", 256 * 1024), _owner_message("r-b", 256 * 1024 + 1),
             _owner_message("r-c", payload={"b": "x" * (65536 - 8)}),
             _owner_message("r-d", payload={"b": "x" * (65537 - 8)}),
@@ -404,7 +404,7 @@ def test_owner_failure_is_failed_taken_child(desk):
     d.add("raiser", {"answers": ["raises"]}, mode="raise", verb="raises")
     d.add("bigger", {"answers": ["too_big"]}, mode="big", verb="too_big")
     d.allowed.update({("harness:t", "raises"), ("harness:t", "too_big")})
-    control = control_s(lambda: d.do("raiser"))      # the link's round trip, nothing wrong
+    control = link_round_trip(d, "raiser")      # the link's do round trip: no request in it
     for verb in ("raises", "too_big"):
         start = time.monotonic()
         out = d.request("r-1", verb).result(LONG)
@@ -510,8 +510,7 @@ def test_one_dispatch_thread(desk, monkeypatch):
     d.allowed.update({("harness:t", v) for v in (VERB, "held", "raises", "downverb", "nobody")})
     held = [d.request(f"i-held-{n}", "held") for n in range(2)]      # its queue (of 2) is full
     d.settle()
-    n = iter(range(3))
-    control = control_s(lambda: d.request(f"i-control-{next(n)}", VERB).result(LONG))  # answered
+    control = dispatch_round_trip(d.pm)      # no request and no refusal in it
     timed = {}
     for rid, verb in (("i-down", "downverb"), ("i-busy", "held"), ("i-answer", VERB),
                       ("i-failed", "raises"), ("i-unknown", "nobody"), ("i-no", "secret")):
@@ -532,7 +531,8 @@ def test_one_dispatch_thread(desk, monkeypatch):
 
 def check_down_at_once(d: Desk) -> None:
     """refusal(down) at once: the host's clock is frozen, so no ending comes from a deadline, and
-    each is bounded by the control, the same request answered while the owner runs."""
+    each is bounded by the control, a round trip of the host's dispatch thread with nothing queued
+    (no request and no refusal in it), and the 1 s this test promises."""
     d.pm.wall = d.clock
     d.add("owner1", {"answers": [VERB]}, mode="answer", enable=False)
     d.allowed.add(("harness:t", VERB))
@@ -545,8 +545,7 @@ def check_down_at_once(d: Desk) -> None:
         took[rid] = time.monotonic() - start
     ask("installed")
     assert d.pm.enable("owner1", operator="op") == "running"
-    n = iter(range(3))
-    control = control_s(lambda: d.request(f"control-{next(n)}").result(LONG))
+    control = dispatch_round_trip(d.pm)
     d.pm.disable("owner1", operator="op")
     ask("stopped")
     d.pm.enable("owner1", operator="op")
@@ -556,7 +555,7 @@ def check_down_at_once(d: Desk) -> None:
     ask("failed")
     d.pm._set_status("owner1", "degraded(a test)")          # not running is down
     ask("degraded")
-    assert [x[1] for x in d.lines("owner1", "handle")] == [f"control-{i}" for i in range(3)]
+    assert not d.lines("owner1", "handle")
     for rid, t in took.items():
         bounded_by_control(t, control, 1.0, f"refusal(down) of the {rid} owner")
 
@@ -576,11 +575,12 @@ def test_scen_down_owner(desk):
 # --------------------------------------------------------------------------- #
 def stuck_owner(d: Desk, domain: str = "owner1", mode: str = "answer") -> float:
     """A frozen host clock and an owner child that hangs; the result is the control of the
-    child's link, its round trip before the hang (:func:`control_s`)."""
+    child's link, its do round trip before the hang (:func:`link_round_trip`): no ending and no read of
+    the owner's exit is in it."""
     d.pm.wall = d.clock
     d.add(domain, {"answers": [VERB]}, mode=mode)
     d.allowed.add(("harness:t", VERB))
-    control = control_s(lambda: d.do(domain))
+    control = link_round_trip(d, domain)
     d.hang(domain)
     return control
 
