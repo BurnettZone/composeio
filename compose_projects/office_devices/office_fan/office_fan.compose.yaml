@@ -42,6 +42,25 @@ relay_actuator:
   active_high: true                # relay energizes on GPIO HIGH
   dead_time_ms: 80                 # break-before-make dead-time (ms)
   default: "off"                   # asserted at boot (fan starts OFF)
+  # FAIL-SAFE (these are the values a block that names none of them gets).
+  # After this many seconds without a broker connection (counted from when the
+  # board notices the loss) every relay is open, and the link coming back does
+  # not close one (stored_speed_at_return below); 0 turns the rule off: no relay
+  # is opened for a lost link.
+  link_loss_off_s: 300
+  # What a speed the broker holds (a stored speed) does at the first connect after
+  # a start (power cut, restart, update).  open (the default) = it never closes a
+  # relay: every relay stays open until a NEW speed is set.  apply = it is applied.
+  stored_speed_at_start: open
+  # The same at every later connect (after a short loss and after the off).
+  # open (the default): a stored speed never closes a relay; the fan waits for a
+  # speed to be newly set.  apply: it is applied (office_hepa).
+  stored_speed_at_return: open
+  # A speed the broker hands over with its "retained" flag set is its stored
+  # copy, at any time, and never closes a relay. As a second lock, any speed
+  # that arrives within this many ms of a connect is held back too (0 = off).
+  # This applies only at a connect whose key above is open.
+  retained_settle_ms: 3000
   # ALL owned relay GPIOs — break de-energizes every one (incl. the spare).
   pins: [mcu.GPIO32, mcu.GPIO33, mcu.GPIO25, mcu.GPIO26]
   # enum value -> the SINGLE relay pin energized for that state.
