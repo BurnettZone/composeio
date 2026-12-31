@@ -21,13 +21,13 @@
 static const size_t CLIENT_ID_MAX_LEN = 31;
 
 /* Writes prefix + the 12 hex digits of `efuse_mac` into out[0..cap).
- * Returns true and ends the string.  Returns false, and leaves out as the
- * empty string (when cap > 0), when out is null, cap is 0, prefix is null, or
- * the id would be over CLIENT_ID_MAX_LEN or would not fit in cap with its end:
- * an id is never cut. */
+ * Returns true and ends the string.  Returns false when out is null, cap is 0,
+ * prefix is null, or the id would be over CLIENT_ID_MAX_LEN or would not fit
+ * in cap with its end: an id is never cut.  A refusal writes NOTHING: out is
+ * left exactly as it was, every byte, so a caller that passes a buffer holding
+ * a default keeps that default.  All checks come before the first write. */
 inline bool client_id_build(char* out, size_t cap, const char* prefix, uint64_t efuse_mac) {
     if (out == nullptr || cap == 0) return false;
-    out[0] = '\0';
     if (prefix == nullptr) return false;
     const size_t plen = strlen(prefix);
     const size_t total = plen + 12;

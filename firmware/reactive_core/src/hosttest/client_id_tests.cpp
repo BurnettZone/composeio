@@ -76,23 +76,52 @@ int client_id_tests(int* out_checks) {
     ICHECK(id_of("cio-react-", mA, 24) == "cio-react-00005e0053a1", "react fits the 24-byte moduleId");
     ICHECK(id_of("cio-fp-s3-", mA, 32) == "cio-fp-s3-00005e0053a1", "fits the 32-byte clientId");
 
-    /* 5. a buffer too small is refused, not cut; the output is then the empty string */
+    /* 5. a buffer too small is refused, not cut; the buffer is then left as it was */
     {
         char buf[22];
         memset(buf, 'X', sizeof buf);
         ICHECK(!client_id_build(buf, 21, "cio-ctrl-", efuse_of(mA)), "21 bytes: the id needs 21 and the end: refused");
-        ICHECK(buf[0] == '\0', "a refused id leaves the empty string, never a cut id");
+        ICHECK(memcmp(buf, "XXXXXXXXXXXXXXXXXXXXXX", 22) == 0, "a refused id leaves every byte as it was, never a cut id");
         ICHECK(client_id_build(buf, 22, "cio-ctrl-", efuse_of(mA)) && std::string(buf) == "cio-ctrl-00005e0053a1",
                "22 bytes: exactly enough");
         ICHECK(buf[21] == '\0', "the end of string is written");
-        ICHECK(!client_id_build(buf, 12, "cio-ctrl-", efuse_of(mA)) && buf[0] == '\0', "12 bytes: refused");
+        memset(buf, 'X', sizeof buf);
+        ICHECK(!client_id_build(buf, 12, "cio-ctrl-", efuse_of(mA)) && memcmp(buf, "XXXXXXXXXXXXXXXXXXXXXX", 22) == 0, "12 bytes: refused, buffer untouched");
         ICHECK(!client_id_build(buf, 0, "cio-ctrl-", efuse_of(mA)), "0 bytes: refused");
         char guard[24];
         memset(guard, 'G', sizeof guard);
         client_id_build(guard, 21, "cio-react-", efuse_of(mA));
         ICHECK(guard[21] == 'G' && guard[22] == 'G' && guard[23] == 'G', "no byte past cap is written");
         ICHECK(!client_id_build(nullptr, 24, "cio-ctrl-", efuse_of(mA)), "a null buffer is refused");
-        ICHECK(!client_id_build(buf, 22, nullptr, efuse_of(mA)) && buf[0] == '\0', "a null prefix is refused");
+        ICHECK(!client_id_build(buf, 22, nullptr, efuse_of(mA)), "a null prefix is refused");
+    }
+
+    /* 6. a refusal leaves the output buffer exactly as it was, every byte: the
+     * firmware passes moduleId (holding its default) and prints "keeping the
+     * default".  A 24-byte buffer, the tail filled with 'Z', holds each default. */
+    {
+        const char* defaults[2] = {"cio-ctrl-c3", "cio-reactive-c3"};
+        for (int d = 0; d < 2; ++d) {
+            char buf[24], ref[24];
+            memset(buf, 'Z', sizeof buf);
+            memcpy(buf, defaults[d], strlen(defaults[d]) + 1);
+            memcpy(ref, buf, sizeof buf);
+            /* prefix too long: 20 bytes + 12 = 32 > 31 */
+            ICHECK(!client_id_build(buf, sizeof buf, "123456789-123456789-", efuse_of(mA)), "too-long prefix is refused");
+            ICHECK(memcmp(buf, ref, sizeof buf) == 0, "too-long prefix: all 24 bytes unchanged");
+            /* buffer too small: cap 21 for a 21-byte id, and cap 1, and cap 0 */
+            ICHECK(!client_id_build(buf, 21, "cio-ctrl-", efuse_of(mA)), "cap 21 is refused");
+            ICHECK(memcmp(buf, ref, sizeof buf) == 0, "cap 21: all 24 bytes unchanged");
+            ICHECK(!client_id_build(buf, 1, "cio-ctrl-", efuse_of(mA)), "cap 1 is refused");
+            ICHECK(memcmp(buf, ref, sizeof buf) == 0, "cap 1: all 24 bytes unchanged");
+            ICHECK(!client_id_build(buf, 0, "cio-ctrl-", efuse_of(mA)), "cap 0 is refused");
+            ICHECK(memcmp(buf, ref, sizeof buf) == 0, "cap 0: all 24 bytes unchanged");
+            /* null prefix */
+            ICHECK(!client_id_build(buf, sizeof buf, nullptr, efuse_of(mA)), "null prefix is refused");
+            ICHECK(memcmp(buf, ref, sizeof buf) == 0, "null prefix: all 24 bytes unchanged");
+            /* the default is still the string the board would keep */
+            ICHECK(strcmp(buf, defaults[d]) == 0, "the default id is still there");
+        }
     }
 
     if (out_checks) *out_checks += ci_checks;
