@@ -8,6 +8,12 @@ Every tracked text file (`git ls-files`, from the repo root) is scanned for:
   C. an elided MAC tail: an ellipsis then three colon-separated octets (how docs quote
      the octets a device id is derived from). Only tails that begin "00:53:" pass.
 
+  D. a MAC (separated or bare, any case) behind a name prefix of the form [a-z0-9-]+-
+     such as `cio-ctrl-`, `cio-react-`, `cio-fp-s3-` (the MQTT client ids of the
+     controllers carry the whole MAC after the prefix). The prefix must contain a letter
+     g-z, so a UUID, a hash or a version string is not read as a prefix; the last group of
+     a UUID is never read as a MAC.
+
 Anything outside 00:00:5E:00:53:00/24 (RFC 7042 section 2.1.2, the documentation range)
 fails. Form A has no allowlist. Form B has a small reviewed allowlist of tokens that are
 NOT MACs (each one named with its reason, by a hash of the token so this file does
@@ -30,6 +36,14 @@ SEPARATED = re.compile(
     r"(?<![0-9A-Fa-f:-])[0-9A-Fa-f]{2}([:-])(?:[0-9A-Fa-f]{2}\1){4}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:-])")
 TAIL3 = re.compile(r"(?:\u2026|\.\.\.)\s?([0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2})(?![0-9A-Fa-f:])")
 BARE12 = re.compile(r"(?<![0-9A-Za-z.-])[0-9A-Fa-f]{12}(?![0-9A-Za-z-])")
+
+_MAC_SEP = r"[0-9A-Fa-f]{2}(?P<sep>[:-])(?:[0-9A-Fa-f]{2}(?P=sep)){4}[0-9A-Fa-f]{2}"
+_MAC_BARE = r"[0-9A-Fa-f]{12}"
+PREFIXED = re.compile(
+    r"(?<![A-Za-z0-9_.:-])(?P<pre>[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*-)"
+    r"(?P<mac>" + _MAC_SEP + r"|" + _MAC_BARE + r")(?![0-9A-Za-z:-])")
+# made-up test uuids use letters beyond f (gggggggg-6666-...), so the head takes [0-9a-z]
+UUID_HEAD = re.compile(r"[0-9a-z]{8}-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}-$", re.I)
 
 # Form B tokens that are reviewed NOT to be MACs: (path, sha256(lowercase token)[:16]) -> reason.
 ALLOWED_BARE12 = {
@@ -72,24 +86,51 @@ def _text_files():
         yield name, data.decode("utf-8", "replace")
 
 
+def prefixed_macs(line):
+    """Form D: (column, token) of each MAC behind a name prefix in one line."""
+    found = []
+    for m in PREFIXED.finditer(line):
+        pre, mac = m.group("pre"), m.group("mac")
+        if not re.search(r"[g-zG-Z]", pre):
+            continue
+        if re.fullmatch(_MAC_BARE, mac) and UUID_HEAD.search(pre):
+            continue
+        found.append((m.start("mac") + 1, mac))
+    return found
+
+
+def _bare_hits(name, ln, line):
+    """Forms B and D for one line: a prefixed MAC, then a bare 12-hex token."""
+    hits = []
+    for col, tok in prefixed_macs(line):
+        if not (DOC_RANGE.match(tok) or (name, _h(tok)) in ALLOWED_BARE12):
+            hits.append(f"{name}:{ln}:{col}: MAC behind a prefix")
+    for m in BARE12.finditer(line):
+        tok = m.group(0)
+        if not (DOC_RANGE.match(tok) or (name, _h(tok)) in ALLOWED_BARE12):
+            hits.append(f"{name}:{ln}:{m.start() + 1}: bare 12-hex token")
+    return hits
+
+
+def scan_text(name, text):
+    hits = []
+    for ln, line in enumerate(text.splitlines(), 1):
+        for m in SEPARATED.finditer(line):
+            if not DOC_RANGE.match(m.group(0)):
+                hits.append(f"{name}:{ln}:{m.start() + 1}: separated MAC")
+        for m in TAIL3.finditer(line):
+            if not m.group(1).lower().startswith("00:53:"):
+                hits.append(f"{name}:{ln}:{m.start() + 1}: elided MAC tail")
+        if name not in ALLOWED_BARE12_FILES:
+            hits += _bare_hits(name, ln, line)
+    return hits
+
+
 def find_macs():
     hits, scanned = [], 0
     for name, text in _text_files():
         scanned += 1
-        for ln, line in enumerate(text.splitlines(), 1):
-            for m in SEPARATED.finditer(line):
-                if not DOC_RANGE.match(m.group(0)):
-                    hits.append(f"{name}:{ln}:{m.start() + 1}: separated MAC")
-            for m in TAIL3.finditer(line):
-                if not m.group(1).lower().startswith("00:53:"):
-                    hits.append(f"{name}:{ln}:{m.start() + 1}: elided MAC tail")
-            if name in ALLOWED_BARE12_FILES:
-                continue
-            for m in BARE12.finditer(line):
-                tok = m.group(0)
-                if DOC_RANGE.match(tok) or (name, _h(tok)) in ALLOWED_BARE12:
-                    continue
-                hits.append(f"{name}:{ln}:{m.start() + 1}: bare 12-hex token")
+        hits += scan_text(name, text)
     return hits, scanned
 
 
@@ -126,3 +167,56 @@ def test_the_scanner_can_fail():
     assert all(DOC_RANGE.match(m.group(0)) for m in SEPARATED.finditer(ok))
     assert all(DOC_RANGE.match(t) for t in BARE12.findall(ok))
     assert not BARE12.findall("e1a82ba7-0c99-4f14-a7c9-4e7c40b1d0fc")   # a uuid tail is not a MAC
+
+
+def _parts():
+    """Made-up, real-shaped MACs built from parts, so this file holds none."""
+    octets = ["1c", "2b", "3a", "4d", "5e", "6f"]
+    return octets, "".join(octets), ":".join(octets), "-".join(octets)
+
+
+def test_a_mac_behind_a_prefix_turns_the_scan_red(tmp_path):
+    octets, bare, colon, dash = _parts()
+    prefixes = ["cio-ctrl-", "cio-react-", "cio-fp-s3-", "zz-quux-", "dev-", "X9-node-"]
+    forms = [bare, bare.upper(), colon, colon.upper(), dash, dash.upper()]
+    for pre in prefixes:
+        for f in forms:
+            line = f"id {pre}{f} end"
+            assert scan_text("t.txt", line), f"not caught: prefix {pre!r} form {len(f)}"
+            assert prefixed_macs(line), f"form D missed: prefix {pre!r} form {len(f)}"
+    # a planted temp file, through the same scan the repository test uses
+    planted = tmp_path / "planted.txt"
+    planted.write_text("client cio-ctrl-" + bare + "\n")
+    assert scan_text("planted.txt", planted.read_text())
+
+
+def test_documentation_macs_behind_a_prefix_stay_green():
+    doc = ["00", "00", "5E", "00", "53", "07"]
+    for pre in ["cio-ctrl-", "cio-react-", "cio-fp-s3-", "zz-quux-"]:
+        for f in ["".join(doc), "".join(doc).lower(), ":".join(doc), "-".join(doc).lower()]:
+            assert not scan_text("t.txt", f"{pre}{f}"), (pre, f)
+
+
+def test_hex_lookalikes_behind_a_hyphen_stay_green():
+    uuid = "e1a82ba7-0c99-4f14-a7c9-4e7c40b1d0fc"
+    controls = [
+        "commit " + "9fceb02d0ae598e95dc970b74767f19372d61af8",
+        "uuid " + uuid,
+        "id-" + uuid,
+        "session-" + uuid.upper(),
+        "x-" + "gggggggg-6666-6666-6666-" + "ab" * 6 + ".jsonl",
+        "sha256 " + "a" * 64,
+        "sha256-" + "ab12" * 16,
+        "sha256:" + "ab12" * 16,
+        "bad-face-cafe-feed-dead-beef",
+        "decade-facade-deface",
+        "v1.2.3-rc1 release-2026-12-30",
+        "firmware-1.2.3-build45",
+        "cio-ctrl-db1c",
+        "cio-ctrl-db1c3a",
+        "cio-ctrl-" + "ab" * 7,
+        "cio-ctrl-c3 cio-reactive-c3",
+    ]
+    for c in controls:
+        assert not scan_text("t.txt", c), c
+        assert not prefixed_macs(c), c
