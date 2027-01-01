@@ -2,14 +2,14 @@
 scope: "ComposeIO's spec checklist: the standing rules a ComposeIO spec change must satisfy, starting with spec 95's rule that a host-side change cites the contract version it implements, then the candidate rules the 2026-11-26 audit of spec 95 derived from the extension points that spec creates."
 audience: "composeux-architect (creates and owns this checklist, ratifies each proposed rule); composeio-expert and gnomon-architect (apply it to host-side changes); the spec-auditor (the list of product checklists, where this checklist is registered by the approver of development procedures)."
 boundary: "IN: one rule per node, each a single checkable sentence with its verify-machine. OUT: the contents of any rule's subject (spec 95 owns them); Gnomon's own checklist, which is not edited here; registering this checklist in the spec-audit procedure, which is not done by this file."
-not-this: "Not all ratified. As of 2026-12-28 (recounted from the `status` line of each node), of the 37 rule nodes (counted by script on 2026-12-28) (CXC-SCL-* with a rule, excluding the placement note CXC-SCL-PLACEMENT): 2 are decided (CXC-SCL-HOST-CITES-VERSION and CXC-SCL-DELIVERY-SEMANTICS-PRIOR-ART), 12 are ratified by composeux-architect (CXC-SCL-VOCAB-COPIES-PINNED, CXC-SCL-VOCAB-CLASSES, CXC-SCL-SPLIT-KEEPS-ORIGINALS, CXC-SCL-EDGES-WITH-MULTIPLICITY, CXC-SCL-ID-COLLISION-ACROSS-ROOTS, CXC-SCL-COMMIT-CLAIMS-TRUE, CXC-SCL-SELF-SAFE-PROCESS-PATTERNS, CXC-SCL-PUSHED-RANGE-SECRET-GATE, CXC-SCL-RELEASE-GATE-STOP-ON-QUEUE-EVIDENCE, CXC-SCL-COMPOSEBUS-GNOMON-REQUIRED-CONSUMER, and on 2026-12-02 the two CXC-SCL-NEUTRALITY-* rules) and 23 are still proposed (the CXC-SCL-* rules of sections 3 up to CXC-SCL-COMPOSEBUS-PIN-MATCHES-TREE, CXC-SCL-COMMAND-NAMESPACE-DECLARED and CXC-SCL-DELIVERY-PRIOR-ART-USE, none of them yet ratified). Not a claim that any rule has been applied or run: every verify-machine is a check to write, not a result, and each ratified rule still carries evidence: EMPTY."
+not-this: "Not all ratified. As of 2026-12-31 (recounted from the `status` line of each node), of the 38 rule nodes (counted by script on 2026-12-31) (CXC-SCL-* with a rule, excluding the placement note CXC-SCL-PLACEMENT): 3 are decided (CXC-SCL-HOST-CITES-VERSION, CXC-SCL-DELIVERY-SEMANTICS-PRIOR-ART and CXC-SCL-TIER-MATRIX), 12 are ratified by composeux-architect (CXC-SCL-VOCAB-COPIES-PINNED, CXC-SCL-VOCAB-CLASSES, CXC-SCL-SPLIT-KEEPS-ORIGINALS, CXC-SCL-EDGES-WITH-MULTIPLICITY, CXC-SCL-ID-COLLISION-ACROSS-ROOTS, CXC-SCL-COMMIT-CLAIMS-TRUE, CXC-SCL-SELF-SAFE-PROCESS-PATTERNS, CXC-SCL-PUSHED-RANGE-SECRET-GATE, CXC-SCL-RELEASE-GATE-STOP-ON-QUEUE-EVIDENCE, CXC-SCL-COMPOSEBUS-GNOMON-REQUIRED-CONSUMER, and on 2026-12-02 the two CXC-SCL-NEUTRALITY-* rules) and 23 are still proposed (the CXC-SCL-* rules of sections 3 up to CXC-SCL-COMPOSEBUS-PIN-MATCHES-TREE, CXC-SCL-COMMAND-NAMESPACE-DECLARED and CXC-SCL-DELIVERY-PRIOR-ART-USE, none of them yet ratified). Not a claim that any rule has been applied or run: every verify-machine is a check to write, not a result, and each ratified rule still carries evidence: EMPTY."
 depends-on: [95-plugin-contract.lts]
 domain: plt.cux
 confidentiality: public
 artifact-readiness: design-review
 status: draft
 created: 2026-11-26
-updated: 2026-12-28
+updated: 2026-12-31
 ---
 # ComposeIO Spec Checklist — standing rules for ComposeIO spec changes [SPEC:CXC-SPEC-CHECKLIST]
 
@@ -467,6 +467,46 @@ updated: 2026-12-28
 - see-also: [CXC-SCL-DELIVERY-SEMANTICS-PRIOR-ART]
 - part-of: [SPEC:CXC-SPEC-CHECKLIST]
 
+## The tier list of the ComposeIO fleet [CXC-SCL-TIERS]
+
+- x-list-rule: This node is the one place the tiers are listed. A spec or a rule cites this node and never copies the list; a new tier is added here.
+- x-tier-t0: T0 floor MCU (CH32V003 class, below the engine's RAM; relayed by a host, or first-class on CAN)
+- x-tier-t1: T1 ESP32 headless peer (layers 1-2: platform edge, bus core)
+- x-tier-t2: T2 ESP32 reactive peer (layers 1-3: plus the reactive engine)
+- x-tier-t3: T3 ESP32 screen peer (layers 1-4: plus the Canvas backend and panel drivers)
+- x-tier-t4: T4 Python edge peer (a Pi, a Minnow board)
+- x-tier-t5: T5 Python server or desktop (ComposeServer and its services, the console, the state-profile engine host)
+- x-tier-t6: T6 browser client (spec 109's browser client; pages served by ComposeServer)
+- x-tier-t7: T7 agent peer (an Intelligence through the agent door)
+- x-scenario-tier-added: when a tier is added to this node, then [CXC-SCL-TIER-MATRIX] requires a row for it without any change to that rule's text.
+- x-evidence: EMPTY
+- source: the project owner's decision on the layered ESP32 library (one library in four layers, a board selecting the layers it needs; recorded outside this repository) and the fleet.
+- provenance: architect-synthesis: the tier list is composeux-architect's; node text composed by factlattice-editor from the architect's narrative of 2026-12-31
+- part-of: [SPEC:CXC-SPEC-CHECKLIST]
+
+## Rule: A spec that adds or changes a feature, capability or function carries one tier matrix [CXC-SCL-TIER-MATRIX]
+
+- rule: Every ComposeIO spec that adds or changes a feature, capability or function carries ONE tier-matrix node, with a row for EVERY tier listed at CXC-SCL-TIERS, each saying how the capability is modelled and represented on that tier. A tier where it does not apply has a row saying so AND WHY. An empty row, or a missing tier, fails the check. The end-of-design-session audit walks the matrix.
+- x-column-1-where: WHERE it lives on the tier: absent (with the reason), compiled vocabulary, boot-loaded data, run-time-loaded data, or code.
+- x-column-2-change: HOW A CHANGE ARRIVES: reflash, a bus_storage push and reboot, a hot reload on the change notice, a restart, or a deploy.
+- x-column-3-vocabulary: the VOCABULARY that expresses it (which grammar keys, which API).
+- x-column-4-limits: the tier's LIMITS that bite (RAM, frame size, no retained values, link loss).
+- x-column-5-visibility: how it is SEEN: announced on the bus, explained by _why, or not visible.
+- x-column-6-test: the TEST that proves the row, or EMPTY.
+- x-absent-row: [A] a row whose tier does not apply states absent and the reason in column 1; columns 2 to 6 are not required of it.
+- x-question-existing-reads: The check also asks, per tier: does the capability stomp on what the tier already reads (for an ESP32, its boot YAML)?
+- x-question-feed-back: The check also asks, per tier: should a mechanism the tier already has be fed back into the shared vocabulary?
+- verify-machine: a reviewer, and the end-of-design-session audit, find one tier-matrix node in the spec, compare its rows with the tiers listed at CXC-SCL-TIERS, and fail the spec on a missing node, a missing tier, an empty row or an absent row with no reason; the two questions are answered.
+- x-scenario-missing-tier-row: when a spec's tier matrix has no row for one listed tier, then the check fails.
+- x-scenario-absent-with-reason: when a tier's row says absent and gives the reason, and every other listed tier has a filled row, then the check passes.
+- x-scenario-negative-control: when every row of a matrix says N/A and no row gives a reason, then the check fails.
+- status: decided
+- status-detail: decided: the project owner's instruction of 2026-12-31 (decided that the cross-check exists and belongs on the end-of-design-session checklist); the wording of the rule is composeux-architect's
+- x-evidence: EMPTY (no audit has walked a tier matrix yet)
+- source: the project owner's instruction of 2026-12-31 (a decision matrix in every end-of-design-session check: how a new feature, capability or function is represented on each tier; recorded outside this repository).
+- provenance: david-ruling: the project owner's instruction of 2026-12-31; rule wording, columns and the absent-row reading are composeux-architect's and factlattice-editor's [A]
+- part-of: [SPEC:CXC-SPEC-CHECKLIST]
+
 ## Relationships
 
 ### Semantic
@@ -535,8 +575,15 @@ updated: 2026-12-28
 - [SPEC:CXC-SPEC-CHECKLIST] CONTAINS [CXC-SCL-DELIVERY-SEMANTICS-PRIOR-ART]
 - [CXC-SCL-DELIVERY-PRIOR-ART-USE] PART_OF [SPEC:CXC-SPEC-CHECKLIST]
 - [SPEC:CXC-SPEC-CHECKLIST] CONTAINS [CXC-SCL-DELIVERY-PRIOR-ART-USE]
+- [CXC-SCL-TIERS] PART_OF [SPEC:CXC-SPEC-CHECKLIST]
+- [SPEC:CXC-SPEC-CHECKLIST] CONTAINS [CXC-SCL-TIERS]
+- [CXC-SCL-TIER-MATRIX] PART_OF [SPEC:CXC-SPEC-CHECKLIST]
+- [SPEC:CXC-SPEC-CHECKLIST] CONTAINS [CXC-SCL-TIER-MATRIX]
+- [CXC-SCL-TIER-MATRIX] DEPENDS_ON [CXC-SCL-TIERS]
 
 ---
+
+**Version**: 0.7 — 2026-12-31, one rule decided (CXC-SCL-TIER-MATRIX, the project owner's instruction of 2026-12-31) with the tier list as its own node (CXC-SCL-TIERS, not a rule node); the rule counts were recounted by script over the status lines on 2026-12-31: 38 rule nodes, 3 decided, 12 ratified, 23 proposed.
 
 **Version**: 0.6 — 2026-12-28, one rule decided (CXC-SCL-DELIVERY-SEMANTICS-PRIOR-ART), the project owner's instruction of 2026-12-28, and one rule proposed (CXC-SCL-DELIVERY-PRIOR-ART-USE) for how that node is written, sourced, compared and cited; the rule counts were recounted by script over the status lines on 2026-12-28: 37 rule nodes, 2 decided, 12 ratified, 23 proposed.
 
@@ -546,4 +593,4 @@ updated: 2026-12-28
 **Version**: 0.3 — 2026-12-02, two rules proposed (CXC-SCL-NEUTRALITY-OFF-UNLESS-ASKED, CXC-SCL-NEUTRALITY-OPT-IN-STAYS-HONEST) by defect-investigator from the g14 neutrality-gate investigation; awaiting ratification by composeux-architect. 
 **Version**: 0.2 — 2026-11-27, nine rules added (composed by factlattice-editor from composeux-architect's narrative of the 2026-11-27 specs move) and ratified by composeux-architect the same day; evidence EMPTY for each until a tool enforces it: vocabulary copies pinned, vocabulary classes, split keeps originals, edges with multiplicity, id collision across roots, commit claims true, self-safe process patterns, pushed range as the secret gate, release gate stops on queue evidence.
 **Version**: 0.1 — 2026-11-26, created by factlattice-editor at the composeux-architect's request, because spec 95's `CXC-PC-STANDING-HOST-CITES-VERSION` says the architect creates ComposeIO's spec checklist before the build.
-**Status**: Draft. As of 2026-12-28: 2 rules decided (CXC-SCL-HOST-CITES-VERSION and CXC-SCL-DELIVERY-SEMANTICS-PRIOR-ART, the latter the project owner's instruction of 2026-12-28), 12 rules ratified (the nine added in version 0.2, CXC-SCL-VOCAB-COPIES-PINNED through CXC-SCL-RELEASE-GATE-STOP-ON-QUEUE-EVIDENCE, CXC-SCL-COMPOSEBUS-GNOMON-REQUIRED-CONSUMER, and the two CXC-SCL-NEUTRALITY-* rules, ratified 2026-12-02) and 23 rules proposed until composeux-architect ratifies them (the other CXC-SCL-* rules, including CXC-SCL-DELIVERY-PRIOR-ART-USE). Registering this checklist in the spec-audit procedure is NOT done by this file.
+**Status**: Draft. As of 2026-12-31: 3 rules decided (CXC-SCL-HOST-CITES-VERSION, CXC-SCL-DELIVERY-SEMANTICS-PRIOR-ART and CXC-SCL-TIER-MATRIX, the last two the project owner's instructions of 2026-12-28 and 2026-12-31), 12 rules ratified (the nine added in version 0.2, CXC-SCL-VOCAB-COPIES-PINNED through CXC-SCL-RELEASE-GATE-STOP-ON-QUEUE-EVIDENCE, CXC-SCL-COMPOSEBUS-GNOMON-REQUIRED-CONSUMER, and the two CXC-SCL-NEUTRALITY-* rules, ratified 2026-12-02) and 23 rules proposed until composeux-architect ratifies them (the other CXC-SCL-* rules, including CXC-SCL-DELIVERY-PRIOR-ART-USE). Registering this checklist in the spec-audit procedure is NOT done by this file.
