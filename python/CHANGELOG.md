@@ -75,7 +75,7 @@
   `composebus==0.1.6`.
 - composeio and compose-plugins pin `composebus==0.1.8` (was 0.1.7), the in-tree kernel's version, which every in-tree
   dependent pins (`python/tests/test_composebus_pin_matches_tree.py`); compose-plugins' request and reply needs its
-  `declare_command(..., keeps_value=False)`. composebus 0.1.8 is not released yet. On a name declared so, each send
+  `declare_command(..., keeps_value=False)`. composebus 0.1.8 is released with compose-plugins 0.7.0 (tags `composebus-v0.1.8` and `plugin-contract-v0.7`). On a name declared so, each send
   of a critical write, retries included, reaches an exact subscriber as a new value, so an exact subscriber that
   actuates acts once per send or retry: a name that drives an actuator should not be declared `keeps_value=False`.
   On the receiver, over the MQTT transport, "once per send or retry" holds on a broker that offers subscription

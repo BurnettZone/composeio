@@ -1,8 +1,8 @@
 # composebus changelog
 
-## 0.1.8 (not yet released)
+## 0.1.8 (2027-01-01)
 
-A command whose namespace holds no value after a publish, for compose-plugins' request and reply (contract 0.7).
+Three changes: a command can be declared to keep no value after a publish (compose-plugins' request and reply, contract 0.7, needs it); `composebus.rules`, the state-profile rule library (optional extra `composebus[rules]`); and a connector attached after an exact subscription is now told that name.
 compose-plugins and composeio pin `composebus==0.1.8`.
 
 **Added.**

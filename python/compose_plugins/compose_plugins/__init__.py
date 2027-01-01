@@ -19,7 +19,7 @@ contract 0.3 adds ``OperatorDeclined``, ``PolicyRefused`` and ``WarningAckRefuse
 ``configure`` raises for a config that the plug-in's schema refuses.
 """
 
-__version__ = "0.6.1"
+__version__ = "0.7.0"
 
 from .consent import eula_text_shown  # noqa: E402
 from .errors import (  # noqa: E402

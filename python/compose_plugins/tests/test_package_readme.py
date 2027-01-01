@@ -21,9 +21,9 @@ def test_the_readme_is_the_page_of_the_package():
 
 
 def test_the_readme_names_the_contract_of_this_version():
-    assert compose_plugins.__version__.startswith("0.6.")
-    assert re.search(r"\bContract v?0\.6\b", README), "the contract of 0.6 isn't named"
-    assert not re.search(r"implementing the Shared Plug-in Contract v0\.5\b", README)
+    assert compose_plugins.__version__.startswith("0.7.")
+    assert re.search(r"\bContract v?0\.7\b", README), "the contract of 0.7 isn't named"
+    assert not re.search(r"implementing the Shared Plug-in Contract v0\.6\b", README)
 
 
 def test_the_readme_names_the_dependency_that_is_declared():
