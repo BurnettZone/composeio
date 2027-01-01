@@ -1,5 +1,7 @@
 """[CXC-CBK-PKG-CLOSURE-RULE] — nothing in composebus imports outside composebus,
-the standard library and pydantic, at ANY depth (lazy imports count).
+the standard library and pydantic, at ANY depth (lazy imports count). One exception,
+by name: the lazy ``yaml`` import of ``rules/_yaml.py``, the optional extra
+composebus[rules].
 
 AST walk over every .py file of the package as found on the import path (the
 installed copy in a consumer venv, the source tree in the monorepo). Collects every
@@ -16,6 +18,8 @@ import pathlib
 import sys
 
 ALLOWED_ROOTS = frozenset(sys.stdlib_module_names) | {"composebus", "pydantic"}
+# the one outside import allowed: (file, imported name), and only nested in a function (the extra composebus[rules])
+EXTRA_IMPORT = ("composebus/rules/_yaml.py", "yaml")
 
 
 def _package_dir() -> pathlib.Path:
@@ -47,7 +51,7 @@ def scan(pkg_dir: pathlib.Path | None = None):
                     root, ok = "composebus(relative)", True
                 else:
                     root = name.split(".")[0]
-                    ok = root in ALLOWED_ROOTS
+                    ok = root in ALLOWED_ROOTS or ((rel, name) == EXTRA_IMPORT and where == "nested")
                 rec = (rel, node.lineno, where, ("." * level) + name, root, ok)
                 imports.append(rec)
                 if not ok:
@@ -60,6 +64,8 @@ def test_closure_has_no_violations():
     assert files, "scanned ZERO files — the instrument is blind, not the package clean"
     assert imports, "found ZERO imports — the instrument is blind"
     assert violations == [], violations
+    extra = [r for r in imports if r[4] == EXTRA_IMPORT[1]]
+    assert len(extra) == 1, extra
 
 
 def main() -> int:

@@ -4,7 +4,8 @@ A small message bus for Python programs. One part of a program publishes a value
 every part that subscribed to the name is called when the value changes. No part has to know another. The same bus can link
 programs, on one computer or on several.
 
-It needs Python 3.10 or newer and one other package, pydantic.
+It needs Python 3.10 or newer and one other package, pydantic. One part is optional: reading a state profile from YAML
+(`composebus.rules`, `Profile.from_yaml`) needs PyYAML, installed by `pip install "composebus[rules]"`.
 
     pip install composebus
 
