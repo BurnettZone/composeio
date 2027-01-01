@@ -1815,6 +1815,12 @@ static void case_the_buttons_erase_cut_after_each_key() {
 // in an error line.  What the board runs in that start (the compiled address) is the same either way.
 static void press_build(int rec, int n, bool other) { erase_build(rec, n, other); }
 static std::string press_view() { return k_view(next_boot()); }
+static std::string tier_keys(char t) {   // every key of one tier with its value, in key order
+    std::string all = nvs_sim_dump(TIER_NS), out, pre = std::string("bus.") + t + ".";
+    size_t i = 0;
+    while (i < all.size()) { size_t j = all.find(';', i); if (j == std::string::npos) j = all.size(); if (all.compare(i, pre.size(), pre) == 0) out += all.substr(i, j - i + 1); i = j + 1; }
+    return out;
+}
 static void case_the_buttons_erase_fails() {
     printf("-- the button's erase fails (no cut): the next start is whole, and the board does not say 'cleared' when it did not\n");
     g_k.clear(); g_k_lines.clear(); g_k_printed = 0; g_k_runs = 0;
@@ -1846,6 +1852,7 @@ static void case_the_buttons_erase_fails() {
                             else if (fi < 9) nvs_sim_fail_rw_open_at(fi - 7);
                             else nvs_sim_fail_commit_at(fi - 9);
                             nvs_sim_hatch_hold(hold ? 600 : 200);
+                            std::string gl_before = tier_keys('g');
                             int errs0 = g_host_log_error_count, fails0 = store_failures(), opens0 = nvs_sim_failed_opens();
                             bus_binding_reset(); bus_binding_set_reboot(reboot_rec); bus_binding_boot_init(ID, 120); bus_binding_control_init(ID, publish_rec);
                             bool faulted = store_failures() > fails0 || nvs_sim_failed_opens() > opens0;
@@ -1860,6 +1867,8 @@ static void case_the_buttons_erase_fails() {
                             g_k_runs++;
                             kcheck(next == v0 || next == v1 || (hold && next == v2), "the next start after a press whose flash step failed: the tier whole, the next tier, or the compiled address; never a part missing");
                             kcheck(ran.find("|mqtt://192.0.2.10:1883|") != std::string::npos, "the start of the press itself is on the compiled address, failed or not");
+                            bool first_failed = fi < 7 ? k <= 13 : (fi == 7 || fi == 9);   // the failing step is inside the per-device tier's erase
+                            if (hold && first_failed) kcheck(tier_keys('g') == gl_before, "the long press takes the global tier only when the per-device erase worked: after a failed first erase the global tier is untouched");
                             kcheck(said_cleared == !faulted, "the board says the tier was cleared only when every erase of the press worked");
                             kcheck(faulted ? errs >= 1 : errs == 0, "a press whose flash step failed says so in an error line (and one that worked does not)");
                         }
