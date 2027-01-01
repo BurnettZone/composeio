@@ -223,22 +223,7 @@ updated: 2026-08-25
 | `read_mode` | enum: `retained` \| `query`, required when `direction` includes `read`, and MUST be `query` when `direction` is `command` | `retained` = return the namespace's current value directly (no round-trip, [CXC-MCP-INVOKE-READ]'s direct path); `query` = issue a [SPEC:CXC-BUS-QUERY] round-trip and return its result — the ONLY legal value for `command` (`retained` is invalid for `command` and MUST be rejected at declaration time) |
 | `idempotent` | `bool`, default `false` | whether re-invoking with identical args is safe to retry; informational to the client, not enforced by the router |
 
-- command-direction: (MUST, testable) `direction: command` declares a MUTATING request whose SINGLE
-  CORRELATED reply carries the authoritative outcome — realized over the [SPEC:CXC-BUS-QUERY] round-trip
-  idiom exactly ([CXC-BUS-QUERY-ORDERING]'s subscribe-before-publish rule, [CXC-BUS-QUERY-IDIOM]'s correlate-
-  by-`request_id`), so ONE client invocation both MUTATES bus state and RETURNS the authoritative result in
-  the same call. This is DISTINCT from `read-write`, which composes an UNCORRELATED publish-then-separate-
-  read (fire-and-forget write, then a separate read) and therefore CANNOT carry a single authoritative
-  correlated outcome — a `command` tool is never a relabel of convenience for `read-write`, it is a different
-  invocation shape. `direction: command` MUST set `read_mode: query`; a declaration pairing `command` with
-  `read_mode: retained` (or omitting `read_mode`) MUST be rejected at declaration/load time, never silently
-  coerced. G1-CONSISTENT: the connector still only FORWARDS the command request and DECODES the correlated
-  reply per [CXC-MCP-INVOKE-READ]'s query path — the MUTATION and the response happen in the plugin's own
-  handler, never in this router ([CXC-CBK-CONNECTOR-NEVER-TRANSFORMS]).
-  A policy/audit/read-only-tenant gate keyed on `direction` MUST classify `command` as a WRITE (`is_write=true`)
-  — this is the entire point of the distinction: it closes the hole where a mutating tool mislabeled `read` or
-  `read-write` slips past such a gate as non-mutating. Two tools relabel to `command` when their Wave-2b legs
-  reconcile: `document_store.store` and `fingerprint_template_store.delete`.
+- command-direction: (MUST, testable) `direction: command` declares a MUTATING request whose SINGLE CORRELATED reply carries the authoritative outcome — realized over the [SPEC:CXC-BUS-QUERY] round-trip idiom exactly ([CXC-BUS-QUERY-ORDERING]'s subscribe-before-publish rule, [CXC-BUS-QUERY-IDIOM]'s correlate-by-`request_id`), so ONE client invocation both MUTATES bus state and RETURNS the authoritative result in the same call. This is DISTINCT from `read-write`, which composes an UNCORRELATED publish-then-separate-read (fire-and-forget write, then a separate read) and therefore CANNOT carry a single authoritative correlated outcome — a `command` tool is never a relabel of convenience for `read-write`, it is a different invocation shape. `direction: command` MUST set `read_mode: query`; a declaration pairing `command` with `read_mode: retained` (or omitting `read_mode`) MUST be rejected at declaration/load time, never silently coerced. G1-CONSISTENT: the connector still only FORWARDS the command request and DECODES the correlated reply per [CXC-MCP-INVOKE-READ]'s query path — the MUTATION and the response happen in the plugin's own handler, never in this router ([CXC-CBK-CONNECTOR-NEVER-TRANSFORMS]). A policy/audit/read-only-tenant gate keyed on `direction` MUST classify `command` as a WRITE (`is_write=true`) — this is the entire point of the distinction: it closes the hole where a mutating tool mislabeled `read` or `read-write` slips past such a gate as non-mutating. `fingerprint_template_store.delete_fingerprint_template_by_id` is `command`. The other tool once named here, `document_store.store`, left the tree with the storage consolidation.
 - verify-machine-command: a tool declared `direction: command` produces, for ONE client invocation, exactly
   one subscribe-before-publish/correlate-by-`request_id` round-trip per [CXC-BUS-QUERY-IDIOM] whose single
   reply both confirms the mutation occurred and carries its authoritative result value — never two separate
@@ -289,6 +274,8 @@ updated: 2026-08-25
 - part-of: [SPEC:CXC-MCP]
 - see-also: [CXC-CS-PLUGIN-CONTRACT], [CXC-CS-DYNAMIC-SURFACE], [CXC-CS-REQUIRES-FLOOR], [DX-NARROW-WAIST], [MODEL-ID], [CXC-MCP-INVOKE-WRITE], [CXC-MCP-INVOKE-READ], [CXC-BUS-QUERY-IDIOM]
 - naming-for-intelligence: (MUST, david-ruling) a tool's NAME, its parameter names, and its description are named for an INTELLIGENCE consumer: they MUST make the tool's purpose UNAMBIGUOUS to an agent reading the umbrella's tool list, favoring self-describing verbosity over human-API terseness — a longer fully-self-describing name is BETTER, not worse, because the consumer is a Claude instance reading the tool list as its UI, not a human developer with docs and habits. Prefer `enroll_fingerprint_template_for_identity` (+ a description naming what it does and what it publishes) over a bare `enroll`. David 2026-08-25: "all API surfaces need to be named such that their purpose is clear to an Intelligence, even if much longer than a normal human-oriented API surface would be." Full record: the rule that MCP surfaces are named for an Intelligence. The diamond's static leg enforces this on every per-service plugin adaptation.
+- read-changes-nothing: (MUST, testable) a `read` tool changes nothing: no stored file, no state a later answer depends on, no command to a device, and no publish other than its query and the responder's correlated reply. A tool that changes something and answers over a correlated query is `command`; one that only publishes is `write`. `idempotent: true` does not make a tool a `read`. `read` says nothing about sensitivity: a `read` may return private data (a biometric template), so a grant of `read` tools is not a grant of harmless tools.
+- direction-checked: (MUST, testable) the test suite finds every declared tool, both in the source and on the loaded plug-in classes, and calls every `read` tool against seeded state. The suite fails if a call changes anything named in `read-changes-nothing`, if a `read` tool has no probe, or if the two lists of tools differ. It carries a planted destructive `read` that it must report. A declaration that fails is refused at the merge gate; the router cannot judge a tool's body at load time.
 
 ---
 
