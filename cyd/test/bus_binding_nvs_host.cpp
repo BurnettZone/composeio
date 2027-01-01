@@ -15,6 +15,7 @@
 //   .pio/build/native_bus_binding_nvs/program cases        the checks that are not generated
 //   .pio/build/native_bus_binding_nvs/program orders       the orders of up to four events
 //   .pio/build/native_bus_binding_nvs/program gaps N       the gap runs from start N (0 to 7)
+//   .pio/build/native_bus_binding_nvs/program keep N       a command that stops half way keeps the old binding (branch 0 to 2)
 // Each must print "0 failed" and exit 0.  In a build with address or undefined-behaviour checks the stack-depth check skips
 // itself and says so (its frames are larger there).
 #include <cstdio>
@@ -23,6 +24,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -176,7 +178,11 @@ static void expect_not_stored(const char* what, unsigned want_source_after) {
     check(said("not stored"), "the answer says it was not stored");
     check(!said("trial"), "the answer does not say trial");
     check(!said("cached"), "the answer does not say cached");
-    check(!nvs_sim_has(TIER_NS, "bus.d.state") || want_source_after != 1, "no state key is left for the tier");
+    // (was: no state key is left.  A command that stops keeps the old binding and does not erase: what a stop leaves is `state`
+    // Reverting at most, which reads as the binding before, here none; the restart below is the check that the tier reads as before)
+    uint32_t st_left = 0;
+    // (was: absent or Reverting; a failed commit puts `state` back to Empty over a tier that read as none)
+    check(!nvs_sim_get_num(TIER_NS, "bus.d.state", &st_left) || st_left == 0 || st_left == 3 || want_source_after != 1, "the tier holds no record, or one that reads as the binding before (state absent, Empty or reverting)");
     unsigned src; bool trial;
     restart_and_report(&src, &trial);
     check(src == want_source_after && !trial, "after a restart the board is on the address it had");
@@ -218,13 +224,13 @@ static void case_each_write_fails() {
     }
 }
 static void case_power_cut() {
-    printf("-- the power goes while a stored binding is being changed\n");
+    printf("-- the power goes while a stored binding is being changed (the old binding stays whole)\n");
     fresh(0);
     confirm_alpha();
     int before = nvs_sim_stats().sets;
     command(NS_DEV, LINE_BETA);
     int total = nvs_sim_stats().sets - before;
-    check(total == 10, "setup: changing alpha to beta writes the ten keys that differ (four of prev, four of cur, seq, state)");
+    check(total == 11, "setup: changing alpha to beta writes the eleven keys that differ (four of prev, state reverting, seq, four of cur, state)");
     for (int n = 0; n < total; n++) {
         fresh(0);
         confirm_alpha();
@@ -233,40 +239,28 @@ static void case_power_cut() {
         unsigned src; bool trial;
         restart_and_report(&src, &trial);
         char what[100];
-        snprintf(what, sizeof(what), "cut after %d writes: the tier reads as no record, not as a mix", n);
-        check(src == 1 && !trial, what);
+        snprintf(what, sizeof(what), "cut after %d writes: the tier still reads as alpha, confirmed, whole", n);
+        check(src == 2 && !trial && strcmp(bus_binding_active_mqtt(), A_MQTT) == 0 && strcmp(bus_binding_active_name(), "alpha") == 0, what);
     }
 }
 static void case_erase_fails() {
-    printf("-- the old state key cannot be erased\n");
-    fresh(0);
-    confirm_alpha();
-    NvsSimStats before = nvs_sim_stats();
-    nvs_sim_fail_erase(true);
-    command(NS_DEV, LINE_BETA);
-    check(nvs_sim_stats().sets == before.sets, "no key was written after the failed erase");
-    check(g_reboots == 0, "no restart");
-    check(said("not stored"), "the answer says it was not stored");
-    nvs_sim_fail_erase(false);
-    unsigned src; bool trial;
-    restart_and_report(&src, &trial);
-    check(src == 2 && !trial && strcmp(bus_binding_active_mqtt(), "mqtt://192.0.2.20:1883") == 0,
-          "nothing was written: alpha is still the confirmed binding");
-}
-static void case_erase_fails_once() {
-    printf("-- the first erase fails once, a second would work: a record nothing was written to is not dropped\n");
-    fresh(0);
-    confirm_alpha();
-    NvsSimStats before = nvs_sim_stats();
-    nvs_sim_fail_one_erase();
-    command(NS_DEV, LINE_BETA);
-    check(nvs_sim_stats().sets == before.sets, "no key was written after the failed erase");
-    check(nvs_sim_stats().erases == before.erases, "no second erase was tried: nothing had been written");
-    check(nvs_sim_has(TIER_NS, "bus.d.state"), "the state key of the stored binding is still there");
-    check(g_reboots == 0 && said("not stored"), "no restart, answered not stored");
-    unsigned src; bool trial;
-    restart_and_report(&src, &trial);
-    check(src == 2 && !trial && strcmp(bus_binding_active_mqtt(), A_MQTT) == 0, "alpha is still the confirmed binding");
+    printf("-- erases fail: a command erases nothing, so it is stored as if they worked\n");
+    // (was: the old state key cannot be erased, so nothing is written and the command is not stored.  The command no longer erases
+    // anything; a store whose erases fail stores it, and no erase is asked.)
+    for (int once = 0; once < 2; once++) {
+        fresh(0);
+        confirm_alpha();
+        NvsSimStats before = nvs_sim_stats();
+        if (once) nvs_sim_fail_one_erase(); else nvs_sim_fail_erase(true);
+        command(NS_DEV, LINE_BETA);
+        check(nvs_sim_stats().erases == before.erases && nvs_sim_stats().failed_erases == before.failed_erases, "no erase was asked");
+        check(nvs_sim_stats().sets > before.sets, "the keys were written");
+        check(g_reboots == 1 && said("trial"), "the trial is stored and the board restarts onto it");
+        nvs_sim_clear_faults();
+        unsigned src; bool trial;
+        restart_and_report(&src, &trial);
+        check(src == 2 && trial && strcmp(bus_binding_active_mqtt(), B_MQTT) == 0, "the next start is the trial of beta");
+    }
 }
 static void case_commit_fails() {
     printf("-- the commit fails\n");
@@ -287,10 +281,10 @@ static void case_change_fails_midway() {
     check(said("not stored"), "the answer says it was not stored");
     unsigned src; bool trial;
     restart_and_report(&src, &trial);
-    // A half-written record must not be read as a binding.  What the board falls back to is the compiled address.
+    // (was: the half-written tier read as no record and the board was on the compiled address.  Now the old binding stays whole.)
     check(!(src == 2 && trial), "no trial with holes in it is read after the restart");
-    check(src == 1, "the half-written tier reads as no record: the board is on the compiled address");
-    check(strcmp(bus_binding_active_mqtt(), "mqtt://192.0.2.10:1883") == 0, "the broker address is the compiled one, not a mix");
+    check(src == 2 && !trial, "the half-written tier reads as the binding it held: alpha, confirmed");
+    check(strcmp(bus_binding_active_mqtt(), A_MQTT) == 0 && strcmp(bus_binding_active_name(), "alpha") == 0, "the broker address is alpha's, not a mix");
 }
 
 static void case_cache_branch() {
@@ -980,8 +974,9 @@ static void case_command_after_a_half_revert() {
 
 // --- a command that gets in while a stored revert answers or restarts, and whose store the restart cuts -----------------------
 // The revert is stored and the board is about to restart (50 ms on a board).  A command that is taken in that stretch starts
-// to store, and the restart can land inside its store: the tier has no `state` key (or holds the command's whole trial), and the
-// board, which said "reverted from beta", boots the compiled address or the command's trial, not the binding before.  The generated
+// to store, and the restart can land inside its store: a command cut before its last write leaves the tier reading as before (the
+// binding before), one cut at its commit holds the command's whole trial, and the board, which said "reverted from beta", would then
+// boot the command's trial, not the binding before.  The generated
 // gap runs let a second event run to its end, so they could not see it; the restart cuts it here, after each of its writes and at
 // its commit.  The flag covers the revert's answer and restart: the command is answered `busy`, writes nothing, and the next boot
 // is the binding before.
@@ -1119,7 +1114,7 @@ static void case_a_stated_limit_global_command_after_a_stopped_first_revert() {
               "the global store failing: the compiled address; stored: the global trial whole");
     }
     check(stopped_ok > 0, "the failed global store was reached");
-    // over a confirmed global binding the same failure drops it too (the existing cost of a failed change)
+    // over a confirmed global binding the same failure leaves it whole (it used to drop it: the old cost of a failed change)
     fresh(0);
     command(NS_ALL, LINE_GAMMA);
     boot();
@@ -1136,7 +1131,7 @@ static void case_a_stated_limit_global_command_after_a_stopped_first_revert() {
     command(NS_ALL, LINE_DELTA);
     nvs_sim_clear_faults();
     nb = next_boot();
-    check(said("not stored") && nb.src == 1 && !nb.trial, "over a confirmed global binding, a failed global store leaves the compiled address");
+    check(said("not stored") && nb.src == 3 && !nb.trial && nb.name == "gamma", "over a confirmed global binding, a failed global store leaves that binding whole");
     // the control: while the trial is whole, the same command is only cached, with no restart
     fresh(0);
     command(NS_DEV, LINE_ALPHA);
@@ -1283,8 +1278,8 @@ static void case_empty_record_from_an_older_version() {
 // restart landing after each of its writes (and at its commit), the case a second event that runs to its end cannot show:
 //   c  a whole command on the per-device tier   d  a whole command on the global tier   (gamma, delta)
 //   p  a partial command on the per-device tier  q  a partial command on the global tier
-// A command that is taken there starts to store, and the restart of the revert cuts it: the tier has no `state` key and the
-// board, which said "reverted", boots the compiled address.  The flag that covers every writer is therefore kept over the
+// A command that is taken there starts to store, and the restart of the revert cuts it: the cut leaves the tier as it was, or, at the
+// commit, the command's whole trial, and the board, which said "reverted", boots that trial.  The flag that covers every writer is therefore kept over the
 // revert's answer and restart, and the command is answered `busy`.
 // ---------------------------------------------------------------------------------------------------------------------
 static const char* COMPILED_TUPLE = "compiled|mqtt://192.0.2.10:1883|http://192.0.2.10:8420|http://192.0.2.10:8420";
@@ -1331,6 +1326,569 @@ static std::string boot_view() {
     return std::to_string(src) + ":" + tup(bus_binding_active_name(), bus_binding_active_mqtt(), bus_binding_active_store(), d);
 }
 
+// ===== A command that stops half way keeps the old binding  [CXC-REPOINT-COMMAND-KEEPS-OLD-BINDING] ===========================
+// Starts: no record; Empty with the keys of an old binding and counters behind it; confirmed without and with a previous
+// binding; confirmed with three reverts to gamma behind it (the latch); a revert that stopped at its k-th write, over a
+// confirmed alpha, with and without the latch, and of a first-ever trial.  Branches: 0 per-device tier (armed), 1 global tier
+// while the per-device tier is Empty (armed), 2 global tier while the per-device tier holds a binding (cached).  Commands:
+// whole and partial.  Faults: every write failing, or the power cut, in turn; the commit failing; the power cut at the commit.
+// After each: the next start (read by the code itself) is what it was before, the tier reads as before, the latch is the same,
+// `seq` never went back; then the same command again, cut at each write; then once more with no fault: it arms a trial of the
+// new binding (or caches it), and a trial that fails goes back to the old binding.
+// ---------------------------------------------------------------------------------------------------------------------------
+static std::map<std::string, std::pair<int, int>> g_k;   // check text -> (runs, failed)
+static std::string g_kctx;
+static std::vector<std::string> g_k_lines;   // the first failures (printed after the run: the stand-in logs are silenced during it)
+static int g_k_printed = 0, g_k_runs = 0;
+static void kcheck(bool ok, const char* what) {
+    auto& e = g_k[what];
+    e.first++;
+    if (!ok) { e.second++; if (g_k_printed++ < 12) g_k_lines.push_back(std::string("  KEEP FAIL: ") + what + " | " + g_kctx); }
+}
+static NextBoot now_boot() {   // what the board runs now, without a restart
+    NextBoot b;
+    b.src = bus_binding_active_source(); b.trial = bus_binding_active_is_trial();
+    b.mqtt = bus_binding_active_mqtt(); b.store = bus_binding_active_store(); b.name = bus_binding_active_name();
+    b.timer = nvs_sim_timer_armed(); b.delay = nvs_sim_timer_delay_us();
+    return b;
+}
+static std::string k_view(const NextBoot& b) {
+    return std::to_string(b.src) + (b.trial ? "T|" : "C|") + b.name + "|" + b.mqtt + "|" + b.store + (b.timer ? "|timer" : "|-");
+}
+// what the tier reads as after a command that stopped over it: the same, except that a stored Trial (one the board does not run: the
+// other tier won at the boot) reads as the binding before that trial, confirmed, because a tier cannot be read as a trial and as a
+// previous binding at once, and the previous-binding keys must hold a confirmed binding
+static std::string tier_str_after_a_stop(char t) {
+    TSnap s = read_tier(t);
+    if (s.state == 2 || s.state == 3) { s.name = s.pname; s.mqtt = s.pmqtt; s.store = s.pstore; s.docs = s.pdocs; s.state = 1; }
+    bool empty = s.name.empty() && s.mqtt.empty() && s.store.empty();
+    if (s.state <= 0 || empty) return "-";
+    return tup_of(s) + "/" + std::to_string(s.state);
+}
+static std::string tier_str(char t) {
+    std::string tu; int st;
+    return tier_record(t, &tu, &st) ? tu + "/" + std::to_string(st) : std::string("-");
+}
+static std::string latch_of(char t) {   // reverts/deny/tfp/why as the code reads them (a key that is not there reads as zero)
+    std::string s;
+    static const char* f[3] = {"reverts", "deny", "tfp"};
+    for (int i = 0; i < 3; i++) { uint32_t v; v = 0; nvs_sim_get_num(TIER_NS, tkey(t, f[i]).c_str(), &v); s += std::to_string(v) + "/"; }
+    return s + tstr(t, "why");
+}
+static uint32_t seq_of(char t) { uint32_t v = 0; nvs_sim_get_num(TIER_NS, tkey(t, "seq").c_str(), &v); return v; }
+struct KSnap { std::string view, tier, latch; uint32_t seq = 0; };
+static KSnap ksnap(char t, bool norm = false) {
+    KSnap s;
+    s.view = k_view(next_boot());
+    s.tier = norm ? tier_str_after_a_stop(t) : tier_str(t); s.latch = latch_of(t); s.seq = seq_of(t);
+    return s;
+}
+static const char* K_LINES[2] = {LINE_BETA, LINE_PARTIAL};
+// 0: built; 1: this start is not a start of a command (the stored trial is open: the command is refused); 2: no such start
+static int keep_build(int branch, int kind, int k) {
+    const char* ns = branch == 0 ? NS_DEV : NS_ALL;
+    char t = branch == 0 ? 'd' : 'g';
+    if (kind == 0) fresh(0);
+    else if (kind == 1) { first_trial(t, LINE_ALPHA); timer_fire(); boot(); }
+    else if (kind == 2) { fresh(0); confirm_alpha(ns); }
+    else if (kind == 3) { fresh(0); confirm_alpha(ns); command(ns, LINE_GAMMA); boot(); bus_binding_note_store_vacuous("bus"); echo(); }
+    else if (kind == 8) {   // the global tier holds a Trial (of beta, over a confirmed alpha) that the board does not run: the per-device tier won
+        if (branch != 2) return 2;
+        fresh(0); confirm_alpha(NS_ALL); command(NS_ALL, LINE_BETA); boot(); bus_binding_note_store_vacuous("bus");
+        command(NS_DEV, LINE_DELTA); boot(); bus_binding_note_store_vacuous("bus"); echo();
+    }
+    else if (kind == 4) {
+        fresh(0); confirm_alpha(ns);
+        for (int i = 0; i < 3; i++) { command(ns, LINE_GAMMA); boot(); timer_fire(); boot(); }
+    } else {
+        if (kind == 7) { fresh(0); command(ns, LINE_BETA); boot(); bus_binding_note_store_vacuous("bus"); clear_answers(); }
+        else setup_trial(kind == 6, ns);
+        nvs_sim_fail_one_set(k);
+        int f0 = nvs_sim_stats().failed_sets;
+        timer_fire();
+        nvs_sim_clear_faults();
+        if (nvs_sim_stats().failed_sets == f0) return 2;   // the revert had fewer writes than k
+        boot();
+        uint32_t st = 0;
+        nvs_sim_get_num(TIER_NS, tkey(t, "state").c_str(), &st);
+        if (st == 2) return 1;
+    }
+    if (branch == 2 && kind != 8) { command(NS_DEV, LINE_DELTA); boot(); bus_binding_note_store_vacuous("bus"); echo(); }
+    clear_answers();
+    return 0;
+}
+static int said_seq() {
+    std::string a = last_answer();
+    size_t p = a.find("(seq ");
+    return p == std::string::npos ? -1 : atoi(a.c_str() + p + 5);
+}
+static void keep_cell(int branch, int kind, int k) {
+    const char* ns = branch == 0 ? NS_DEV : NS_ALL;
+    char t = branch == 0 ? 'd' : 'g';
+    bool armed = branch != 2;
+    for (int cmd = 0; cmd < 2; cmd++) {
+        const char* line = K_LINES[cmd];
+        g_kctx = "branch " + std::to_string(branch) + " start " + std::to_string(kind) + "." + std::to_string(k) + " command " + (cmd ? "partial" : "whole");
+        // the command with no fault: what it stores, and the binding before it
+        if (keep_build(branch, kind, k) != 0) return;
+        KSnap s0 = ksnap(t, kind == 8);
+        clear_answers();
+        command(ns, line);
+        bool did = said("trial (seq") || said("cached");
+        kcheck(did, "setup: the command is taken (a trial, or cached)");
+        if (!did) continue;
+        std::string newt = tier_str(t);
+        auto after_stop = [&](const KSnap& s, const char* tag) {
+            g_k_runs++;
+            kcheck(g_reboots == 0 || tag[0] == 'r', "a stopped command asks for no restart");
+            KSnap a = ksnap(t, kind == 8);
+            kcheck(a.view == s.view, "the next start is what it was before the command");
+            kcheck(a.tier == s.tier, "the tier reads as the binding it held before the command (a Trial the board does not run: as the binding before that trial)");
+            kcheck(a.latch == s.latch, "the latch (reverts, deny, tfp, why) is as before");
+            kcheck(a.seq >= s.seq, "seq has not gone back");
+        };
+        for (int fk = 1; fk <= 3; fk++) {   // 1: a write fails and so does every one after it; 2: a power cut; 3: a write fails ONCE, the next ones work
+            for (int n = 0; n < 40; n++) {
+                g_kctx = "branch " + std::to_string(branch) + " start " + std::to_string(kind) + "." + std::to_string(k) + " command " + (cmd ? "partial" : "whole") + (fk == 1 ? " fail@" : fk == 2 ? " cut@" : " fail-once@") + std::to_string(n);
+                keep_build(branch, kind, k);
+                KSnap s = ksnap(t, kind == 8);
+                uint32_t sv0 = 0; bool had_state = nvs_sim_get_num(TIER_NS, tkey(t, "state").c_str(), &sv0);   // a tier with no `state` key has no record: no seq is carried
+                clear_answers();
+                int f0 = store_failures();
+                if (fk == 1) nvs_sim_fail_after_sets(n); else if (fk == 2) nvs_sim_cut_after_sets(n); else nvs_sim_fail_one_set(n);
+                command(ns, line);
+                nvs_sim_clear_faults();
+                if (store_failures() == f0) { kcheck(n > 0, "setup: the command has more than one write"); break; }
+                kcheck(said("not stored"), "a stopped command answers: not stored");
+                kcheck(!said("trial (seq") && !said("cached"), "a stopped command does not say trial or cached");
+                after_stop(s, "s");
+                uint32_t seq_stop = seq_of(t);
+                if (kind == 4 && armed) {
+                    clear_answers();
+                    command(ns, LINE_GAMMA);
+                    kcheck(said("REFUSED (3 reverts") && g_reboots == 0, "a command for the denied target is still refused");
+                }
+                // the same command again, cut at each write
+                for (int m = 0; m < 40; m++) {
+                    keep_build(branch, kind, k);
+                    nvs_sim_cut_after_sets(n);
+                    command(ns, line);
+                    nvs_sim_clear_faults();
+                    boot();
+                    clear_answers();
+                    int f1 = store_failures();
+                    nvs_sim_cut_after_sets(m);
+                    command(ns, line);
+                    nvs_sim_clear_faults();
+                    g_kctx += " again cut@" + std::to_string(m);
+                    if (store_failures() == f1) break;
+                    after_stop(s, "s");
+                    g_kctx.resize(g_kctx.rfind(" again"));
+                }
+                // and once more, with no fault: the command is taken whole, and a trial that fails goes back
+                keep_build(branch, kind, k);
+                nvs_sim_cut_after_sets(n);
+                command(ns, line);
+                nvs_sim_clear_faults();
+                boot();
+                clear_answers();
+                command(ns, line);
+                kcheck(said(armed ? "trial (seq" : "cached"), "the same command, given again, is taken");
+                if (armed) {
+                    kcheck(g_reboots == 1, "the trial is restarted onto");
+                    kcheck(said_seq() >= (int)s.seq + 1 && said_seq() == (int)seq_of(t), "seq: one more than what was stored by the stop, never back");
+                    kcheck(said_seq() >= (int)seq_stop + 1 || seq_stop == 0 || !had_state, "seq counts the tries that were begun (on a tier that has a record)");
+                    NextBoot b = next_boot();
+                    kcheck(b.trial && b.name == (cmd ? "gamma" : "beta"), "the next start is a trial of the new binding");
+                    bus_binding_note_store_vacuous("bus");
+                    clear_answers();
+                    timer_fire();
+                    kcheck(k_view(next_boot()) == s.view, "the trial fails: the board goes back to the old binding");
+                } else {
+                    if (!(kind == 8 && cmd == 1))   // a partial command merges onto what the tier now reads as: after a stop over a Trial that is the binding before it
+                        kcheck(tier_str(t) == newt, "the cached binding is the new one, whole");
+                }
+            }
+        }
+        // the commit fails; the power is cut at the commit
+        g_kctx = "branch " + std::to_string(branch) + " start " + std::to_string(kind) + "." + std::to_string(k) + " command " + (cmd ? "partial" : "whole") + " commit fails";
+        keep_build(branch, kind, k);
+        KSnap s = ksnap(t, kind == 8);
+        clear_answers();
+        nvs_sim_fail_commit(true);
+        command(ns, line);
+        nvs_sim_clear_faults();
+        kcheck(said("not stored"), "a failed commit answers: not stored");
+        after_stop(s, "s");
+        g_kctx = "branch " + std::to_string(branch) + " start " + std::to_string(kind) + "." + std::to_string(k) + " command " + (cmd ? "partial" : "whole") + " cut at commit";
+        keep_build(branch, kind, k);
+        clear_answers();
+        nvs_sim_cut_at_commit();
+        command(ns, line);
+        nvs_sim_clear_faults();
+        kcheck(said("not stored") && g_reboots == 0, "a cut at the commit: not stored, no restart");
+        boot();
+        kcheck(tier_str(t) == newt, "a cut at the commit comes after every write: the new binding is stored whole");
+        kcheck(latch_of(t) == s.latch, "a cut at the commit: the latch is as before");
+    }
+}
+static void case_a_tier_that_reads_as_none_keeps_reading_as_none(int branch);
+static void case_a_command_that_stops_keeps_the_old_binding(int branch) {
+    printf("-- a command that stops half way keeps the old binding (branch %d: %s)\n", branch,
+           branch == 0 ? "per-device tier" : branch == 1 ? "global tier, per-device Empty" : "global tier cached under a per-device binding");
+    g_k.clear(); g_k_lines.clear(); g_k_printed = 0; g_k_runs = 0;
+    fflush(stdout);
+    int saved_out = dup(1);   // the stand-in logs every refusal: the runs would print them all
+    int devnull = open("/dev/null", O_WRONLY);
+    dup2(devnull, 1);
+    close(devnull);
+    for (int kind = 0; kind <= 8; kind++) {
+        if (kind < 5 || kind == 8) { if (kind == 8 && branch != 2) continue; keep_cell(branch, kind, 0); }
+        else for (int k = 0; k < 24; k++) { int r = keep_build(branch, kind, k); if (r == 2) break; if (r == 1) continue; keep_cell(branch, kind, k); }
+    }
+    case_a_tier_that_reads_as_none_keeps_reading_as_none(branch);
+    fflush(stdout);
+    dup2(saved_out, 1);
+    close(saved_out);
+    for (auto& l : g_k_lines) printf("%s\n", l.c_str());
+    printf("   %d stopped commands checked\n", g_k_runs);
+    for (auto& e : g_k) { printf("   %6d runs, %5d failed: %s\n", e.second.first, e.second.second, e.first.c_str()); check(e.second.second == 0 && e.second.first > 0, e.first.c_str()); }
+}
+// the order of the writes of a command, the bookkeeping keys, and seq
+static std::string log_keys() {
+    std::string out;
+    for (size_t i = 0; i < nvs_sim_log_size(); i++) {
+        std::string e = nvs_sim_log_entry(i);
+        out += (e.compare(0, 4, "set ") == 0 ? e.substr(10) : "[" + e + "]") + " ";
+    }
+    return out;
+}
+static void case_command_order_bookkeeping_and_seq() {
+    printf("-- the order of a command's writes; the latch keys; seq\n");
+    fresh(0);
+    confirm_alpha();
+    nvs_sim_log_clear();
+    command(NS_DEV, LINE_BETA);
+    check(log_keys() == "pname pmqtt pstore pdocs state seq name mqtt store docs state ",
+          "over a confirmed alpha: the previous-binding keys, state (reverting), seq, the binding keys, state last; no erase; no latch key");
+    uint32_t v = 9;
+    check(nvs_sim_get_num(TIER_NS, "bus.d.state", &v) && v == 2, "and the stored state is Trial");
+    // a tier that has a record: the latch keys are not written, even with three reverts behind it
+    keep_build(0, 4, 0);
+    nvs_sim_log_clear();
+    command(NS_DEV, LINE_BETA);
+    check(log_keys().find("reverts") == std::string::npos && log_keys().find("deny") == std::string::npos &&
+          log_keys().find("tfp") == std::string::npos && log_keys().find("why") == std::string::npos, "a tier with a record and a latch: no latch key is written");
+    check(latch_of('d').compare(0, 2, "3/") == 0, "the reverts stay");
+    // a tier with NO state key and old counters behind it: the counters are those of the command (zero), after state reverting
+    keep_build(0, 4, 0);
+    std::string before = latch_of('d');
+    check(before.compare(0, 2, "3/") == 0, "setup: three reverts stored");
+    nvs_sim_erase_key(TIER_NS, "bus.d.state");
+    nvs_sim_log_clear();
+    command(NS_DEV, LINE_BETA);
+    // (was: "state seq reverts deny tfp why name mqtt store docs state ": `state` Reverting before seq.  A tier with no `state` key reads as
+    // no record, and `state` is written once, last: until then older firmware would read the half-written keys as a binding)
+    std::string lk0 = log_keys(), want0 = "seq reverts deny tfp why name mqtt store docs state ";   // (the previous-binding keys of a tier with no record are empty: they may come first)
+    check(lk0.size() >= want0.size() && lk0.compare(lk0.size() - want0.size(), want0.size(), want0) == 0 && lk0.find("state ") == lk0.rfind("state "),
+          "no state key: the latch keys are written after seq, before the binding keys, and `state` once, last");
+    check(latch_of('d') == "0/0/0/", "no state key: the old counters do not come back to life (zero)");
+    // seq: a stop after its write, then a second try, is one higher than without the stop (accepted); it never goes back
+    fresh(0); confirm_alpha();
+    uint32_t seq0 = seq_of('d');
+    nvs_sim_fail_after_sets(6);   // pname pmqtt pstore pdocs state seq are written
+    command(NS_DEV, LINE_BETA);
+    nvs_sim_clear_faults();
+    check(seq_of('d') == seq0 + 1, "a stop right after seq's write: seq is one higher");
+    boot(); clear_answers();
+    command(NS_DEV, LINE_BETA);
+    check(said_seq() == (int)seq0 + 2, "the second try shows a number one higher than without the stop");
+    fresh(0); confirm_alpha();
+    command(NS_DEV, LINE_BETA);
+    check(said_seq() == (int)seq0 + 1, "without a stop: one higher than the stored seq");
+}
+// ===== A tier that reads as no record keeps reading as none until `state` is written last  [CXC-REPOINT-COMMAND-KEEPS-OLD-BINDING] ====
+// Four starts of a tier: no `state` key; `state` Empty (0) with counters behind it; `state` Confirmed with empty addresses (an older
+// version's first-ever revert); `state` Reverting with an empty `prev`.  The first two read as no record, and so does the last one
+// (its `prev` is empty); a command must not write `state` Reverting over the first two, because the older firmware (any state but Empty
+// is a stored binding on the current keys) would then read a stopped command's half-written keys as the binding.  The decision is by
+// what the KEY holds, not by whether `prev` is empty: the third and the fourth need Reverting first (the third: written; the fourth:
+// already there).  Branches as in the sweep above.  Every cut and failure of each; the older firmware's reading of what is left.
+// ---------------------------------------------------------------------------------------------------------------------------------
+static bool old_firmware_finds_a_record(char t) {   // the rule of the firmware before 2026-12-28: any state but Empty is a stored binding on the current keys
+    uint32_t v = 0;
+    return nvs_sim_get_num(TIER_NS, tkey(t, "state").c_str(), &v) && v != 0;
+}
+static const char* NR_KIND[4] = {"no state key", "state Empty", "state Confirmed, empty addresses", "state Reverting, empty prev"};
+static void nr_build(int branch, int kind) {
+    const char* ns = branch == 0 ? NS_DEV : NS_ALL;
+    char t = branch == 0 ? 'd' : 'g';
+    fresh(0);
+    if (kind == 1) { command(ns, LINE_ALPHA); boot(); bus_binding_note_store_vacuous("bus"); clear_answers(); timer_fire(); boot(); }
+    if (kind == 2 || kind == 3) {
+        write_empty_confirmed_record(t);
+        if (kind == 3) nvs_sim_put_u8(TIER_NS, tkey(t, "state").c_str(), 3);
+        boot();
+    }
+    if (branch == 2) { command(NS_DEV, LINE_DELTA); boot(); bus_binding_note_store_vacuous("bus"); echo(); }
+    clear_answers();
+}
+static void no_record_cell(int branch, int kind) {
+    const char* ns = branch == 0 ? NS_DEV : NS_ALL;
+    char t = branch == 0 ? 'd' : 'g';
+    std::string base = "branch " + std::to_string(branch) + " start '" + NR_KIND[kind] + "'";
+    // the setup is what it says it is
+    nr_build(branch, kind);
+    { uint32_t v = 9; bool has = nvs_sim_get_num(TIER_NS, tkey(t, "state").c_str(), &v);
+      kcheck(kind == 0 ? !has : (has && v == (kind == 1 ? 0u : kind == 2 ? 1u : 3u)), "setup: the start is the one it says"); }
+    kcheck(tier_str(t) == "-", "setup: the start reads as no record");
+    // the writes in order, for the whole command
+    g_kctx = base + " order";
+    nr_build(branch, kind);
+    nvs_sim_log_clear();
+    command(ns, LINE_BETA);
+    std::string lk = log_keys();
+    size_t first_state = lk.find("state "), last_state = lk.rfind("state ");
+    if (kind == 0) kcheck(lk == "pname pmqtt pstore pdocs seq reverts deny tfp why name mqtt store docs state ", "no state key: the writes are the previous-binding keys, seq, the latch keys, the binding keys, and `state` once, last");
+    if (kind == 2) kcheck(lk == "state seq reverts deny tfp why name mqtt store docs state ", "state Confirmed with empty addresses: `state` Reverting first, then seq, the latch keys, the binding keys, `state` last");
+    if (kind == 0 || kind == 1 || kind == 3) kcheck(first_state == last_state && last_state + 6 == lk.size(), "a tier that reads as none: `state` is written once, and last");
+    if ((kind == 1 || kind == 3) && branch < 2) kcheck(lk.find("seq") < lk.find(" name ") && lk.find(" name ") != std::string::npos, "seq is written before the binding keys");
+    if (kind == 2) kcheck(first_state < last_state, "state Confirmed with empty addresses: `state` is written twice (Reverting, then the new one)");
+    // the new binding, whole, for the comparison of a cut at the commit
+    nr_build(branch, kind);
+    command(ns, LINE_BETA);
+    std::string newt = tier_str(t);
+    for (int cmd = 0; cmd < 2; cmd++) {
+        const char* line = K_LINES[cmd];
+        std::string ctx = base + (cmd ? " partial" : " whole");
+        nr_build(branch, kind);
+        KSnap s = ksnap(t);
+        auto after_stop = [&](const char* what) {
+            KSnap a = ksnap(t);
+            kcheck(a.view == s.view, "the next start is what it was before the command");
+            kcheck(a.tier == s.tier && a.tier == "-", "the tier still reads as no record");
+            kcheck(a.latch == s.latch, "the latch (reverts, deny, tfp, why) is as before");
+            kcheck(a.seq >= s.seq, "seq has not gone back");
+            if (kind <= 1) kcheck(!old_firmware_finds_a_record(t), "older firmware finds no record on the tier (state absent or Empty)");
+            (void)what;
+        };
+        for (int fk = 1; fk <= 3; fk++) {
+            for (int n = 0; n < 40; n++) {
+                g_kctx = ctx + (fk == 1 ? " fail@" : fk == 2 ? " cut@" : " fail-once@") + std::to_string(n);
+                nr_build(branch, kind);
+                clear_answers();
+                int f0 = store_failures();
+                if (fk == 1) nvs_sim_fail_after_sets(n); else if (fk == 2) nvs_sim_cut_after_sets(n); else nvs_sim_fail_one_set(n);
+                command(ns, line);
+                nvs_sim_clear_faults();
+                if (store_failures() == f0) { kcheck(n > 0, "setup: the command has more than one write"); break; }
+                kcheck(said("not stored") && g_reboots == 0, "a stopped command answers: not stored, no restart");
+                // the state of the keys as the stop left them, read before the boot, so that the older firmware's reading is of the store itself
+                if (kind <= 1) kcheck(!old_firmware_finds_a_record(t), "older firmware finds no record on the tier (state absent or Empty)");
+                after_stop("s");
+            }
+        }
+        // the commit fails: `state` goes back to what reads as none (Empty) for a tier that read as none, Reverting for the others
+        g_kctx = ctx + " commit fails";
+        nr_build(branch, kind);
+        clear_answers();
+        nvs_sim_fail_commit(true);
+        command(ns, line);
+        nvs_sim_clear_faults();
+        kcheck(said("not stored") && g_reboots == 0, "a failed commit answers: not stored, no restart");
+        { uint32_t v = 9; bool has = nvs_sim_get_num(TIER_NS, tkey(t, "state").c_str(), &v);
+          if (kind <= 1) kcheck(has && v == 0, "a failed commit: `state` is put back to Empty on a tier that read as none");
+          else if (kind == 2) kcheck(has && v == 3, "a failed commit: `state` is put back to Reverting on a Confirmed record with empty addresses");
+          else kcheck(has && v == 3, "a failed commit: `state` stays Reverting"); }
+        after_stop("c");
+        // the power is cut at the commit: every write is in, the new binding is whole
+        g_kctx = ctx + " cut at commit";
+        nr_build(branch, kind);
+        clear_answers();
+        nvs_sim_cut_at_commit();
+        command(ns, line);
+        nvs_sim_clear_faults();
+        kcheck(said("not stored") && g_reboots == 0, "a cut at the commit: not stored, no restart");
+        boot();
+        if (cmd == 0) kcheck(tier_str(t) == newt, "a cut at the commit: the new binding is stored whole");
+        kcheck(latch_of(t) == s.latch, "a cut at the commit: the latch is as before");
+    }
+}
+static void case_a_tier_that_reads_as_none_keeps_reading_as_none(int branch) {
+    for (int kind = 0; kind < 4; kind++) no_record_cell(branch, kind);
+}
+
+// the cached branch: prev = the binding the tier held, empty when it held none
+static void case_cached_branch_keeps_the_binding_before() {
+    printf("-- the cached branch: the previous-binding keys hold the binding the tier held\n");
+    keep_build(2, 2, 0);   // global alpha, per-device delta
+    command(NS_ALL, LINE_BETA);
+    check(said("cached") && tstr('g', "name") == "beta" && tstr('g', "pname") == "alpha" && tstr('g', "pmqtt") == A_MQTT, "a global tier that held alpha: prev = alpha");
+    keep_build(2, 0, 0);   // global tier with no record
+    command(NS_ALL, LINE_BETA);
+    check(said("cached") && tstr('g', "name") == "beta" && tstr('g', "pname").empty() && tstr('g', "pmqtt").empty(), "a global tier that held none: prev is empty");
+}
+
+// ===== The button's erase: `state` goes first, so a power cut during it never leaves an empty broker address ======================
+// The hatch (held 3 to 10 s at the start: the per-device tier is cleared; 10 s and more: both tiers) erases the keys of a tier one by one.
+// A cut after any of them must leave the next start on the next tier or the compiled address, or on the binding the tier still holds
+// whole, never on an address with an empty part.  Over a confirmed record (with and without a previous binding), a trial, a record that a
+// stopped command left (cut after each of its writes), and over a first-ever command that stopped; the other tier empty, or holding a
+// confirmed binding.  Only where the build has a button (env native_bus_binding_nvs); the controllers have none.
+// ---------------------------------------------------------------------------------------------------------------------------------
+#if defined(CXC_ESCAPE_HATCH_PIN) && CXC_ESCAPE_HATCH_PIN >= 0
+static void boot_with_button(int polls, int cut_after_erases) {   // a power-on with the button held for `polls` polls of 20 ms
+    nvs_sim_power_cycle();
+    nvs_sim_hatch_hold(polls);
+    if (cut_after_erases >= 0) nvs_sim_cut_after_erases(cut_after_erases);
+    bus_binding_reset();
+    bus_binding_set_reboot(reboot_rec);
+    bus_binding_boot_init(ID, 120);
+    bus_binding_control_init(ID, publish_rec);
+}
+static bool address_is_whole(const NextBoot& b) {
+    static const char* known[5] = {"mqtt://192.0.2.10:1883", A_MQTT, B_MQTT, "mqtt://192.0.2.40:1883", "mqtt://192.0.2.50:1883"};
+    for (const char* k : known) if (b.mqtt == k) return !b.store.empty() && !b.name.empty();
+    return false;
+}
+static void erase_build(int rec, int n, bool other) {
+    fresh(0);
+    if (other) { confirm_alpha(NS_ALL); command(NS_ALL, LINE_GAMMA); boot(); bus_binding_note_store_vacuous("bus"); echo(); clear_answers(); }
+    if (rec == 0) confirm_alpha(NS_DEV);
+    else if (rec == 1) { confirm_alpha(NS_DEV); command(NS_DEV, LINE_BETA); boot(); bus_binding_note_store_vacuous("bus"); echo(); clear_answers(); }
+    else if (rec == 2) { command(NS_DEV, LINE_ALPHA); }
+    else if (rec == 3 || rec == 4) {
+        if (rec == 3) confirm_alpha(NS_DEV);
+        nvs_sim_cut_after_sets(n);
+        command(NS_DEV, LINE_BETA);
+        nvs_sim_clear_faults();
+        clear_answers();
+    }
+}
+static void case_the_buttons_erase_cut_after_each_key() {
+    printf("-- the button's erase, cut after each key: never an empty address\n");
+    g_k.clear(); g_k_lines.clear(); g_k_printed = 0; g_k_runs = 0;
+    fflush(stdout);
+    int saved_out = dup(1);
+    int devnull = open("/dev/null", O_WRONLY);
+    dup2(devnull, 1);
+    close(devnull);
+    static const char* RN[5] = {"confirmed", "confirmed with a previous binding", "trial", "left by a stopped command over a confirmed one", "left by a first-ever command that stopped"};
+    for (int rec = 0; rec < 5; rec++) {
+        for (int n = 1; n < (rec >= 3 ? 14 : 2); n++) {
+            for (int other = 0; other < 2; other++) {
+                for (int hold = 0; hold < 2; hold++) {
+                    if (rec >= 3) { erase_build(rec, n, other); if (store_failures() == 0 && n > 1) continue; }
+                    // the press itself works: no cut, and the tier is gone
+                    erase_build(rec, n, other);
+                    boot_with_button(hold ? 600 : 200, -1);
+                    g_kctx = std::string("record ") + RN[rec] + " cut@" + std::to_string(n) + (other ? " other tier set" : " other tier empty") + (hold ? " long hold" : " short hold");
+                    kcheck(!nvs_sim_has(TIER_NS, "bus.d.state") && (!hold || !nvs_sim_has(TIER_NS, "bus.g.state") || other == 0), "setup: the button's erase takes the tier's `state` key");
+                    kcheck(nvs_sim_dump(TIER_NS).find("bus.d.") == std::string::npos && (!hold || nvs_sim_dump(TIER_NS).find("bus.g.") == std::string::npos),
+                           "an uncut press leaves no key of the tier it cleared (the short press: the per-device tier; the long one: both)");
+                    for (int k = 0; k <= 15; k++) {
+                        erase_build(rec, n, other);
+                        boot_with_button(hold ? 600 : 200, k);
+                        NextBoot b = next_boot();   // the next start: no button, the power is back
+                        g_kctx = std::string("record ") + RN[rec] + " cut@" + std::to_string(n) + (other ? " other tier set" : " other tier empty") + (hold ? " long hold" : " short hold") + " erase cut after " + std::to_string(k) + " keys";
+                        g_k_runs++;
+                        kcheck(address_is_whole(b), "the next start is on a whole address: the next tier, the compiled address, or what the tier still holds whole; never an empty part");
+                    }
+                }
+            }
+        }
+    }
+    fflush(stdout);
+    dup2(saved_out, 1);
+    close(saved_out);
+    for (auto& l : g_k_lines) printf("%s\n", l.c_str());
+    printf("   %d cut erases checked\n", g_k_runs);
+    for (auto& e : g_k) { printf("   %6d runs, %5d failed: %s\n", e.second.first, e.second.second, e.first.c_str()); check(e.second.second == 0 && e.second.first > 0, e.first.c_str()); }
+}
+
+// ===== The button's erase that FAILS (no power cut): the next start is never on an address with a part missing ===================
+// A flash step that fails (an erase from step n on, an erase that fails once, an erase that fails once and leaves its page dead: the
+// keys of that page can be read but not changed until the restart; a failed open; a failed commit), in the short press and in the
+// long one, over each record, the other tier empty or set.  The next start must be one of: what it was before the press (the tier
+// whole), what it is after a press that worked (the next tier), or the compiled address.  And the board must not say it cleared the
+// tier when it did not: bus_binding_button_cleared() is true only when every erase of the press worked, and a failed press says so
+// in an error line.  What the board runs in that start (the compiled address) is the same either way.
+static void press_build(int rec, int n, bool other) { erase_build(rec, n, other); }
+static std::string press_view() { return k_view(next_boot()); }
+static std::string tier_keys(char t) {   // every key of one tier with its value, in key order
+    std::string all = nvs_sim_dump(TIER_NS), out, pre = std::string("bus.") + t + ".";
+    size_t i = 0;
+    while (i < all.size()) { size_t j = all.find(';', i); if (j == std::string::npos) j = all.size(); if (all.compare(i, pre.size(), pre) == 0) out += all.substr(i, j - i + 1); i = j + 1; }
+    return out;
+}
+static void case_the_buttons_erase_fails() {
+    printf("-- the button's erase fails (no cut): the next start is whole, and the board does not say 'cleared' when it did not\n");
+    g_k.clear(); g_k_lines.clear(); g_k_printed = 0; g_k_runs = 0;
+    fflush(stdout);
+    int saved_out = dup(1);
+    int devnull = open("/dev/null", O_WRONLY);
+    dup2(devnull, 1);
+    close(devnull);
+    static const char* RN[5] = {"confirmed", "confirmed with a previous binding", "trial", "left by a stopped command over a confirmed one", "left by a first-ever command that stopped"};
+    static const char* FN[6] = {"erase fails from step", "erase fails once at step", "erase fails once at step, its page dead", "open fails at", "commit fails at", "?"};
+    struct F { int kind, mod, salt; };
+    static const F fs[] = {{1,2,0},{2,2,0},{3,2,0},{3,2,1},{3,3,0},{3,3,1},{3,3,2}};
+    for (int rec = 0; rec < 5; rec++) {
+        for (int n = 1; n < (rec >= 3 ? 14 : 2); n++) {
+            for (int other = 0; other < 2; other++) {
+                for (int hold = 0; hold < 2; hold++) {
+                    if (rec >= 3) { erase_build(rec, n, other); if (store_failures() == 0 && n > 1) continue; }
+                    // the three starts that are allowed: no press, a short press that worked, a long one that worked
+                    press_build(rec, n, other); std::string v0 = press_view();
+                    press_build(rec, n, other); boot_with_button(200, -1); std::string v1 = press_view();
+                    press_build(rec, n, other); boot_with_button(600, -1); std::string v2 = press_view();
+                    for (int fi = 0; fi < 7 + 2 + 2; fi++) {
+                        int kind = fi < 7 ? fs[fi].kind : fi < 9 ? 4 : 5;   // 0..6 erase faults; 7,8 open at 0,1; 9,10 commit at 0,1
+                        int steps = fi < 7 ? 15 : 1;
+                        for (int k = 0; k < steps; k++) {
+                            press_build(rec, n, other);
+                            nvs_sim_power_cycle();
+                            if (fi < 7) nvs_sim_erase_fault(k, fs[fi].kind, fs[fi].mod, fs[fi].salt);
+                            else if (fi < 9) nvs_sim_fail_rw_open_at(fi - 7);
+                            else nvs_sim_fail_commit_at(fi - 9);
+                            nvs_sim_hatch_hold(hold ? 600 : 200);
+                            std::string gl_before = tier_keys('g');
+                            int errs0 = g_host_log_error_count, fails0 = store_failures(), opens0 = nvs_sim_failed_opens();
+                            bus_binding_reset(); bus_binding_set_reboot(reboot_rec); bus_binding_boot_init(ID, 120); bus_binding_control_init(ID, publish_rec);
+                            bool faulted = store_failures() > fails0 || nvs_sim_failed_opens() > opens0;
+                            std::string ran = k_view(now_boot());
+                            bool said_cleared = bus_binding_button_cleared();
+                            int errs = g_host_log_error_count - errs0;
+                            std::string ctx = std::string("record ") + RN[rec] + " cut@" + std::to_string(n) + (other ? " other tier set" : " other tier empty") + (hold ? " long hold: " : " short hold: ")
+                                + (fi < 7 ? std::string(FN[fs[fi].kind - 1]) + " " + std::to_string(k) + (fs[fi].kind == 3 ? " pages " + std::to_string(fs[fi].mod) + "/" + std::to_string(fs[fi].salt) : "") : fi < 9 ? std::string(FN[3]) + " " + std::to_string(fi - 7) : std::string(FN[4]) + " " + std::to_string(fi - 9));
+                            (void)kind;
+                            g_kctx = ctx;
+                            std::string next = press_view();
+                            g_k_runs++;
+                            kcheck(next == v0 || next == v1 || (hold && next == v2), "the next start after a press whose flash step failed: the tier whole, the next tier, or the compiled address; never a part missing");
+                            kcheck(ran.find("|mqtt://192.0.2.10:1883|") != std::string::npos, "the start of the press itself is on the compiled address, failed or not");
+                            bool first_failed = fi < 7 ? k <= 13 : (fi == 7 || fi == 9);   // the failing step is inside the per-device tier's erase
+                            if (hold && first_failed) kcheck(tier_keys('g') == gl_before, "the long press takes the global tier only when the per-device erase worked: after a failed first erase the global tier is untouched");
+                            kcheck(said_cleared == !faulted, "the board says the tier was cleared only when every erase of the press worked");
+                            kcheck(faulted ? errs >= 1 : errs == 0, "a press whose flash step failed says so in an error line (and one that worked does not)");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fflush(stdout);
+    dup2(saved_out, 1);
+    close(saved_out);
+    for (auto& l : g_k_lines) printf("%s\n", l.c_str());
+    printf("   %d presses with a failing step checked\n", g_k_runs);
+    for (auto& e : g_k) { printf("   %6d runs, %5d failed: %s\n", e.second.first, e.second.second, e.first.c_str()); check(e.second.second == 0 && e.second.first > 0, e.first.c_str()); }
+}
+#else
+static void case_the_buttons_erase_cut_after_each_key() { printf("-- the button's erase: not in this setting (the controllers have no button)\n"); }
+static void case_the_buttons_erase_fails() { printf("-- the button's erase that fails: not in this setting (the controllers have no button)\n"); }
+#endif
+
 struct Gen {
     std::vector<std::pair<TSnap, TSnap>> snaps;   // the store at EVERY restart of the last event
     int gap_at = -1;               // how many answers were said when the second event got in
@@ -1357,10 +1915,12 @@ struct Gen {
     TSnap snap_d, snap_g;          // the store at the restart
     bool snapped = false;
     char target = 'd';
+    bool r8_pending = false;       // the last event was a command whose store stopped: the next boot must be what it was before it
+    std::string r8_before;
 };
 static Gen G;
 static int g_gen_runs = 0, g_gen_failed = 0;
-static int g_rule_checked[8], g_rule_failed[8];
+static int g_rule_checked[9], g_rule_failed[9];
 static bool g_required = false;   // the store plane must be genuinely exercised (config:http): the echo alone does not confirm
 static std::vector<std::string> g_gen_failures;
 
@@ -1385,7 +1945,7 @@ static void nested_command(const char* ns, const std::string& line, char tier) {
         if (g_status[i].find("cached") != std::string::npos) cached = true;
     }
     TSnap t = read_tier(tier);
-    if ((trial || cached) && t.state > 0) learn(tup_of(t));
+    if ((trial || cached) && (t.state == 1 || t.state == 2)) learn(tup_of(t));
     if (trial) {
         int ti = tier == 'g';
         G.bf[ti] = vb;
@@ -1401,7 +1961,7 @@ static void cut_command(const char* ns, const char* line, char tier) {
     if (g_gap_cut >= 0) nvs_sim_cut_after_sets(g_gap_cut); else nvs_sim_cut_at_commit();
     nested_command(ns, line, tier);
     TSnap t = read_tier(tier);   // what the cut left: a whole stored trial (cut at its commit) is a whole binding, otherwise no record
-    if (t.state > 0) learn(tup_of(t));
+    if (t.state == 1 || t.state == 2) learn(tup_of(t));
     g_nested_failed = store_failures() - f0;
     g_gap_cut_reached = g_nested_failed > 0;
 }
@@ -1429,8 +1989,9 @@ static void gap_fire() {
 
 static void gen_boot() { boot(); after_boot(); }
 
+static void gen_fail(int rule, const char* msg);
 static void apply_event(char e, int kind, int n) {
-    G.ev = e; G.snapped = false; G.hit = false; G.why_not.clear();
+    G.ev = e; G.snapped = false; G.hit = false; G.why_not.clear(); G.r8_pending = false;
     g_nested_failed = 0; g_gap_cut_reached = false;
     clear_answers();
     G.snaps.clear(); G.gap_fired = false; G.gap_at = -1;
@@ -1450,6 +2011,9 @@ static void apply_event(char e, int kind, int n) {
     if (kind == 3) nvs_sim_fail_commit(true);
     if (kind == 4) nvs_sim_cut_at_commit();
     G.target = (e == 'O') ? 'g' : 'd';
+    std::string tier_before = tier_str_after_a_stop(G.target);
+    TSnap rec_b = read_tier(G.target);   // the tier's record as it is before the event (a stored Trial that the event leaves alone is not the event's own)
+    std::string rec_before = tup_of(rec_b) + "/" + std::to_string(rec_b.state) + "/" + tup(rec_b.pname, rec_b.pmqtt, rec_b.pstore, rec_b.pdocs);
     if (e == 'W' || e == 'L') {
         // a revert goes back to what the board ran on before the trial was armed; when the tier held nothing then, the tier goes
         // Empty and the board falls to the next tier (as the store holds it NOW) or to the compiled address
@@ -1481,11 +2045,19 @@ static void apply_event(char e, int kind, int n) {
     for (int i = 0; i < g_nstatus; i++) G.answers += g_status[i] + " ; ";
     bool cut = (kind == 2 || kind == 4) && G.hit;
     nvs_sim_clear_faults();
+    // rule 8: a command whose store stopped (a write failed, the power was cut, the commit failed) leaves the board's next boot, and
+    // the tier it was for, as they were before it.  Not a power cut at the commit (kind 4): every write was in by then, and the new
+    // binding is stored whole.  Not when a second event got in and stored something of its own.
+    if ((e == 'S' || e == 'O' || e == 'P') && (kind >= 1 && kind <= 3) && G.hit && !G.gap_fired && !said("trial (seq") && !said("cached")) {
+        g_rule_checked[8]++;
+        if (store_view() != vb || tier_str_after_a_stop(G.target) != tier_before) gen_fail(8, ("a command that did not store changed the store: it read " + vb + " and the tier " + tier_before + ", now " + store_view() + " and " + tier_str_after_a_stop(G.target)).c_str());
+        G.r8_pending = true; G.r8_before = vb;
+    }
     // what a command stored is a whole binding from now on
     bool is_cmd = e == 'S' || e == 'O' || e == 'P';   // (a command that got in during another writer's gap was noted by nested_command)
     if (is_cmd && (said("trial (seq") || said("cached"))) {
         TSnap t = read_tier(G.target);
-        if (t.state > 0) learn(tup_of(t));
+        if (t.state == 1 || t.state == 2) learn(tup_of(t));
     }
     if (is_cmd && said("trial (seq")) {
         int ti = G.target == 'g';
@@ -1496,8 +2068,9 @@ static void apply_event(char e, int kind, int n) {
         // a command that was cut or whose store failed: what it left is whole (the `state` key is written last) or not a record;
         // a stored trial is a whole binding of the command, answered or not
         TSnap t = read_tier(G.target);
-        if (t.state > 0) learn(tup_of(t));
-        if (t.state == 2) { int ti = G.target == 'g'; G.bf[ti] = vb; G.bfe[ti] = vb.compare(0, 2, G.target == 'd' ? "2:" : "3:") != 0; }
+        if (t.state == 1 || t.state == 2) learn(tup_of(t));
+        std::string rec_after = tup_of(t) + "/" + std::to_string(t.state) + "/" + tup(t.pname, t.pmqtt, t.pstore, t.pdocs);
+        if (t.state == 2 && rec_after != rec_before) { int ti = G.target == 'g'; G.bf[ti] = vb; G.bfe[ti] = vb.compare(0, 2, G.target == 'd' ? "2:" : "3:") != 0; }
     }
     g_hooks.clear(); g_on_reboot = nullptr; g_on_every_reboot = nullptr;
     if (G.reboots > 0 || cut) gen_boot();
@@ -1615,6 +2188,11 @@ static void gen_check_rules() {
         g_rule_checked[6]++;
         if (G.reboots > 0 || said_all.find("REVERTED") != std::string::npos) gen_fail(6, "a revert after both planes held");
     }
+    // rule 8, as the code itself reads the store at its next boot
+    if (G.r8_pending) {
+        g_rule_checked[8]++;
+        if (view != G.r8_before) gen_fail(8, ("a command that did not store, and the next boot is " + view + " and not " + G.r8_before).c_str());
+    }
     (void)t;
 }
 
@@ -1645,7 +2223,8 @@ static const char* rn[] = {"", "an answer confirmed X means the next boot is X, 
         "an answer reverted means the next boot is the binding before", "no confirmed or reverted answer after a failed store",
         "a next boot is one whole binding, with addresses (a trial too)", "a restart only for a stored trial, a stored revert, or a record that is gone",
         "after both planes held, a revert call does nothing",
-        "once reverted was said, no later confirmed for the same trial, and the next boot is what the last answer said"};
+        "once reverted was said, no later confirmed for the same trial, and the next boot is what the last answer said",
+        "after a command whose store stopped (a failed write, a failed commit, a cut), the next boot is what it was before the command"};
 static int g_gap_runs[6][2][14], g_gap_reached[6][2][14], g_gap_failed[6][2][14];
 static const char kWriters[] = "SOPCWL";
 static const char kGapKinds[] = "AR";
@@ -1718,7 +2297,7 @@ static void case_every_order_of_events() {
     close(saved_out);
     printf("   %d runs\n", g_gen_runs);
     for (auto& f : g_gen_failures) printf("   %s\n", f.c_str());
-    for (int r = 1; r <= 7; r++) {
+    for (int r = 1; r <= 8; r++) {
         printf("   rule %d: %d runs checked, %d failed\n", r, g_rule_checked[r], g_rule_failed[r]);
         check(g_rule_failed[r] == 0 && g_rule_checked[r] > 0, rn[r]);
     }
@@ -1781,7 +2360,7 @@ static void case_gaps(int s) {
     close(saved_out);
     printf("   %d runs\n", g_gen_runs);
     for (auto& f : g_gen_failures) printf("   %s\n", f.c_str());
-    for (int r = 1; r <= 7; r++) {
+    for (int r = 1; r <= 8; r++) {
         printf("   rule %d: %d runs checked, %d failed\n", r, g_rule_checked[r], g_rule_failed[r]);
         check(g_rule_failed[r] == 0, rn[r]);
     }
@@ -2217,13 +2796,16 @@ static void case_a_store_that_fails_at_each_put(bool tick_way) {
 #endif
 
 static void cases_one_by_one() {
+    case_command_order_bookkeeping_and_seq();
+    case_cached_branch_keeps_the_binding_before();
+    case_the_buttons_erase_cut_after_each_key();
+    case_the_buttons_erase_fails();
     case_adopt_with_room();
     case_store_full();
     case_store_nearly_full();
     case_write_fails_midway();
     case_each_write_fails();
     case_erase_fails();
-    case_erase_fails_once();
     case_power_cut();
     case_commit_fails();
     case_change_fails_midway();
@@ -2280,13 +2862,17 @@ static void cases_one_by_one() {
 //   program cases      the checks that are not generated
 //   program orders     the orders of up to four events
 //   program gaps N     the gap runs from start N (0 to 7)
+//   program keep N     a command that stops half way keeps the old binding, branch N (0 to 2)
 int main(int argc, char** argv) {
     std::string part = argc > 1 ? argv[1] : "all";
     int gs = argc > 2 ? atoi(argv[2]) : -1;
     bool all = part == "all";
-    if (!all && part != "cases" && part != "orders" && part != "gaps") { printf("unknown part %s\n", part.c_str()); return 2; }
+    if (!all && part != "cases" && part != "orders" && part != "gaps" && part != "keep") { printf("unknown part %s\n", part.c_str()); return 2; }
     if (part == "gaps" && (gs < 0 || gs > 7)) { printf("gaps needs a start from 0 to 7\n"); return 2; }
+    if (part == "keep" && (gs < 0 || gs > 2)) { printf("keep needs a branch from 0 to 2\n"); return 2; }
     if (all || part == "cases") cases_one_by_one();
+    if (all) for (int b = 0; b < 3; b++) case_a_command_that_stops_keeps_the_old_binding(b);
+    if (part == "keep") case_a_command_that_stops_keeps_the_old_binding(gs);
     if (all || part == "orders") case_every_order_of_events();
     if (all) for (int s = 0; s < 8; s++) case_gaps(s);
     if (part == "gaps") case_gaps(gs);

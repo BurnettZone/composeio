@@ -40,3 +40,13 @@ void nvs_sim_init_error(esp_err_t e);     /* nvs_flash_init() returns this until
 int nvs_sim_erase_calls(void);            /* how many times nvs_flash_erase() was called since the last reset */
 int nvs_sim_type(const char* ns, const char* key);   /* 0 no key, 1 u8, 2 u32, 3 string: the type the key was written with */
 NvsSimStats nvs_sim_stats(void);
+bool nvs_sim_put_u8(const char* ns, const char* key, uint8_t v);   /* a u8 key written behind the code's back (a record an older version left) */
+void nvs_sim_cut_after_erases(int n);     /* a power cut: after n nvs_erase_key calls every write, erase and commit fails, until the next power cycle */
+void nvs_sim_hatch_hold(int polls);       /* the escape-hatch button reads pressed for this many polls (20 ms each in the stub's time) */
+int nvs_sim_hatch_poll(void);             /* used by the gpio stub */
+void nvs_sim_delay_ms(uint32_t ms);       /* used by the vTaskDelay stub */
+int64_t nvs_sim_time_us(void);            /* used by the esp_timer_get_time stub */
+void nvs_sim_erase_fault(int at, int kind, int page_mod, int page_salt);   /* the (at+1)th nvs_erase_key from now fails. kind 1: and every one after it; 2: only it; 3: only it, and then its page (page_mod pages, a key's page = (sum of its characters + page_salt) % page_mod) is dead: its keys can be read, not changed, until the next power cycle */
+void nvs_sim_fail_rw_open_at(int n);      /* the (n+1)th read-write nvs_open from now fails */
+void nvs_sim_fail_commit_at(int n);       /* the (n+1)th nvs_commit from now fails, and every one after it */
+int nvs_sim_failed_opens(void);           /* read-write opens that failed since the last reset */

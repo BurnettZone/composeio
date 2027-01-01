@@ -64,8 +64,9 @@ bool        bus_binding_active_is_trial(void);
  * device_id keys the per-device tier and the confirm-echo namespace. */
 void bus_binding_boot_init(const char* device_id, uint32_t confirm_window_s);
 
-/* True when the escape hatch cleared NVS this boot (drives the mandatory
- * full-screen `BUS CONFIG CLEARED` panel feedback, [CXC-REPOINT-BUTTON]). */
+/* True when the escape hatch cleared NVS this boot, every tier the press asked for (drives the mandatory
+ * full-screen `BUS CONFIG CLEARED` panel feedback, [CXC-REPOINT-BUTTON]).  False when a flash step of the erase failed: the
+ * board still runs on the compiled address that start, but the panel must not say the tier was cleared. */
 bool bus_binding_button_cleared(void);
 
 /* ---- Confirmation planes ([CXC-REPOINT-CONFIRM]) ---- */
