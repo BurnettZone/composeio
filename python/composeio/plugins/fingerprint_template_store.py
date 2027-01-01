@@ -426,7 +426,7 @@ class FingerprintTemplateStorePlugin(ComposePlugin):
                 "confirmed result, not a fire-and-forget publish."
             ),
             input_model=DeleteFingerprintTemplateByIdArgs,
-            direction=ToolDirection.READ,
+            direction=ToolDirection.COMMAND,
             read_mode=ReadMode.QUERY,
             namespace_mapping=NamespaceMapping(
                 subscribes=[f"{NS_ROOT}/templates/delete/query"]),
