@@ -101,7 +101,7 @@ static bool       s_is_trial = false;
 static BindTier   s_active_tier = BindTier::Compiled;
 
 static bool s_button_forced = false;   /* this boot bypasses both NVS tiers */
-static bool s_button_cleared = false;  /* drives the panel feedback          */
+static bool s_button_cleared = false;  /* every tier the press asked for is gone; drives the panel feedback */
 
 static char s_device_id[24] = "";
 static char s_ns_perdev[96] = "";      /* _device/<id>/bus            */
@@ -452,21 +452,26 @@ static bool store_record(BindTier t, const BindRecord* r, StoreMode mode) {
 
 /* Erase every key of one tier (the escape-hatch clear).  `state` goes FIRST: from then on the tier reads as no record, whatever
  * of its keys are left, so a power cut during the erase leaves the next start on the next tier or the compiled address, never on
- * an address with an empty part (the keys of the binding go before `state` in the other order). */
-static void erase_tier(BindTier t) {
+ * an address with an empty part (the keys of the binding go before `state` in the other order).  It stops at the first error
+ * other than NOT_FOUND (an open, an erase or the commit that failed) and says false: a page that failed stays unchangeable until
+ * the restart, so going on would erase the keys of the other page and leave `state` behind them in flash, a record with a part
+ * missing that the next start would read.  True only when every key is gone and the commit worked. */
+static bool erase_tier(BindTier t) {
     ensure_nvs();
     nvs_handle_t h;
-    if (nvs_open(CXC_NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) return;
+    if (nvs_open(CXC_NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) return false;
     static const char* kFields[] = {
         "state","name","mqtt","store","docs","pname","pmqtt","pstore","pdocs",
         "seq","reverts","why","deny","tfp" };
     char k[16];
     for (size_t i = 0; i < sizeof(kFields) / sizeof(kFields[0]); i++) {
         keyname(k, sizeof(k), t, kFields[i]);
-        nvs_erase_key(h, k);   /* ESP_ERR_NVS_NOT_FOUND is fine */
+        esp_err_t e = nvs_erase_key(h, k);   /* ESP_ERR_NVS_NOT_FOUND is fine */
+        if (e != ESP_OK && e != ESP_ERR_NVS_NOT_FOUND) { nvs_close(h); return false; }
     }
-    nvs_commit(h);
+    esp_err_t c = nvs_commit(h);
     nvs_close(h);
+    return c == ESP_OK;
 }
 
 /* `scratch` is where the whole record is read into: a BindRecord is about 700 bytes, and the command path runs on the
@@ -681,16 +686,22 @@ void bus_binding_boot_init(const char* device_id, uint32_t confirm_window_s) {
     if (act == HatchAction::ClearPerDevice) {
         ESP_LOGW(TAG, "ESCAPE HATCH (short, %lums): clearing PER-DEVICE tier",
                  (unsigned long)hold);
-        erase_tier(BindTier::PerDevice);
+        s_button_cleared = erase_tier(BindTier::PerDevice);
         s_button_forced = true;
-        s_button_cleared = true;
+        if (!s_button_cleared)
+            ESP_LOGE(TAG, "ESCAPE HATCH: the per-device tier was NOT cleared (a flash step failed); this start runs on the compiled address");
     } else if (act == HatchAction::ClearBoth) {
         ESP_LOGW(TAG, "ESCAPE HATCH (long, %lums): clearing BOTH NVS tiers",
                  (unsigned long)hold);
-        erase_tier(BindTier::PerDevice);
-        erase_tier(BindTier::Global);
+        /* The global tier only when the per-device one is gone: after a failed erase the page that failed cannot be changed
+         * until the restart, and the next start must not find the global tier half cleared on top of it. */
+        bool pd_ok = erase_tier(BindTier::PerDevice);
+        bool gl_ok = pd_ok && erase_tier(BindTier::Global);
+        s_button_cleared = pd_ok && gl_ok;
         s_button_forced = true;
-        s_button_cleared = true;
+        if (!s_button_cleared)
+            ESP_LOGE(TAG, "ESCAPE HATCH: the %s tier was NOT cleared (a flash step failed); this start runs on the compiled address",
+                     pd_ok ? "global" : "per-device");
     }
 
     resolve();
