@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 (2027-01-01)
 
-- Needs `composebus==0.1.8`, with `declare_command(..., keeps_value=False)` (in this tree; see composebus's 0.1.8 section, not yet released).
+- Needs `composebus==0.1.8`, with `declare_command(..., keeps_value=False)` (see composebus's 0.1.8 section).
 - **Contract 0.7: request and reply on the bus, layer 1, the in-host core** ([SPEC:REQREP-REQUEST-REPLY]). A question that
   only one owner can answer is a request: an ordinary bus message on its verb's own namespace, `verbs/<verb>/request`,
   that ends in ONE of ten outcomes on the asker's reply namespace `replies/<kind>/<id>`: the owner's answer, or a

@@ -1,11 +1,18 @@
 # compose-plugins
 
 The shared plug-in contract library for ComposeIO's ComposeServer and for
-Gnomon, implementing the Shared Plug-in Contract v0.6 (ComposeIO spec 95,
+Gnomon, implementing the Shared Plug-in Contract v0.7 (ComposeIO spec 95,
 `[SPEC:CXC-PLUGIN-CONTRACT]`, revision r24 plus its v0.2 delta plus the v0.3, v0.4 and v0.5 deltas,
-sections 18, 20 and 21, and the notices of contract 0.6). It is the layer a plug-in is INSTALLED and
+sections 18, 20 and 21, the notices of contract 0.6, and `[SPEC:REQREP-REQUEST-REPLY]` for contract 0.7). It is the layer a plug-in is INSTALLED and
 CONSENTED to, plus the shared manager that drives it. See `CHANGELOG.md` for what each release changes
 and what was measured.
+
+Contract 0.7 adds request and reply on the bus, layer 1, the in-host core. A question that only one owner can
+answer is a request: an ordinary bus message on `verbs/<verb>/request` that ends in one outcome on the asker's
+reply namespace `replies/<kind>/<id>`, either the owner's answer or a refusal, `timeout(taken)` or `failed(taken)`
+written by the host. A plug-in asks, answers or watches a verb only with the operator's consent, through the
+manifest key `verbs` (`answers`, `asks`, `watches`). It needs `composebus==0.1.8`. Requests between processes on
+one bus and bridges are not in this release. A manifest of an earlier contract is read as before.
 
 Contract 0.6 adds notices on the bus, a tab for a plug-in's page and its page at home (see "For
 plug-in authors" below), and a host that never waits for a plug-in in its own process. Plug-ins of
