@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <cstdint>
 
 #include "cJSON.h"
 #include "esp_log.h"
@@ -90,56 +91,129 @@ ImageHandle DradisContactsWidget::icon_lookup(const Icon* icons, int count,
     return nullptr;
 }
 
-/* One fetch+decode per type into *icons* (keyed by type; a failed slot
- * is remembered so the fetch never repeats).  `dir` selects the bus
- * asset directory: icons/dradis/ (ship contacts, ~65 KB BMP32) or
- * icons/stellar/ (bodies, 192x192 BMP32 ~147 KB) — both fit under
- * kIconFetchCap.  Main-loop context only; draw() never fetches. */
-void DradisContactsWidget::icon_warm(Icon* icons, int& count, int cap,
-                                     const char* dir, const char* type,
-                                     bool& warned_full) {
-    for (int i = 0; i < count; i++)
-        if (strcmp(icons[i].type, type) == 0) return;    /* cached (or
-                                                            failed once) */
-    if (count >= cap) {
-        if (!warned_full) {
-            ESP_LOGW(TAG, "'%s': %s icon cache full (%d types) — '%s' "
-                     "degraded", widget_id(), dir, cap, type);
-            warned_full = true;
-        }
-        return;
-    }
-    if (!type_key_safe(type)) {
-        ESP_LOGW(TAG, "'%s': %s type '%s' is not an asset-safe key — "
-                 "degraded", widget_id(), dir, type);
-        Icon& slot = icons[count++];
-        snprintf(slot.type, sizeof(slot.type), "%s", type);
-        slot.handle = nullptr;
-        slot.failed = true;
-        return;
-    }
+/* Time for the retry rule, read where it is used (the render clock is
+ * latched only per frame). */
+static int64_t now_ms() { return esp_timer_get_time() / 1000; }
 
+/* A failed load is tried again after 5 s, then 10, 20, 40 and every
+ * 60 s: at most one try per update call, and never on a frame. */
+static constexpr uint32_t kRetryFirstMs = 5000;
+static constexpr uint32_t kRetryMaxMs = 60000;
+
+/* Note that `type` is on the scope in this update. */
+void DradisContactsWidget::icon_mark(Icon* icons, int count,
+                                     const char* type, uint32_t epoch) {
+    for (int i = 0; i < count; i++)
+        if (strcmp(icons[i].type, type) == 0) icons[i].seen = epoch;
+}
+
+/* Fetch + decode one picture into `slot` (keyed by type; `dir` selects
+ * the bus asset directory: icons/dradis/ for ship contacts, ~65 KB
+ * BMP32, or icons/stellar/ for bodies, 192x192 BMP32 ~147 KB; both fit
+ * under kIconFetchCap).  A failure is kept in the slot with the time
+ * of the next try. */
+static ImageHandle icon_load(Canvas* canvas, const char* id, const char* dir,
+                             const char* type) {
     char uri[128];
     snprintf(uri, sizeof(uri), "bus://assets/icons/%s/%s.bmp", dir, type);
     size_t alen = 0;
     char* bytes = http_fetch(uri, &alen, kIconFetchCap);
     ImageHandle h = nullptr;
-    if (bytes && _canvas) {
-        h = _canvas->decode_image(reinterpret_cast<const uint8_t*>(bytes),
-                                  alen);
+    if (bytes && canvas) {
+        h = canvas->decode_image(reinterpret_cast<const uint8_t*>(bytes),
+                                 alen);
     }
+    const bool fetched = bytes != nullptr;
     free(bytes);
     if (!h) {
-        ESP_LOGW(TAG, "'%s': icon %s %s — degraded", widget_id(), uri,
-                 bytes == nullptr ? "fetch failed" : "undecodable "
-                 "(BMP24/32 + CI16 on this tier)");
+        ESP_LOGW(TAG, "'%s': icon %s %s — degraded, will retry", id, uri,
+                 fetched ? "undecodable (BMP24/32 + CI16 on this tier)"
+                         : "fetch failed");
     } else {
-        ESP_LOGI(TAG, "'%s': icon '%s' cached (%s)", widget_id(), type, uri);
+        ESP_LOGI(TAG, "'%s': icon '%s' cached (%s)", id, type, uri);
     }
-    Icon& slot = icons[count++];
-    snprintf(slot.type, sizeof(slot.type), "%s", type);
-    slot.handle = h;
-    slot.failed = (h == nullptr);
+    return h;
+}
+
+/* Make sure `type` has its picture in *icons*.  Main-loop context only:
+ * draw() never fetches or frees.
+ *   - held already: nothing.  Held but failed: tried again once its
+ *     retry time has come.
+ *   - not held and the table is full: the type that has been off the
+ *     scope longest (an earlier update than `epoch`) gives up its place
+ *     and its picture is freed; a type listed in this very update is
+ *     never the one dropped.  If every place is on the scope now, the
+ *     type stays without a picture (one warning) and is tried on the
+ *     next update.
+ *   - at most ONE fetch per call (`may_load`): a fetch takes as long as
+ *     the network takes (cap 10 s, see http_fetch), and the render loop
+ *     waits for it, so the others of a burst come with later updates. */
+void DradisContactsWidget::icon_warm(Icon* icons, int& count, int cap,
+                                     const char* dir, const char* type,
+                                     bool& warned_full, uint32_t epoch,
+                                     bool& may_load) {
+    Icon* slot = nullptr;
+    for (int i = 0; i < count; i++)
+        if (strcmp(icons[i].type, type) == 0) { slot = &icons[i]; break; }
+
+    if (slot) {
+        if (slot->handle || !slot->failed) return;
+        if (slot->retry_ms == INT64_MAX) return;     /* unsafe key: never */
+        if (!may_load || now_ms() < slot->retry_ms) return;
+    } else {
+        if (!may_load) return;
+        if (!type_key_safe(type)) {
+            ESP_LOGW(TAG, "'%s': %s type '%s' is not an asset-safe key — "
+                     "degraded", widget_id(), dir, type);
+            if (count >= cap) return;
+            slot = &icons[count++];
+            memset(slot, 0, sizeof(*slot));
+            snprintf(slot->type, sizeof(slot->type), "%s", type);
+            slot->failed = true;
+            slot->seen = epoch;
+            slot->retry_ms = INT64_MAX;
+            return;
+        }
+        if (count < cap) {
+            slot = &icons[count++];
+        } else {
+            int victim = -1;
+            for (int i = 0; i < count; i++) {
+                if (icons[i].seen == epoch) continue;    /* on the scope */
+                if (victim < 0 || icons[i].seen < icons[victim].seen)
+                    victim = i;
+            }
+            if (victim < 0) {
+                if (!warned_full) {
+                    ESP_LOGW(TAG, "'%s': %s icon cache full (%d types, all "
+                             "on the scope) — '%s' degraded until a place "
+                             "is free", widget_id(), dir, cap, type);
+                    warned_full = true;
+                }
+                return;
+            }
+            ESP_LOGI(TAG, "'%s': %s icon '%s' dropped for '%s'",
+                     widget_id(), dir, icons[victim].type, type);
+            if (icons[victim].handle && _canvas)
+                _canvas->free_image(icons[victim].handle);
+            slot = &icons[victim];
+        }
+        memset(slot, 0, sizeof(*slot));
+        snprintf(slot->type, sizeof(slot->type), "%s", type);
+        slot->seen = epoch;
+        slot->backoff_ms = kRetryFirstMs;
+    }
+
+    may_load = false;
+    slot->handle = icon_load(_canvas, widget_id(), dir, type);
+    slot->failed = (slot->handle == nullptr);
+    if (slot->failed) {
+        slot->retry_ms = now_ms() + slot->backoff_ms;
+        slot->backoff_ms = slot->backoff_ms * 2 > kRetryMaxMs
+                               ? kRetryMaxMs : slot->backoff_ms * 2;
+    } else {
+        warned_full = false;
+    }
 }
 
 /* Directional-indicator asset — fetched ONCE (same path as the type
@@ -340,9 +414,14 @@ void DradisContactsWidget::set_source(const char* json) {
 
     /* Warm the icon cache for any new types NOW (main-loop context —
      * a one-time HTTP fetch per type; draw() only ever reads cache). */
+    _icon_epoch++;
+    for (int i = 0; i < _count; i++)
+        icon_mark(_icons, _icon_count, _contacts[i].type, _icon_epoch);
+    bool may_load = true;
     for (int i = 0; i < _count; i++)
         icon_warm(_icons, _icon_count, kMaxIconTypes, "dradis",
-                  _contacts[i].type, _warned_icons_full);
+                  _contacts[i].type, _warned_icons_full, _icon_epoch,
+                  may_load);
     if (_count > 0) indicator_warm();
 }
 
@@ -436,9 +515,15 @@ void DradisContactsWidget::set_bodies(const char* json) {
 
     /* Warm the STELLAR icon cache for any new types NOW (main-loop
      * context; a 147 KB fetch per type, once — never in draw()). */
+    _body_icon_epoch++;
+    for (int i = 0; i < _body_count; i++)
+        icon_mark(_body_icons, _body_icon_count, _bodies[i].type,
+                  _body_icon_epoch);
+    bool may_load = true;
     for (int i = 0; i < _body_count; i++)
         icon_warm(_body_icons, _body_icon_count, kMaxBodyIconTypes,
-                  "stellar", _bodies[i].type, _warned_body_icons_full);
+                  "stellar", _bodies[i].type, _warned_body_icons_full,
+                  _body_icon_epoch, may_load);
 }
 
 /* ------------------------------------------------------------------ */

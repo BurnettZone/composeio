@@ -182,6 +182,17 @@ artifact-readiness: system-design
 - contrast: unlike heading (a pure function of positions the display already holds, so bussing it would be redundant — [CXC-ER-DRADIS-MOTION]), the true type behind `large_unknown` is information the display does **not** hold; it is published, not derived.
 - part-of: [SPEC:CXC-EMBED-REACTIVE]
 
+#### The Picture Tables - Capacity, Making Room, Retry [CXC-ER-DRADIS-PICTURES]
+
+- definition: the widget holds one decoded picture per contact type (ship table) and one per body type (body table), filled from bus://assets/icons/dradis/<type>.bmp as types first appear. The tables are small and fixed; this node says how many places each has, which type goes when one is full, and when a failed load is tried again.
+- scope: with PSRAM (CONFIG_SPIRAM): 16 ship places and 12 body places; without PSRAM: 8 ship places and 6 body places. With PSRAM every type the game sends today (13 ship, 12 body) has a place.
+- constraint: when a type is not held and its table is full, then the held type that has been off the scope longest is freed (its picture released) and its place reused; a type listed in the current update is never freed. If every place is on the scope, then the new type gets no picture (a dot for a ship, nothing for a body), one warning is logged, and it is tried again on the next update. A type is never dropped while it is on the scope.
+- then: the type is tried again after 5 s, then 10 s, 20 s, 40 s, then every 60 s. A retry runs only inside a bus update, never on a timer and never in draw(); at most ONE picture is fetched per update, so a burst of new types spreads over several updates. A type name that is not safe in a path is never retried.
+- implication: draw() only reads the tables: it never fetches, never decodes and never frees. Fetch, decode and free happen in the update call (the source and bodies setters) on the render loop.
+- confirmation-by: host tests that run the real widget and decoder with the network and clock replaced: env native_dradis_icons (PSRAM sizes) and native_dradis_icons_nopsram (8 and 6 places) in cyd/platformio.ini, source cyd/test/dradis_icons_host.cpp: test_five_systems, test_all_ships, test_more_types_than_places, test_oldest_off_scope_goes_first, test_failed_load_tried_again, test_memory_given_back.
+- part-of: [SPEC:CXC-EMBED-REACTIVE]
+- when: the fetch or decode of a picture for a type fails
+
 ---
 
 ## 6. Capability: Remote Config-Reload (Bus Restart Command)

@@ -29,3 +29,6 @@ esp_err_t nvs_get_str(nvs_handle_t h, const char* key, char* out, size_t* len);
 esp_err_t nvs_get_u8(nvs_handle_t h, const char* key, uint8_t* v);
 esp_err_t nvs_get_u32(nvs_handle_t h, const char* key, uint32_t* v);
 esp_err_t nvs_erase_key(nvs_handle_t h, const char* key);
+/* declared for config_source.cpp (native_nvs_unchanged); the stand-in has no blobs, that test defines them as "not there" */
+esp_err_t nvs_set_blob(nvs_handle_t h, const char* key, const void* v, size_t len);
+esp_err_t nvs_get_blob(nvs_handle_t h, const char* key, void* out, size_t* len);

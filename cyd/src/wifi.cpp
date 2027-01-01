@@ -141,6 +141,10 @@ void wifi_init(void)
     wifi_tune_init_config(&cfg);
 #endif
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+#ifdef CXC_NO_FLASH_WRITES_AFTER_PANEL
+    /* the station login and the access point record stay in RAM: nothing is written to flash when it connects */
+    ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
+#endif
 
     /* Register event handlers */
     esp_event_handler_instance_t inst_any_id;

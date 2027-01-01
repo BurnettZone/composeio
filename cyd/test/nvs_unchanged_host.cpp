@@ -1,0 +1,225 @@
+// nvs_unchanged_host.cpp: host test (env native_nvs_unchanged): a command that changes nothing makes no flash write.
+//
+// The five stores a bus command makes: the binding (a cached binding on the other tier, and a repeated binding), its revert,
+// the confirm of a trial, the config source and the transport.  Each is run twice with the same value (for the revert and the
+// confirm: the store already holds the record the call would leave) and the second run must make NO nvs_set_* and NO
+// nvs_erase_key (a selection also no nvs_commit).  bus_binding.cpp, bus_binding_core.cpp, config_source.cpp and bus_transport_select.cpp
+// are compiled unchanged against the NVS stand-in (test/nvs_stubs/nvs_sim.cpp).  A green run says nothing about the real
+// flash library or a board; the picture a flash write shifts is a board measure (see the spec node).
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+#include "bus_binding.h"
+#include "bus_binding_core.h"
+#include "bus_transport.h"
+#include "bus_can.h"
+#include "bus_mqtt.h"
+#include "bus_uart.h"
+#include "config_source.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+#include "nvs_sim.h"
+
+int g_host_log_error_count = 0;
+int g_host_log_warn_count = 0;
+
+// The transports are not under test; bus_transport_select.cpp only names them in its registry.
+class NullTransport final : public BusTransport {
+public:
+    const char* name() const override { return "null"; }
+    bool needs_network() const override { return false; }
+    bool start(const char*) override { return false; }
+    void stop() override {}
+    bool connected() const override { return false; }
+    void subscribe(const char*) override {}
+    void set_subscriptions(const char* const*, size_t) override {}
+    bool poll(BusEvent*) override { return false; }
+    size_t pending() const override { return 0; }
+    int64_t pending_since_us() const override { return 0; }
+    void publish_state(const char*, const char*) override {}
+    void publish_number(const char*, double) override {}
+    bool publish_raw(const char*, BusMessageType, const uint8_t*, size_t) override { return false; }
+    size_t max_raw_value() const override { return 0; }
+};
+static NullTransport g_null;
+BusTransport& bus_mqtt_transport() { return g_null; }
+BusTransport& bus_uart_transport() { return g_null; }
+BusTransport& bus_can_transport(void) { return g_null; }
+bool bus_can_set_config(int32_t, int32_t, int32_t) { return false; }
+bool bus_can_set_listen_only(bool) { return false; }
+bool bus_uart_set_config(int32_t, int32_t, int32_t, int32_t) { return false; }
+
+// config_source.cpp's scene copy uses blobs; no test here stores one, the stand-in has none
+esp_err_t nvs_set_blob(nvs_handle_t, const char*, const void*, size_t) { return ESP_ERR_NVS_NOT_ENOUGH_SPACE; }
+esp_err_t nvs_get_blob(nvs_handle_t, const char*, void*, size_t*) { return ESP_ERR_NVS_NOT_FOUND; }
+
+static const char* ID = "test-board-1";
+static const char* NS_DEV = "_device/test-board-1/bus";
+static const char* NS_ALL = "_device/broadcast/bus";
+static const char* TIER_NS = "composeio";
+static const char* LINE_ALPHA = "bus=alpha mqtt=mqtt://192.0.2.20:1883 store=http://192.0.2.20:8420";
+static const char* LINE_BETA = "bus=beta mqtt=mqtt://192.0.2.30:1883 store=http://192.0.2.30:8420";
+
+static int g_reboots = 0;
+static void reboot_rec(void) { g_reboots++; }
+static void publish_rec(const char*, const char*) {}
+static int g_fail = 0, g_pass = 0;
+static void check(bool ok, const char* what) {
+    if (ok) g_pass++; else { g_fail++; printf("  FAIL: %s\n", what); }
+}
+static void boot() {
+    nvs_sim_power_cycle();
+    bus_binding_reset();
+    bus_binding_set_reboot(reboot_rec);
+    bus_binding_boot_init(ID, 120);
+    bus_binding_control_init(ID, publish_rec);
+}
+static void fresh() {
+    nvs_sim_reset(6);
+    nvs_flash_init();
+    g_reboots = 0;
+    boot();
+}
+static bool command(const char* ns, const char* line) { return bus_binding_on_bus_value(ns, 2, 0, false, line); }
+static void confirm_alpha() {
+    command(NS_DEV, LINE_ALPHA);
+    boot();
+    bus_binding_note_store_vacuous("bus");
+    bus_binding_note_echo(bus_binding_trial_seq());
+    g_reboots = 0;
+}
+static void setup_trial() {
+    fresh();
+    confirm_alpha();
+    command(NS_DEV, LINE_BETA);
+    boot();
+    bus_binding_note_store_vacuous("bus");
+    g_reboots = 0;
+}
+// writes made since `before`: sets and erases (the library's commit writes no page; the binding store still asks for one, to
+// see an earlier failed commit, the selections ask for none: see commits_since)
+static int writes_since(const NvsSimStats& before) {
+    NvsSimStats a = nvs_sim_stats();
+    return (a.sets - before.sets) + (a.erases - before.erases);
+}
+static int commits_since(const NvsSimStats& before) { return nvs_sim_stats().commits - before.commits; }
+struct Key { std::string k; int type; std::string v; };
+// every key of the tier with its type: what a call left in the store
+static std::vector<Key> snapshot() {
+    std::vector<Key> out;
+    std::string dump = nvs_sim_dump(TIER_NS);
+    size_t pos = 0;
+    while (pos < dump.size()) {
+        size_t semi = dump.find(';', pos);
+        std::string kv = dump.substr(pos, semi - pos);
+        pos = semi + 1;
+        size_t eq = kv.find('=');
+        Key x;
+        x.k = kv.substr(0, eq);
+        x.v = kv.substr(eq + 1);
+        x.type = nvs_sim_type(TIER_NS, x.k.c_str());
+        out.push_back(x);
+    }
+    return out;
+}
+// put the store to a snapshot: what an earlier, identical call had left there
+static void restore(const std::vector<Key>& snap) {
+    nvs_handle_t h;
+    nvs_open(TIER_NS, NVS_READWRITE, &h);
+    for (auto& x : snap) {
+        if (x.type == 1) nvs_set_u8(h, x.k.c_str(), (uint8_t)atoi(x.v.c_str()));
+        else if (x.type == 2) nvs_set_u32(h, x.k.c_str(), (uint32_t)strtoul(x.v.c_str(), nullptr, 10));
+        else if (x.type == 3) nvs_set_str(h, x.k.c_str(), x.v.c_str());
+    }
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+static void case_binding() {
+    printf("-- the binding command: a repeated one writes nothing\n");
+    fresh();
+    confirm_alpha();
+    NvsSimStats s = nvs_sim_stats();
+    command(NS_DEV, LINE_ALPHA);
+    check(writes_since(s) == 0, "binding, per-device tier: the same binding again: 0 NVS writes");
+    check(g_reboots == 0, "binding, per-device tier: the same binding again: no restart (answered 'unchanged (no-op)')");
+
+    command(NS_ALL, LINE_BETA);   // cached on the global tier while the per-device record is in force
+    check(nvs_sim_has(TIER_NS, "bus.g.state"), "a first broadcast binding is cached (this one writes)");
+    s = nvs_sim_stats();
+    command(NS_ALL, LINE_BETA);
+    check(writes_since(s) == 0, "binding, cached on the other tier: the same binding again: 0 NVS writes");
+    check(g_reboots == 0, "binding, cached on the other tier: no restart");
+    s = nvs_sim_stats();
+    command(NS_ALL, LINE_ALPHA);
+    check(writes_since(s) > 0, "a changed cached binding does write (the counter sees writes)");
+}
+static void case_confirm() {
+    printf("-- the trial's confirm: the store already holds the confirmed record\n");
+    setup_trial();
+    bus_binding_note_echo(bus_binding_trial_seq());
+    std::vector<Key> left = snapshot();
+    check(!left.empty(), "the first confirm stored a record");
+    uint32_t st = 0;
+    check(nvs_sim_get_num(TIER_NS, "bus.d.state", &st) && st == 1, "the first confirm made the state Confirmed");
+    setup_trial();
+    restore(left);
+    NvsSimStats s = nvs_sim_stats();
+    bus_binding_note_echo(bus_binding_trial_seq());
+    check(writes_since(s) == 0, "confirm of a record the store already holds: 0 NVS writes");
+    check(g_reboots == 0, "confirm: no restart");
+}
+static void case_revert() {
+    printf("-- the trial's revert: the store already holds the reverted record\n");
+    setup_trial();
+    nvs_sim_timer_fire();
+    check(g_reboots == 1, "the first revert restarts once");
+    std::vector<Key> left = snapshot();
+    uint32_t st = 0;
+    check(nvs_sim_get_num(TIER_NS, "bus.d.state", &st) && st == 1, "the first revert made the state Confirmed (previous binding)");
+    setup_trial();
+    restore(left);
+    NvsSimStats s = nvs_sim_stats();
+    nvs_sim_timer_fire();
+    check(writes_since(s) == 0, "revert of a record the store already holds: 0 NVS writes");
+    check(g_reboots == 1, "revert: the restart still happens (the board runs the trial in RAM)");
+}
+static void case_config_source() {
+    printf("-- config source selection\n");
+    nvs_sim_reset(6);
+    nvs_flash_init();
+    check(config_source_set_selection("bus"), "first selection stored");
+    check(nvs_sim_stats().sets >= 1, "(the first one wrote)");
+    NvsSimStats s = nvs_sim_stats();
+    check(config_source_set_selection("bus"), "same selection accepted");
+    check(writes_since(s) == 0 && commits_since(s) == 0, "config_source: the same selection again: 0 NVS writes, 0 commits");
+    s = nvs_sim_stats();
+    check(config_source_set_selection("cached") && writes_since(s) > 0, "a changed selection writes");
+    std::string v;
+    check(nvs_sim_get_str(TIER_NS, "config", &v) && v == "cached", "and the stored value is the new one");
+}
+static void case_transport() {
+    printf("-- transport selection\n");
+    nvs_sim_reset(6);
+    nvs_flash_init();
+    check(bus_transport_set_selection("uart"), "first selection stored");
+    NvsSimStats s = nvs_sim_stats();
+    check(bus_transport_set_selection("uart"), "same selection accepted");
+    check(writes_since(s) == 0 && commits_since(s) == 0, "transport: the same selection again: 0 NVS writes, 0 commits");
+    s = nvs_sim_stats();
+    check(bus_transport_set_selection("can") && writes_since(s) > 0, "a changed selection writes");
+    std::string v;
+    check(nvs_sim_get_str(TIER_NS, "transport", &v) && v == "can", "and the stored value is the new one");
+}
+int main() {
+    case_binding();
+    case_confirm();
+    case_revert();
+    case_config_source();
+    case_transport();
+    printf("\n%d checks, %d failed\n", g_pass + g_fail, g_fail);
+    return g_fail ? 1 : 0;
+}

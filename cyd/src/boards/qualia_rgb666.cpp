@@ -23,6 +23,7 @@
  */
 
 #include "board_profile.h"
+#include "sdkconfig.h"
 #include "qualia_panel.h"
 
 #include <cstring>
@@ -187,19 +188,31 @@ static bool send_panel_init(QualiaExpanderBus& bus) {
 /* Display driver: LCD_CAM RGB panel scanning a PSRAM framebuffer      */
 /* ------------------------------------------------------------------ */
 
-/* VSYNC latch for the zero-copy swap: present_scanout() flips
- * esp_lcd's cur_fb_index and then waits one vsync so the panel is
- * guaranteed to have stopped scanning the OLD front buffer before the
- * caller starts compositing the next frame into it.  Callback is NOT
- * IRAM (CONFIG_LCD_RGB_ISR_IRAM_SAFE=n on this board — see
- * sdkconfig.qualia.defaults). */
-static SemaphoreHandle_t s_vsync_sem = nullptr;
+/* The swap latch below needs the drawing loop (app_main) and the refill
+ * interrupts on ONE core: see the comment at present_scanout(). */
+#if !CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0
+#error "qualia swap latch: app_main must be pinned to core 0 (CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0), where the panel and its interrupts are created"
+#endif
 
-static bool qualia_on_vsync(esp_lcd_panel_handle_t /*panel*/,
-                            const esp_lcd_rgb_panel_event_data_t* /*edata*/,
-                            void* /*user_ctx*/) {
+/* Swap latch for the zero-copy swap: present_scanout() flips esp_lcd's
+ * cur_fb_index and then waits for on_frame_buf_complete.  With bounce
+ * buffers the refill takes the new index only when its position wraps
+ * (bb_fb_index = cur_fb_index, then this event), about 106 lines BEFORE
+ * the VSYNC the panel shows as a new frame; a flip inside that window
+ * would get its VSYNC at once while the refill still reads the old
+ * buffer for one more whole frame.  After this event the refill reads
+ * only the new buffer, so the old one may be reused.  The event also
+ * comes after a DMA restart (the wrap is the same code path), and
+ * always means "the refill now reads cur_fb_index".  Callback is NOT
+ * IRAM (CONFIG_LCD_RGB_ISR_IRAM_SAFE=n on this board - see
+ * sdkconfig.qualia.defaults). */
+static SemaphoreHandle_t s_swap_sem = nullptr;
+
+static bool qualia_on_frame_complete(esp_lcd_panel_handle_t /*panel*/,
+                                     const esp_lcd_rgb_panel_event_data_t* /*edata*/,
+                                     void* /*user_ctx*/) {
     BaseType_t woken = pdFALSE;
-    if (s_vsync_sem) xSemaphoreGiveFromISR(s_vsync_sem, &woken);
+    if (s_swap_sem) xSemaphoreGiveFromISR(s_swap_sem, &woken);
     return woken == pdTRUE;
 }
 
@@ -283,14 +296,15 @@ public:
                                           zero_row);
         }
 
-        /* VSYNC event: lets present_scanout() wait for the swap latch. */
-        if (!s_vsync_sem) s_vsync_sem = xSemaphoreCreateBinary();
+        /* Frame-buffer-complete event: lets present_scanout() wait for
+         * the refill to have taken the new buffer. */
+        if (!s_swap_sem) s_swap_sem = xSemaphoreCreateBinary();
         esp_lcd_rgb_panel_event_callbacks_t cbs = {};
-        cbs.on_vsync = qualia_on_vsync;
+        cbs.on_frame_buf_complete = qualia_on_frame_complete;
         if (esp_lcd_rgb_panel_register_event_callbacks(_panel, &cbs, nullptr)
                 != ESP_OK) {
-            ESP_LOGW(TAG, "vsync callback registration failed — swaps "
-                     "will not be vsync-latched");
+            ESP_LOGW(TAG, "swap event registration failed - swaps "
+                     "will not be latched");
         }
 
         set_backlight(255);
@@ -330,18 +344,34 @@ public:
     /* draw_bitmap with a pointer that EQUALS one of the driver's own
      * framebuffers is esp_lcd's zero-copy swap: no memcpy, just a
      * cur_fb_index flip (+ any cache writeback the driver needs).  We
-     * then wait one vsync so the previous front buffer is no longer
-     * being scanned when the caller reuses it as the next back buffer
-     * (CONFIG_LCD_RGB_RESTART_IN_VSYNC=y restarts the DMA from the new
-     * index at vsync). */
+     * then wait for the frame-buffer-complete event: the bounce-buffer
+     * refill takes the new index when it wraps, and from that event on
+     * it reads only the new buffer, so the previous front buffer may be
+     * reused as the next back buffer.  (Waiting for VSYNC is wrong: it
+     * can come before the wrap.)  Order: flip, then clear the stale
+     * event, then wait; an event between flip and clear is dropped and
+     * the wait takes one frame more, which is safe.  Timeout: above two
+     * panel frames (65 ms each).
+     * Why no event can fall between the driver taking the index and
+     * giving the semaphore while this clears it: the refill runs in the
+     * GDMA EOF interrupt (gdma.c:924, tx interrupt allocated when
+     * esp_lcd_new_rgb_panel registers the EOF callback, rgb panel .c:981)
+     * and, after a restart, in the LCD vsync interrupt (rgb panel .c:342);
+     * esp_intr_alloc puts both on the core that creates the panel
+     * (intr_alloc.c:580), app_main on core 0, and this loop also runs in
+     * app_main (pinned: CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0, checked at
+     * compile time above).  An interrupt cannot be interleaved with this
+     * task on its own core, so take-index and give are one step to it.
+     * If the drawing loop ever moves to another core, wait for TWO events
+     * instead (the first may belong to the old index). */
     bool present_scanout(uint16_t* fb) override {
         if (!_panel || (fb != _fbs[0] && fb != _fbs[1]) || !fb) return false;
-        if (s_vsync_sem) xSemaphoreTake(s_vsync_sem, 0);   /* clear stale */
         esp_lcd_panel_draw_bitmap(_panel, 0, 0, kQualiaWidth, kQualiaHeight,
                                   fb);
-        if (s_vsync_sem &&
-            xSemaphoreTake(s_vsync_sem, pdMS_TO_TICKS(100)) != pdTRUE) {
-            ESP_LOGW(TAG, "present_scanout: vsync wait timed out");
+        if (s_swap_sem) {
+            xSemaphoreTake(s_swap_sem, 0);   /* clear stale, AFTER the flip */
+            if (xSemaphoreTake(s_swap_sem, pdMS_TO_TICKS(150)) != pdTRUE)
+                ESP_LOGW(TAG, "present_scanout: swap wait timed out");
         }
         return true;
     }
