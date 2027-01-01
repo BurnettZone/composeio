@@ -292,7 +292,7 @@ def test_a_holder_that_waits_for_room_in_the_full_hand_off_queue_is_not_waited_f
 @pytest.mark.parametrize("call", ["enable", "disable"])
 def test_two_waiters_on_the_full_hand_off_queue_and_a_hook_that_calls_for_the_plug_in(
         call, tmp_path, monkeypatch):
-    """The gate's second deadlock. The plug-in's stop is past its wait for the dispatch thread, and
+    """A deadlock of two waiters on the full hand-off queue. The plug-in's stop is past its wait for the dispatch thread, and
     the dispatch thread is in a ``may_ask`` hook; the hand-off queue fills, and an ordinary
     ``request()`` waits for room in it. Then the stop records ``stopped``, whose tell hands off the
     ending of the run's requests (``_end_gone``) with the plug-in's lock held, and finds the queue
