@@ -1,0 +1,1319 @@
+---
+lts: "1.1"
+title: "The state-profile engine host and its view widget: loading, status, liveness, local overrides and the home-only precondition on a ComposeBus"
+id: "SPEC:BUS-STATE-PROFILE-ENGINE"
+domain: plt.cio
+scope: "The engine, version 1, that hosts the rule library on a ComposeBus as a home's own engine, declared home-only by its operator: the StateManagerPlugin extension that runs only while the host's config declares home_only: true and the bus connectors the host itself runs pass three cheap checks (all_entry_local, a precondition of running), loads state profiles from bus_storage, validates each whole and refuses whole a profile that carries consent:, pause: or an override entry of origin remote, publishes facts as state with their explanation, expiry and heartbeat, keeps its rule_state (the watched-until time saved once a minute while watched), publishes the profile status (running, refused, disabled), unloads and disables a profile, applies local overrides (the request <fact>/_override_set or a library call of the host) by precedence, trusts a schedule's clock only while time is trusted, and shows a profile in the generic view widget; with worked examples 1 to 4. The remote site (remote overrides, the consent list, the pause, remote schedule and window changes, the site switch and its refresh, the uplink) is the site-boundary contract's whole."
+audience: "The builders of the engine extension, the profile loader and the view widget; spec-test-writer (which turns each scenario into a test); the QA agent that gates the result; the owner of the bus bridge v2 and of the relay, which carry the remote path; the writers of the grammar spec and the route table spec."
+boundary: "IN: the engine as one host of composebus.rules, loading from bus_storage, the profile status, unload and disable, refusal of a whole document, liveness (expiry, reassert, heartbeat), rule_state and restart, fact explanation and its scope as published, overrides with origin classes and precedence, the precondition of running (all_entry_local: the host's config says home_only: true, and, among the bus connectors the host itself runs, no peer relay, no bridge and no listener bound to all interfaces; a broker the host did not start is not inspected, even on the same box; checked at start and at every connector change; what it cannot see is stated by REQ-SPE-UNSEEN-REACH-STATED; a refusal is written to the local status file and stderr only), the refusal whole of a profile that carries consent:, pause: or an override entry of origin remote (reason boundary-not-built), local overrides by the request <fact>/_override_set or a library call of the host, the save of watched-until once a minute while watched, schedules' clock trust and window-edge wake-up, the view widget, worked examples 1 to 4, requirements with one scenario and one measure each, the open questions, the empty evidence slots and the closed loop of what the engine publishes. OUT, in the sibling specs: the grammar, every rule kind, durations, three-valued inputs, on_unknown, explain as grammar, cycles and unknown keys refused, and the library as it runs with no bus (113-rule-grammar.lts, SPEC:BUS-RULE-GRAMMAR); the route table (115-route-table.lts, SPEC:BUS-ROUTE-TABLE). OUT, not here at all: the device-level rule tier (the C++ leaf), a later round; a register-bank peer and its safety (not needed); source peers for sun and calendar; a mobile view; simulation over time; the renderer's widget binding layer (CXC-BIND); a Python ComposeApp that fetches its device file by device id from bus_storage and reloads it on its change notice, the rule profile its own document beside it (the behaviour-as-data decision), which is its own spec and build, after this one; the bus client contract (spec 109), cited for the heartbeat, the freshness verdicts and the age of a retained value; the relay and the bus bridge v2, which carry a remote command, and the site-boundary contract (not yet written; owned with bus bridge v2 and the kernel's actuation guard), to which the whole of the remote site moves: remote overrides, the class by arrival, the consent list, the expiry and acknowledgement of a remote command, remote profile writes, remote schedule and window changes, the pause (host-wide) with its switch and its fail-closed rule, the site switch and its refresh, the uplink and worked example 2's remote half."
+not-this: "Not a statement that anything is tested: every evidence slot is EMPTY and no requirement is supported until its test passes. Not code. Not a second evaluator: the engine is one host of composebus.rules. Not a database of record: the bus holds the engine's state, as it holds every other fact. Not a home-automation product: a house is one profile, not the scope."
+depends-on: [84-composebus-kernel.lts, 96-composeio-spec-checklist.lts, 109-bus-client-contract.lts, 00-composeio-spec-annex-profile.lts, 113-rule-grammar.lts]
+# Not in this repository: 00-composeio-spec-annex-profile.lts and 109-bus-client-contract.lts.
+confidentiality: public
+artifact-readiness: design-review
+status: draft
+created: 2026-12-30
+updated: 2026-12-31
+---
+# The state-profile engine host and its view widget: loading, status, liveness, local overrides and the home-only precondition [SPEC:BUS-STATE-PROFILE-ENGINE]
+
+> The engine loads a site's state profiles from the bus, publishes the facts they derive with an expiry, a heartbeat and a status, lets a person at the site override a fact under stated precedence, runs only while its operator declares its bus home-only and three cheap checks on the connectors the host runs pass, and shows each profile in one generic widget.
+
+**Version**: 0.3 draft, revision 2.19, 2026-12-31.
+**Status**: RATIFIED for build: the project owner SELECTED (the version-1 build approval). [PLACEMENT UNRATIFIED]: the number is chosen at entry to the repository and the home is not decided (CXC-VISION-PLACEMENT).
+
+**INCOMPLETE for the remote site until the site-boundary contract exists.** Version 1 of this engine is a home's own engine, DECLARED home-only by its operator; it does not prove that nothing leads beyond the home (REQ-SPE-UNSEEN-REACH-STATED). What works without the contract: the engine host, the loader, the status, liveness, rule_state and restart (watched-until saved once a minute while watched), schedules, local overrides (the request <fact>/_override_set from a client of this home's bus, or a library call of the host), the view widget, and the precondition of running: all_entry_local, true only when the host's config says home_only: true and, among the bus connectors the host itself runs, no peer relay, no bridge and no listener is bound to all interfaces (0.0.0.0, ::), a broker the host did not start, even on the same box, not being inspected, checked at start and at every connector change; the project owner SELECTED (the home-only decision). When it is false the engine at start loads nothing, writes the status refused (error beyond-home-connector) for each enabled profile to its local status file and to stderr only, never over a connector, and starts by itself when the check passes; on a change while it runs it publishes nothing on the bus at all: no status, no reassert, no beat, no event, no reply. What does not exist in version 1, MOVED WHOLE to the contract: remote overrides and the class of a command by its arrival, the consent: block, the pause: block and the remote site's pause (host-wide), remote profile writes, remote schedule and window changes, the site switch and its refresh, the uplink, and worked example 2's remote half; a profile that carries consent: or pause:, or an override entry of origin remote, is refused whole with the reason boundary-not-built. The sequencing is the project owner's selection, and no longer [A]: the project owner SELECTED (the sequencing decision): version 1 is built now for a home site, and the site-boundary contract, a new spec, is written now beside it with the one-way alive-and-well telemetry from the remote site as its first part (the remote site's pause switch and consent list included, no commands); commands from the home site to the remote site come after. The project owner has stated an immediate use case for segment_bridge. Two lines for the project owner, no decision of his: after a first install a fact that watches for activity reads "unknown", not "concern", for up to one window (a day for the 24-hour one); version 1 is for a home's own bus.
+
+- owner: composeux-architect
+- status: draft
+- alias: CXC-STATE-PROFILE-ENGINE
+- x-incomplete: yes, for the remote site, until the site-boundary contract is built: version 1 is declared home-only by its operator; the whole remote site is the contract's; see the notice under Status
+- x-moves-to-boundary-contract: the site-boundary contract (not yet written; owned with bus bridge v2): remote overrides, consent, the pause host-wide, remote schedule and window changes, the site switch and its refresh, the uplink, worked example 2's remote half. Each moved node below is a pointer that carries the selection or decision it cited. The pointers that carried no selection of their own or repeated one were cut at revision 2.9: five Q- nodes, four AC- nodes, one LOOP- node and one NS- node; their r2.6 text is in the same copy; the DEC and REQ pointers stay.
+- spec-lifecycle-state: revision 2.19
+- x-estimate: [A] share of the revision-0 estimate (the narrative gave one estimate for the whole: engine extension and library 900 to 1,400 production lines, YAML loader 150 to 250, view widget 200 to 300, route table 250 to 400, tests about twice that; the split of the 900 to 1,400 is the editor's [A]): the engine extension 300 to 500 and the view widget 200 to 300, so 500 to 800 production lines; tests about twice that.
+- x-placement: [PLACEMENT UNRATIFIED] this change places the spec at corpora/platform-specs/114-state-profile-engine.lts beside spec 84 (the kernel); the number is the next one no other spec has taken (DEC-SPE-PLACEMENT of the grammar spec, which covers the three files). The engine extends a composebus kernel plug-in and is not a host of spec 95's plug-in contract; if the engine or the view widget ships as a compose-plugin it cites plugin-contract-vX.Y (CXC-SCL-HOST-CITES-VERSION) [A].
+- x-supersedes: see the grammar spec's root and DEC-SPE-SUPERSESSION-AND-FOLDING there; this spec supersedes nothing of its own.
+- x-superseded-by: none (this spec is not superseded)
+- x-kept-and-cited: the grammar and library (113-rule-grammar.lts); the route table (115-route-table.lts); CXC-IM-MODEL-STATE-MANAGER-CONFIG; the beyond-home commands decision (the remote path and the pause); spec 109 (heartbeat, freshness verdicts, the age of a retained value); the relay's actuation guard (peer/provenance.py, which decides provenance by the arrival stamp arrived_via) and bus bridge v2, which own the site-boundary contract that the remote path moves to.
+- x-follow-up-work: not here, each a change of another spec or a build of its own: a Python ComposeApp's fetch of its device file by device id from bus_storage with reload on change, the rule profile its own document beside it, its own spec and build after this one (the behaviour-as-data decision); the time-trusted flag owed to the time base if it has none (REQ-SPE-SCHEDULE-TIME-TRUST); the site-boundary contract (class by arrival, one consent list, expiry, acknowledgement, the schedule-change request, the command namespace, the pause enforced at the crossing), owned with bus bridge v2 and the kernel's actuation guard, a spec of its own that is not yet written and that the boundary asks for; a bridge that stamps what it brings in, once one exists (composebus 0.1.7 has the gw field and no bridge, and the engine does not class by gw); source peers for sun and calendar; a mobile view; the question whether behaviour the grammar lacks feeds back into the class library, the six candidates d1 to d6, asked and not decided [A].
+- x-key-alignment: (revision 2.14) the project owner SELECTED (the key-alignment decision). The names of the rename table are the architect's [A]. And for the tiers, the project owner SELECTED (the behaviour-as-data decision); the item it adds is out of scope here (see the boundary). The key alignment also renames the profile key facts to derive. Old and new names: overrides source -> origin, values -> allowed; schedule -> timetable; facts -> derive.
+- x-four-missing-things: The project owner asked for the four missing things to be folded in. The four are the architect's list, which the project owner agreed to: (1) a profile as a unit that can be loaded, unloaded and reloaded live: REQ-SPE-BAD-PROFILE-REFUSAL (reload) and REQ-SPE-PROFILE-UNLOAD-AND-DISABLE; (2) time in rules: held_for, seen_within, the state machine and the schedule (113-rule-grammar.lts) and REQ-SPE-SCHEDULE-WINDOW-EDGE here; (3) modes as state: IF-SPE-MODES-AND-SCHEDULE of the grammar spec and REQ-SPE-OVERRIDE-SOURCE-PRECEDENCE; (4) the view widget: REQ-SPE-VIEW-WIDGET-CONTENT.
+- x-test-convention: a scenario's test is named `test_<scenario id, lower case, underscores>`; a requirement is supported only when its scenario's test passes.
+- x-applies-to-convention: a requirement and its scenario carry `x-applies-to: python`: the engine, the loader and the widget are Python; nothing here is built in cpp.
+- x-functional-summary: 19 requirements, each with one when/then scenario and one measure (24 scenarios in all, 4 of them worked examples; 10 further requirement nodes (29 REQ nodes in all) are pointers marked x-moves-to the site-boundary contract and carry no scenario, and the 4 worked examples keep a restated local side, examples 1 and 2 marked x-moves-to for the leg that moved); 2 goal nodes; 4 decision nodes (2 of them pointers); 3 components; 2 IF- nodes; 5 NS- nodes; 13 open-question nodes (11 answered, 2 open); 1 prior-art node; 14 evidence slots, all EMPTY; 9 closed-loop entries. Revision 2.12 answered Q-SPE-LOCAL-STATUS-FILE-FORM and Q-SPE-BRIDGE-MEANING, added SRC-SPE-DELIVERY-PRIOR-ART and the open question Q-SPE-STATUS-FILE-FOLDER-AND-PASSING-CONTENT, and named the broker the host did not start among the limits. Revision 2.11 withdrew REQ-SPE-HOME-INTERFACES-SETTING with its scenario, Q-SPE-HOME-ONLY-HOST-SETTINGS and AC-SPE-EV-HOME-INTERFACES-SETTING, added REQ-SPE-UNSEEN-REACH-STATED with its scenario, LOOP-SPE-HOME-ONLY-REFUSAL-LINE and two open questions. Revision 2.10 added the closed-loop entry LOOP-SPE-DROPPED-REQUEST-LINE. Revision 2.9 cut REQ-SPE-PAUSED-PROFILE-STATUS with its scenario and 11 pointers. Cross-references between the three files are node ids in plain text.
+- x-owner-selected: home-only decision: 'You declare in the engine's config that its bus is home-only; the engine keeps the cheap checks on its own box (no relay, no bridge, no listener bound to every interface) and states plainly what it cannot see (another machine's broker, router forwards, Tailscale routes)' / key-alignment decision: 'The grammar yields: one key, one meaning across every ComposeIO YAML document; where a concept is the same the grammar takes the boot YAML's form, and where it differs the grammar renames its key, before the rule library is built' / behaviour-as-data decision: 'Behaviour is data on every tier that can hold it: a Python ComposeApp fetches its device file by device id from bus_storage and reloads it on change, the rule profile is its own document beside it, and Python code supplies only the vocabulary or an escape hatch for behaviour that truly needs code'
+
+Profile: the ComposeIO spec annex (`00-composeio-spec-annex-profile.lts`, domain PLT.CIO; not in this repository), which extends the software-engineering profile. No domain extension [A]. A statement marked [A] is the architect's. Words of the project owner are not quoted in this file: a requirement he asked for is stated in the architect's words, and a decision he took is named in words or by its node id. A selected option label stays (x-owner-selected, x-provenance) only where it carries no personal setting. The worked examples describe "a remote site"; the specifics of any real site stay in the maker-architect's private project item MAKER-0044 (the project owner SELECTED, the private-specifics decision). Facts about code are those of composeio origin/main 2ca5514, as read on 2026-12-30 and not as run.
+
+## Goals
+
+## [GOAL-SPE-ENGINE-HOSTS-THE-MODEL] The engine host of a configured state model
+
+- statement: G1 (the engine's share): for simpler and more common scenarios no custom program is written: a profile loaded from bus_storage runs on a live bus, knows whether a reported state is good or bad, and optionally triggers events, and a person can see what it decided and why. How a model is written is 113-rule-grammar.lts (GOAL-SPE-CONFIGURED-STATE-MODEL).
+- source: The project owner, 21:22Z, 2026-12-30
+- x-provenance: architect-synthesis — the restatement in `statement` of what the project owner asked is the architect's [A]
+
+## [GOAL-SPE-ENGINE-AS-PEER] The engine as a peer on the bus
+
+- statement: G5 [A]: the engine stays a peer, never a center: it derives facts and publishes them, and every reaction is an ordinary binding of a consumer.
+- source: the architect [A]; the rules it rests on: DX-A-NEW-FACT-IS-STATE-NEVER-A-HANDLER, DX-DERIVE-ONCE-REALIZE-PER-LEAF, PRINCIPLE-CHEAPEST-NODE-OWNS-BEHAVIOR
+- x-provenance: architect-synthesis — the architect's goal [A]; no quotation of the project owner
+
+## Decisions
+
+## [DEC-SPE-SCHEDULES-AND-OVERRIDES-IN-ENGINE] Schedules, scenes and overrides in the engine; time knowledge in peers
+
+- status: decided
+- decision: The architect's placement, approved by the project owner: schedules and overrides in the engine, time knowledge such as sunrise or a holiday calendar as small source peers, a scene as one mode fact realized by the cheapest node. The placement is the architect's [A]; the project owner approved it at 22:15Z. His 22:13Z line, whether schedules and scenes belong in the state engine or in separate apps, was a question and not a decision.
+- rationale: The placement is the architect's [A]; the project owner's question and approval named here are the only parts of this node that are his.
+- invalidating_assumption: That a schedule and an override are small enough to stay declarable; a schedule that needs ordered, timed steps belongs in the device or a program (section 4.4 of the narrative).
+- x-implemented-by: REQ-SPE-SCHEDULE-WINDOW-EDGE, IF-SPE-OVERRIDES, REQ-SPE-LOCAL-OVERRIDE-REQUEST, IF-SPE-MODES-AND-SCHEDULE of the grammar spec
+- x-provenance: david-approval — the project owner approved the architect's placement (22:15Z); whether the approval also covers every detail of IF-SPE-MODES-AND-SCHEDULE is the architect's reading [A]
+
+## [DEC-SPE-ENGINE-PEER-BOUNDARY] What the engine derives and what stays in a leaf or a program
+
+- status: proposed
+- decision: Proposed ([A]): the engine holds no database of record; on restart it re-derives every fact from retained inputs and restores its timers, latches, counts and overrides exactly from the one retained local-scope state it keeps per profile (NS-SPE-RULE-STATE): the bus holds it, as it holds every other fact. It derives only facts that span leaves or that no leaf can own (cross-entity conditions, staleness, schedules); leaf-ownable behaviour stays in the leaf. A profile derives from current facts and declared timers; integrating over time (fuel burn, damage spreading, AI) stays in the program. Simulation over time (kinematics, AI choice, random rolls) is not declarable. The dependency roll-up of jump_capable is the architect's proposal [A], not the project owner's idea; he left open whether that example is too complex for a profile (21:54Z).
+- rationale: Proposed ([A]): PRINCIPLE-CHEAPEST-NODE-OWNS-BEHAVIOR and DX-DERIVE-ONCE-REALIZE-PER-LEAF; the project owner's doubt of 21:54Z is kept.
+- invalidating_assumption: That a roll-up such as jump_capable stays on the declarable side of the line; the project owner himself is not sure the example does (21:54Z).
+- x-implemented-by: REQ-SPE-RESTART-REDERIVATION, SCEN-SPE-EXAMPLE-GALACTICA-JUMP-CAPABLE
+- x-provenance: architect-synthesis — the architect's proposal [A]; one quotation of the project owner, 21:54Z
+
+## [DEC-SPE-REMOTE-COMMAND-CONDITIONS] The remote path of an override and of a profile write
+
+- status: decided
+- decision: MOVED WHOLE to the site-boundary contract: version 1 of this engine is declared home-only, so this spec carries no condition of a remote command. What this node carried and still stands as decided: the project owner SELECTED an option of the beyond-home commands decision (22:09Z, with the pause of proposal 3 on by default): a link beyond the home network may carry commands over the tailnet when the receiving site keeps its own consent list of what may be actuated from outside, every command carries an expiry and an end-to-end acknowledgement, and the device owns its own safety. The architect proposed that what crosses the link is 'a change to the schedule, or an override' and the project owner accepted that as an addition to the design; the project owner SELECTED the change of the two activity windows from the other site (the activity-windows decision, named in DEC-SPE-REMOTE-HOME-PAUSE). The conditions themselves (the class by arrival, the consent list, the expiry, the acknowledgement, the remote-write rule) are the contract's; What version 1 does instead: it refuses whole a profile that carries consent: or an override entry of origin remote (REQ-SPE-REMOTE-KEYS-REFUSAL).
+- rationale: the interim boundary was withdrawn because it was the wrong shape; a home's own engine needs no condition of a remote command because version 1 is declared home-only: keeping a command from beyond the home out is the setup's duty (REQ-SPE-UNSEEN-REACH-STATED). The proposals' wording and this restatement are the architect's [A].
+- x-actuation-example: a cross-site actuation example lives with bus bridge v2 (segment_bridge folds into v2 as a beyond-home-over-overlay link class), by the decision record the beyond-home commands decision; it is not an example of this spec. The project owner named it as an example over segment_bridge and not necessarily the first (lines 2014 and 2111).
+- invalidating_assumption: That version 1 is declared home-only by its operator and the connectors the host itself runs pass the cheap checks (REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION); if the declaration is withdrawn or a path is added before the contract exists, this pointer and every pointer under it are reopened [A].
+- x-implemented-by: REQ-SPE-REMOTE-KEYS-REFUSAL; moved: REQ-SPE-REMOTE-OVERRIDE-CLASS-BY-PATH, REQ-SPE-REMOTE-OVERRIDE-CONSENT-LIST, REQ-SPE-REMOTE-OVERRIDE-EXPIRY, REQ-SPE-REMOTE-OVERRIDE-ACKNOWLEDGEMENT, REQ-SPE-REMOTE-PROFILE-WRITE, REQ-SPE-ACTIVITY-WINDOWS-ON-CONSENT-LIST
+- x-moves-to: the site-boundary contract (not yet written; owned with bus bridge v2)
+- x-moves-note: The whole decision moves; the selection and the words of the project owner it cites stay here exactly, so that nothing he selected is lost.
+- x-provenance: owner-selection — the project owner SELECTED 'Yes to 1-3' of the beyond-home commands decision; the proposals' wording is the architect's, his act was selecting them [A]
+- x-owner-selected: the beyond-home commands decision: 'Yes to 1-3'
+
+## [DEC-SPE-REMOTE-HOME-PAUSE] What the other site sees when the remote site pauses
+
+- status: decided
+- decision: MOVED WHOLE to the site-boundary contract: the pause is host-wide there, with the fail-closed rule of REQ-SPE-PAUSE-SWITCH-UNREADABLE (a pause that cannot be read is a pause; the architect's, not the project owner's) and the project owner's answer on pause liveness; version 1 of this engine has no pause: block, no site switch and no uplink. The selections this decision carries stand, named here in words. The project owner SELECTED (the remote-home pause decision) the project owner SELECTED (the pause-liveness decision), which supersedes the "sent once" wording of the remote-home pause decision for the liveness only; the selected "never a concern while paused" still holds. The project owner SELECTED (the activity-windows decision) settles who sets the two activity windows (default 8 h for ok and 24 h for concern): the remote site's box, and the other site from its own site as two entries on the remote site's consent list.
+- rationale: The pause leaves with the rest of the remote site because a pause that only stops one profile's facts is not a pause, and a home's own engine, declared home-only, has no uplink to pause [A].
+- invalidating_assumption: That the remote site waits for the contract: if a pause is wanted before it exists, the whole contract's pause is asked for, not a per-profile interim [A].
+- x-implemented-by: moved: REQ-SPE-REMOTE-HOME-PAUSE-STATE, REQ-SPE-PAUSE-SWITCH-UNREADABLE, REQ-SPE-HOUSEHOLD-SWITCH-AT-INSTALL, REQ-SPE-ACTIVITY-WINDOWS-ON-CONSENT-LIST
+- x-moves-to: the site-boundary contract (not yet written; owned with bus bridge v2)
+- x-moves-note: the pause is host-wide at the site boundary; the project owner's answer on pause liveness is carried with it; the four selections of the decision stay here exactly.
+- x-provenance: owner-selection — the project owner SELECTED, in the remote-home pause decision, that the other site is shown the pause and never reads concern while paused, with the two activity times (default 8 hours for ok, 24 hours for concern) set in the profile of the remote site; in the pause-liveness decision, that the paused state is re-sent every 15 minutes with a 45-minute expiry and reads unknown, never concern, when it lapses; and in the activity-windows decision, that the other site may change those two times as two entries on the consent list, each change acknowledged and shown at the remote site, and nothing else changed from outside; also the pause switch of the architect's proposal 3, which stops everything that leaves the remote site. The option labels are not published; their author is composeux-architect [A]
+
+## Functionality
+
+## [CMP-SPE-STATE-ENGINE] The state engine
+
+- status: proposed
+- statement: The extension of StateManagerPlugin that hosts the rule library: it runs only while all_entry_local holds (REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION), loads profiles through the loader, evaluates facts with evaluate(inputs, now) on the bus time, publishes state on change and events, publishes each fact's _why by its explain scope, reasserts each fact every period with its expiry, publishes the heartbeat, the profile status (running, refused, disabled) and its rule_state (saving watched-until once a minute while watched, REQ-SPE-WATCHED-UNTIL-SAVE), applies local overrides by precedence and answers the request <fact>/_override_set (REQ-SPE-LOCAL-OVERRIDE-REQUEST), and wakes at each schedule window edge. It is ONE host of the evaluator of composebus.rules (113-rule-grammar.lts, CMP-SPE-RULE-EVALUATORS); a program that embeds the library is another. It gives evaluate() each input's kind, the declared type of the name (event or state), and watching, first_wait and time_trusted, publishes each Change on the lane its kind says and at LOCAL scope where its scope is "local", and applies and ends overrides by profile.override and profile.clear_override.
+- consumes: BLOCK-STATE-MANAGER, transforms.py (composebus), CMP-SPE-RULE-EVALUATORS of the grammar spec
+
+## [CMP-SPE-PROFILE-LOADER] The profile loader
+
+- status: proposed
+- statement: Validates a profile document whole, builds the evaluator objects from it, and publishes the profile's status; reloads a profile live on the asset change notice; refuses a profile whose facts read each other in a cycle, naming the cycle; refuses whole a profile that carries consent:, pause: or an override entry of origin remote, with the reason boundary-not-built (REQ-SPE-REMOTE-KEYS-REFUSAL); names in the status every fact that uses keep_last; loads and refuses a route table as a whole, as it does a profile, once the route table is built (that half of the loader is built with the table, after its gate; until then the loader loads profiles only; the route table spec, 115-route-table.lts, cites this validation); refuses a document with a key the grammar does not know, naming the key and its line; unloads and disables a profile.
+- consumes: bus_storage (state_profiles/<id>.yaml, route_tables/<id>.yaml), BLOCK-ASSET-CHANGE-NOTIFY, composeio/config.py
+
+## [CMP-SPE-VIEW-WIDGET] The profile view widget
+
+- status: proposed
+- statement: One generic ComposeUX widget per profile: each fact, its value, its _why, since when, any active override and the origin class in force (local or rule) and the profile's status; built on the existing renderer, with no new backend. A bespoke panel may bind the same facts. The consent: block and the latest refusal of a remote command moved with the remote site.
+- consumes: the ComposeUX renderer; the namespaces of this spec
+
+## Interfaces
+
+## [IF-SPE-OVERRIDES] The overrides block
+
+- status: proposed
+- contract-version: 0.1
+- compat: beta
+- x-serves-requirements: REQ-SPE-RESTART-REDERIVATION, REQ-SPE-OVERRIDE-SOURCE-PRECEDENCE, REQ-SPE-LOCAL-OVERRIDE-REQUEST, REQ-SPE-REMOTE-KEYS-REFUSAL
+- x-moves-to: the site-boundary contract (not yet written; owned with bus bridge v2)
+- x-moves-note: the remote sentences of the r2.6 x-note, the row origin remote and the remote class; the local side stays.
+- x-note: A declared command that sets a fact for a time: overrides: {register/<id>/target: {allowed: [open, closed], max_for: 4h, ends: after}}. The override is itself published state (<fact>/_override {value, until, by, origin}), so it shows in the view, and the override itself survives an engine restart in the rule_state (NS-SPE-RULE-STATE); an expired override reverts to the rule. ends: after means the override ends for_s seconds after it is applied, on the engine's clock, and is the only end form in version 1; a document with ends: next_change, or any other value, is refused whole as an unknown value, naming the value and its line. The name <fact>/_override_refused stays reserved (115-route-table.lts) and nothing in version 1 publishes it. Each override has an origin class, the entry's key origin: local (a person at the site, entering it by the request <fact>/_override_set from a client of this home's bus or by a library call of the host) or rule; local outranks the rules until it ends; the view shows which is in force. The request carries {value, for_s} and is answered by one reply {outcome, reason, until} (REQ-SPE-LOCAL-OVERRIDE-REQUEST). An override is accepted only when the overrides entry of the fact lists the value and origin local and for_s is whole seconds from 1 to the fact's max_for. A hand-moved device's position is an ordinary input fact, not an override; a hand-moved leaf (a register held open by hand) is read by the leaf's own rule and is not an override of the engine. A fact that accepts more than one class has one entry per class [A]. The entry is {origin, allowed, max_for, ends}. Version 1 has no remote class: an override entry of origin remote refuses the whole profile with the reason boundary-not-built (REQ-SPE-REMOTE-KEYS-REFUSAL), and the remote class, its precedence, its consent test and its expiry are the contract's. The engine makes an override by profile.override(name, value, origin=, max_for=, now=) and ends one by profile.clear_override (IF-SPE-RULE-HOST-API of the grammar spec); a value not in allowed, an origin not declared and a length over max_for are refused by the library with the reasons not-declared, source-not-allowed and out-of-range. A fact with more than one origin class writes a list of entries; ends is after when not written.
+
+| key | meaning |
+|---|---|
+| (fact name) | the fact the command may set |
+| allowed | the values the command may set |
+| max_for | the longest time an override may last |
+| ends | after: the override ends for_s seconds after it is applied, on the engine's clock; the only end form in version 1; a document with next_change, or any other value, is refused whole as an unknown value |
+| origin | local or rule; local outranks rule; origin remote is refused whole in version 1 |
+| request | the request that sets the fact from a client of this home's bus: <fact>/_override_set, carrying {value, for_s}, for_s being whole seconds from 1 to the fact's max_for; answered by one reply {outcome: applied, refused or expired, reason (when refused), until (the UTC end, when applied)}; reason is one of a closed set: not-declared (the fact accepts no override), out-of-range (the value, or for_s), source-not-allowed (an entry of another origin); expired when the request's command lifetime (composebus ttl_ms, counted on the receiver's clock) had run out when the request was taken |
+
+## [IF-SPE-STATUS-NAMES] The status, override and counts names
+
+- status: proposed
+- contract-version: 0.1
+- compat: beta
+- x-serves-requirements: REQ-SPE-BAD-PROFILE-REFUSAL, REQ-SPE-KEEP-LAST-IN-STATUS, REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION, REQ-SPE-PROFILE-UNLOAD-AND-DISABLE, REQ-SPE-RESTART-REDERIVATION
+- x-note: The names the engine publishes: state _state_manager/profiles/<id>/status {version, state: running|refused|disabled, error, keep_last} (NS-STATE-MANAGER-PROFILE-STATUS); <fact>/_override {value, until, by, origin} (NS-NS-OVERRIDE); <fact>/_why (NS-NS-WHY); <fact>/_detail, the payload of a state-machine state (NS-NS-DETAIL); _state_manager/profiles/<id>/rule_state (NS-SPE-RULE-STATE). The route table's own names (its status and its counts) are in 115-route-table.lts. An error names the line of the refused profile, for an unknown key names the key and its line, and for a cycle names the cycle. disabled is a profile removed from the enabled list or switched off (REQ-SPE-PROFILE-UNLOAD-AND-DISABLE). While all_entry_local is false the status of each enabled profile is refused, with the error beyond-home-connector naming each offending connector by kind and address, written to the engine's local status file and to stderr and published on no connector (REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION; the field error is the editor's [A], as boundary-not-built uses it); a status already retained on the bus is left as it is [A]; at a refused start nothing is loaded, and it loads when the check passes. keep_last lists every fact whose on_unknown is keep_last. The form of the local status file is the one REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION states. A dead engine has no heartbeat, which a receiver reads as node_silent; version 1 has no paused status (nothing in version 1 can enter it; disable stops a profile).
+
+| name | body |
+|---|---|
+| _state_manager/profiles/<id>/status | {version, state: running\|refused\|disabled, error, keep_last} |
+| <fact>/_override | {value, until, by, origin} |
+| <fact>/_why | {profile, version, rule, inputs, since} |
+| <fact>/_detail | the payload map of the state-machine state the fact is in |
+| _state_manager/profiles/<id>/rule_state | the saved state of every timer, latch, count, override and state-machine state of the profile, retained at LOCAL scope |
+
+Status transitions [A] (CXC-SCL-LIFECYCLE-TABLE, by analogy):
+
+| from | to | by |
+|---|---|---|
+| (none) | running | a first load of a valid document |
+| (none) | refused (error beyond-home-connector), in the local status file and on stderr only | the engine's start with all_entry_local false: each enabled profile is written refused and nothing is loaded |
+| running | refused | a bad new version loaded over it; the old version keeps running (REQ-SPE-BAD-PROFILE-REFUSAL) |
+| refused | running | a good new version |
+| running, refused | refused (error beyond-home-connector), in the local status file and on stderr only | all_entry_local becomes false (REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION) |
+| refused (error beyond-home-connector), local only | the earlier status; after a refused start, the status of the profile's first load | the check passes again |
+| running, refused | disabled | removal from the enabled list, or switched off (REQ-SPE-PROFILE-UNLOAD-AND-DISABLE) |
+| disabled | running | enabled again; loaded as at a first start, rule_state restored where one exists |
+
+## Fixtures: namespaces
+
+## [NS-STATE-MANAGER-PROFILE-STATUS] Namespace `_state_manager/profiles/<id>/status`
+
+- owner: the state engine (CMP-SPE-STATE-ENGINE)
+- ns-scope: auto
+- ns-type: state
+- priority-tier: telemetry
+- max-payload-bytes: unknown
+- refresh-period-s: none
+- timeout-s: none
+- retain: true
+- expiry-s: none
+- event-max-age-s: none
+- note: {version, state: running|refused|disabled, error, keep_last}. An absent heartbeat reads as node_silent; keep_last names every fact that uses on_unknown: keep_last; an error names the line, or the cycle. The tier, the retain flag and the payload size are the architect's choice [A]; the narrative does not give them.
+
+## [NS-NS-WHY] Namespace `<fact>/_why`
+
+- owner: the state engine (CMP-SPE-STATE-ENGINE)
+- ns-scope: auto
+- ns-type: state
+- priority-tier: telemetry
+- max-payload-bytes: unknown
+- refresh-period-s: none
+- timeout-s: none
+- retain: false
+- expiry-s: none
+- event-max-age-s: none
+- note: {profile, version, rule, inputs, since}. Published at the fact's own scope when explain is on, at LOCAL scope only when explain is local, and not at all when explain is off (the ns-scope above is the default). Nothing binds to it for behaviour. The tier, the retain flag and the payload size are the architect's choice [A].
+
+## [NS-NS-OVERRIDE] Namespace `<fact>/_override`
+
+- owner: the state engine (CMP-SPE-STATE-ENGINE)
+- ns-scope: auto
+- ns-type: state
+- priority-tier: live-control
+- max-payload-bytes: unknown
+- refresh-period-s: none
+- timeout-s: none
+- retain: true
+- expiry-s: none
+- event-max-age-s: none
+- note: {value, until, by, origin}; origin is local or rule, the class in force (the remote class moved to the site-boundary contract). It is published state so that it survives an engine restart. The tier, the retain flag and the payload size are the architect's choice [A].
+
+## [NS-NS-DETAIL] Namespace `<fact>/_detail`
+
+- owner: the state engine (CMP-SPE-STATE-ENGINE)
+- ns-scope: auto
+- ns-type: state
+- priority-tier: telemetry
+- max-payload-bytes: unknown
+- refresh-period-s: none
+- timeout-s: none
+- retain: false
+- expiry-s: none
+- event-max-age-s: none
+- note: The payload map of the state a state-machine fact is in; the fact's value is the state's name. Published with the same expiry as the fact (set at publication, REQ-SPE-FACT-EXPIRY-AND-REASSERT of this spec) and at the same explain scope as the fact (REQ-SPE-EXPLAIN-SCOPE): under explain local at LOCAL scope only, and under explain off still published, at the fact's own scope, off suppressing only _why. The tier, the retain flag and the payload size are the architect's choice [A].
+
+## [NS-SPE-RULE-STATE] Namespace `_state_manager/profiles/<id>/rule_state`
+
+- owner: the state engine (CMP-SPE-STATE-ENGINE)
+- ns-scope: local
+- ns-type: state
+- priority-tier: telemetry
+- max-payload-bytes: unknown
+- refresh-period-s: none
+- timeout-s: none
+- retain: true
+- expiry-s: none
+- event-max-age-s: none
+- note: ONE retained LOCAL-scope state per profile holding the saved state of its timers, latches, counts, overrides, state machines, recency rules (last counted, watched-until and unwatched-until times, the receiver's own clock) (the library's save and restore, REQ-SPE-RULE-STATE-SAVE-RESTORE of the grammar spec), rewritten on change, at most once a second, and at least once a minute while the engine is watching (REQ-SPE-WATCHED-UNTIL-SAVE); on restart the engine restores from it exactly, and only for a fact with no restorable state (a first start, a fact added since, or one whose definition changed) does a timer start from the engine's start (late, never early). The bus holds it, as it holds every other fact: this is not a database of record. The tier, the retain flag and the payload size are the architect's choice [A]. The body is what profile.save_state() returns: JSON data carrying the profile id and version, the last published value of each fact among it, a digest of each fact's definition and of each emit's entry; restore_state refuses a state saved by another profile id and restores a state of another version of the same id per fact (the save and restore row of the grammar spec's IF-SPE-RULE-HOST-API).
+
+## Requirements
+
+## [REQ-SPE-WORKED-EXAMPLES-AS-PROFILES] worked examples 1 to 4 as profiles
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-STATE-ENGINE
+- statement: Worked examples 1 to 4 (SCEN-SPE-EXAMPLE-HEAT-REGISTERS, -ALIVE-AND-WELL, -FRONT-DOOR, -GALACTICA-JUMP-CAPABLE) MUST run as profiles with zero lines of example-specific Python. Example 5 (the crisis ladder) and example 6 (the house alarm) are library tests of the grammar spec (SCEN-SPE-EXAMPLE-CRISIS-LADDER, SCEN-SPE-EXAMPLE-HOUSE-ALARM), not examples of this spec. [A]
+- source: section 6 of the narrative [A]; the title corrected from "five" to the four it requires
+- testable: yes
+- x-measure: A test loads each of the four profiles and replays a scripted input trace, asserting the published facts and events; a scan of the Python sources outside the tests for the example's profile id and fact names finds none (this is the check that could find an example-specific line).
+- see-also: [SCEN-SPE-WORKED-EXAMPLES-AS-PROFILES]
+- x-applies-to: python
+
+### [SCEN-SPE-WORKED-EXAMPLES-AS-PROFILES] worked examples 1 to 4 as profiles: the scenario
+
+- when: a test loads the profile of one of worked examples 1 to 4 and replays its scripted input trace on the engine, with no Python written for that example
+- then: the facts and events the engine publishes equal those the scenario of the example states, and a scan of the Python sources outside the tests for the example's profile id and fact names finds none
+- exercises: [REQ-SPE-WORKED-EXAMPLES-AS-PROFILES]
+- x-test: test_scen_spe_worked_examples_as_profiles
+- x-applies-to: python
+
+## [REQ-SPE-BAD-PROFILE-REFUSAL] a bad profile and the running facts
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-PROFILE-LOADER
+- statement: A profile MUST be validated whole before it replaces the running one; a bad new version MUST be refused with a status that names the line, and the old version MUST keep publishing. [A]
+- source: section 6 of the narrative [A]
+- testable: yes
+- x-measure: A test loads a broken new version and asserts the old one still publishes and the status names the error.
+- see-also: [SCEN-SPE-BAD-PROFILE-REFUSAL]
+- x-refusals: two profiles that publish the same fact name are refused at load (one owner per fact, REQ-SPE-ONE-OWNER-PER-FACT); a profile whose facts read each other in a cycle is refused at load, naming the cycle (REQ-SPE-FACT-CYCLE-REFUSAL of the grammar spec); a document with a key the grammar does not know is refused as a whole, the status naming the key and its line (REQ-SPE-UNKNOWN-KEY-REFUSAL of the grammar spec)
+- x-applies-to: python
+
+### [SCEN-SPE-BAD-PROFILE-REFUSAL] a bad profile and the running facts: the scenario
+
+- when: a running profile is replaced on the asset change notice by a version with an error on a known line
+- then: the status state is {state: refused, error: <names that line>}, and the old version keeps publishing its facts
+- exercises: [REQ-SPE-BAD-PROFILE-REFUSAL]
+- x-test: test_scen_spe_bad_profile_refusal
+- x-applies-to: python
+
+## [REQ-SPE-ONE-OWNER-PER-FACT] one owner per fact name
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-PROFILE-LOADER
+- statement: A fact name MUST be published by exactly one profile at a time: a profile that declares a fact name another running profile already publishes MUST be refused at load, whole, with a status naming the fact and the profile that owns it, and the profile that owns it MUST keep publishing; once the owner is unloaded or disabled (REQ-SPE-PROFILE-UNLOAD-AND-DISABLE) the name is free to be loaded by another. This adds no function: it states the refusal that REQ-SPE-BAD-PROFILE-REFUSAL already lists. [A]
+- source: composeux-architect, 2026-12-31 [A]
+- testable: yes
+- x-measure: A test loads profile A that publishes house/mode/asleep, then profile B that also declares house/mode/asleep, and asserts that B's status reads refused naming house/mode/asleep and A, and that A keeps publishing; a second test unloads A and loads B and asserts B runs.
+- see-also: [SCEN-SPE-ONE-OWNER-PER-FACT]
+- x-applies-to: python
+
+### [SCEN-SPE-ONE-OWNER-PER-FACT] one owner per fact name: the scenario
+
+- when: profile A is running and publishes house/mode/asleep; profile B, which also declares house/mode/asleep, is loaded; then A is unloaded and B is loaded again
+- then: the status of B is {state: refused, error: <names house/mode/asleep and A>} and A keeps publishing; after A is unloaded B is accepted and publishes the fact
+- exercises: [REQ-SPE-ONE-OWNER-PER-FACT]
+- x-test: test_scen_spe_one_owner_per_fact
+- x-applies-to: python
+
+## [REQ-SPE-GOOD-VERSION-REPLACES-LIVE] a good new version replaces the running one live
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-PROFILE-LOADER
+- statement: A new version of a running profile that validates whole MUST replace the running one on the asset change notice with no restart of the engine: the status MUST read running with the new version number, the facts of the new version MUST be published from the first evaluation after the swap, and a fact the new version no longer defines MUST stop being reasserted and so expire by its own expiry (REQ-SPE-FACT-EXPIRY-AND-REASSERT). The rule state crosses the swap per fact, as across a restart: an unchanged fact keeps it exactly, a new or changed fact starts fresh, a removed fact's state is dropped. What belongs to no one fact crosses versions by what it belongs to: the watch clock (watched-until, unwatched-until) always restores, a name's counted times restore per name, and an emit's last fired time restores when the emit's entry is unchanged and else starts fresh. This adds no function: it is the positive half of REQ-SPE-BAD-PROFILE-REFUSAL. [A]
+- source: composeux-architect, 2026-12-31 [A]
+- testable: yes
+- x-measure: A test runs version 1 of a profile, then delivers version 2 (one fact changed, one added, one removed) on the asset change notice, and asserts, with no engine restart, the status running with version 2, the changed fact derived by the new rule at the first evaluation after the swap, an unchanged fact's held_for timer carried across it, the added fact published, and the removed fact not reasserted and expired after its expiry. One test per case: across another version of the same id the watch clock restores; a name's counted times restore for that name and a new name starts fresh; an unchanged emit's last fired time restores (once_per still holds) and a changed emit's starts fresh.
+- see-also: [SCEN-SPE-GOOD-VERSION-REPLACES-LIVE]
+- x-applies-to: python
+
+### [SCEN-SPE-GOOD-VERSION-REPLACES-LIVE] a good new version replaces the running one live: the scenario
+
+- when: version 1 of a running profile publishes facts A and C; version 2 is delivered on the asset change notice, changes A, adds B and drops C, and validates whole
+- then: with no restart the status reads running with version 2; A is derived by the new rule at the first evaluation after the swap; B is published; C is no longer reasserted and expires by its own expiry
+- exercises: [REQ-SPE-GOOD-VERSION-REPLACES-LIVE]
+- x-test: test_scen_spe_good_version_replaces_live
+- x-applies-to: python
+
+## [REQ-SPE-PROFILE-UNLOAD-AND-DISABLE] unloading and disabling a profile
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-PROFILE-LOADER
+- statement: A running profile MUST be unloadable and disableable live, and reloadable: removing it from the enabled list, or setting it disabled, unloads it, so that its facts are no longer evaluated or reasserted (each expires at its own expiry, so none reads ok for ever), its status reads disabled and the engine holds no rule of it; enabling it again loads it as at a first start, restoring its rule_state where one exists. [A]
+- source: (the first of "the four missing things"); composeux-architect, 2026-12-30
+- testable: yes
+- x-measure: A test runs a profile, disables it and asserts the status disabled, no further reassertion and each fact's expiry reached; enables it and asserts the facts again, with its rule_state restored; a paired control: a profile that is not disabled keeps reasserting.
+- see-also: [SCEN-SPE-PROFILE-UNLOAD-AND-DISABLE]
+- x-applies-to: python
+
+### [SCEN-SPE-PROFILE-UNLOAD-AND-DISABLE] unloading and disabling a profile: the scenario
+
+- when: a running profile with a held_for timer half elapsed is removed from the enabled list, and later added again
+- then: its status reads disabled while it is out, none of its facts is reasserted and each expires at its own expiry; on enabling the facts return and the held_for timer continues from its saved state (rule_state), not from zero
+- exercises: [REQ-SPE-PROFILE-UNLOAD-AND-DISABLE]
+- x-test: test_scen_spe_profile_unload_and_disable
+- x-applies-to: python
+
+## [REQ-SPE-FACT-EXPLANATION] the explanation of every fact
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-STATE-ENGINE
+- statement: Every fact with explain on or local MUST publish a sibling state <fact>/_why with the rule and the inputs (IF-SPE-WHY-STATE); a fact with explain off publishes none (REQ-SPE-EXPLAIN-SCOPE). [A]
+- source: section 6 of the narrative [A]
+- testable: yes
+- x-measure: Every published fact with explain on or local has a _why with the rule and inputs.
+- see-also: [SCEN-SPE-FACT-EXPLANATION]
+- x-applies-to: python
+
+### [SCEN-SPE-FACT-EXPLANATION] the explanation of every fact: the scenario
+
+- when: a profile of facts of several rule kinds runs on a scripted trace
+- then: every published fact with explain on or local has a _why state naming the profile, the version, the rule and the inputs with their values, and since when
+- exercises: [REQ-SPE-FACT-EXPLANATION]
+- x-test: test_scen_spe_fact_explanation
+- x-applies-to: python
+
+## [REQ-SPE-EXPLAIN-SCOPE] the explain scope of a fact
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-STATE-ENGINE
+- statement: Each fact MUST declare explain: on, local or off (default on): on publishes <fact>/_why at the fact's scope, local publishes it at LOCAL scope only, and off publishes none (hidden truth in a game). [A] <fact>/_detail takes the same scope as _why under local; off suppresses only _why, and <fact>/_detail, state the fact carries, is still published at the fact's own scope.
+- source: composeux-architect, 2026-12-30 [A]
+- testable: yes
+- x-measure: A test loads a profile with one fact of each explain value and one with none declared, and asserts the presence and scope of each _why. For a state-machine fact with a payload it also asserts the scope of <fact>/_detail: local under explain local, published at the fact's scope under explain off.
+- see-also: [SCEN-SPE-EXPLAIN-SCOPE]
+- x-applies-to: python
+
+### [SCEN-SPE-EXPLAIN-SCOPE] the explain scope of a fact: the scenario
+
+- when: a profile has four facts: explain on, explain local, explain off and no explain key; they run on a scripted trace and a bridge carries the global scope
+- then: the on fact and the fact with no key publish _why at their own scope; the local fact publishes _why at LOCAL scope only and the bridge does not carry it; the off fact publishes no _why
+- exercises: [REQ-SPE-EXPLAIN-SCOPE]
+- x-test: test_scen_spe_explain_scope
+- x-applies-to: python
+
+## [REQ-SPE-KEEP-LAST-IN-STATUS] on_unknown as a value or keep_last, named in the status
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-PROFILE-LOADER
+- statement: on_unknown MUST be a value or keep_last; keep_last MUST be written explicitly by the author, never taken by default (the default is the value unknown), and the loader MUST name every fact that uses it in the profile status. [A]
+- source: composeux-architect, 2026-12-30 [A]
+- testable: yes
+- x-measure: A test loads a profile with two keep_last facts, one fact with a value and one with no on_unknown and asserts the status names exactly the two and that the last takes unknown.
+- see-also: [SCEN-SPE-KEEP-LAST-IN-STATUS]
+- x-applies-to: python
+
+### [SCEN-SPE-KEEP-LAST-IN-STATUS] on_unknown as a value or keep_last, named in the status: the scenario
+
+- when: a profile is loaded with two facts that say on_unknown: keep_last, one with on_unknown: closed and one that says nothing
+- then: the status state names the two keep_last facts; the fact that says nothing publishes unknown when its input goes unknown, the one with a value publishes closed, and the keep_last facts keep their last value
+- exercises: [REQ-SPE-KEEP-LAST-IN-STATUS]
+- x-test: test_scen_spe_keep_last_in_status
+- x-applies-to: python
+
+## [REQ-SPE-RESTART-REDERIVATION] facts and rule state across an engine restart
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-STATE-ENGINE
+- statement: After a restart the engine MUST re-derive facts from retained inputs within one evaluation and MUST restore its timers, latches, counts, overrides, state machines, the last counted, watched-until and unwatched-until times of its recency rules exactly from the one retained local-scope state it keeps per profile (_state_manager/profiles/<id>/rule_state, NS-SPE-RULE-STATE): a fire 8 s old restores 8 s old. When the profile document is another version of the same id than the one the state was saved from, the restore is per fact: a fact whose definition is unchanged restores exactly, a new fact or one whose definition changed starts fresh, as at a first load, and the state of a removed fact is dropped. A state saved by another profile id is refused. What belongs to no one fact crosses versions by what it belongs to: the watch clock (watched-until, unwatched-until) always restores, a name's counted times restore per name, and an emit's last fired time restores when the emit's entry is unchanged and else starts fresh. Only where no restorable state exists (a first start, a fact added since, or one whose definition changed) does a held_for or state-machine timer start from the engine's start: a dwell fires late, never early. This is one rule, not two (it answers Q-SPE-DWELL-TIMERS-ACROSS-RESTART). [A]
+- source: section 6 of the narrative [A]; composeux-architect, 2026-12-30
+- testable: yes
+- x-measure: A restart test; a test that stops the engine after live motion was counted and restarts it with no new event and asserts that seen_within reads by the carried-over last counted time and by the unwatched span of the restart when it is longer than the unwatched tolerance (a constant of 15 minutes): a one-minute reboot changes nothing and a 20-hour outage reads unknown, never concern (the grammar spec's two restart scenarios); a test that stops the engine with a held_for 8 s old and restarts it, and asserts the fire 2 s later; a test with a rule added since the last save asserts its timer starts at the engine's start; tests with a fact changed and a fact removed since the last save assert that the changed one starts fresh, the removed one is dropped and the unchanged ones restore exactly; One test per case: across another version of the same id the watch clock restores; a name's counted times restore for that name and a new name starts fresh; an unchanged emit's last fired time restores (once_per still holds) and a changed emit's starts fresh; the rule_state is rewritten at most once a second under a burst of changes.
+- see-also: [SCEN-SPE-RESTART-REDERIVATION]
+- x-closes: Q-SPE-DWELL-TIMERS-ACROSS-RESTART
+- x-applies-to: python
+
+### [SCEN-SPE-RESTART-REDERIVATION] facts and rule state across an engine restart: the scenario
+
+- when: the engine is stopped with a latch set, an override active and a held_for timer 8 s old, then restarted with the inputs retained and a rule added to the profile meanwhile
+- then: the facts are re-derived within one evaluation; the latch holds, the override still shows its until, the held_for fires 2 s after the restart (exact restore), and the added rule's timer counts from the restart
+- exercises: [REQ-SPE-RESTART-REDERIVATION]
+- x-test: test_scen_spe_restart_rederivation
+- x-applies-to: python
+
+## [REQ-SPE-FACT-EXPIRY-AND-REASSERT] the expiry and the reassert period of every fact
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-STATE-ENGINE
+- statement: Every published fact MUST carry an expiry (spec 109's exp, and the broker expiry), 3 times its reassert period, and MUST be reasserted every period (default 60 s); the engine MUST publish a heartbeat by spec 109's beat contract, so that a fact never reads ok for ever when its engine dies. There is no exception, except that while all_entry_local is false the engine publishes nothing on the bus and reasserts nothing (REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION: its status goes to its local status file and stderr only): its facts then expire after 180 s by this same rule. (The pause state's own period of a remote site, 15 minutes with a 45-minute expiry, the project owner SELECTED, the pause-liveness decision, moved with the pause to the site-boundary contract: REQ-SPE-REMOTE-HOME-PAUSE-STATE.) [A]
+- source: composeux-architect, 2026-12-30 [A]
+- testable: yes
+- x-measure: A test kills the engine and asserts that once 3 periods (180 s) have passed since the last reassertion the home side no longer reads ok (it reads stale or no value).
+- see-also: [SCEN-SPE-FACT-EXPIRY-AND-REASSERT]
+- x-prior-art: SRC-SPE-DELIVERY-PRIOR-ART names what MQTT, DDS and CAN do for the same question and where this requirement follows or departs
+- x-applies-to: python
+
+### [SCEN-SPE-FACT-EXPIRY-AND-REASSERT] the expiry and the reassert period of every fact: the scenario
+
+- when: a fact is published with its default period of 60 s and the engine is then killed
+- then: every reassertion carries an expiry of 180 s; once 180 s have passed since the last reassertion the home side reads the fact as stale or with no value, never ok, and the missing heartbeat reads as node_silent
+- exercises: [REQ-SPE-FACT-EXPIRY-AND-REASSERT]
+- x-test: test_scen_spe_fact_expiry_and_reassert
+- x-applies-to: python
+
+## [SRC-SPE-DELIVERY-PRIOR-ART] Prior art on delivering current state: MQTT, DDS and CAN, against the engine's reassert and expire
+
+- status: proposed
+- component: CMP-SPE-STATE-ENGINE
+- statement: What MQTT, DDS and CAN each do to hand a late reader the current state and to show a publisher that has gone silent, set beside the engine's reassert and expire, which this node cites (REQ-SPE-FACT-EXPIRY-AND-REASSERT) and does not restate
+- source: the spec checklist rules CXC-SCL-DELIVERY-SEMANTICS-PRIOR-ART (decided, the project owner's instruction of 2026-12-28) and CXC-SCL-DELIVERY-PRIOR-ART-USE (proposed);  The three systems' own documents were not opened at source for this node; the CAN and DDS durability lines follow the guidance of the checklist rule, the MQTT message expiry, DDS liveliness and CAN heartbeat lines are the editor's knowledge [A] and need a source before ratify
+- x-mqtt: a stored copy is delivered to a new subscriber with the retained flag, the broker keeps at most one per topic; MQTT 5 adds a message expiry interval, after which the broker no longer delivers the stored copy [A]. A retained copy does not say whether its publisher is still alive
+- x-dds: durability (volatile, transient-local, transient, persistent) is set on the writer and the reader, and a late reader receives kept samples only when both ask for durability above volatile; liveliness (automatic, or asserted by the participant or the topic's writer) with a lease duration tells a reader that a writer is no longer alive [A]
+- x-can: plain CAN has no subscription, no kept state and no liveliness in the protocol: frames are broadcast and receivers filter by identifier; sending state periodically and a heartbeat are conventions of the higher layers (J1939, CANopen) [A]
+- x-follows: MQTT, in that the current value of a fact is the retained copy on the broker with an expiry, so a late subscriber reads it without asking; DDS, in that the heartbeat is the liveliness signal with a lease (spec 109's beat)
+- x-departs: MQTT, in that a retained copy with an expiry alone would lapse for a living publisher, so the engine reasserts each fact every period and the expiry is a multiple of the period, REQ-SPE-FACT-EXPIRY-AND-REASSERT carrying the numbers; DDS durability, in that there is no durability service, the retained copy on the broker and the engine's own rule_state being the only kept state; CAN, in that a receiver reads current state without asking and a silent engine reads node_silent, not an old value
+- x-cited-by: REQ-SPE-FACT-EXPIRY-AND-REASSERT
+- see-also: [REQ-SPE-FACT-EXPIRY-AND-REASSERT]
+
+### [SCEN-SPE-REGISTRY-DEFAULT-FOR-ABSENT-INPUT] a namespace's registered default and an input that was never published: the engine scenario
+
+- when: the engine hosts a profile whose fact reads ftl_coord_status with the case "!= committed", the host's namespace registry holds the default "dark" for that name, and the name has never been published
+- then: the engine passes no value for the name to evaluate() (it is absent from inputs), so the predicate is unknown and the fact publishes its on_unknown value, the registered default never being substituted; with the name then published as dark, the case is decided from the published value [A]
+- x-exercises: REQ-SPE-THREE-VALUED-INPUTS of the grammar spec, the half 'whatever the registry holds' of its test, moved here because the library takes no namespace registry
+- x-test: test_scen_spe_registry_default_for_absent_input
+- x-applies-to: python
+
+## [REQ-SPE-SCHEDULE-WINDOW-EDGE] a schedule at its window edge
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-STATE-ENGINE
+- statement: A schedule MUST change a fact at its window edge without an input change. [A]
+- source: section 6 of the narrative [A]
+- testable: yes
+- x-measure: A test on an injected clock.
+- see-also: [SCEN-SPE-SCHEDULE-WINDOW-EDGE]
+- x-applies-to: python
+
+### [SCEN-SPE-SCHEDULE-WINDOW-EDGE] a schedule at its window edge: the scenario
+
+- when: a schedule fact has the window 22:00 to 06:30, and an injected clock is advanced across 22:00 with no input change
+- then: the fact changes at 22:00, and again at 06:30
+- exercises: [REQ-SPE-SCHEDULE-WINDOW-EDGE]
+- x-test: test_scen_spe_schedule_window_edge
+- x-applies-to: python
+
+## [REQ-SPE-SCHEDULE-TIME-TRUST] a schedule and the trusted time
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-STATE-ENGINE
+- statement: A schedule MUST read a time-trusted input (the time base's own trusted flag, passed to evaluate() as time_trusted), and while time is not trusted the schedule's fact MUST be unknown, so that it takes on_unknown. If the time base has no such flag, the flag is owed to it, and that is named as a follow-up of this spec. [A]
+- source: composeux-architect, 2026-12-30 [A]
+- testable: yes
+- x-measure: A test on an injected clock with the trusted input false asserts the on_unknown value; with it true asserts the window value.
+- see-also: [SCEN-SPE-SCHEDULE-TIME-TRUST]
+- x-applies-to: python
+
+### [SCEN-SPE-SCHEDULE-TIME-TRUST] a schedule and the trusted time: the scenario
+
+- when: a schedule fact with on_unknown: open is evaluated inside its window while the time base says time is not trusted, and then after it says trusted
+- then: while not trusted the fact publishes open (its on_unknown), not the window value; once trusted it publishes the window value
+- exercises: [REQ-SPE-SCHEDULE-TIME-TRUST]
+- x-test: test_scen_spe_schedule_time_trust
+- x-applies-to: python
+
+## [REQ-SPE-REMOTE-SITE-LINK-DOWN] a profile on a remote site with the link down
+
+- status: moved
+- statement: MOVED WHOLE to the site-boundary contract: a profile on a remote site keeping its schedule and its leaves failing open with the uplink cut (the uplink moves whole; version 1 has none).
+- source: section 6 of the narrative [A]; (the uplink-cut test is done at the beta site first, then at the remote site)
+- x-moves-to: the site-boundary contract (not yet written; owned with bus bridge v2)
+- x-moves-note: no part of this requirement stays in version 1, which is declared home-only (REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION).
+
+## [REQ-SPE-OVERRIDE-SOURCE-PRECEDENCE] the origin class of an override and its precedence
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-STATE-ENGINE
+- statement: Each override MUST have an origin class: local (a person at the site, entering it by the request <fact>/_override_set or a library call of the host, profile.override) or rule; local MUST outrank the rules until the override ends; the view MUST show which is in force. A hand-moved leaf (a register held open by hand) is read by the leaf's own rule and is not an engine override, and a hand-moved device's position is an ordinary input fact. The remote class and its precedence over the rules, and the rule that local outranks remote, moved to the site-boundary contract (REQ-SPE-REMOTE-OVERRIDE-CLASS-BY-PATH). [A]
+- source: composeux-architect, 2026-12-30 [A]
+- testable: yes
+- x-measure: A test sets a local override by the request <fact>/_override_set while the rule says the other value, then lets it end, and asserts the value and the origin in force at each step (local while it lasts, then none, the rule's value); a test enters an override by a library call of the host and asserts the same; the glass slot AC-SPE-EV-VIEW-GLASS covers the view.
+- x-moves-to: the site-boundary contract (not yet written; owned with bus bridge v2)
+- x-moves-note: the remote leg of this requirement and of its scenario (a remote override, and local outranking remote); the local side stays.
+- see-also: [SCEN-SPE-OVERRIDE-SOURCE-PRECEDENCE]
+- x-applies-to: python
+
+### [SCEN-SPE-OVERRIDE-SOURCE-PRECEDENCE] the origin class of an override and its precedence: the scenario
+
+- when: the schedule says house/mode/asleep is true; a person at the site sends the request house/mode/asleep/_override_set with the value false for 2 h
+- then: the fact reads false while the local override lasts, then the rule's value true after its until; <fact>/_override names the origin in force at each step (local, then none) with its value, until, by and origin, and the view shows it
+- exercises: [REQ-SPE-OVERRIDE-SOURCE-PRECEDENCE]
+- x-test: test_scen_spe_override_origin_precedence
+- x-applies-to: python
+
+## [REQ-SPE-REMOTE-OVERRIDE-CLASS-BY-PATH] the class of a command by the transport it arrived on
+
+- status: moved
+- statement: MOVED WHOLE to the site-boundary contract: the class of a command by the transport it arrived on (never by a field the sender wrote; the classes by arrival; local needs positive evidence), and the rule that a remote command labelled local never outranks the site's own hand.
+- source: composeux-architect, 2026-12-30; the project owner SELECTED 'Yes to 1-3' of the beyond-home commands decision [A]
+- x-moves-to: the site-boundary contract (not yet written; owned with bus bridge v2)
+- x-moves-note: no part of this requirement stays in version 1, which is declared home-only (REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION).
+
+## [REQ-SPE-REMOTE-OVERRIDE-CONSENT-LIST] a remote override and the receiving site's consent list
+
+- status: moved
+- statement: MOVED WHOLE to the site-boundary contract: the consent: block of the receiving site, its test of a remote override, the one list with the kernel's actuation_allow and the published refusal on <fact>/_override_refused.
+- source: composeux-architect, 2026-12-30 [A]
+- x-moves-to: the site-boundary contract (not yet written; owned with bus bridge v2)
+- x-moves-note: no part of this requirement stays in version 1, which is declared home-only (REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION).
+
+## [REQ-SPE-REMOTE-OVERRIDE-EXPIRY] the expiry of a remote override
+
+- status: moved
+- statement: MOVED WHOLE to the site-boundary contract: the expiry of a remote override (its lifetime ttl_ms counted down on the receiver's bus time, a command with no lifetime refused, a replayed request dropped).
+- source: composeux-architect, 2026-12-30 [A]
+- x-moves-to: the site-boundary contract (not yet written; owned with bus bridge v2)
+- x-moves-note: no part of this requirement stays in version 1, which is declared home-only (REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION).
+
+## [REQ-SPE-REMOTE-OVERRIDE-ACKNOWLEDGEMENT] the end-to-end acknowledgement of a remote override
+
+- status: moved
+- statement: MOVED WHOLE to the site-boundary contract: the end-to-end acknowledgement of a remote command with the outcome applied, refused or expired (the request and reply names of the local request stay, REQ-SPE-LOCAL-OVERRIDE-REQUEST).
+- source: composeux-architect, 2026-12-30 [A]
+- x-moves-to: the site-boundary contract (not yet written; owned with bus bridge v2)
+- x-moves-note: no part of this requirement stays in version 1, which is declared home-only (REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION).
+
+## [REQ-SPE-REMOTE-PROFILE-WRITE] what a remote write may carry
+
+- status: moved
+- statement: MOVED WHOLE to the site-boundary contract: what a write from another site may carry: a whole-profile write or one that changes the consent: block is refused, and a schedule change request (its name, body, expiry, where a changed schedule is kept).
+- source: composeux-architect, 2026-12-30 [A]
+- x-moves-to: the site-boundary contract (not yet written; owned with bus bridge v2)
+- x-moves-note: no part of this requirement stays in version 1, which is declared home-only (REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION).
+
+## [REQ-SPE-REMOTE-HOME-PAUSE-STATE] the pause of a remote site
+
+- status: moved
+- statement: MOVED WHOLE to the site-boundary contract: the pause of a remote site, host-wide: everything that leaves the remote site stops, the one thing that crosses is the remote site's pause state, published as retained state and reasserted every 15 minutes with a 45-minute expiry, read by the other site as unknown, never concern, when it lapses. Selections carried: the project owner SELECTED (the pause-liveness decision); and the project owner SELECTED (the remote-home pause decision).
+- source: The project owner SELECTED (the remote-home pause decision; the pause-liveness decision for the liveness; labels in DEC-SPE-REMOTE-HOME-PAUSE); composeux-architect, 2026-12-31
+- x-moves-to: the site-boundary contract (not yet written; owned with bus bridge v2)
+- x-moves-note: no part of this requirement stays in version 1, which is declared home-only (REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION).
+
+## [REQ-SPE-VIEW-WIDGET-CONTENT] the generic view widget of a profile
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-VIEW-WIDGET
+- statement: The generic view widget of a profile MUST show each fact with its value, its _why where one is published, since when, any active override with the origin class in force (local or rule) and the profile's status (running, refused with its error, or disabled), built on the existing renderer with no new backend. [A]
+- source: (the fourth of "the four missing things"); narrative section 4.8; composeux-architect, 2026-12-30
+- testable: yes
+- x-measure: A widget test over a recorded set of namespaces asserts a row per fact with each field, an override row with its origin and a status line for each of the three states; the consent rows and the refusal row of revision 2.6 moved with the remote site; the glass slot AC-SPE-EV-VIEW-GLASS is the human gate, and a machine signal alone does not close it.
+- see-also: [SCEN-SPE-VIEW-WIDGET-CONTENT]
+- x-applies-to: python
+
+### [SCEN-SPE-VIEW-WIDGET-CONTENT] the generic view widget of a profile: the scenario
+
+- when: the widget is bound to the profile of worked example 1 with a local override active, and the profile is then refused and disabled in turn
+- then: each fact shows its value, its _why and its since; the active override shows its origin class (local) beside the value in force; the status line reads running, refused (with the error) and disabled in turn
+- exercises: [REQ-SPE-VIEW-WIDGET-CONTENT]
+- x-test: test_scen_spe_view_widget_content
+- x-applies-to: python
+
+## [REQ-SPE-PAUSE-SWITCH-UNREADABLE] a pause that cannot be read is a pause
+
+- status: moved
+- statement: MOVED WHOLE to the site-boundary contract: a pause that cannot be read is a pause (the architect's, not a fork and not asked of the project owner; it is bounded by the project owner's condition that the remote site consents): once the switch has read paused, an absent, unknown or stale reading leaves the pause in force until a fresh reading says not paused, at every start nothing but the pause fact leaves until the switch has been read, with the pause memory saved in rule_state.
+- source: composeux-architect, 2026-12-31 [A]
+- x-moves-to: the site-boundary contract (not yet written; owned with bus bridge v2)
+- x-moves-note: no part of this requirement stays in version 1, which is declared home-only (REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION).
+
+## [REQ-SPE-HOUSEHOLD-SWITCH-AT-INSTALL] the remote site's switch publishes its state when it is installed
+
+- status: moved
+- statement: MOVED WHOLE to the site-boundary contract: the remote site's pause switch publishes its state (on or paused) as retained state when it is installed and at every change (on by default: the project owner's condition, DEC-SPE-REMOTE-COMMAND-CONDITIONS), and declares a refresh interval and republishes at it, so that a retained switch does not expire after spec 109's 86,400 s and leave the pause fact unknown.
+- source: composeux-architect, 2026-12-31 [A]
+- x-moves-to: the site-boundary contract (not yet written; owned with bus bridge v2)
+- x-moves-note: no part of this requirement stays in version 1, which is declared home-only (REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION).
+
+## [REQ-SPE-ACTIVITY-WINDOWS-ON-CONSENT-LIST] the two activity windows as entries on the consent list
+
+- status: moved
+- statement: MOVED WHOLE to the site-boundary contract: the two activity windows as entries on the consent list, named <fact>.windows.ok and <fact>.windows.concern. Selection carried: the project owner SELECTED (the activity-windows decision).
+- source: The project owner SELECTED (the activity-windows decision); composeux-architect, 2026-12-31; resolved by the selection
+- x-moves-to: the site-boundary contract (not yet written; owned with bus bridge v2)
+- x-moves-note: no part of this requirement stays in version 1, which is declared home-only (REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION).
+
+## [REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION] all_entry_local, a precondition of running
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-STATE-ENGINE
+- statement: all_entry_local MUST be a PRECONDITION OF RUNNING, not a gate on one request, and MUST be true only when both hold (the project owner SELECTED (the home-only decision)): (a) the host's config says home_only: true, the operator's declaration that the engine's bus is home-only (absent, false or unreadable reads false); (b) by the host's declared config of the bus connectors the host itself runs (WebSocket, MCP, HTTP of the web module, HTTP of bus_storage, and a broker only if the host itself starts one; a bus connector is one the host's config declares; a broker the host did not start, even one on the same box such as a system Mosquitto service bound to 0.0.0.0 or with its own bridges, is NOT inspected and is not a connector of this check), no peer relay is declared, no bridge is declared (a bridge is a network link of the bus to another bus; a serial or CAN device link is not one, Q-SPE-BRIDGE-MEANING), and no listener binds all interfaces (0.0.0.0, ::), a connector with no declared bind address reading as bound to all interfaces [A]. The text claims nothing more for the engine's own box than these three checks on the connectors the host itself runs. The three checks of (b) MUST run at start and at every connector change, and no other check is made: no inventory against the OS's sockets, no judgment of an interface or a subnet, no judgment of where the broker connection leads (earlier interface and broker-route checks are withdrawn). What the checks cannot see is stated by REQ-SPE-UNSEEN-REACH-STATED. When all_entry_local is false the engine MUST NOT run: at start it loads nothing, writes the status of each enabled profile as refused with the error beyond-home-connector naming each offending connector by kind (relay, bridge, bind-all) and address, or, for (a), by the kind home-only-undeclared with "address": null, the key present [A], to the engine's local status file, status.json, and to stderr (LOOP-SPE-HOME-ONLY-REFUSAL-LINE), and MUST NOT publish that status or anything else over any connector, and it starts by itself when the check passes; on a change while it runs it MUST publish nothing on the bus: no status, no reassert, no beat, no event and no reply, and it MUST apply nothing (no override, no schedule change, no profile load); a status already retained on the bus is left as it is [A]. A request <fact>/_override_set that arrives then MUST be dropped with a stderr line (LOOP-SPE-DROPPED-REQUEST-LINE) and get no reply. The local status file MUST be status.json in the folder the host's config names as state_dir, rewritten whole by an atomic replace (a temporary file written in the same folder, then renamed), holding only the latest status as one JSON object {"status", "reason", "connectors": [{"kind", "address"}], "profiles": [{"id", "status", "reason"}], "unseen": [the fixed strings of REQ-SPE-UNSEEN-REACH-STATED], "at": UTC ISO-8601}, written at each start and at each change of the status of the engine or of any one profile (a bad version, a disable, a refusal: [A]), and the stderr line MUST say the same in one line. When the check passes the file holds {"status": "running", "reason": null, "connectors": [], "profiles": [...], "unseen": [the same fixed strings], "at"}, the unseen list always present, so that a reader never takes a passing status as proof of more than the three checks; the connectors entry of a home-only-undeclared refusal has the kind home-only-undeclared and "address": null, the key present [A]. The file's reason is what the bus status calls error, here beyond-home-connector [A]; state_dir is a REQUIRED setting of the host: the folder holds status.json only and never bus state (rule_state stays on the bus, one retained LOCAL-scope state per profile, NS-SPE-RULE-STATE); when state_dir is absent, is not a folder or is not writable the engine MUST NOT start: it loads nothing, publishes nothing on any connector and writes one stderr line naming state_dir (no file can be written); a write of the file that fails while the engine runs writes one stderr line and the engine goes on; the state_dir line is not a start and carries no list of the limits; the folder and the content on a pass are decided (Q-SPE-STATUS-FILE-FOLDER-AND-PASSING-CONTENT, answered). The span in which all_entry_local was false is UNWATCHED (this case counts as unwatched; REQ-SPE-WATCHED-UNTIL-SAVE). The sequencing, version 1 built now for a home site with the site-boundary contract written beside it, is the project owner's selection: the project owner SELECTED (the sequencing decision). [A for what is marked [A]]
+- source: composeux-architect, 2026-12-31; the project owner SELECTED (the sequencing and home-only decisions) [A]
+- testable: yes
+- x-measure: Tests on a host with home_only: true and loopback listeners only: all_entry_local true and the engine starts and loads a profile (the control). One test per connector kind the host itself runs (a WebSocket, an MCP listener, an HTTP listener of the web module, an HTTP listener of bus_storage) bound to 0.0.0.0 and one bound to ::, each asserting false, no start, and the local status file naming the kind bind-all and the address; a peer relay declared asserts false, naming the kind relay; a bridge declared (a network link to another bus) asserts false, naming the kind bridge; a serial link and a CAN link to the host's own devices declared assert true [Q-SPE-BRIDGE-MEANING]; a connector with no declared bind address asserts false [A]; a listener of the host bound to one non-loopback address of the box, a broker connection to another machine, and a broker the host did not start, bound to 0.0.0.0 on the same box (a system Mosquitto service) or carrying its own bridge, each with home_only: true, assert true: the engine judges no interface, no destination and no broker it did not start, which is the withdrawal made testable; home_only absent, home_only: false and a config that cannot be read each assert false, the status kind home-only-undeclared with "address": null, the key present, and nothing loaded [A]. A refused start asserts that the local status file and stderr hold the refusal for each enabled profile and that a subscriber on the bus sees nothing the engine published (no status, no beat) over a window; a relay added while the engine runs asserts that from then the engine publishes nothing on the bus (no reassert: its facts expire after 180 s; no beat, no event, no reply), that a request <fact>/_override_set sent then is dropped with a stderr line and gets no reply, and that when the relay is removed the check passes, the engine applies again and starts by itself where it had not started; a test reads status.json after a refused start and asserts one JSON object of the stated fields (the status refused, the connectors naming each offender by kind and address, one profiles entry per enabled profile, the fixed unseen strings, at), that no temporary file is left in the folder, and that the file after the check passes again no longer holds the refusal and holds status running, reason null, connectors empty, one profiles entry per profile, the fixed unseen strings and at; a test starts the engine with state_dir absent, one that is a file and one that is not writable and asserts for each no start, nothing loaded, nothing published and one stderr line naming state_dir, and with state_dir set that the folder holds status.json and no rule_state; a test changes one profile's status (a disable) while the engine runs and asserts that the file is rewritten with that profile's new status [A]; a connector change that leaves the check false re-runs it and the refusal stays; a test asserts that seen_within over the blocked span reads unknown, never concern, until the windows are watched in full.
+- see-also: [SCEN-SPE-ALL-ENTRY-LOCAL-PRECONDITION]
+- x-applies-to: python
+- x-owner-selected: home-only decision: 'You declare in the engine's config that its bus is home-only; the engine keeps the cheap checks on its own box (no relay, no bridge, no listener bound to every interface) and states plainly what it cannot see (another machine's broker, router forwards, Tailscale routes)'
+
+### [SCEN-SPE-ALL-ENTRY-LOCAL-PRECONDITION] all_entry_local, a precondition of running: the scenario
+
+- when: the engine is started with home_only: true with a listener of the host's web module on 0.0.0.0, on a box whose own Mosquitto service also listens on 0.0.0.0 (not inspected); then it is started with the web module on loopback only, the Mosquitto service unchanged; then, while it runs, a peer relay is added and a request house/mode/asleep/_override_set is sent; then the relay is removed
+- then: the first start does not happen (a bind to all interfaces fails the check): nothing is loaded, the local status file and stderr say refused with the error beyond-home-connector naming the web module's listener by kind bind-all and address and not the Mosquitto service, nothing the engine published is seen on the bus, and the engine would start by itself when the check passes; the second runs; on the relay's arrival the engine publishes nothing on the bus, and its local status file and stderr say refused with the error beyond-home-connector naming the relay by kind and address; the request is dropped with a stderr line and gets no reply; on the relay's removal the engine applies again and the span is unwatched
+- exercises: [REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION]
+- x-test: test_scen_spe_all_entry_local_precondition
+- x-applies-to: python
+
+## [REQ-SPE-UNSEEN-REACH-STATED] what the engine cannot see, stated plainly
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-STATE-ENGINE
+- statement: The engine MUST state plainly, at each start and in each write of its local status file, on its stderr and in the unseen field of status.json, that home_only: true is the operator's declaration, and that its checks are the three of REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION on the connectors the host itself runs and do not see, named in this order and as these fixed strings: (1) broker-not-started-by-host: a broker the host did not start, even one on the engine's own box, for example a system Mosquitto service bound to 0.0.0.0, its listen addresses and its own bridges; (2) other-machine-broker-and-bridges: another machine's broker and its bridges; (3) router-forwards: router forwards; (4) tailscale-routes: Tailscale routes; (5) ssh-tunnels: ssh tunnels; (6) single-non-loopback-bind: a listener of the host bound to one address other than loopback, which passes the checks. The project owner SELECTED (the home-only decision). The engine MUST NOT report a pass of all_entry_local as proof that nothing leads beyond the home. Keeping the bus home-only, a broker on the same box included, is the declared home_only duty of the setup, the operator's; the protections of the remote site live in the site-boundary contract. The words of the stderr line are not fixed by the decision [A]; the six strings of the unseen field are fixed [A, the editor's choice of strings]. [A for the carrier: the line and the file field]
+- source: composeux-architect, 2026-12-31; the project owner SELECTED (the home-only decision) [A]
+- testable: yes
+- x-measure: A test starts the engine with home_only: true and a passing check, and asserts one stderr line that names the six things and the operator's duty, and the unseen field of status.json holding exactly the six fixed strings in the order stated; a paired control: the same test with a failing check asserts the same line and the same field beside the refusal.
+- see-also: [SCEN-SPE-UNSEEN-REACH-STATED]
+- x-applies-to: python
+- x-owner-selected: home-only decision: 'You declare in the engine's config that its bus is home-only; the engine keeps the cheap checks on its own box (no relay, no bridge, no listener bound to every interface) and states plainly what it cannot see (another machine's broker, router forwards, Tailscale routes)'
+
+### [SCEN-SPE-UNSEEN-REACH-STATED] what the engine cannot see: the scenario
+
+- when: the engine is started with home_only: true, its broker on loopback, and then with a relay declared
+- then: each start writes one stderr line and one status.json whose unseen field says what the checks do not see (the six fixed strings) and whose duty it is; the first start runs, the second is refused with the relay named, and the same statement is written beside the refusal
+- exercises: [REQ-SPE-UNSEEN-REACH-STATED]
+- x-test: test_scen_spe_unseen_reach_stated
+- x-applies-to: python
+
+## [REQ-SPE-REMOTE-KEYS-REFUSAL] the refusal of consent:, pause: and an override entry of origin remote
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-PROFILE-LOADER
+- statement: Version 1 has no remote overrides, no consent: block, no pause: block and no remote profile writes. A profile that carries consent: or pause:, or an override entry of origin remote, MUST be refused whole, with the reason boundary-not-built named in its status with the line; a running profile it would replace keeps running (REQ-SPE-BAD-PROFILE-REFUSAL). [A]
+- source: composeux-architect, 2026-12-31 [A]
+- testable: yes
+- x-measure: Three tests: a document with a consent: block, one with a pause: block and one with an override entry of origin remote each give the status refused with the reason boundary-not-built and the line, and the old version keeps publishing; a paired control: the same document without those keys loads.
+- see-also: [SCEN-SPE-REMOTE-KEYS-REFUSAL]
+- x-applies-to: python
+
+### [SCEN-SPE-REMOTE-KEYS-REFUSAL] the refusal of consent:, pause: and an override entry of origin remote: the scenario
+
+- when: a running profile is replaced on the asset change notice by a version that adds a consent: block, then by one that adds a pause: block, then by one whose override entry has source remote
+- then: each version is refused whole with the status {state: refused, error: boundary-not-built with the line}; the running version keeps publishing
+- exercises: [REQ-SPE-REMOTE-KEYS-REFUSAL]
+- x-test: test_scen_spe_remote_keys_refusal
+- x-applies-to: python
+
+## [REQ-SPE-LOCAL-OVERRIDE-REQUEST] a local override by the request <fact>/_override_set
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-STATE-ENGINE
+- statement: A local override MUST be enterable by the request <fact>/_override_set carrying {value, for_s} (for_s whole seconds, from 1 to the fact's max_for), from a client of this home's bus, or by a library call of the host; each request MUST get one reply {outcome: applied, refused or expired; reason, when refused; until, the UTC end, when applied}, and a sender that gets no reply MUST read no acknowledgement and never a false applied. The engine MUST accept it only when the fact's overrides entry lists the value in allowed and has origin local and for_s is a whole number of seconds from 1 to the fact's max_for, MUST publish it as <fact>/_override {value, until, by, origin} with origin local, and MUST NOT read any body field as the class of the override (the class is the entry's). A library call of the host is the host's own code. What the three checks show (no relay, no bridge and no all-interfaces listener among the host's own connectors) and what the operator declares (home_only: true) are all that bounds who can send the request; a listener of the host bound to one address other than loopback passes the checks and is not seen (REQ-SPE-UNSEEN-REACH-STATED) [A]. A refusal's reason MUST be one of a closed set: not-declared (the fact accepts no override), out-of-range (the value, or for_s: a value the entry does not list, a body without for_s, a for_s not whole or outside 1 to max_for [A]), source-not-allowed (an entry of another origin); a refusal changes nothing (no request of version 1 reached a fourth reason, boundary-not-built, so the reply no longer carries it; a profile refusal keeps that word, REQ-SPE-REMOTE-KEYS-REFUSAL). A reply MUST say expired when the request's command lifetime (composebus ttl_ms, counted on the receiver's clock) had run out when the request was taken, and the request then changes nothing. While all_entry_local is false a request is dropped with a stderr line and gets no reply. An override ends for_s seconds after it is applied, on the engine's clock: ends: after, the only end form in version 1. [A]
+- source: composeux-architect, 2026-12-31 [A]
+- testable: yes
+- x-measure: A test sends the request for a listed value within max_for and asserts one reply applied and <fact>/_override with origin local; a request for an unlisted value, one with for_s over max_for, one with for_s 0, one with for_s 1.5 and one with no for_s each assert one reply {outcome: refused, reason: out-of-range} and no fact changed; one for a fact with no overrides entry asserts reason not-declared, and one for a fact whose entry is of another origin asserts reason source-not-allowed; a request whose ttl_ms ran out before it was taken asserts outcome expired and no change; a profile whose entry says ends: next_change is refused whole, naming the value and its line, and the same profile with ends: after loads; an override applied on an injected clock with for_s 1 ends one second after it is applied and the fact reverts to the rule; a request sent while all_entry_local is false asserts no reply and a stderr line; a request for for_s 1 and one for for_s equal to max_for in whole seconds each assert applied with until the request's time plus for_s in UTC; a request whose body carries origin: remote asserts the class stays local (or the request is refused, never classed remote) [A]; a library call of the host asserts the same as the request; a test with the engine down asserts that no reply arrives and that the sender's state is not applied.
+- see-also: [SCEN-SPE-LOCAL-OVERRIDE-REQUEST]
+- x-applies-to: python
+
+### [SCEN-SPE-LOCAL-OVERRIDE-REQUEST] a local override by the request <fact>/_override_set: the scenario
+
+- when: a client of the home's bus sends house/mode/asleep/_override_set with {value: true, for_s: 7200}; then with a value the entry does not list; then with a for_s over the entry's max_for; then a last request arrives while the engine is down
+- then: the first is answered {outcome: applied, until} and <fact>/_override shows origin local with the same until; the second and the third are each answered {outcome: refused, reason: out-of-range} and the fact is unchanged; the last gets no reply, and its sender reads it as not acknowledged
+- exercises: [REQ-SPE-LOCAL-OVERRIDE-REQUEST]
+- x-test: test_scen_spe_local_override_request
+- x-applies-to: python
+
+## [REQ-SPE-WATCHED-UNTIL-SAVE] the save of watched-until by the engine
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-STATE-ENGINE
+- statement: The engine MUST save each recency rule's watched-until time in rule_state at least once a minute while it is watching, that is while it is running, connected to its bus, the profile is enabled and all_entry_local is true, so that a crash overstates the unwatched time by at most a minute and never understates it. Unwatched is any span in which the engine was not both running and connected to its bus, disabled spans and spans in which all_entry_local was false included (the grammar spec's REQ-SPE-SEEN-WITHIN-BROKER-AGE holds the rule that reads it). [A]
+- source: composeux-architect, 2026-12-31 [A]
+- testable: yes
+- x-measure: A test runs the engine for 10 minutes with no input change and asserts that rule_state is rewritten at least once in every minute with watched-until advancing; a test kills the engine without a save and restarts it 5 minutes later and asserts watched-until at most one minute before the kill; a test cuts the broker connection for 24 hours while the engine keeps running and asserts watched-until does not advance and seen_within reads unknown, not concern, after the connection returns until the windows are watched in full; a test with no counted motion inside either window disables a profile for 20 minutes and enables it and asserts the span is unwatched and seen_within reads unknown; a test with all_entry_local false for 20 minutes (a relay added, then removed) asserts the same; a paired control: a fact that watches an engine run of 25 hours with the broker connected reads concern when nothing arrives.
+- see-also: [SCEN-SPE-WATCHED-UNTIL-SAVE]
+- x-applies-to: python
+
+### [SCEN-SPE-WATCHED-UNTIL-SAVE] the save of watched-until by the engine: the scenario
+
+- when: live motion is counted, then the broker connection is cut for 24 hours while the engine keeps running, then restored; in a second run no motion has been counted inside either window (the last counted time lies before the 24 h window), the profile is disabled for 20 minutes and enabled again
+- then: in both runs the span is unwatched, so seen_within 8 h and 24 h read unknown, never concern, until the windows are watched in full (run 2 has no counted motion inside either window, so no saved counted time reads true first); the engine saved watched-until at least once in every minute it was watching
+- exercises: [REQ-SPE-WATCHED-UNTIL-SAVE]
+- x-test: test_scen_spe_watched_until_save
+- x-applies-to: python
+
+## Worked examples
+
+### [SCEN-SPE-EXAMPLE-HEAT-REGISTERS] Example 1: heat registers at a remote site
+
+- when: the profile holds ONE fact from a schedule, house/mode/asleep (22:00 to 06:30, November to March); each smart register is its own leaf and owns its own rule (PRINCIPLE-CHEAPEST-NODE-OWNS-BEHAVIOR): closed only while the mode fact is true, fresh and trusted AND its own presence sensor sees nobody (the whole condition held for 5 minutes) AND no local override is active, open in every other case, at start and after a lost link (fail open); on a winter night the clock passes 22:00; later a person at the site sends the request house/mode/asleep/_override_set to set the mode for 2 h (a local override, REQ-SPE-LOCAL-OVERRIDE-REQUEST)
+- then: at 22:00 house/mode/asleep becomes true; at 22:05, the whole condition having held for 5 minutes, a register whose sensor has seen nobody closes and one whose sensor sees someone stays open (presence beats the schedule); the local override, accepted because the overrides entry of the fact lists origin local and the value, is published as <fact>/_override {value, until, by, origin} with origin local, the mode follows it until its until, then reverts to the rule; a leaf that loses the mode fact opens (fail open) by its own rule; the example shows one mode fact and many leaves, not per-room targets and not a scene that drives devices
+- exercises: [REQ-SPE-WORKED-EXAMPLES-AS-PROFILES]
+- see-also: [IF-SPE-OVERRIDES], [REQ-SPE-SCHEDULE-WINDOW-EDGE], [REQ-SPE-LOCAL-OVERRIDE-REQUEST], [Q-SPE-HEAT-REGISTERS-HEATING-FACTS], [Q-SPE-HEAT-REGISTER-LEAF-RULE-HOME]
+- x-profile: the profile (the schedule and the overrides) is the only artifact of the example on the engine: no Python is added; the leaf rule is a rule of the leaf (leaf code until the leaf subset of the device-level tier is built, Q-SPE-HEAT-REGISTER-LEAF-RULE-HOME) and is shown in the grammar the leaf will read so that a library trace test can run it with evaluate(); the scenario is run both ways (REQ-SPE-ONE-EVALUATOR of the grammar spec); the profile text is in x-profile-text (Q-SPE-WORKED-EXAMPLE-PROFILE-TEXT, answered)
+- x-division-of-work: most registers at a site are ordinary and stay open; the smart ones shut off rooms that do not need heat at night. Each smart register is a leaf with its own presence sensor and owns its own rule; the engine publishes one mode fact. A thermostat that sits in a room with a smart register is an installation check (no smart register in the thermostat's room), not a design question. A register publishes what it commanded, as commanded, never as its position.
+- x-profile-text: the YAML of the profile and of the leaf rule are the blocks at the end of this node; every value that neither the narrative nor the decisions give is [A]: the zone is a placeholder, the days list, the 5 minutes of "a few minutes", the names register/<id>/presence and register/<id>/local_override, and the entry-per-class override shape (Q-SPE-GRAMMAR-KEY-REMAINDER of the grammar spec); the overrides entry says what the fact accepts per class and for how long. The remote leg of revision 2.6 (a remote override, the consent: entry, the uplink cut) moved to the site-boundary contract. The specifics of any real site (rooms, persons, hardware) are in the maker-architect's private item MAKER-0044 (the project owner SELECTED, the private-specifics decision); what the example depends on is in Q-SPE-HEAT-REGISTERS-HEATING-FACTS.
+- x-provenance: architect-synthesis — the architect's reading of the project owner's 22:12Z statement of a likely first example (smart heat registers opened or closed on a schedule in winter), generalised to a remote site [A]
+- x-test: test_scen_spe_example_heat_registers
+- x-applies-to: python
+- x-moves-to: the site-boundary contract (not yet written; owned with bus bridge v2)
+- x-moves-note: the remote leg of the example (the remote override, the consent: entry, the uplink cut); restated with a local override, the rest stays.
+
+```yaml
+state_profile:
+  id: remote-home-heat
+  version: 1
+  description: "One mode fact from a winter night schedule; each register owns its own rule"
+  timezone: "<IANA zone of the remote site>"
+  modes:
+    house/mode/asleep:
+      timetable: {windows: [{days: [mon, tue, wed, thu, fri, sat, sun], opens: "22:00", closes: "06:30", season: {opens: "11-01", closes: "03-31"}, then: true}], otherwise: false}
+      on_unknown: false
+  overrides:
+    house/mode/asleep: [{origin: local, allowed: [true, false], max_for: 4h, ends: after}]
+```
+
+```yaml
+# the rule each register leaf owns, written in the grammar the leaf subset will read; leaf code until then
+register_leaf_rule:
+  register/<id>/target:
+    cases: [{if: {house/mode/asleep: "== true", register/<id>/presence: "== false", register/<id>/local_override: "== false", held_for: 5m}, then: closed}]
+    otherwise: open
+    on_unknown: open
+```
+
+### [SCEN-SPE-EXAMPLE-ALIVE-AND-WELL] Example 2: alive and well at a remote site
+
+- when: the profile derives family/wellbeing (ok, check-in or concern) from the door and motion activity with seen_within over the set of the two names; then both sensors go silent; then the engine restarts with a motion reading 25 hours old whose broker age is known and a door reading whose age is unknown, and later live motion arrives; then, after another restart, nothing arrives for 25 hours
+- then: the fact is ok while activity was seen within 8 h, check-in within 24 h and concern when it was not, and its on_unknown value (unknown) when the sensors go silent during the first wait; after the first restart the 25-hour-old reading of known age is outside both windows and the door reading of unknown age is not yet judged during the first wait, so the fact reads unknown and never ok on stale evidence, and live motion during that wait makes the set true, so the fact reads ok (an unknown door does not hide it); once the first wait has passed the door reading of unknown age is ignored as evidence, so after the second restart, with nothing arriving and the box having watched the whole 8 h and 24 h windows (the engine running for 25 hours since the restart), the set is false at 8 h and at 24 h and the fact reads concern, while a window with an unwatched part (the box off, the broker connection cut, the profile disabled) reads unknown and never concern (REQ-SPE-SEEN-WITHIN-BROKER-AGE and its scenarios of the grammar spec; a gap in watching of at most 15 minutes, a one-minute reboot for one, counts as watched and changes nothing); the _why of the fact is published at LOCAL scope only (explain: local), so the engine publishes no activity value in a _why beyond LOCAL scope
+- exercises: [REQ-SPE-WORKED-EXAMPLES-AS-PROFILES]
+- see-also: [REQ-SPE-FACT-EXPIRY-AND-REASSERT], [REQ-SPE-EXPLAIN-SCOPE], [REQ-SPE-RESTART-REDERIVATION], [REQ-SPE-WATCHED-UNTIL-SAVE]
+- x-profile: the profile is the only artifact of the example: no Python is added; the scenario is run both ways (REQ-SPE-ONE-EVALUATOR of the grammar spec); the profile text is in x-profile-text (Q-SPE-WORKED-EXAMPLE-PROFILE-TEXT, answered)
+- x-profile-text: the YAML of the profile is the block at the end of this node. Every value that neither the narrative nor the decisions give is [A]: the names family/door/activity and family/motion/activity, check-in as the middle value, concern as the otherwise value, the shape of seen_within as {<ns>: {seen_within: <duration>}} and its use over a set of names as an any_of roll-up inside an if (Q-SPE-GRAMMAR-KEY-REMAINDER of the grammar spec). The windows 8h and 24h are the defaults and are values of the profile, set on the remote site's box. explain: local is a fix: a fact whose inputs the remote site keeps local publishes its inputs in a _why at LOCAL scope only.
+- x-moves-to: the site-boundary contract (not yet written; owned with bus bridge v2)
+- x-moves-note: the remote half of the example moves whole: the remote site's pause switch with its two states, the case paused-by-them, the pause: block {switch: family/uplink/telemetry, fact: family/wellbeing}, the two window entries family/wellbeing.windows.ok and family/wellbeing.windows.concern on the consent list, the site switch's publication at install, and the uplink table (the pointer scenario SCEN-SPE-EXAMPLE-REMOTE-HOME-UPLINK-TABLE of 115-route-table.lts was cut at revision 2.9)
+- x-provenance: architect-synthesis — the project owner, 22:07Z, 2026-12-30: the remote site of the beyond-home commands decision (recorded there); the windows that separate ok, check-in and concern are not in the narrative. The pause and the windows' change from the other site are the project owner SELECTED (the remote-home pause decision; the activity-windows decision) and are the contract's (DEC-SPE-REMOTE-HOME-PAUSE).
+- x-test: test_scen_spe_example_alive_and_well
+- x-applies-to: python
+
+```yaml
+state_profile:
+  id: remote-home-wellbeing
+  version: 1
+  description: "Alive and well: ok, check-in or concern from door and motion activity"
+  derive:
+    family/wellbeing:
+      cases: [{if: {any_of: [{family/door/activity: {seen_within: 8h}}, {family/motion/activity: {seen_within: 8h}}]}, then: ok}, {if: {any_of: [{family/door/activity: {seen_within: 24h}}, {family/motion/activity: {seen_within: 24h}}]}, then: check-in}]
+      otherwise: concern
+      on_unknown: unknown
+      explain: local
+```
+
+### [SCEN-SPE-EXAMPLE-FRONT-DOOR] Example 3: the front door, the founding example
+
+- when: house/front_door/verdict is derived from the door state and the away mode; the door stays open for 5 minutes
+- then: the verdict reads left open after the held_for of 5 minutes (not before), and an alarm event with the payload {state: left_open, level: high} is published at most once per 10 minutes while it holds
+- exercises: [REQ-SPE-WORKED-EXAMPLES-AS-PROFILES]
+- see-also: IF-SPE-RULE-CASES, IF-SPE-EMITS
+- x-profile: the profile is the only artifact of the example: no Python is added; the scenario is run both ways (REQ-SPE-ONE-EVALUATOR); the profile text is in x-profile-text (Q-SPE-WORKED-EXAMPLE-PROFILE-TEXT, answered)
+- x-profile-text: the YAML of the profile is the block at the end of this node. The 5 and 10 minutes are the narrative's; the names, the value left_open, the requirement that the away mode holds, and the form of an emit (a namespace, a value map whose entry state takes the verdict in the boot form {namespace, default} and whose entry level is a literal, an on, a once_per) are [A] (Q-SPE-GRAMMAR-KEY-REMAINDER).
+- x-provenance: architect-synthesis — the founding example the project owner gave at 21:22Z: a configured state model judges whether a reported door state is good or bad and may trigger events, in place of a custom program. The 5 and 10 minutes are the narrative's section 5 [A].
+- x-test: test_scen_spe_example_front_door
+- x-applies-to: python
+
+```yaml
+state_profile:
+  id: front-door
+  version: 1
+  description: "The founding example: is the front door in a good or a bad state"
+  derive:
+    house/front_door/verdict:
+      cases: [{if: {house/front_door/state: "== open", house/mode/away: "== true", held_for: 5m}, then: left_open}, {if: {house/front_door/state: "== open"}, then: open}]
+      otherwise: closed
+      on_unknown: unknown
+  emits:
+    - {namespace: house/front_door/alarm, value: {state: {namespace: house/front_door/verdict, default: closed}, level: high}, on: {house/front_door/verdict: {becomes: left_open}}, once_per: 10m}
+```
+
+### [SCEN-SPE-EXAMPLE-GALACTICA-JUMP-CAPABLE] Example 4: Galactica jump_capable
+
+- when: the game sim publishes engines/ok, pumps/ok and fuel/level; jump_capable = all_of(engines/ok, pumps/ok, fuel/level > 0) is a roll-up over them
+- then: jump_capable is true exactly when engines and pumps are ok and fuel/level is above 0; the profile derives from current facts and declared timers and nothing in it integrates over time
+- exercises: [REQ-SPE-WORKED-EXAMPLES-AS-PROFILES]
+- see-also: IF-SPE-RULE-ROLL-UP, [DEC-SPE-ENGINE-PEER-BOUNDARY]
+- x-profile: the profile is the only artifact of the example: no Python is added; the scenario is run both ways (REQ-SPE-ONE-EVALUATOR); the profile text is in x-profile-text (Q-SPE-WORKED-EXAMPLE-PROFILE-TEXT, answered)
+- x-profile-text: the YAML of the profile is the block at the end of this node; the roll-up is the architect's proposal [A] and the project owner's doubt whether it crosses the line is kept (DEC-SPE-ENGINE-PEER-BOUNDARY); on_unknown: false is [A] (with an engine or a pump unreported the ship is not jump capable); under three-valued inputs an unreported name makes the roll-up unknown, so it takes that value (REQ-SPE-THREE-VALUED-INPUTS).
+- x-provenance: architect-synthesis — the project owner, 21:54Z, 2026-12-30, took the jump_capable roll-up as a valid expression of the concept and left open whether that example is too complex for a profile
+- x-test: test_scen_spe_example_galactica_jump_capable
+- x-applies-to: python
+
+```yaml
+state_profile:
+  id: galactica-jump
+  version: 1
+  description: "jump_capable as a roll-up over facts the game sim publishes"
+  derive:
+    jump_capable:
+      all_of: [engines/ok, pumps/ok, {fuel/level: "> 0"}]
+      on_unknown: false
+```
+
+## Open questions
+
+## [Q-SPE-DWELL-TIMERS-ACROSS-RESTART] Dwell timers across an engine restart (Q1)
+
+- status: answered
+- question: Does a held_for or ladder timer survive an engine restart?
+- owner: composeux-architect
+- x-answer: composeux-architect, 2026-12-30 22:33Z: the engine restores its timers exactly from its rule_state, and only where none exists does a timer start from the engine's start (late, never early). Written into REQ-SPE-RESTART-REDERIVATION and NS-SPE-RULE-STATE.
+
+## [Q-SPE-PROFILE-HOME] Home of the profile files (Q2)
+
+- status: open
+- question: Where are the profiles stored and how are they enabled?
+- owner: composeux-architect
+- x-lean: [A] bus_storage state_profiles/<id>.yaml, enabled by a list in the ComposeServer manifest; the same list is how a profile is disabled (REQ-SPE-PROFILE-UNLOAD-AND-DISABLE).
+- x-until-decided: none stated in the narrative
+- x-evidence: EMPTY
+
+## [Q-SPE-SCHEDULE-TIME-ZONE] Time zone and daylight saving for schedules (Q3)
+
+- status: answered
+- question: How does a schedule name its time zone and handle daylight saving time?
+- owner: composeux-architect
+- x-answer: composeux-architect, 2026-12-31 (written into IF-SPE-PROFILE-DOCUMENT and IF-SPE-MODES-AND-SCHEDULE of the grammar spec): an IANA name in state_profile.timezone, read with zoneinfo; a profile with a schedule and no timezone is refused; a local time that does not exist is skipped and a repeated one is read at its first occurrence. [A], the architect's.
+
+## [Q-SPE-HEAT-REGISTERS-HEATING-FACTS] The heating facts behind worked example 1
+
+- status: answered
+- question: Which facts about the heating does worked example 1 depend on, and can a thermostat in a smart register's room defeat it?
+- owner: the project owner
+- x-answer: answered by the project owner's answer to the maker-architect (2026-12-30 22:56Z, relayed by the maker-architect; not read at source): the smart registers only shut off rooms that do not need heat at night; a thermostat that sits in a smart register's room is an installation check, not a design question. The facts of any real site are not published. Worked example 1 is rewritten to it (SCEN-SPE-EXAMPLE-HEAT-REGISTERS). Maker's project item: MAKER-0044.
+
+## [Q-SPE-HEAT-REGISTER-LEAF-RULE-HOME] Where a register's own rule lives until the leaf subset is built
+
+- status: answered
+- question: Until the device-level rule tier (the C++ leaf's subset of the grammar) is built, is a register's rule a small piece of leaf code, or does the profile derive a per-room target for the beta?
+- owner: composeux-architect
+- x-answer: composeux-architect, 2026-12-31 00:48Z: leaf code, as decided, until the leaf subset of the device-level tier is built.
+
+## [Q-SPE-ALL-ENTRY-LOCAL-STATUS-STATE] The state the status shows while all_entry_local is false
+
+- status: answered
+- question: REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION says the engine, when all_entry_local is false, does not start or stops applying anything, and says why on its status. The status states are running, refused and disabled (IF-SPE-STATUS-NAMES). The requirement leaves the state open: does the status show one of them (which), or a state of its own, and in which field does the reason sit?
+- owner: composeux-architect
+- x-answer: composeux-architect, 2026-12-31T04:07Z: while all_entry_local is false the profile status is refused, reason beyond-home-connector, and the status names each offending connector by kind and address; it returns to the earlier status when the check passes again. Added at 04:16Z: while it is false the engine publishes only its status. Added at 04:28Z: at a refused start the engine loads nothing, re-runs the check on every connector change (no longer on an interface change) and starts by itself when it passes; A later answer (07:39Z) moves that status from the bus to the local status file and stderr. Written into REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION and IF-SPE-STATUS-NAMES. [A], the architect's.
+- x-note: the answer says "reason"; this spec writes it in the status's error field, as the refusal boundary-not-built uses it [A]; the status of an enabled profile is the one that changes [A]. Since 07:39Z the status is written to the local status file and to stderr only and is published on no connector; the host setting home_interfaces is withdrawn with the Q that asked for it.
+
+## [Q-SPE-LOCAL-OVERRIDE-REQUEST-BODY] The body of the local override request and of its reply
+
+- status: answered
+- question: REQ-SPE-LOCAL-OVERRIDE-REQUEST names the request <fact>/_override_set carrying a value and a duration, and its reply. What are the field names of the body and of the reply, the reasons a refusal names, and what does an absent duration mean (the entry's max_for, or a refusal)?
+- owner: composeux-architect
+- x-answer: composeux-architect, 2026-12-31T04:03Z: the request <fact>/_override_set carries {value, for_s}, for_s being whole seconds from 1 to the fact's max_for; its reply carries {outcome: applied|refused|expired, reason (when refused), until (the UTC end, when applied)}. Written into IF-SPE-OVERRIDES, REQ-SPE-LOCAL-OVERRIDE-REQUEST, its scenario, AC-SPE-EV-OVERRIDE-PRECEDENCE and LOOP-SPE-LOCAL-OVERRIDE-REPLY. [A], the architect's.
+- x-residue: the answer above gives the field names and the range of for_s and not the words of a refusal's reason, nor when a local reply carries expired, nor what a body lacking for_s or carrying a non-integer for_s answers beyond refused [A]: Q-SPE-LOCAL-OVERRIDE-REPLY-WORDS, answered.
+
+## [Q-SPE-LOCAL-OVERRIDE-REPLY-WORDS] The reasons of a refusal and the meaning of expired in a local override's reply
+
+- status: answered
+- question: IF-SPE-OVERRIDES lists the outcomes applied, refused and expired. What are the words of reason for each refusal (a value the entry does not list, for_s out of range or not whole, a fact with no entry, a source field in the body), and when does a local reply carry expired: a request whose own for_s elapsed before the reply, or an override that ended later and is reported on the reply name?
+- owner: composeux-architect
+- x-answer: composeux-architect, 2026-12-31T04:07Z: the refusal reasons form a closed set: not-declared (the fact accepts no override), out-of-range (value or for_s), source-not-allowed (an entry of another source); a fourth word, boundary-not-built, is cut. A reply says expired when the request's command lifetime (composebus ttl_ms, counted on the receiver's clock) had run out when it was taken. Written into IF-SPE-OVERRIDES and REQ-SPE-LOCAL-OVERRIDE-REQUEST. [A], the architect's.
+
+## [Q-SPE-OVERRIDE-ENDS-AFTER-MEANING] The meaning of ends: after in an overrides entry
+
+- status: answered
+- question: The ratified spellings include ends: next_change | after as written in the worked examples and in IF-SPE-OVERRIDES; it does not say what `after` means. Does an override with ends: after end when its for_s has passed (and then how does it differ from next_change, which ends at the rule's next change of value), or when something else has passed?
+- owner: composeux-architect
+- x-answer: composeux-architect, 2026-12-31T04:07Z: ends: after means the override ends for_s seconds after it is applied, on the engine's clock; it is the only end form in version 1. Added at 04:16Z: worked example 1 says ends: after, next_change is dropped from IF-SPE-OVERRIDES, and a document with next_change is refused whole (unknown value). [A], the architect's.
+
+## [Q-SPE-LOCAL-STATUS-FILE-FORM] Where the engine's local status file is and what it holds
+
+- status: answered
+- question: REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION sends the refusal status to a local status file and to stderr and to no connector. Where is the file, in what form is it written (one line per enabled profile, or one document), and is it rewritten at each check or appended to? A test writer cannot assert the file without these.
+- owner: composeux-architect
+- x-answer: composeux-architect, 2026-12-31T07:48Z: the engine's state folder holds status.json, rewritten whole by an atomic replace (write a temporary file in the same folder, then rename): {"status", "reason", "connectors": [{"kind", "address"}], "at": UTC ISO-8601}. It holds only the latest status. The stderr line says the same in one line. Test: the file after a refused start, and after the check passes again. Added at 07:54Z: the object gains {"profiles": [{"id", "status", "reason"}], "unseen": [the stated limits, as short fixed strings]}. Written into REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION, REQ-SPE-UNSEEN-REACH-STATED and LOOP-SPE-HOME-ONLY-REFUSAL-LINE. [A], the architect's.
+- x-residue: none: an earlier answer named the state folder without saying where it is and what the file holds when the check passes; later answers give the content on a pass and the folder, state_dir of the host's config (Q-SPE-STATUS-FILE-FOLDER-AND-PASSING-CONTENT, answered).
+
+## [Q-SPE-BRIDGE-MEANING] What counts as a bridge in the cheap check
+
+- status: answered
+- question: REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION refuses to run with a bridge declared. composeio calls its serial and CAN services bridges (uart_mqtt_bridge, can_mqtt_bridge). Is a serial or CAN link to the home's own devices part of home, never counted, or does any bridge stop the engine?
+- owner: composeux-architect
+- x-answer: composeux-architect, 2026-12-31T07:48Z: the editor's lean is ratified. A bridge is a link of this bus to ANOTHER bus (bus bridge v2, a segment bridge, a peer relay). A serial (UART) or CAN link to this home's own devices is a device link, not a bridge, and the cheap checks never count it. Written into REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION and its measure. [A], the architect's.
+
+## [Q-SPE-STATUS-FILE-FOLDER-AND-PASSING-CONTENT] Where the engine's state folder is and what status.json holds when the check passes
+
+- status: answered
+- question: The status file rule puts status.json in "the engine's state folder" and no spec node names that folder: is it a path the host's config names, or a fixed one? And when the check passes (the start is allowed, no refusal), what does the file hold: the status running with an empty connectors list and the unseen list, or no file? A test writer cannot assert the file after a pass, which the requirement's own test names, without the answer.
+- owner: composeux-architect
+- x-lean: none
+- x-answer: composeux-architect, 2026-12-31T08:05Z: the file is status.json in the folder the host's config names as state_dir, a required host setting, refused at start if absent or not writable (the folder for the saved rule_state does not exist: rule_state is retained on the bus); on a pass it holds {status running, reason null, connectors empty, profiles, unseen, at}, the unseen list always present. [A], the architect's.
+- x-evidence: EMPTY
+
+## [Q-SPE-SAVED-STATE-ACROSS-PROFILE-CHANGE] Restoring saved state after the profile document has changed
+
+- status: answered
+- question: The library restores a saved state only into a Profile of the same id, version and facts: another id or version is refused, and so is a state whose list of facts or emits differs. REQ-SPE-RESTART-REDERIVATION and its scenario expect a rule added to the profile while the engine was stopped to start from the restart while the latch, the override and the held_for timer of the other facts are restored exactly, and REQ-SPE-GOOD-VERSION-REPLACES-LIVE swaps versions live. What does the engine restore when the document it loads is not the one the state was saved from: nothing (every timer starts from the start, late and never early), the facts whose rules are unchanged (which the library's restore_state cannot do as decided), or something else; and what does the scenario's added rule look like if the version or the fact list changed?
+- owner: composeux-architect
+- x-lean: none
+- x-answer: composeux-architect, 2026-12-31: a state saved by another profile id is refused; across versions of the same id the restore is per fact, a fact whose definition is unchanged (a digest of its derive entry, kept in the saved state) restoring exactly, a new or changed fact starting fresh, a removed fact's state dropped. The scenario's added rule is a new fact. Written into REQ-SPE-RESTART-REDERIVATION, REQ-SPE-GOOD-VERSION-REPLACES-LIVE, NS-SPE-RULE-STATE and the grammar spec's save and restore row. What that answer does not name is answered in (Q-SPE-SAVED-PROFILE-LEVEL-STATE).
+- x-evidence: EMPTY
+
+## [Q-SPE-SAVED-PROFILE-LEVEL-STATE] Saved state that belongs to no one fact, across profile versions
+
+- status: answered
+- question: REQ-SPE-RULE-STATE-SAVE-RESTORE restores a saved state per fact across versions of one profile id. The saved state also holds what belongs to no one fact: each emit's last fired time (once_per), and the one watch clock of a profile with one last counted time per name. What of these is restored when the emits list differs, when an emit's definition changed, when a fact that reads a name is new or changed while the name is not, and when no fact reads a saved name any longer?
+- owner: composeux-architect
+- x-lean: none
+- x-answer: composeux-architect, 2026-12-31: profile-level state restores across versions of the same profile by what it belongs to: the watch clock (watched-until, unwatched-until) always restores, it is the box's; a name's counted times restore per name; an emit's last fired time restores when the emit is unchanged (a digest of its entry), else it starts fresh. A test per case. Written into REQ-SPE-RESTART-REDERIVATION, REQ-SPE-GOOD-VERSION-REPLACES-LIVE, NS-SPE-RULE-STATE and the grammar spec's save and restore row and REQ-SPE-RULE-STATE-SAVE-RESTORE.
+- x-evidence: EMPTY
+
+## Evidence slots (each stays EMPTY until a real run fills it)
+
+## [AC-SPE-EV-EXAMPLES-AS-PROFILES] Worked examples 1 to 4 on the engine
+
+- statement: Each of worked examples 1 to 4 loaded on the engine and replayed on its scripted trace: the facts and events published against those the scenario states, and the result of the scan of the Python sources outside the tests for the example's profile id and fact names; paired control: a planted example-specific line is found by the scan.
+- exercises: [REQ-SPE-WORKED-EXAMPLES-AS-PROFILES]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## [AC-SPE-EV-BROKEN-PROFILE] A broken new version of a running profile
+
+- statement: The status state and the old version's facts after a broken version is loaded; paired control: a good new version replaces the old one.
+- exercises: [REQ-SPE-BAD-PROFILE-REFUSAL]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## [AC-SPE-EV-PROFILE-UNLOAD-AND-DISABLE] A profile disabled and enabled again
+
+- statement: The status, the reassertions and the expiry of each fact after a running profile is disabled, and the facts and the held_for timer after it is enabled again; paired control: a profile that is not disabled keeps reasserting.
+- exercises: [REQ-SPE-PROFILE-UNLOAD-AND-DISABLE]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## [AC-SPE-EV-RESTART] An engine restart with a latch and an override
+
+- statement: The facts, the latch, the override and the held_for timer after a restart, restored exactly from rule_state, and the timer of a rule added since; paired control: an override past its until reverts to the rule.
+- exercises: [REQ-SPE-RESTART-REDERIVATION]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## [AC-SPE-EV-SCHEDULE-CLOCK] A schedule on an injected clock
+
+- statement: The times at which a schedule fact changes on an injected clock across a window edge and across the season edge; paired control: a day outside the window changes nothing.
+- exercises: [REQ-SPE-SCHEDULE-WINDOW-EDGE]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## [AC-SPE-EV-SCHEDULE-TIME-TRUST] A schedule with time not trusted
+
+- statement: The value of a schedule fact inside its window with the trusted flag false and then true; paired control: a schedule outside its window reads its otherwise value whatever the flag says.
+- exercises: [REQ-SPE-SCHEDULE-TIME-TRUST]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## [AC-SPE-EV-FACT-EXPLANATION] The _why state of every fact
+
+- statement: A scan of every published fact of the four examples for its _why state; paired control: a fact whose _why is removed is reported.
+- exercises: [REQ-SPE-FACT-EXPLANATION]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## [AC-SPE-EV-EXPLAIN-AND-KEEP-LAST] The explain scopes and the keep_last names
+
+- statement: The _why state and its scope of facts with explain on, local, off and unset, and the keep_last names in the status of a profile with two such facts; paired control: a fact with a planted keep_last that is not named is reported.
+- exercises: [REQ-SPE-EXPLAIN-SCOPE], [REQ-SPE-KEEP-LAST-IN-STATUS]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## [AC-SPE-EV-ENGINE-LIVENESS] A killed engine and an engine blocked by all_entry_local
+
+- statement: What the home side reads once 180 s have passed since the last reassertion after the engine is killed, and after the engine has been blocked by all_entry_local false for 180 s (it reasserts nothing then), with the times; paired control: a running engine never reads stale.
+- exercises: [REQ-SPE-FACT-EXPIRY-AND-REASSERT], [REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## [AC-SPE-EV-OVERRIDE-PRECEDENCE] Local and rule overrides
+
+- statement: The value and the origin in force after a local override by the request <fact>/_override_set {value, for_s}, its end and the rule's value, and after the same by a library call of the host; paired control: a request for a value the entry does not list, and one with for_s over max_for or not whole, is refused and changes nothing.
+- exercises: [REQ-SPE-OVERRIDE-SOURCE-PRECEDENCE], [REQ-SPE-LOCAL-OVERRIDE-REQUEST]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## [AC-SPE-EV-STALE-RETAINED-ACTIVITY] The wellbeing fact after a restart with a day-old retained reading
+
+- statement: The value of family/wellbeing after the engine restarts with a 25-hour-old retained motion reading of known age and a door reading of unknown age: during the first wait, during it with live motion, and after it with nothing arriving for 25 hours; and, after a one-minute reboot, the value unchanged; and, with the box off for 20 hours, the value over the following 45 hours (unknown, never concern, until the windows have been watched in full: the two scenarios of REQ-SPE-SEEN-WITHIN-BROKER-AGE); paired control: a retained reading whose known age is inside 8 h still reads ok.
+- exercises: [REQ-SPE-WORKED-EXAMPLES-AS-PROFILES], [REQ-SPE-RESTART-REDERIVATION]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## [AC-SPE-EV-VIEW-GLASS] The view widget on the glass
+
+- statement: A person looks at the generic widget of the heat-register profile (REQ-SPE-VIEW-WIDGET-CONTENT): each fact, its value, its _why, since when, and an active override with the origin class in force. A machine signal alone does not close this slot.
+- exercises: [CMP-SPE-VIEW-WIDGET], [REQ-SPE-VIEW-WIDGET-CONTENT], [REQ-SPE-OVERRIDE-SOURCE-PRECEDENCE]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## [AC-SPE-EV-HOME-ONLY-PRECONDITION] The precondition of running, what the engine says it cannot see, and the refusal of the remote keys
+
+- statement: For each connector kind (a WebSocket, an MCP and an HTTP listener of the web module and of bus_storage, the connectors the host itself runs) bound to 0.0.0.0 and to :: the value of all_entry_local and whether the engine starts; a peer relay; a bridge; a serial and a CAN device link; a connector with no declared bind address; a listener of the host on one non-loopback address, a broker connection to another machine and a broker the host did not start, bound to 0.0.0.0, each with home_only: true (all three true: the engine judges none of them); home_only absent, false and unreadable; a refused start, what status.json and stderr hold (the form of status.json, and no temporary file left), the file after a pass, a state_dir absent, not a folder or not writable, that nothing is published on the bus, and the start by itself when the check passes; a relay added while the engine runs, what the engine publishes then (nothing), its dropped request and the unwatched span after it; the start line and file entry that state what the checks do not see; the three refusals of a profile with consent:, pause: or an override entry of origin remote, with the reason boundary-not-built; paired control: a host with home_only: true and loopback listeners only starts and loads the same profile without those keys.
+- exercises: [REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION], [REQ-SPE-UNSEEN-REACH-STATED], [REQ-SPE-REMOTE-KEYS-REFUSAL]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## [AC-SPE-EV-WATCHED-UNTIL-SAVED] The save of watched-until and the unwatched spans
+
+- statement: The rewrites of rule_state over 10 minutes with no input change, watched-until after a kill and a restart 5 minutes later, and seen_within after a 24-hour broker outage with the engine running and after a profile disabled for 20 minutes with no counted motion inside either window and after 20 minutes with all_entry_local false; paired control: a connected engine that has run 25 hours with nothing arriving reads concern.
+- exercises: [REQ-SPE-WATCHED-UNTIL-SAVE], [REQ-SPE-RESTART-REDERIVATION]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## The closed loop
+
+## [LOOP-SPE-FACT] A published fact
+
+- output: a fact, published as state on change and reasserted every period with its expiry, and its _why by its explain scope
+- receiver: a consumer's binding, the view widget and a person
+- action: the consumer reacts by its own binding; a person reads the _why; a _why with explain local or off is not seen across a ComposeBus bridge, so the other site reads the fact and not its inputs
+- recorded-in: the fact's state and its _why state (at the scope the fact declares)
+- query: a subscription to the fact's namespace and its _why
+
+## [LOOP-SPE-EVENT] An emitted event
+
+- output: an event on a name, from the emits block
+- receiver: a consumer's binding (a notification, a siren)
+- action: the consumer's binding reacts; the engine holds no reaction
+- recorded-in: the consumer's own record of the event; where no consumer recorded it nowhere, because an event is never retained: the announcing fact's _why since is the record that the change happened
+- query: a subscription shows only events after it starts; for an earlier one the query is the announcing fact's _why
+
+## [LOOP-SPE-PROFILE-STATUS] The profile status
+
+- output: the status state of a profile (running, refused with its line, key or cycle, disabled, and the keep_last names); the refusal beyond-home-connector is not published (LOOP-SPE-HOME-ONLY-REFUSAL-LINE)
+- receiver: the view widget and a person who loaded the profile
+- action: a person reads the refusal and its line and corrects the profile; for beyond-home-connector a refusal beyond-home-connector is read in the local status file, not here
+- recorded-in: _state_manager/profiles/<id>/status
+- query: a subscription to the status namespace of the profile
+
+## [LOOP-SPE-OVERRIDE-STATE] An override in force
+
+- output: <fact>/_override {value, until, by, origin}
+- receiver: the view widget and the person who set the override
+- action: a person sees what is in force, from which origin class and until when, and can end it
+- recorded-in: the _override state, and the override itself in the rule_state (NS-SPE-RULE-STATE)
+- query: a subscription to <fact>/_override
+
+## [LOOP-SPE-LIVENESS] The heartbeat and the stale reading
+
+- output: the engine's heartbeat (spec 109's beat contract) and the expiry of each fact
+- receiver: the other site's freshness verdict (node_silent, stale)
+- action: the other site stops trusting ok once 180 s have passed since the last reassertion; the remote site's pause of a remote site, with what the other site reads while it lasts, is the site-boundary contract's
+- recorded-in: the beat namespace of spec 109 for the engine's node (named there, not restated here) and the receiver's own verdict of each fact
+- query: a subscription to the beat namespace and to the fact; the receiver's verdict
+
+## [LOOP-SPE-LOCAL-OVERRIDE-REPLY] The reply to a local override request
+
+- output: the reply {outcome: applied, refused or expired, reason, until} to the request <fact>/_override_set {value, for_s}, and the published <fact>/_override when it is applied
+- receiver: the sender at this home and the person who sent it
+- action: the sender reads applied or refused and corrects or resends; with no reply it reads no acknowledgement
+- recorded-in: the reply, and the override state (<fact>/_override, NS-NS-OVERRIDE)
+- query: the sender's own request and reply; a subscription to <fact>/_override
+
+## [LOOP-SPE-STATE-DETAIL] The payload of a state-machine state
+
+- output: <fact>/_detail, the payload map of the state a state-machine fact is in (NS-NS-DETAIL)
+- receiver: the view widget, and a program that reads a ladder's stage payload by its own binding
+- action: the program reacts to the stage by its payload; a person reads it in the widget
+- recorded-in: the _detail state, with the fact's expiry and explain scope
+- query: a subscription to <fact>/_detail
+
+## [LOOP-SPE-DROPPED-REQUEST-LINE] The stderr line of a dropped override request
+
+- output: one line on the engine's stderr for each request <fact>/_override_set dropped while all_entry_local is false (REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION); its text is not fixed by the decision [A], and a test asserts that one line was written and that no reply was sent
+- receiver: the operator who reads the host's log of the engine; the sender receives nothing
+- action: the operator sees that requests are dropped, reads the local status file (refused, beyond-home-connector), and removes or rebinds the connector, or declares home_only
+- recorded-in: the engine's stderr stream as the host's log keeps it; nothing is published on the bus
+- query: the host's log of the engine's stderr
+
+## [LOOP-SPE-HOME-ONLY-REFUSAL-LINE] The local status file and the stderr line of the precondition of running
+
+- output: the status refused (error beyond-home-connector) of each enabled profile, naming each offending connector by kind and address, or the kind home-only-undeclared, and, at each start, the statement of what the checks cannot see (REQ-SPE-UNSEEN-REACH-STATED); written to the engine's local status file and to stderr, never over a connector; the form of the file is status.json as REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION states it; its folder, state_dir of the host's config, and its content on a pass are decided
+- receiver: the operator who reads the local status file or the host's log of the engine's stderr
+- action: the operator removes or rebinds the connector, declares home_only: true, or sees what the engine does not check and keeps the bus home-only himself
+- recorded-in: the engine's local status file and the host's log of its stderr; nothing is published on the bus
+- query: the local status file; the host's log of the engine's stderr
+
+## Relationships
+
+### Causal
+
+- [REQ-SPE-WORKED-EXAMPLES-AS-PROFILES] swe.SERVES [GOAL-SPE-ENGINE-HOSTS-THE-MODEL]
+- [CMP-SPE-STATE-ENGINE] swe.REALIZES [REQ-SPE-WORKED-EXAMPLES-AS-PROFILES]
+- [REQ-SPE-BAD-PROFILE-REFUSAL] swe.SERVES [GOAL-SPE-ENGINE-AS-PEER]
+- [CMP-SPE-PROFILE-LOADER] swe.REALIZES [REQ-SPE-BAD-PROFILE-REFUSAL]
+- [REQ-SPE-ONE-OWNER-PER-FACT] swe.SERVES [GOAL-SPE-ENGINE-AS-PEER]
+- [CMP-SPE-PROFILE-LOADER] swe.REALIZES [REQ-SPE-ONE-OWNER-PER-FACT]
+- [REQ-SPE-GOOD-VERSION-REPLACES-LIVE] swe.SERVES [GOAL-SPE-ENGINE-AS-PEER]
+- [CMP-SPE-PROFILE-LOADER] swe.REALIZES [REQ-SPE-GOOD-VERSION-REPLACES-LIVE]
+- [REQ-SPE-PROFILE-UNLOAD-AND-DISABLE] swe.SERVES [GOAL-SPE-ENGINE-HOSTS-THE-MODEL]
+- [CMP-SPE-PROFILE-LOADER] swe.REALIZES [REQ-SPE-PROFILE-UNLOAD-AND-DISABLE]
+- [REQ-SPE-FACT-EXPLANATION] swe.SERVES [GOAL-SPE-ENGINE-AS-PEER]
+- [CMP-SPE-STATE-ENGINE] swe.REALIZES [REQ-SPE-FACT-EXPLANATION]
+- [REQ-SPE-EXPLAIN-SCOPE] swe.SERVES [GOAL-SPE-ENGINE-AS-PEER]
+- [CMP-SPE-STATE-ENGINE] swe.REALIZES [REQ-SPE-EXPLAIN-SCOPE]
+- [REQ-SPE-KEEP-LAST-IN-STATUS] swe.SERVES [GOAL-SPE-ENGINE-AS-PEER]
+- [CMP-SPE-PROFILE-LOADER] swe.REALIZES [REQ-SPE-KEEP-LAST-IN-STATUS]
+- [REQ-SPE-RESTART-REDERIVATION] swe.SERVES [GOAL-SPE-ENGINE-AS-PEER]
+- [CMP-SPE-STATE-ENGINE] swe.REALIZES [REQ-SPE-RESTART-REDERIVATION]
+- [REQ-SPE-FACT-EXPIRY-AND-REASSERT] swe.SERVES [GOAL-SPE-ENGINE-AS-PEER]
+- [CMP-SPE-STATE-ENGINE] swe.REALIZES [REQ-SPE-FACT-EXPIRY-AND-REASSERT]
+- [REQ-SPE-SCHEDULE-WINDOW-EDGE] swe.SERVES [GOAL-SPE-ENGINE-HOSTS-THE-MODEL]
+- [CMP-SPE-STATE-ENGINE] swe.REALIZES [REQ-SPE-SCHEDULE-WINDOW-EDGE]
+- [REQ-SPE-SCHEDULE-TIME-TRUST] swe.SERVES [GOAL-SPE-ENGINE-HOSTS-THE-MODEL]
+- [CMP-SPE-STATE-ENGINE] swe.REALIZES [REQ-SPE-SCHEDULE-TIME-TRUST]
+- [REQ-SPE-REMOTE-SITE-LINK-DOWN] swe.SERVES [GOAL-SPE-ENGINE-AS-PEER]
+- [REQ-SPE-OVERRIDE-SOURCE-PRECEDENCE] swe.SERVES [GOAL-SPE-ENGINE-HOSTS-THE-MODEL]
+- [CMP-SPE-STATE-ENGINE] swe.REALIZES [REQ-SPE-OVERRIDE-SOURCE-PRECEDENCE]
+- [REQ-SPE-REMOTE-OVERRIDE-CLASS-BY-PATH] swe.SERVES [GOAL-SPE-ENGINE-AS-PEER]
+- [REQ-SPE-REMOTE-OVERRIDE-CONSENT-LIST] swe.SERVES [GOAL-SPE-ENGINE-AS-PEER]
+- [REQ-SPE-REMOTE-OVERRIDE-EXPIRY] swe.SERVES [GOAL-SPE-ENGINE-AS-PEER]
+- [REQ-SPE-REMOTE-OVERRIDE-ACKNOWLEDGEMENT] swe.SERVES [GOAL-SPE-ENGINE-AS-PEER]
+- [REQ-SPE-REMOTE-PROFILE-WRITE] swe.SERVES [GOAL-SPE-ENGINE-AS-PEER]
+- [REQ-SPE-REMOTE-HOME-PAUSE-STATE] swe.SERVES [GOAL-SPE-ENGINE-AS-PEER]
+- [REQ-SPE-PAUSE-SWITCH-UNREADABLE] swe.SERVES [GOAL-SPE-ENGINE-AS-PEER]
+- [REQ-SPE-HOUSEHOLD-SWITCH-AT-INSTALL] swe.SERVES [GOAL-SPE-ENGINE-AS-PEER]
+- [REQ-SPE-ACTIVITY-WINDOWS-ON-CONSENT-LIST] swe.SERVES [GOAL-SPE-ENGINE-AS-PEER]
+- [REQ-SPE-VIEW-WIDGET-CONTENT] swe.SERVES [GOAL-SPE-ENGINE-HOSTS-THE-MODEL]
+- [CMP-SPE-VIEW-WIDGET] swe.REALIZES [REQ-SPE-VIEW-WIDGET-CONTENT]
+- [REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION] swe.SERVES [GOAL-SPE-ENGINE-AS-PEER]
+- [CMP-SPE-STATE-ENGINE] swe.REALIZES [REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION]
+- [REQ-SPE-UNSEEN-REACH-STATED] swe.SERVES [GOAL-SPE-ENGINE-AS-PEER]
+- [CMP-SPE-STATE-ENGINE] swe.REALIZES [REQ-SPE-UNSEEN-REACH-STATED]
+- [REQ-SPE-REMOTE-KEYS-REFUSAL] swe.SERVES [GOAL-SPE-ENGINE-AS-PEER]
+- [CMP-SPE-PROFILE-LOADER] swe.REALIZES [REQ-SPE-REMOTE-KEYS-REFUSAL]
+- [REQ-SPE-LOCAL-OVERRIDE-REQUEST] swe.SERVES [GOAL-SPE-ENGINE-HOSTS-THE-MODEL]
+- [CMP-SPE-STATE-ENGINE] swe.REALIZES [REQ-SPE-LOCAL-OVERRIDE-REQUEST]
+- [REQ-SPE-WATCHED-UNTIL-SAVE] swe.SERVES [GOAL-SPE-ENGINE-AS-PEER]
+- [CMP-SPE-STATE-ENGINE] swe.REALIZES [REQ-SPE-WATCHED-UNTIL-SAVE]
+- [DEC-SPE-ENGINE-PEER-BOUNDARY] swe.SERVES [GOAL-SPE-ENGINE-AS-PEER]
+- [DEC-SPE-SCHEDULES-AND-OVERRIDES-IN-ENGINE] swe.SERVES [GOAL-SPE-ENGINE-HOSTS-THE-MODEL]
+- [DEC-SPE-REMOTE-COMMAND-CONDITIONS] swe.SERVES [GOAL-SPE-ENGINE-AS-PEER]
+- [DEC-SPE-REMOTE-HOME-PAUSE] swe.SERVES [GOAL-SPE-ENGINE-AS-PEER]
+
+### Semantic
+
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [GOAL-SPE-ENGINE-HOSTS-THE-MODEL]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [GOAL-SPE-ENGINE-AS-PEER]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [DEC-SPE-SCHEDULES-AND-OVERRIDES-IN-ENGINE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [DEC-SPE-ENGINE-PEER-BOUNDARY]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [DEC-SPE-REMOTE-COMMAND-CONDITIONS]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [DEC-SPE-REMOTE-HOME-PAUSE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [CMP-SPE-STATE-ENGINE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [CMP-SPE-PROFILE-LOADER]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [CMP-SPE-VIEW-WIDGET]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [IF-SPE-OVERRIDES]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [IF-SPE-STATUS-NAMES]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [NS-STATE-MANAGER-PROFILE-STATUS]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [NS-NS-WHY]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [NS-NS-OVERRIDE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [NS-NS-DETAIL]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [NS-SPE-RULE-STATE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-WORKED-EXAMPLES-AS-PROFILES]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [SCEN-SPE-WORKED-EXAMPLES-AS-PROFILES]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-BAD-PROFILE-REFUSAL]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [SCEN-SPE-BAD-PROFILE-REFUSAL]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-ONE-OWNER-PER-FACT]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [SCEN-SPE-ONE-OWNER-PER-FACT]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-GOOD-VERSION-REPLACES-LIVE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [SCEN-SPE-GOOD-VERSION-REPLACES-LIVE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-PROFILE-UNLOAD-AND-DISABLE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [SCEN-SPE-PROFILE-UNLOAD-AND-DISABLE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-FACT-EXPLANATION]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [SCEN-SPE-FACT-EXPLANATION]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-EXPLAIN-SCOPE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [SCEN-SPE-EXPLAIN-SCOPE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-KEEP-LAST-IN-STATUS]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [SCEN-SPE-KEEP-LAST-IN-STATUS]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-RESTART-REDERIVATION]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [SCEN-SPE-RESTART-REDERIVATION]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-FACT-EXPIRY-AND-REASSERT]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [SCEN-SPE-FACT-EXPIRY-AND-REASSERT]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [SCEN-SPE-REGISTRY-DEFAULT-FOR-ABSENT-INPUT]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-SCHEDULE-WINDOW-EDGE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [SCEN-SPE-SCHEDULE-WINDOW-EDGE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-SCHEDULE-TIME-TRUST]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [SCEN-SPE-SCHEDULE-TIME-TRUST]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-REMOTE-SITE-LINK-DOWN]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-OVERRIDE-SOURCE-PRECEDENCE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [SCEN-SPE-OVERRIDE-SOURCE-PRECEDENCE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [Q-SPE-SAVED-STATE-ACROSS-PROFILE-CHANGE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [Q-SPE-SAVED-PROFILE-LEVEL-STATE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-REMOTE-OVERRIDE-CLASS-BY-PATH]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-REMOTE-OVERRIDE-CONSENT-LIST]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-REMOTE-OVERRIDE-EXPIRY]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-REMOTE-OVERRIDE-ACKNOWLEDGEMENT]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-REMOTE-PROFILE-WRITE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-REMOTE-HOME-PAUSE-STATE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-VIEW-WIDGET-CONTENT]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [SCEN-SPE-VIEW-WIDGET-CONTENT]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-PAUSE-SWITCH-UNREADABLE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-HOUSEHOLD-SWITCH-AT-INSTALL]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-ACTIVITY-WINDOWS-ON-CONSENT-LIST]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [SCEN-SPE-EXAMPLE-HEAT-REGISTERS]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [SCEN-SPE-EXAMPLE-ALIVE-AND-WELL]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [SCEN-SPE-EXAMPLE-FRONT-DOOR]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [SCEN-SPE-EXAMPLE-GALACTICA-JUMP-CAPABLE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [Q-SPE-DWELL-TIMERS-ACROSS-RESTART]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [Q-SPE-PROFILE-HOME]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [Q-SPE-SCHEDULE-TIME-ZONE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [Q-SPE-HEAT-REGISTERS-HEATING-FACTS]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [Q-SPE-HEAT-REGISTER-LEAF-RULE-HOME]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [AC-SPE-EV-EXAMPLES-AS-PROFILES]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [AC-SPE-EV-BROKEN-PROFILE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [AC-SPE-EV-PROFILE-UNLOAD-AND-DISABLE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [AC-SPE-EV-RESTART]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [AC-SPE-EV-SCHEDULE-CLOCK]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [AC-SPE-EV-SCHEDULE-TIME-TRUST]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [AC-SPE-EV-FACT-EXPLANATION]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [AC-SPE-EV-EXPLAIN-AND-KEEP-LAST]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [AC-SPE-EV-ENGINE-LIVENESS]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [AC-SPE-EV-OVERRIDE-PRECEDENCE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [AC-SPE-EV-STALE-RETAINED-ACTIVITY]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [AC-SPE-EV-VIEW-GLASS]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [LOOP-SPE-FACT]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [LOOP-SPE-EVENT]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [LOOP-SPE-PROFILE-STATUS]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [LOOP-SPE-OVERRIDE-STATE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [LOOP-SPE-LIVENESS]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [LOOP-SPE-STATE-DETAIL]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [SCEN-SPE-ALL-ENTRY-LOCAL-PRECONDITION]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-REMOTE-KEYS-REFUSAL]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [SCEN-SPE-REMOTE-KEYS-REFUSAL]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-LOCAL-OVERRIDE-REQUEST]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [SCEN-SPE-LOCAL-OVERRIDE-REQUEST]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-UNSEEN-REACH-STATED]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [SCEN-SPE-UNSEEN-REACH-STATED]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [REQ-SPE-WATCHED-UNTIL-SAVE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [SCEN-SPE-WATCHED-UNTIL-SAVE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [Q-SPE-LOCAL-STATUS-FILE-FORM]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [Q-SPE-BRIDGE-MEANING]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [Q-SPE-STATUS-FILE-FOLDER-AND-PASSING-CONTENT]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [SRC-SPE-DELIVERY-PRIOR-ART]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [Q-SPE-LOCAL-OVERRIDE-REQUEST-BODY]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [Q-SPE-ALL-ENTRY-LOCAL-STATUS-STATE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [Q-SPE-LOCAL-OVERRIDE-REPLY-WORDS]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [Q-SPE-OVERRIDE-ENDS-AFTER-MEANING]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [AC-SPE-EV-HOME-ONLY-PRECONDITION]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [AC-SPE-EV-WATCHED-UNTIL-SAVED]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [LOOP-SPE-LOCAL-OVERRIDE-REPLY]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [LOOP-SPE-DROPPED-REQUEST-LINE]
+- [SPEC:BUS-STATE-PROFILE-ENGINE] CONTAINS [LOOP-SPE-HOME-ONLY-REFUSAL-LINE]

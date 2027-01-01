@@ -1,5 +1,18 @@
 # composebus changelog
 
+## Unreleased
+
+**Added.**
+- `composebus.rules`, the state-profile rule library (SPEC:BUS-RULE-GRAMMAR revision 2.19): one class per rule kind
+  (`Cases`, `AllOf`, `AnyOf`, `NoneOf`, `WorstOf`, `CountOf`, `StateMachine` with the latch and the ladder as its short
+  forms, `HeldFor`, `CountWithin`, `Timetable`), with `Fact`, `Emit`, `Override` and `Profile`.
+  `Profile.from_yaml(text)` reads a profile with the YAML 1.2 core schema; `evaluate(inputs, now, *, first_wait,
+  watching, time_trusted)` returns `Change(name, value, kind, scope)` (scope is `"local"` for the `_why` and `_detail` of a fact with `explain: local`) on the caller's clock, with no bus, no engine and no
+  clock read; `save_state()` / `restore_state()` carry every timer, phase, count, override and recency time, across versions of
+  one profile id too: a fact whose definition is unchanged carries on and a new or changed one starts fresh.
+  `Profile.from_yaml` needs PyYAML, the optional extra `composebus[rules]`, and imports it when it is first called;
+  without it the call raises ImportError naming the extra. Nothing else in the package needs it.
+
 ## 0.1.7 (December 2026)
 
 Instruction receipts and one delivery per subscription ([SPEC:CXC-INTENT-DELIVERY]). composeio and

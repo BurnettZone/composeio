@@ -2,7 +2,8 @@
 modules (+ ``__init__.py``), the 6 ``plugins/`` files and the 9 ``peer/`` files
 (composebus 0.1.6: ``tick.py``, REQ-PEER-TICK-HELPER, and the peer transport,
 REQ-PEER-MODULE-HOME, with its copy of the decision where a listener binds; the release
-after 0.1.6: ``media.py``, the media lane of spec 108), and nothing else.
+after 0.1.6: ``media.py``, the media lane of spec 108), the 10 ``rules/`` files (the
+state-profile rule library, SPEC:BUS-RULE-GRAMMAR DEC-SPE-LIBRARY-HOME), and nothing else.
 
 Lists the .py files of the package as imported (the INSTALLED copy in a consumer
 venv). Run directly to print the raw listing; exit 0 iff the sets match.
@@ -27,7 +28,11 @@ PEER = {
     "peer/hub.py", "peer/link.py", "peer/listen_policy.py", "peer/mirror.py",
     "peer/provenance.py",
 }
-EXPECTED = TOP_LEVEL | PLUGINS | PEER | {"__init__.py"}
+RULES = {
+    "rules/__init__.py", "rules/_base.py", "rules/_document.py", "rules/_kinds.py", "rules/_logic.py",
+    "rules/_machine.py", "rules/_profile.py", "rules/_tick.py", "rules/_timetable.py", "rules/_yaml.py",
+}
+EXPECTED = TOP_LEVEL | PLUGINS | PEER | RULES | {"__init__.py"}
 
 
 def listing() -> tuple[pathlib.Path, set[str]]:
@@ -37,7 +42,7 @@ def listing() -> tuple[pathlib.Path, set[str]]:
 
 
 def test_package_contents_are_exactly_the_named_modules():
-    assert len(TOP_LEVEL) == 15 and len(PLUGINS) == 6 and len(PEER) == 9
+    assert len(TOP_LEVEL) == 15 and len(PLUGINS) == 6 and len(PEER) == 9 and len(RULES) == 10
     _, found = listing()
     assert found, "listed ZERO files — the instrument is blind"
     assert found == EXPECTED, {"missing": sorted(EXPECTED - found),
