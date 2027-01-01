@@ -15,7 +15,8 @@ license = {text = "MIT"}
 dependencies = ["pydantic>=2.0"]
 
 [project.optional-dependencies]
-test = ["pytest>=7.0"]
+# the suite reads rule documents in YAML, so its install carries the `rules` requirement too
+test = ["pytest>=7.0", "PyYAML>=6.0"]
 rules = ["PyYAML>=6.0"]
 
 [project.urls]

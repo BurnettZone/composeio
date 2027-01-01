@@ -128,7 +128,7 @@ ALONE = "RT/venv/bin/python -I -B -m pytest -q -rfEs -p no:cacheprovider -c /dev
 HOSTED = {
     "suite": {"runs-on": "ubuntu-latest", "env": None, "logs": {}, "commands": [
         "python3 -I tests/leakcheck/negative_control.py --synthetic",
-        "python3 -m venv RT/venv", "RT/venv/bin/pip install --quiet ./python/composebus pytest",
+        "python3 -m venv RT/venv", "RT/venv/bin/pip install --quiet ./python/composebus[test]",
         "python/composebus: RT/venv/bin/python -m pytest -q -p no:cacheprovider tests",
         "RT/venv/bin/python -I -m pip install --quiet pyyaml", f"{ALONE} tests/test_listen_register.py tests/test_composeserver_backup.py tests/test_merge_queue_render_gating.py",
         f"{ALONE} tests/test_queue_leakcheck_reread.py"]},
@@ -136,7 +136,7 @@ HOSTED = {
                            "logs": {f"composebus-out/python-{v}.txt": passed_log for v in PYTHONS}, "commands": [
         cmd for v in PYTHONS for cmd in (
             f"python{v} -m venv RT/venv-{v}", f"RT/venv-{v}/bin/python -c import sys; assert sys.version_info[:2] == ({v.replace('.', ', ')}), sys.version",
-            f"RT/venv-{v}/bin/pip install --quiet ./python/composebus pytest",
+            f"RT/venv-{v}/bin/pip install --quiet ./python/composebus[test]",
             f"python/composebus: RT/venv-{v}/bin/python -m pytest -q -rfEs -p no:cacheprovider tests")]},
     "render": {"runs-on": "ubuntu-24.04-arm", "env": HEADLESS,
                "logs": {"render-out/conformance-verify.txt": ("\n".join(GOLDEN), GOLDEN)},  # each line without the other is red
@@ -785,7 +785,7 @@ JOB_FAULTS = [
     ("composebus-pythons", "it does not run on a merge group", "    name: composebus-pythons\n    runs-on", f"    name: composebus-pythons\n    if: {ON_PR}\n    runs-on", "job composebus-pythons does not run on both events"),
     ("composebus-pythons", "its failure reads as success", "    name: composebus-pythons\n    runs-on", "    name: composebus-pythons\n    continue-on-error: true\n    runs-on", "continue-on-error"),
     ("composebus-pythons", "a moving runner label", "runs-on: ubuntu-24.04", "runs-on: ubuntu-latest", "job composebus-pythons runs on ubuntu-latest"),
-    ("composebus-pythons", "another package index", "venv-3.11/bin/pip\" install --quiet ./python/composebus", "venv-3.11/bin/pip\" install --quiet --extra-index-url https://example.invalid ./python/composebus", "job composebus-pythons runs"),
+    ("composebus-pythons", "another package index", "venv-3.11/bin/pip\" install --quiet \"./python/composebus[test]\"", "venv-3.11/bin/pip\" install --quiet --extra-index-url https://example.invalid \"./python/composebus[test]\"", "job composebus-pythons runs"),
     ("suite", "setup-python is added to the suite's job", CHECKOUT_OPTIONS, CHECKOUT_OPTIONS + f"      - uses: {SETUP_PYTHON}\n        with:\n          python-version: \"3.12\"\n", "not listed here"),
     ("limits", "setup-python is added to the limits job", CHECKOUT_OPTIONS, CHECKOUT_OPTIONS + f"      - uses: {SETUP_PYTHON}\n        with:\n          python-version: \"3.12\"\n", "not listed here"),
     ("macos", "setup-python is added to the macos job", CHECKOUT_OPTIONS, CHECKOUT_OPTIONS + f"      - uses: {SETUP_PYTHON}\n        with:\n          python-version: \"3.12\"\n", "not listed here"),
