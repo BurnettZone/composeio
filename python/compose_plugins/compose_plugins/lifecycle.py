@@ -59,13 +59,16 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
+import weakref
 import zipfile
 from collections import OrderedDict
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from .config import config_errors, not_json_reason
 from .consent import (
@@ -88,7 +91,10 @@ from .version import parse_contract
 from .errors import ManifestShaMismatch
 from .package import ManifestFile, read_eula, read_manifest, verify_manifest_sha256
 from .probe_client import run_probe
-from .runner import AUDIENCES_LIMIT, QUEUE_BYTES, InprocessPlugin, SubprocessPlugin, check_limits
+from .reqhost import HostLink, Peer, RequestHost, checked_verbs
+from .requests import json_size
+from .runner import (AUDIENCES_LIMIT, QUEUE_BYTES, UP, InprocessPlugin, StatusTeller,
+                     SubprocessPlugin, check_limits, tell_through)
 from .store import (
     ConfigStore, InstallLog, InstallLogFinding, InstallStore,
     install_log_findings as _install_log_findings, operator_problem,
@@ -119,6 +125,95 @@ class TransitionRefused(PluginContractRefusal):
         allowed = sorted(ALLOWED.get(operation, ("enabled",)))   # resume is no operation
         super().__init__(f"{operation} REFUSED for {domain!r}: it is {state!r}; "
                          f"{operation} is allowed only from {allowed}")
+
+
+class DispatchThreadRefused(PluginContractRefusal):
+    """(0.7) A lifecycle call for ``domain`` made on the request host's dispatch thread (from a
+    future's done-callback, a ``may_ask`` hook or a bus subscriber the host's publish runs) found
+    the plug-in's lock held by another thread. That thread may be waiting for the dispatch thread
+    (a disable ending the plug-in's requests, a wait for room in the full hand-off queue, or code
+    the library calls under the lock: a host callback, a plug-in's ``start`` or ``stop``), so the
+    dispatch thread never waits for it: the call is refused at once. The other call goes on and
+    sets the state as it would have. Make the call from another thread.
+
+    ``started`` is False when the refusal came before the call did anything: nothing changed.
+    It is True for an ``enable``, ``resume`` or ``upgrade`` on the dispatch thread that had already
+    started the plug-in and then could not take the lock again to stop the run whose first status
+    the host did not take (``cause``, the hook's error or a TimeoutError): this call leaves that
+    run as it is, does not stop it and records no ``failed`` status for it (the call that holds
+    the lock may stop it); the text says so. (Its first
+    lock was taken before anything was done, so an ordinary refusal changes nothing.)"""
+
+    def __init__(self, domain: str, *, cause: "BaseException | None" = None,
+                 status: "str | None" = None):
+        self.domain, self.started, self.cause = domain, cause is not None, cause
+        if cause is None:
+            text = (f"REFUSED for {domain!r}: this call is on the host's dispatch thread, and "
+                    "another thread holds this plug-in's lock (for example a disable ending its "
+                    "requests); nothing changed; call it from another thread")
+        else:
+            text = (f"REFUSED for {domain!r} after its start: this call, on the host's dispatch "
+                    "thread, started the plug-in, and the host did not take the status that says "
+                    f"it is up ({type(cause).__name__}: {cause}); another thread holds this "
+                    "plug-in's lock, so this call could not take it again to stop that run: this "
+                    "call has NOT stopped it (the other thread's call may; its status when "
+                    f"refused: {status!r}) and recorded no failed status; disable it from another "
+                    "thread if it should not run")
+        super().__init__(text)
+
+
+class _DomainLock:
+    """(0.7) The re-entrant lock of one plug-in name, which its operations hold for their whole run.
+    Any thread but the request host's dispatch thread waits for it as for any held lock, and so
+    never sees a half-done operation. The DISPATCH THREAD NEVER WAITS FOR IT: held by another
+    thread, it is refused at once (:class:`DispatchThreadRefused`). The holder may wait for the
+    dispatch thread (the library's own waits, and whatever a host callback or a plug-in's code
+    run under the lock waits for), and a dispatch thread that waited back would never move again;
+    refused, it goes on. This lock never waits for the dispatch thread itself; that only its
+    holder can do, and no other lock of the library is held across such a wait (LOCK ORDER in
+    ``reqhost``)."""
+
+    def __init__(self, domain: Any, on_dispatch: "Callable[[], bool]"):
+        self._domain, self._on_dispatch = domain, on_dispatch
+        self._cond = threading.Condition(threading.Lock())
+        self._owner: "int | None" = None
+        self._depth = 0
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        me = threading.get_ident()
+        end = None if timeout is None or timeout < 0 else time.monotonic() + timeout
+        with self._cond:
+            if self._owner == me:
+                self._depth += 1
+                return True
+            if self._owner is not None and self._on_dispatch():
+                raise DispatchThreadRefused(str(self._domain))
+            while self._owner is not None:
+                if not blocking:
+                    return False
+                left = None if end is None else end - time.monotonic()
+                if left is not None and left <= 0:
+                    return False
+                self._cond.wait(left)
+            self._owner, self._depth = me, 1
+            return True
+
+    def release(self) -> None:
+        with self._cond:
+            if self._owner != threading.get_ident():
+                raise RuntimeError("cannot release un-acquired lock")
+            self._depth -= 1
+            if self._depth == 0:
+                self._owner = None
+                self._cond.notify_all()
+
+    __enter__ = acquire
+
+    def __exit__(self, *exc: Any) -> None:
+        self.release()
+
+    def held_here(self) -> bool:
+        return self._owner == threading.get_ident()
 
 
 @dataclass(frozen=True)
@@ -250,16 +345,56 @@ def ui_exposure_findings(host: Host) -> "tuple[UiExposureFinding, ...]":
     return tuple(out)
 
 
-class PluginManager:
+#: (0.7) the keywords of PluginManager that are the request host's limits
+REQUEST_LIMITS = ("request_queue_limit", "request_queue_bytes")
+#: (0.7) the peer of an owner that is installed but has no run: its verb is ``down``
+_NO_RUN = Peer(None)
+
+
+class _IndexedInstalls(InstallStore):
+    """(0.7) The install store, which tells the manager after each write, so that the verbs the
+    installed plug-ins answer are known without a read of the file for each request."""
+
+    def __init__(self, path, written):
+        super().__init__(path)
+        self._written = written
+
+    def put(self, domain: str, record: dict) -> None:
+        super().put(domain, record)
+        self._written()
+
+
+def _at_bound(domain: str, future: Future, bound: float) -> "BaseException | None":
+    """A start's wait for its status ended at its bound: None when the status is still queued
+    behind others (the start stops waiting and cancels its future: no failed tell) or was taken
+    just after the bound; else the hook's error, or a TimeoutError while the hook still has it."""
+    if future.cancel():
+        logger.warning("plug-in %s: the host has not heard its start's status within %ss; "
+                       "it waits behind earlier ones", domain, bound)
+        return None
+    if future.done():
+        return future.exception()
+    return TimeoutError(f"publish_status took the start's status for more than {bound}s")
+
+
+class PluginManager(RequestHost):
     """The host-neutral manager. One per host instance. (0.6) ``host_kinds``: the kinds of
     notices that the host itself sends, beside ``watch``. ``queue_limit``, ``write_timeout_s``
     and, as keywords, ``queue_bytes`` and ``audiences_limit`` hold for the link of each plug-in
-    in its own process, with the defaults of ``runner.SubprocessPlugin``."""
+    in its own process, with the defaults of ``runner.SubprocessPlugin``.
+
+    (0.7) It is a :class:`~compose_plugins.reqhost.RequestHost`, the host role of request and
+    reply, that also carries child plug-ins: ``host_verbs`` are the verbs the host itself owns
+    (each answered by an ``Owner`` given to ``register_owner``), and the keywords
+    ``request_queue_limit`` (256) and ``request_queue_bytes`` (4 MiB) bound the requests that
+    wait for one owner. The host's name is the ``<name>`` of its stamp ``host:<name>``."""
 
     def __init__(self, host: Host, *, host_kinds: "Iterable[str]" = (),
-                 queue_limit: int = 1000, write_timeout_s: float = 300.0, **more_limits: int):
+                 queue_limit: int = 1000, write_timeout_s: float = 300.0,
+                 host_verbs: "Iterable[str]" = (), **more_limits: int):
         if not isinstance(host, Host):
             raise TypeError("PluginManager needs a Host")
+        requests = {k: more_limits.pop(k) for k in REQUEST_LIMITS if k in more_limits}
         self._link_limits = _link_limits(queue_limit, write_timeout_s, more_limits)
         self._host_kinds = frozenset(host_kinds) | {"watch"}
         for kind in self._host_kinds:
@@ -270,11 +405,28 @@ class PluginManager:
         self._ui_exposure = check_ui_exposure(getattr(host, "ui_exposure", "loopback"))
         self.host = host
         root = host.state_root
-        self.installs = InstallStore(root / "installs.json")
+        self._verb_domains: "dict[str, str]" = {}
+        self._peers: "dict[str, Peer]" = {}
+        self._reserved_verbs: "dict[str, list[str]]" = {}
+        self.installs = _IndexedInstalls(root / "installs.json", self._index_verbs)
         self.configs = ConfigStore(root / "config")
         self.consent = ConsentStore(root / "consent.jsonl")
         self._running: "dict[str, Any]" = {}
         self._status: "dict[str, str]" = {}
+        #: (0.7) each domain's run generation, one more at each start and at a run's ``stopped``; a
+        #: report of another one is dropped and counted. The guard is held for the check and the
+        #: record only; a domain's recorded statuses reach the host through its one StatusTeller, whose
+        #: thread alone calls ``publish_status`` (repeats of one state may be coalesced, and the
+        #: queue is bounded: statuses_coalesced, statuses_dropped). ``_own``: a start's generation,
+        #: then the future of its run's first status if that is up; ``_starts``: (run, future) for
+        #: the operation to wait on
+        self._gens: "dict[str, int]" = {}
+        self._own: "dict[str, Any]" = {}
+        self._starts: "dict[str, tuple]" = {}
+        self._gen_guard = threading.Lock()
+        self._tellers: "dict[str, StatusTeller]" = {}
+        self._gone: "dict[str, list[Peer]]" = {}  # the peers of recorded endings, to be ended
+        self.statuses_superseded = 0
         #: count of plug-in objects constructed in THIS process (in-process
         #: level) or children spawned (subprocess level): NC5's canary
         self.instantiations = 0
@@ -287,12 +439,113 @@ class PluginManager:
         self._issued: "OrderedDict[str, dict]" = OrderedDict()
         self._issued_guard = threading.Lock()
         #: (0.2) ONE re-entrant lock per domain, held by install, upgrade,
-        #: uninstall, enable, disable and record_decline for their whole run
-        self._locks: "dict[object, threading.RLock]" = {}
+        #: uninstall, enable, disable and record_decline for their whole run; (0.7) the request
+        #: host's dispatch thread never waits for one that another thread holds (_DomainLock)
+        self._locks: "dict[object, _DomainLock]" = {}
+        #: (0.7) the plug-ins whose stop is ending their requests: their verbs are ``down``
+        self._stopping: "set[str]" = set()
         self._locks_guard = threading.Lock()
         #: (0.6) domain -> the kinds that its running install or update will own
         self._reserved: "dict[str, list[str]]" = {}
         self._kinds_guard = threading.Lock()
+        RequestHost.__init__(self, None, name=host.name, **requests)
+        self._index_verbs()
+        self._own_host_verbs(checked_verbs(host_verbs, "host_verbs"))
+
+    # ---- (0.7) the request host of the plug-ins -------------------------------- #
+    def _the_bus(self):
+        return self.host.bus()
+
+    def _own_host_verbs(self, verbs: "tuple[str, ...]") -> None:
+        """The host's own verbs; one that an installed plug-in answers is refused naming it."""
+        for verb in verbs:
+            if verb in self._verb_domains:
+                raise ValueError(f'host_verbs: "{verb}" belongs to the plug-in '
+                                 f"{self._verb_domains[verb]}")
+        self._host_verbs.update(verbs)
+
+    def _index_verbs(self) -> None:
+        """Which installed plug-in (disabled ones too) answers which verb."""
+        index = {}
+        for domain in self.installs.domains():
+            rec = self.installs.get(domain) or {}
+            if rec.get("state") in ("installed", "enabled", "disabled"):
+                index.update({v: domain for v in Manifest(rec["manifest"]).verbs("answers")})
+        self._verb_domains = index
+
+    def _verb_owners(self, domain: str) -> "dict[str, str]":
+        """Who owns which verb, but for ``domain`` itself: the host, the installed plug-ins,
+        and those whose install or update runs now."""
+        owners = {v: f"the plug-in {d}" for v, d in self._verb_domains.items() if d != domain}
+        for other, verbs in self._reserved_verbs.items():
+            owners.update({v: f"the plug-in {other}" for v in verbs if other != domain})
+        owners.update({v: "the host" for v in (*self._host_verbs, *self._owners)})
+        return owners
+
+    def _check_verbs(self, m: Manifest, reserve: bool = False) -> None:
+        """Refuse a verb of ``verbs.answers`` that has another owner, naming the owner; else,
+        with ``reserve``, keep the verbs for ``m`` until :meth:`_operation` ends."""
+        answers = m.verbs("answers")
+        with self._kinds_guard:
+            owners = self._verb_owners(m.domain) if answers else {}
+            taken = [Refusal(f"verbs.answers[{i}]", f'"{verb}" belongs to {owners[verb]}')
+                     for i, verb in enumerate(answers) if verb in owners]
+            if taken:
+                raise ManifestRefused(taken)
+            if reserve:
+                self._reserved_verbs[m.domain] = answers
+
+    def _peer_of(self, domain: str, manifest: dict) -> Peer:
+        """The peer of a plug-in about to run. One with no ``verbs`` key may ask, answer and
+        watch nothing and is given no reply namespace."""
+        m = Manifest(manifest)
+        peer = Peer(f"plugin:{domain}", asks=m.verbs("asks"), answers=m.verbs("answers"),
+                    watches=m.verbs("watches"))
+        if "verbs" not in manifest:
+            peer.reply_to = None
+        self._peers[domain] = peer
+        return peer
+
+    def _inprocess_link(self, peer: Peer) -> dict:
+        """What an in-process plug-in with ``verbs`` is given: its ``request_link``."""
+        return {"request_link": HostLink(self, peer)} if peer.reply_to else {}
+
+    def _lines_of(self, peer: Peer):
+        """Where the runner sends a child's line under ``verbs/`` or ``replies/``. The message is
+        measured as JSON, as an in-process one is, not with the frame around it; a line that is
+        not a STATE is refused by the guard, and counted there."""
+        return lambda body, namespace, size, state=True: self._submit(
+            (lambda: self._decide(peer, namespace, body, json_size(body))) if state
+            else lambda: self._refuse_publish(peer, namespace, "not a STATE"))
+
+    def _owner_of(self, verb: str) -> "tuple[Peer | None, bool]":
+        peer = self._owners.get(verb)
+        if peer is not None:
+            return peer, True
+        if verb in self._host_verbs:
+            return self._host_peer, False
+        domain = self._verb_domains.get(verb)
+        if domain is None:
+            return None, False
+        peer = self._peers.get(domain)
+        running = (peer is not None and domain in self._running
+                   and self._status.get(domain) == "running" and domain not in self._stopping)
+        return (peer if running else _NO_RUN), running
+
+    def _other_owner(self, verb: str) -> "str | None":
+        if verb in self._owners:
+            return "the host"
+        domain = self._verb_domains.get(verb)
+        return None if domain is None else f"the plug-in {domain}"
+
+    def _watchers(self, verb: str) -> "list[Peer]":
+        return [peer for domain, peer in list(self._peers.items())
+                if verb in peer.watches and peer.child is not None
+                and self._status.get(domain) == "running"]
+
+    def _refused_publish(self, peer: Peer, namespace: Any, why: str) -> None:
+        if peer.child is not None:
+            peer.child.refused_request_publish(namespace, why)
 
     # ---- state ------------------------------------------------------------ #
     def state(self, domain: str) -> str:
@@ -308,15 +561,72 @@ class PluginManager:
             return "stopped" if st in ("installed", "disabled") else st
         return self._status.get(domain, "stopped")
 
+    @property
+    def statuses_coalesced(self) -> "dict[str, int]":
+        """(0.7) For each plug-in name: queued statuses that a newer one of the same state replaced
+        before the host heard them (see StatusTeller)."""
+        return {d: t.coalesced for d, t in list(self._tellers.items())}
+
+    @property
+    def statuses_dropped(self) -> "dict[str, int]":
+        """(0.7) For each plug-in name: the oldest statuses dropped untold beyond the bound of the
+        queue, ``STATUS_QUEUE_MAX`` (a ``publish_status`` slower than the statuses)."""
+        return {d: t.dropped for d, t in list(self._tellers.items())}
+
     def _check(self, op: str, domain: str) -> str:
         st = self.state(domain)
         if st not in ALLOWED[op]:
             raise TransitionRefused(domain, st, op)
         return st
 
-    def _set_status(self, domain: str, status: str) -> None:
-        self._status[domain] = status
-        self.host.publish_status(domain, status)
+    def _set_status(self, domain: str, status: str, gen: "int | None" = None) -> None:
+        """Record ``status`` (``gen`` None: the manager's own, for the present run), then tell."""
+        self._record(domain, status, gen)
+        self._tellers[domain].tell()
+
+    def _record(self, domain: str, status: str, gen: "int | None" = None) -> None:
+        """A run's status sink: record ``status`` at once and queue its tell; nothing here waits
+        for a tell. ``gen``: the reporting run's generation (None: the present run's). A superseded
+        report is dropped and counted; a run's ``stopped`` ends its generation, so what it reports
+        later is dropped too. A recorded ``failed`` or ``stopped`` ends the pending requests of the
+        peer of the run it was recorded for: the next caller of the domain's tell (the run, just
+        after its lock) submits that."""
+        with self._gen_guard:
+            now = self._gens.get(domain, 0)
+            if gen is not None and gen != now:
+                self.statuses_superseded += 1
+                return
+            if gen is not None and status == "stopped":
+                self._gens[domain] = now + 1
+            self._status[domain] = status
+            future = None
+            if gen is not None and self._own.get(domain) == gen:     # the run's first status
+                future = self._own[domain] = Future() if status.startswith(UP) else None
+            self._teller_of(domain).put((status, future))
+            if status.startswith(("failed", "stopped")) and domain in self._peers:
+                self._gone.setdefault(domain, []).append(self._peers[domain])
+
+    def _end_gone(self, domain: str) -> None:
+        """Submit, with no lock held, the _owner_gone of each peer whose ending was recorded: that
+        run's own peer, so a newer run's requests are never ended by it."""
+        with self._gen_guard:
+            peers = self._gone.pop(domain, ())
+        if self._thread:
+            for peer in peers:
+                self._submit(lambda p=peer: self._owner_gone(p))
+
+    def _teller_of(self, domain: str) -> StatusTeller:
+        """The domain's one tell to the host's ``publish_status`` (under ``_gen_guard``). Its thread
+        holds the manager weakly: a manager dropped without ``close`` is collected, and that closes
+        its tellers, so their threads end; but only while the manager has started no dispatch
+        thread (no request decided, no owner registered), which holds it until ``close``."""
+        if domain not in self._tellers:
+            me = weakref.ref(self)
+            teller = self._tellers[domain] = StatusTeller(
+                lambda status, d=domain: me().host.publish_status(d, status), domain,
+                first=lambda d=domain: me()._end_gone(d), thread=True)
+            weakref.finalize(self, teller.close, 0.0)
+        return self._tellers[domain]
 
     # ---- consent ---------------------------------------------------------- #
     def _read(self, source) -> "tuple[ManifestFile, Manifest]":
@@ -353,6 +663,7 @@ class PluginManager:
         with self._lock(m.domain):
             self._check(kind, m.domain)
             self._check_kinds(m)
+            self._check_verbs(m)
             runs_as = self.actual_level(m.data, m.domain)
             # (0.3) the host's policy hook, at prepare and again (through _fresh)
             # inside install and upgrade; it may refuse, and it adds host warnings
@@ -516,6 +827,7 @@ class PluginManager:
             finally:
                 with self._kinds_guard:
                     self._reserved.pop(domain, None)
+                    self._reserved_verbs.pop(domain, None)
 
     # ---- the plug-in list ([SPEC:CXC-PLIST], spec 102) --------------------- #
     def _installed_version(self, domain: str) -> "str | None":
@@ -544,9 +856,13 @@ class PluginManager:
                                        environment, transport)
 
     # ---- 0.2: issued prompts and record_decline ---------------------------- #
-    def _lock(self, domain) -> "threading.RLock":
+    def _lock(self, domain) -> _DomainLock:
         with self._locks_guard:
-            return self._locks.setdefault(domain, threading.RLock())
+            lock = self._locks.get(domain)
+            if lock is None:
+                lock = self._locks[domain] = _DomainLock(
+                    domain, lambda: threading.current_thread() is self._thread)
+            return lock
 
     def _fingerprint(self, domain: str):
         """(state, version, manifest_sha256, event_seq) of the domain's install
@@ -852,6 +1168,7 @@ class PluginManager:
             raise ManifestShaMismatch(expected=consented_sha256, actual=prompt.manifest_sha256,
                                       location=str(source))
         self._check_kinds(prompt.manifest, reserve=True)
+        self._check_verbs(prompt.manifest, reserve=True)
         return prompt
 
     # ---- install ---------------------------------------------------------- #
@@ -980,7 +1297,12 @@ class PluginManager:
     def enable(self, domain: str, *, operator: "str | None" = None) -> str:
         self._check_operator(operator)
         with self._lock(domain):
-            return self._enable(domain, operator)
+            status = self._enable(domain, operator)
+            start = self._starts.pop(domain, None)
+        failed = self._heard(domain, start)
+        if failed is not None:
+            raise failed
+        return status
 
     def _enable(self, domain: str, operator: "str | None" = None,
                 ui_args: "dict | None" = None) -> str:
@@ -1018,7 +1340,7 @@ class PluginManager:
                 return self.status(domain)
             try:
                 self._clear(domain)                # a failed attempt: clear it, try again
-                return self._launch(domain, *self._checked(domain, None)[:-1])
+                status = self._launch(domain, *self._checked(domain, None)[:-1])
             except BaseException as exc:           # drift, import, port, start: the plug-in's
                 try:
                     self._clear(domain)            # whatever started is stopped, then reported
@@ -1028,6 +1350,54 @@ class PluginManager:
                     raise                          # KeyboardInterrupt goes through
                 self._set_status(domain, f"failed({type(exc).__name__}: {exc})")
                 return self.status(domain)
+            start = self._starts.pop(domain, None)
+        failed = self._heard(domain, start, record=True)
+        if failed is not None and not isinstance(failed, (Exception, SystemExit)):
+            raise failed
+        return status if failed is None else self.status(domain)
+
+    def _heard(self, domain: str, start: "tuple | None", record: bool = False
+               ) -> "BaseException | None":
+        """(0.7) With no lock held: wait, at most the start's own bound, for the host to take the
+        status of the start's run that says it is up, and for that alone (a failed tell of it is a
+        failed start, as in 0.5.3). Returned: that status's hook error, or a TimeoutError when the
+        host is still in the hook with it at the bound; the run, if it is still the present one, is
+        then stopped and (``record``) ``failed(...)`` recorded. A status still queued behind others
+        at the bound is no failed tell: the start keeps its run. A start on the domain's teller
+        thread (a hook's) cannot wait for its own tell, and does not. A start that stops waiting
+        cancels the future, so its queued status may then be coalesced or dropped like any other."""
+        if start is None:
+            return None
+        run, future = start
+        if threading.current_thread() is self._tellers[domain]._thread:
+            future.cancel()
+            return None
+        bound = getattr(run, "start_timeout", SubprocessPlugin.start_timeout)
+        try:
+            future.result(bound)
+            return None
+        except FutureTimeout:
+            exc = _at_bound(domain, future, bound)
+            if exc is None:
+                return None
+        except BaseException as raised:            # the hook's own error
+            exc = raised
+        lock = self._lock(domain)
+        try:
+            lock.acquire()
+        except DispatchThreadRefused:              # on the dispatch thread, held by another
+            raise DispatchThreadRefused(domain, cause=exc, status=self.status(domain)) from exc
+        try:
+            if self._running.get(domain) is run:
+                try:
+                    self._clear(domain)
+                except (Exception, SystemExit):
+                    pass
+                if record:
+                    self._set_status(domain, f"failed({type(exc).__name__}: {exc})")
+        finally:
+            lock.release()
+        return exc
 
     def _clear(self, domain: str) -> None:
         """Stop and drop an attempt; if its stop raises, its subscriptions go all the same."""
@@ -1084,15 +1454,20 @@ class PluginManager:
 
     def _launch(self, domain: str, rec: dict, level: str, cls, errs, ui_args: dict,
                 code_root: str, config: Any) -> str:
+        with self._gen_guard:
+            gen = self._gens[domain] = self._gens.get(domain, 0) + 1
+            teller = self._teller_of(domain)
         if errs:
             self._set_status(domain, f"parked({'; '.join(errs)})")
             return self.status(domain)
         given = ui_args.pop("given")
         ui_args.pop("ui_home", None)             # it is in ``given``
-        sink = lambda status, d=domain: self._set_status(d, status)  # noqa: E731
+        sink = lambda status, d=domain, g=gen: self._record(d, status, g)  # noqa: E731
+        peer = self._peer_of(domain, rec["manifest"])
         if level == "inprocess":
             run = InprocessPlugin(cls, cls.Config(**config), self.host.bus(), sink,
                                   ui=bool(rec["manifest"].get("ui")))
+            given.update(self._inprocess_link(peer))
         else:
             m = Manifest(rec["manifest"])
             run = SubprocessPlugin(domain=domain, entry=rec["manifest"]["run"]["entry"],
@@ -1100,11 +1475,20 @@ class PluginManager:
                                    publishes=set(m.publishes), subscribes=set(m.subscribes),
                                    notice_publishes=m.notice_publishes,
                                    notice_subscribes=m.notice_subscribes,
-                                   on_status=sink, **self._link_limits, **ui_args)
+                                   on_status=sink, requests=self._lines_of(peer),
+                                   reply_to=peer.reply_to, **self._link_limits, **ui_args)
+            peer.child = run
         self.instantiations += 1
         run.given = given
+        tell_through(run, teller)
         self._running[domain] = run
+        with self._gen_guard:
+            self._own[domain] = gen
         run.start()
+        with self._gen_guard:
+            own = self._own.pop(domain, None)
+        if isinstance(own, Future):
+            self._starts[domain] = (run, own)
         return self.status(domain)
 
     def _ui_args(self, domain: str, ui: dict) -> dict:
@@ -1229,9 +1613,36 @@ class PluginManager:
             run.tick()
 
     def _stop(self, domain: str) -> None:
-        run = self._running.pop(domain, None)
+        """Stop the domain's run. (0.7) First its pending requests are ended, on the dispatch
+        thread, before the run's stop could write what waits; from then until the run is gone
+        its verbs are ``down``, so nothing new is queued to it. This waits for that thread with
+        the plug-in's lock held: a done-callback or hook of those endings that calls a lifecycle
+        method of this plug-in is refused (_DomainLock), never waited for. Once the run's stop
+        has returned, the peer of a plug-in in this process may ask no verb: one that kept its
+        ``request_link`` is refused (``not-allowed``) from then on: that right ends at a mark
+        taken when the run's stop returned, behind the requests it handed off before
+        (``_end_asks``). A plug-in in its own process takes no such mark when its stop returns:
+        its right to ask ends when the run's stop, the process reaped, closes its link (THE END
+        OF A LINK in ``runner``). One whose stop raised takes the mark. What the run's last
+        requests get, in the cases the tests run, and the exceptions that are known: WHEN A
+        STOPPED RUN ASKS NO MORE in ``reqhost``."""
+        peer = self._peers.get(domain)
+        self._stopping.add(domain)
+        try:
+            if peer is not None and self._thread is not None:
+                self._call(lambda: self._owner_gone(peer))
+            run = self._running.pop(domain, None)
+        finally:
+            self._stopping.discard(domain)
         if run is not None:
-            run.stop()
+            returned = False
+            try:
+                run.stop()
+                returned = True
+            finally:
+                if peer is not None and self._peers.get(domain) is peer \
+                        and not (returned and peer.child is run):
+                    self._end_asks(peer)        # a kept request_link asks no more
             if isinstance(run, InprocessPlugin):
                 rec = self.installs.get(domain)
                 if rec:
@@ -1317,7 +1728,11 @@ class PluginManager:
                 # re-validated; invalid config parks. The operator was checked above and the
                 # domain lock is held, so the enable runs directly with the port assigned ahead
                 self._enable(m.domain, operator, ui_args=ui_ahead)
-            return self.installs.get(m.domain)
+            start = self._starts.pop(m.domain, None)
+        failed = self._heard(m.domain, start)
+        if failed is not None:
+            raise failed
+        return self.installs.get(m.domain)
 
     # ---- uninstall -------------------------------------------------------- #
     def _data_folder(self, domain: str) -> Path:
@@ -1462,6 +1877,10 @@ class PluginManager:
         for rec in list(self._loaded.values()):
             self._purge(rec)
         self._loaded.clear()
+        RequestHost.close(self)
+        end = time.monotonic() + 5                 # as long as the dispatch thread is waited for
+        for teller in list(self._tellers.values()):
+            teller.close(max(0.0, end - time.monotonic()))
 
     # ---- in-process collisions (r19) -------------------------------------- #
     def _key(self, domain: str) -> "tuple[int, str]":

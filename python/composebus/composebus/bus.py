@@ -689,13 +689,15 @@ class ComposeIOBus:
         transport newly registered, after the snapshot that holds it is in
         place; an exception it raises is logged and does not undo the attach.
 
-        An external connector new to the bus is told every pattern subscription
-        the bus already holds (`subscribe_pattern`), as one made after it was
-        attached would be. A transport that routes each copy to the subscriptions
-        it was sent for (`BusMessage.delivered_for`, MQTT 5) sends a pattern it
-        was never asked for no copy at all, so without this a pattern subscribed
-        before the attach would hear nothing over it. Done under the lock every
-        pattern subscribe takes, so none is missed."""
+        An external connector new to the bus is told every subscription the bus
+        already holds, as one made after it was attached would tell it
+        (`_tell_new_connectors`): each pattern (`subscribe_pattern`) and each
+        exact name that has a subscriber (`subscribe`). A transport that routes
+        each copy to the subscriptions it was sent for (`BusMessage.delivered_for`,
+        MQTT 5) sends a pattern or a name it was never asked for no copy of its
+        own, so without this a pattern subscribed before the attach would hear
+        nothing over it, and an exact subscriber only a pattern's copy. Done
+        under the lock every pattern subscribe takes, so no pattern is missed."""
         with self._pattern_lock:
             self._commit_connectors_locked(changes)
 
@@ -711,14 +713,7 @@ class ComposeIOBus:
                 self.__dict__[key] = value
             self._transport_entries = entries
             self._publish_attachments()
-        for t in self._external_connectors:
-            if id(t) in external_before:
-                continue
-            sub = getattr(t, "subscribe_pattern", None)
-            if sub is None:
-                continue
-            for pattern, _cb in list(getattr(self, "_pattern_subs", ())):
-                sub(pattern)
+        self._tell_new_connectors(external_before)
         # A CONNECTOR ATTACHED TO A STARTED BUS is wired by the kernel itself,
         # arrival stamp included ([REQ-BUS-ARRIVAL-STAMP]): a late connector with no
         # stamp would let its messages reach the guard looking native. Done
@@ -729,6 +724,43 @@ class ComposeIOBus:
                 for t in lists[key]:
                     self._wire_transport_incoming(t)
         self._call_on_attach(entries, before)
+
+    def _tell_new_connectors(self, external_before: set) -> None:
+        """Tell each external connector whose id() is not in `external_before`
+        every subscription the bus holds, as a subscription made after the
+        attach tells it: `subscribe_pattern(pattern)` for each pattern
+        subscription (where the transport has it), and `subscribe(name, ...)`
+        for each exact name in `_exact_names_subscribed`. A local connector is
+        told neither, as before for patterns: the rule is for a transport that
+        hears only what it was asked for.
+
+        An exact subscribe that runs alongside an attach is not missed: it
+        adds its subscriber before it reads the connector lists, and the attach
+        sets the lists before it reads the subscribers, so one of the two tells
+        the new connector, or both (the MQTT transport subscribes a filter once
+        per connection, so a second call adds no SUBSCRIBE)."""
+        new = [t for t in self._external_connectors if id(t) not in external_before]
+        if not new:
+            return
+        patterns = [p for p, _cb in list(getattr(self, "_pattern_subs", ()))]
+        names = self._exact_names_subscribed()
+        for t in new:
+            sub = getattr(t, "subscribe_pattern", None)
+            for pattern in patterns if sub is not None else ():
+                sub(pattern)
+            for name in names:
+                t.subscribe(name, lambda msg: None)
+
+    def _exact_names_subscribed(self) -> list:
+        """Each exact name with a subscriber on this bus, once: a change or event
+        subscriber on its namespace (`subscribe`, `subscribe_events`) or a
+        receipt subscriber (`subscribe_receipts`). A name whose last subscriber
+        has left, or that never had one, is not in it."""
+        names = [name for name, ns in list(getattr(self, "_namespaces", {}).items())
+                 if ns.has_local_subscribers()]
+        names += [name for name, cbs in list(getattr(self, "_receipt_subs", {}).items())
+                  if cbs]
+        return list(dict.fromkeys(names))
 
     def _validated_entries(self, lists: dict) -> "dict[str, Any]":
         """transport_id -> transport over the connector lists in `lists`, the
@@ -961,8 +993,16 @@ class ComposeIOBus:
         (`BusMessage.delivered_for`) and marks the one copy of a publish that
         is also the bus's (`BusMessage.for_bus`): the freshness receiver,
         events and the on_message monitors take that copy only. The
-        namespace's value is set from every copy; its change subscribers are
-        called on a change only, so a second copy of one value calls nobody."""
+        namespace's value is set from every copy. Its change subscribers are
+        called on a change only, so on a name that keeps its value a second
+        copy of one value calls nobody; on a name that keeps no value
+        (`declare_command(..., keeps_value=False)`), where the reset makes
+        every copy look new, only the copy for the exact name calls them
+        (`_apply_incoming_state`), so a pattern that overlaps the name does
+        not make one send call them twice. A copy with no mark
+        (`delivered_for` None: a transport that hands over one copy per
+        message, or a broker that offers no subscription identifiers) is for
+        every subscription, as before."""
         if self._is_own_return(msg, is_local):
             return
         # THE ARRIVAL STAMP, on a COPY: the delivering side may hand one
@@ -1004,18 +1044,29 @@ class ComposeIOBus:
     def _apply_incoming_state(self, ns: Namespace, msg: BusMessage) -> bool:
         """Set the namespace from an arrived STATE copy and call the pattern and
         receipt subscribers the copy is for. -> False when the namespace's
-        engine refused the value (logged; nothing else is called)."""
+        engine refused the value (logged; nothing else is called).
+
+        On a name that keeps no value the reset makes every copy look new, so
+        a copy that is for patterns only (`delivered_for` without the name)
+        calls no exact subscriber: they are called from the copy for the exact
+        name only. Its pattern subscribers are still given the value."""
         old = ns.value
+        only = getattr(msg, "delivered_for", None)
         try:
-            ns.publish_state(msg.value, source=msg.source)
+            if ns.keeps_value or only is None or msg.namespace in only:
+                new = ns.publish_state(msg.value, source=msg.source)
+            else:
+                new = ns._set_calling_no_subscriber(msg.value)
         except ValueError as e:
             # a REGISTERED engine rejecting an external value is a
             # peer contract violation — log, don't crash dispatch
             logger.warning(
                 f"External value rejected on '{msg.namespace}': {e}")
             return False
-        only = getattr(msg, "delivered_for", None)
-        self._notify_pattern_subs(msg.namespace, ns.value, old, only=only)
+        # The value publish_state returned, as the local and forward paths
+        # pass: a name that keeps no value has already been reset, so
+        # re-reading `ns.value` here would hand the pattern subscribers None.
+        self._notify_pattern_subs(msg.namespace, new, old, only=only)
         if only is None or msg.namespace in only:
             self._notify_receipt_subs(msg)
         return True
@@ -1540,7 +1591,8 @@ class ComposeIOBus:
         return ns
 
     def declare_command(self, name: str, scope: Scope = Scope.AUTO,
-                        expiry_s: float | None = None) -> Namespace:
+                        expiry_s: float | None = None, *,
+                        keeps_value: bool | None = None) -> Namespace:
         """Declare `name` a COMMAND: an instruction to act, not a fact to know
         ([CXC-CBK-COMMAND-NAMESPACE]). Creates the namespace if need be (json
         engine; an explicit `scope` pins it like `ensure_namespace`).
@@ -1561,12 +1613,58 @@ class ComposeIOBus:
         the namespace then carries `ttl_ms = max(1, int(expiry_s * 1000 +
         0.5))` unless its publisher set one. None (the default) leaves an
         expiry already declared unchanged, and a command with none never
-        expires by age."""
+        expires by age.
+
+        `keeps_value=False` (request/reply, contract 0.7 of compose-plugins,
+        [REQ-REQREP-COMMAND-NAMESPACES]): for publishes made one after another,
+        none from inside a subscriber and none from another thread during a
+        publish, on a namespace this call creates (json engine), a value
+        published on the namespace is handed to its subscribers (exact, pattern
+        and on_message); afterwards the namespace holds no value (`get_state`
+        reads None), also when an exact subscriber raises (the raise reaches
+        the publisher, as for any namespace), and a subscriber that comes later,
+        exact or pattern, is given none of them: nothing when it subscribes and
+        None as `old` at the next publish (tests/test_command_keeps_no_value.py).
+        The known exception: `message_log` (the bus's last 1,000 messages, a
+        public property) still holds the values. Known exceptions of the
+        reset, measured: the value None (the engine's default) reaches the
+        pattern and on_message subscribers but no exact subscriber, and on a
+        namespace registered first with another engine so does a value equal
+        to that engine's default (binary: 'off', a continuous engine: 0); the
+        value is held while the subscribers run, so a subscriber that publishes
+        another value on the same name hands an exact subscriber the first
+        value as `old`, an equal value published so is not handed to an exact
+        subscriber a second time, a reader on another thread reads the value with
+        `get_state` meanwhile, and an equal value that another thread publishes
+        meanwhile reaches no exact subscriber; after UNKNOWN is published
+        `get_state` reads UNKNOWN until the next publish; a namespace registered
+        first with another engine is reset to that engine's default, not None
+        (binary: 'off'); each send of a critical write
+        (`CriticalAckOrigin.publish_critical`), its retries included, reaches
+        an exact subscriber as a new value, so an exact subscriber that
+        actuates acts once per send or retry: a name that drives an actuator
+        should not be declared keeps_value=False; over MQTT, "once per send or
+        retry" on the receiver holds on a broker that offers subscription
+        identifiers (mosquitto does), and on one that offers none every copy is
+        for every subscription (the documented fallback), so where the
+        receiver's subscriptions overlap the name (an exact name beside a
+        pattern over it, or '*') its exact subscriber is called once per
+        matching subscription for each send or retry. Other cases are not
+        specified. The declaration, like `command`, is never taken back. None
+        (the default) leaves the namespace as it is; True raises ValueError, as
+        a value once dropped can't be kept again."""
         if expiry_s is not None:
             from composebus.namespace import check_positive_seconds
             check_positive_seconds(expiry_s, "expiry_s")
+        if keeps_value is not None and keeps_value is not False:
+            raise ValueError(f"keeps_value {keeps_value!r}: only False can be declared, "
+                             "for a command whose namespace holds no value after a "
+                             "publish (get_state reads None)")
         ns = self.ensure_namespace(name, scope=scope)
         ns.command = True
+        if keeps_value is False:
+            ns.keeps_value = False
+            ns.state_engine.reset()
         if expiry_s is not None:
             ns.expiry_s = expiry_s
         self._tell_transports_not_to_retain((name,))
@@ -1866,11 +1964,11 @@ class ComposeIOBus:
         Heard, each covered by a test: a local ``publish_state``; a transport
         delivery with no ``delivered_for`` mark, and one for the exact name from a
         transport that marks its copies, both to a connector attached before this
-        call. Known not to be heard: ``forward()``; the peer module's
-        ``publish_critical`` and its retries; a copy a marking transport sends for
-        a pattern when the connector was attached after this call; a STATE for a
-        name whose change subscriber raises. Other paths are not specified in
-        0.1.7.
+        call; one for the exact name from a transport that marks its copies, to a
+        connector attached after this call (composebus 0.1.8: the attach tells
+        the connector the name). Known not to be heard: ``forward()``; the peer
+        module's ``publish_critical`` and its retries; a STATE for a name whose
+        change subscriber raises. Other paths are not specified in 0.1.7.
 
         For an INSTRUCTION, which acts each time it is sent: ``subscribe`` stays on
         change only and ``subscribe_pattern`` keeps its contract ([CXC-PS-DELIVERY]).

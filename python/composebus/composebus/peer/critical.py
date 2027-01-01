@@ -74,17 +74,25 @@ def stamp_and_send_critical(bus, namespace: str, value: Any, cid: int,
     route it over whatever transport the bus carries ([AMEND:BP-ACK] BP-C13).
 
     Lands the value locally (tolerant of a strict engine, so the frame keeps
-    flowing) and notifies pattern subscribers, exactly as the former
-    ``bus.publish_critical`` did — behavior is preserved byte-for-byte.
+    flowing) and notifies pattern subscribers, as the former
+    ``bus.publish_critical`` did, with one difference: they are given the
+    value ``publish_state`` returned, as on the local publish path, where the
+    former re-read ``ns.value``, which on a name that keeps no value is None
+    by then and which is read through the freshness gate.
     """
     resolved_ns = bus._resolve_namespace(namespace)
     ns = bus.ensure_namespace(resolved_ns)
     old = ns.value
     try:
-        ns.publish_state(value, source=source)
+        new = ns.publish_state(value, source=source)
     except ValueError:
-        pass  # keep the frame flowing even if the local engine is strict
-    bus._notify_pattern_subs(resolved_ns, ns.value, old)
+        # keep the frame flowing even if the local engine is strict; the name
+        # holds what it held, and that is what the pattern subscribers get
+        new = ns.value
+    # The value publish_state returned, as the local, forward and arrival paths
+    # pass: a name that keeps no value has already been reset, so re-reading
+    # `ns.value` here would hand the pattern subscribers None.
+    bus._notify_pattern_subs(resolved_ns, new, old)
     bus.send_message(BusMessage(
         namespace=resolved_ns,
         type=MessageType.STATE,

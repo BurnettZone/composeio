@@ -23,6 +23,7 @@ from typing import Any, Callable
 from composebus.transport import BusMessage, MessageType
 
 from .derive import resolve_entry
+from .requests import ChildLink, is_request_name
 from .runner import (CTL_TO_CHILD, HOST_SOURCE, RunnerRefused, ctl_frame,
                      frame_from_message, give, recover_ui_port, replay_in_child,
                      survive_poll)
@@ -112,11 +113,14 @@ def _recovered_ui_port(template: "list[str] | None", appended: "list[str]",
     return ui_port
 
 
-def _tell(plugin, cfg: dict, ui_port: "int | None") -> None:
-    """Set what the plug-in is told BEFORE its start."""
+def _tell(plugin, cfg: dict, ui_port: "int | None", bus=None) -> None:
+    """Set what the plug-in is told BEFORE its start. (0.7) A plug-in that the host gave a
+    reply namespace gets ``request_link``, its link for request and reply."""
     if cfg.get("ui_port_arg") is not None:
         plugin.ui_port = ui_port            # an int
     give(plugin, cfg.get("given", {}))      # nothing from a host before 0.6
+    if cfg.get("reply_to") and bus is not None:
+        give(plugin, {"request_link": ChildLink(bus, cfg["reply_to"])})
 
 
 class _Link:
@@ -149,9 +153,11 @@ def _bridge_to_host(bus, link: _Link, publishes: "set[tuple[str, str]]") -> None
     def forward(msg: BusMessage) -> None:
         if msg.source == HOST_SOURCE:
             return
-        # every notice goes on, also one of an undeclared kind: the host refuses and names it
+        # every notice goes on, also one of an undeclared kind: the host refuses and names it;
+        # (0.7) so does every STATE under verbs/ and replies/, which the host's guard decides
         if (msg.namespace, msg.type.name) in publishes or (
-                msg.type is MessageType.STATE and msg.namespace.startswith("notice/")):
+                msg.type is MessageType.STATE and (msg.namespace.startswith("notice/")
+                                                   or is_request_name(msg.namespace))):
             link.send(frame_from_message(msg))
 
     bus.on_message(forward)
@@ -162,7 +168,7 @@ def _started(cfg: dict, bus, ui_port: "int | None") -> Any:
     try:
         cls = resolve_entry(cfg["entry"])
         plugin = cls(config=cfg["config"])
-        _tell(plugin, cfg, ui_port)
+        _tell(plugin, cfg, ui_port, bus)
         plugin.start(bus)
     except Exception as exc:
         traceback.print_exc(file=sys.stderr)

@@ -27,7 +27,9 @@ from types import SimpleNamespace
 import pytest
 
 from composebus.bus import ComposeIOBus
-from composebus.namespace import Scope
+from composebus.namespace import Namespace, Scope
+from composebus.peer.critical import CriticalAckOrigin
+from composebus.transport_local import LocalTransport
 
 N_PACED = 1000
 
@@ -322,6 +324,127 @@ def test_unsubscribing_one_of_two_overlapping_patterns_stops_only_its_subscriber
     finally:
         pub.stop()
         sub.stop()
+
+
+# --------------------------------------------------------------------------- #
+# A command that keeps no value: one send, one call of its exact subscriber
+# --------------------------------------------------------------------------- #
+CMD = "verbs/x/request"
+
+
+def check_one_send_calls_the_exact_subscriber_once(a, b, keeps, settle) -> None:
+    """a and b declare CMD a command (`keeps_value=keeps`); b holds an exact and a `verbs/*`
+    subscription on it, and an on_message monitor. a sends one `publish_state`, then one critical
+    write and its three retries (all three due at one `pump`, the fault never). `settle(n)`
+    returns once the copies of n sends have reached b.
+
+    On a name that keeps no value the reset makes every copy look new, so the exact subscriber
+    is called once per send or retry, and a pattern overlapping the name adds no call. On a name
+    that keeps its value it is called on a change only. The pattern and on_message subscribers
+    are called once per send or retry either way."""
+    for bus in (a, b):
+        bus.declare_command(CMD, keeps_value=keeps)
+    exact, pattern, heard = [], [], []
+    b.subscribe(CMD, lambda ns, new, old=None: exact.append(new))
+    b.subscribe_pattern("verbs/*", lambda ns, new, old=None: pattern.append(new))
+    b.on_message(lambda m: heard.append(m.value) if m.namespace == CMD else None)
+    settle(0)
+    a.publish_state(CMD, {"r": 1}, source="agent")
+    settle(1)
+    assert exact == [{"r": 1}], \
+        f"one publish_state: the exact subscriber was called {len(exact)} times: {exact}"
+    assert pattern == heard == [{"r": 1}], f"one publish_state: pattern {pattern}, on_message {heard}"
+    for got in (exact, pattern, heard):
+        got.clear()
+    origin = CriticalAckOrigin(a, backoff_ms=(50, 200, 1000), fault_grace_ms=10**9, auto_retry=False)
+    try:
+        origin.publish_critical(CMD, {"r": 2}, ack_from=["nobody"], source="o")
+        origin.pump(now=time.monotonic() + 10)
+        settle(4)
+    finally:
+        origin.close()
+    want = [{"r": 2}] * 4 if keeps is False else [{"r": 2}]
+    assert exact == want, (f"a critical write and 3 retries: the exact subscriber was called "
+                           f"{len(exact)} times: {exact}")
+    assert pattern == heard == [{"r": 2}] * 4, \
+        f"a critical write and 3 retries: pattern {pattern}, on_message {heard}"
+    assert (b.get_state(CMD) is None) is (keeps is False), b.get_state(CMD)
+
+
+def _mqtt_pair(port, keeps):
+    """Two started buses on the broker, and `settle` for the check: b's two filters acknowledged
+    first, then each wait until b's transport has handled two copies per send (one per filter),
+    the premise the check rests on, counted and asserted."""
+    from composeio.transport_mqtt import MQTTTransport
+    a, _ = _bus(port, f"once-a-{keeps}")
+    t = MQTTTransport(broker="127.0.0.1", port=port, client_id=f"once-b-{keeps}-{port}")
+    handled: list = []
+    inner = t._on_message
+    t._on_message = lambda c, u, m: (inner(c, u, m), handled.append(m.topic))
+    b = ComposeIOBus(f"once-b-{keeps}", global_transport=t)
+    b.start(announce_time=False)
+    assert _wait(lambda: t.is_connected), "b never connected"
+    filters = {f"{t._topic_prefix}/+/{CMD}", t._pattern_topic("verbs/*")}
+
+    def settle(sends):
+        if sends == 0:
+            routes = t._routes()
+            assert _wait(lambda: filters <= routes.live and not routes.pending), \
+                f"b's filters were not acknowledged: live {routes.live}, pending {routes.pending}"
+            return
+        want = 2 * sends
+        assert _wait(lambda: len([x for x in handled if x.endswith(CMD)]) >= want), \
+            f"premise: b handled {len(handled)} copies, fewer than two for each of {sends} sends"
+        time.sleep(0.3)
+        on_cmd = [x for x in handled if x.endswith(CMD)]
+        assert len(on_cmd) == want, \
+            f"premise: b handled {len(on_cmd)} copies for {sends} sends, not two each"
+        handled.clear()
+    return a, b, settle
+
+
+@pytest.mark.parametrize("keeps", [False, None], ids=["keeps_value=False", "keeps-its-value"])
+def test_one_send_calls_the_exact_subscriber_of_a_command_once_over_overlapping_filters(broker, keeps):
+    """The real broker sends b one copy per filter, so each send arrives twice, once for the
+    exact name and once for `verbs/*` (the premise, counted). Only the copy for the exact name
+    calls the exact subscriber of a name that keeps no value."""
+    a, b, settle = _mqtt_pair(broker.port, keeps)
+    try:
+        check_one_send_calls_the_exact_subscriber_once(a, b, keeps, settle)
+    finally:
+        a.stop()
+        b.stop()
+
+
+def test_negative_control_every_copy_calling_the_exact_subscriber_is_red(broker, monkeypatch):
+    """A planted fault: the copy for the pattern calls the exact subscribers too, as every copy
+    did before (`publish_state` from every copy). The check must go red at the first send."""
+    monkeypatch.setattr(Namespace, "_set_calling_no_subscriber",
+                        lambda self, value: self.publish_state(value))
+    a, b, settle = _mqtt_pair(broker.port, False)
+    try:
+        with pytest.raises(AssertionError,
+                           match=r"one publish_state: the exact subscriber was called 2 times"):
+            check_one_send_calls_the_exact_subscriber_once(a, b, False, settle)
+    finally:
+        a.stop()
+        b.stop()
+
+
+@pytest.mark.parametrize("keeps", [False, None], ids=["keeps_value=False", "keeps-its-value"])
+def test_one_send_calls_the_exact_subscriber_of_a_command_once_over_a_local_transport(keeps):
+    """The twin, with no broker: two buses on one LocalTransport, which hands over one copy per
+    send, unmarked, synchronously. The same check and the same counts as over MQTT."""
+    wire = LocalTransport()
+    a = ComposeIOBus(bus_id="a", local_transport=wire)
+    b = ComposeIOBus(bus_id="b", local_transport=wire)
+    a.start(announce_time=False)
+    b.start(announce_time=False)
+    try:
+        check_one_send_calls_the_exact_subscriber_once(a, b, keeps, lambda sends: None)
+    finally:
+        a.stop()
+        b.stop()
 
 
 # --------------------------------------------------------------------------- #

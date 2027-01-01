@@ -27,10 +27,11 @@ from composeio import composeserver_plugins as CP
 from composeio.composeserver import ComposeServer
 from composeio.composeserver_loader import load_tenant_manifest
 
-#: the contract of the compose_plugins of THIS tree (0.6 since compose-plugins 0.6.0). Written here,
-#: not read from the package under test; conftest.py puts the tree's package first on the path,
-#: and test_sibling_distributions.py is red if an installed one is imported instead
-CONTRACT = "0.6"
+#: the contract of the compose_plugins of THIS tree (0.7 since request and reply, after 0.6 since
+#: compose-plugins 0.6.0). Written here, not read from the package under test; conftest.py puts the
+#: tree's package first on the path, and test_sibling_distributions.py is red if an installed one
+#: is imported instead
+CONTRACT = "0.7"
 
 
 @pytest.fixture(autouse=True)

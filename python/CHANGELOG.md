@@ -18,7 +18,7 @@
 - `composeio` exports `ArgSpec` and `DictionaryError` (from `composeio.app_dictionary`) and `park` (from
   `composeio.source_bus`), each the same object as in its home module.
 - The render engine declares a carousel widget's `goto_ns` a command and hands the widget every receipt of it
-  (`ComposeIOBus.subscribe_receipts`, new in composebus 0.1.7, not yet released): the same index sent twice snaps twice, and
+  (`ComposeIOBus.subscribe_receipts`, new in composebus 0.1.7, released 2026-12-27): the same index sent twice snaps twice, and
   a retained goto never moves a strip that starts late (it rests on `initial_index`).
 - `app_launcher`: an `_app/<target>/open` payload may carry `{element: "<id>"}` (`[a-z][a-z0-9_]{0,31}`, else
   ignored); a `Target(..., flags=StartFlags(takes_element=True))` row is started with `--element <id>`. No row sets
@@ -70,9 +70,24 @@
 - compose_plugins: a plug-in that calls `subscribe_receipts` on a composebus without it (PyPI's 0.1.6) gets
   `KernelTooOld` naming composebus 0.1.7 (`compose_plugins.kernel_calls`), not a bare `AttributeError`.
 - composeio and compose-plugins pin `composebus==0.1.7` (was 0.1.6): both call `subscribe_receipts`, which the
-  published 0.1.6 lacks, and composeio's MQTT transport needs its delivery marks. composebus 0.1.7 is not released
-  yet (it is the in-tree kernel), so this tree installs only beside the in-tree composebus until it is. composeio's own
-  version is unchanged: the released 0.1.5 needs `composebus==0.1.6`.
+  published 0.1.6 lacks, and composeio's MQTT transport needs its delivery marks. composebus 0.1.7 is released
+  (2026-12-27, tag `composebus-v0.1.7`). composeio's own version is unchanged: the released 0.1.5 needs
+  `composebus==0.1.6`.
+- composeio and compose-plugins pin `composebus==0.1.8` (was 0.1.7), the in-tree kernel's version, which every in-tree
+  dependent pins (`python/tests/test_composebus_pin_matches_tree.py`); compose-plugins' request and reply needs its
+  `declare_command(..., keeps_value=False)`. composebus 0.1.8 is not released yet. On a name declared so, each send
+  of a critical write, retries included, reaches an exact subscriber as a new value, so an exact subscriber that
+  actuates acts once per send or retry: a name that drives an actuator should not be declared `keeps_value=False`.
+  On the receiver, over the MQTT transport, "once per send or retry" holds on a broker that offers subscription
+  identifiers (mosquitto does); on one that offers none every copy is for every subscription (the fallback above),
+  so where the receiver's subscriptions overlap the name its exact subscriber is called once per matching
+  subscription for each send or retry.
+- A connector attached to a bus after an exact subscription is told the name (composebus 0.1.8), as it is told a
+  pattern (0.1.7): over the MQTT transport an exact subscriber made before the attach was called by a pattern's copy
+  at best, and on a `keeps_value=False` name by none, nor were its receipt subscribers. A transport that a started
+  `ComposeApp` adds was already told every namespace by the app itself, and is now told the subscribed ones twice (the
+  MQTT transport subscribes a filter once per connection); one added before the app starts, and one a bare kernel
+  attaches late, are now told the names subscribed before them, which they were not.
 - `ComposeApp` may declare an OPT-IN command dictionary: `command(name, args, kind, human=, agent=,
   agent_callable=True, namespace=, verb=)` with typed `ArgSpec` arguments (int, float, str, bool, enum; range,
   `max_len`, values, default), declared in `setup()` (a declaration or `remove_command` after `start()` raises

@@ -2,6 +2,161 @@
 
 ## Unreleased
 
+- Needs `composebus==0.1.8`, with `declare_command(..., keeps_value=False)` (in this tree; see composebus's 0.1.8 section, not yet released).
+- **Contract 0.7: request and reply on the bus, layer 1, the in-host core** ([SPEC:REQREP-REQUEST-REPLY]). A question that
+  only one owner can answer is a request: an ordinary bus message on its verb's own namespace, `verbs/<verb>/request`,
+  that ends in ONE of ten outcomes on the asker's reply namespace `replies/<kind>/<id>`: the owner's answer, or a
+  refusal (`not-delivered`, `busy`, `down`, `unknown-verb`, `not-allowed`, `unstamped`, `bad-request`), `timeout(taken)`
+  or `failed(taken)` that the host writes, each with one fixed text. Both names are commands declared
+  `keeps_value=False` (composebus 0.1.8): afterwards each holds no value (`get_state` reads None;
+  `test_reqrep_children.py::test_request_and_reply_are_never_retained`,
+  `test_reqrep_core.py::test_request_namespace_keeps_no_value`), and a subscriber that comes later is given none of them
+  (composebus's `test_a_subscriber_that_comes_later_is_given_none_of_them`). The known exception: the host bus's
+  `message_log` (its last 1,000 messages, a public property) still holds the values published there, each request with
+  its payload, `stamped_by` and `reply_to`. The host, never the asker, writes `stamped_by`, `bus_id` and `reply_to`; a
+  request that carries any of them is `unstamped`, a stop. Only the operator's consent lets a plug-in ask, answer or
+  watch a verb: the manifest key `verbs` (`answers`, `asks`, `watches`, at most 16 each) has its own consent lines and
+  grants `verb.answer:`, `verb.ask:`, `verb.watch:`, and each verb has one owner on a host. A verb name is one word, or
+  two joined by one dot (`<category>.<action>`, for example `notify.send`), each word `[a-z][a-z0-9_-]{0,31}`; it is
+  used whole in `verbs/<verb>/request` and in the grants, and `compose_plugins.requests.VERB` is the one pattern that
+  the host, both libraries, the manifest and the consent check. `HOST_CONTRACT` is 0.7 with its own schema file; a
+  manifest of an earlier contract is read as before, and one with `verbs` is refused naming the key and 0.7.
+- **For plug-in authors**: `compose_plugins.requests` has `Asker` (blocks for one `Outcome`; `Outcome.stops` is True for
+  `not-allowed` and `unstamped` only), `Owner` (one request at a time; what `handle` returns is the answer, a raise is
+  the error) and `Request`. A plug-in with `verbs` gets `request_link` before its `start`. Layer 1 keeps no record by
+  which to know a repeat: a repeat after `timeout(taken)` carries a NEW `request_id` and the SAME `idem_key`, and the
+  verb's owner makes it harmless. An in-process plug-in that makes an `Owner` calls its `close()` in its own `stop()`:
+  the host does not, and until then the owner's worker thread waits for the next request.
+- **For hosts**: `RequestHost` is the host role with no child plug-in (a standalone door is one), and `PluginManager` is
+  built on it: `host_verbs`, `register_owner`, `request` (a future that every outcome resolves, on the ONE
+  `dispatch_thread`), `set_may_ask` (layer 2's hook, then layer 3's; both must allow), `carry`, `counts`, and the
+  keywords `request_queue_limit` (256) and `request_queue_bytes` (4 MiB) for each owner. A request line to an owner is a
+  COMMAND of the link's writer, never dropped or replaced; a consented watcher gets it as an EVENT. A line of a child
+  under `verbs/` or `replies/` is bounded by 256 KiB as JSON, not by the 64 KiB weight of other lines (a control frame
+  is weighed as before, whatever `ns` it names). An ending owed to a child counts in its link's `queue_bytes`, never
+  in `queue_limit`; a child that reads too little to take its endings within `queue_bytes` is ended as stuck, as by
+  the write timeout (one ending larger than `queue_bytes` is still delivered when no other is owed). Requests and
+  answers are judged by their arrival, stamped before any wait for the dispatch thread: an answer that arrives after
+  the deadline is unmatched and the request ends `timeout(taken)`, and a request that arrives before its deadline is
+  never `bad-request` for it; a hand-off made on the dispatch thread (a done-callback, an in-process listener) is
+  judged by the clock at its call. A request after `close()`, or one the dispatch thread still decides once `close()`
+  has begun, resolves at once as `not-delivered` and never becomes pending. `close()` called on the dispatch thread
+  never waits: that thread ends what is queued as `not-delivered` and stops; each pending request gets exactly one
+  ending, also when `close()` races the dispatch thread; `close()` may be called again as often as wanted. A
+  `may_ask` hook that asks again with the request's own `request_id` gets that request pending, and the request it
+  was asked for is `bad-request`, as a duplicate. A plug-in's status is recorded at the moment it changes, under the
+  run's lock, and `status()`, `resume()` and the request decisions read that record; a recorded `failed` or `stopped`
+  ends the owner's pending requests at once. Telling the host is separate: each plug-in name has one thread of the
+  manager's own (`StatusTeller`) that calls `publish_status` with the recorded statuses, in order, never two at once;
+  no caller does (not a child's reader, `tick()`, `enable`, `resume` or `disable`), so the host may hear a status
+  after the call that caused it returned. The record is the authority and the tell a notice of it: the host hears
+  every change of state, newest last, but repeats of one state may be coalesced (`degraded(a)` then `degraded(b)`,
+  neither told yet, is told as `degraded(b)`), and under a `publish_status` slower than the statuses at most 256 wait
+  for each plug-in: beyond that the oldest are dropped. Both are counted for each plug-in name in
+  `PluginManager.statuses_coalesced` and `statuses_dropped`, and a drop is logged (the first, then at most a line in
+  10 s, with the total, written with no lock held). A status that a start waits for is never coalesced or dropped
+  while it waits; a start stops waiting at its bound, and one made from inside `publish_status` does not wait. The
+  status just recorded is never the one dropped. The thread starts with the first status and ends when the plug-in
+  is stopped and nothing is queued; `close()` lets it tell what is queued for at most 5 s and logs what is left. A
+  manager dropped without `close()` is collected, which ends its tellers, only while it has started no dispatch
+  thread: once it has decided a request or been given an owner, that thread keeps it, and only `close()` ends both. A
+  `publish_status` that raises is logged once for each kind of error, counted, and the next status is told. A start
+  (`enable`, `resume`, `upgrade`) waits, after the operation's lock and for at most its start bound (15 s), for the
+  host to take its own run's first status, and only it gets that status's error: a start whose `running` the host
+  could not take, or did not take within the bound, is a failed start, its run stopped, as in 0.5.3. A failed child's
+  stop is told `stopped`. `health_reason()` is asked with no lock held, so `PluginManager.close()` on the
+  dispatch thread cannot deadlock on it; each result carries its probe's number, and one older than the newest taken
+  is dropped. Each run carries a generation, one more at each start and at the run's `stopped`: a report of a run
+  that was replaced (a resume) or stopped (a disable) is dropped and counted in `PluginManager.statuses_superseded`,
+  and ends no request of a new run. An `Owner` drops (and counts
+  `expired`) a request whose deadline has passed before its `handle` starts, and `Owner.close()` runs nothing more.
+  Not in this release: requests between processes on one bus (owner announcements, claimed stamps) and bridges. A plug-in in the host's own process is held to no stamp (RISK `limit-identity`):
+  run a plug-in you do not trust in its own process.
+- **`may_ask` takes three arguments**: a hook set with `set_may_ask` is called as `hook(stamped_by, verb, verified)`, and
+  `RequestHost.may_ask(stamped_by, verb, verified)` composes them. `verified` is True for a stamp the host wrote itself,
+  that is, for an asker it carries, which in this core is every asker that reaches the hook; it is the argument an allow
+  rule reads to refuse a claimed stamp once requests between processes arrive. A hook that takes other arguments raises
+  when it is called, and so refuses (`not-allowed`), as a hook that raises does. The three-argument form is the 0.7
+  contract.
+- **The dispatch thread never waits for a plug-in's lock that another thread holds.** `disable()`, `uninstall()`,
+  `upgrade()` and `resume()` end a plug-in's pending requests on the dispatch thread before they stop its run, and so
+  run those requests' done-callbacks and the `may_ask` hooks there while they wait, holding the plug-in's lock; a
+  holder of that lock may also wait for room in the full hand-off queue, and the code the library calls under it (a
+  host callback, an in-process plug-in's `start` or `stop`) may wait for the dispatch thread too. So a call of
+  `enable`, `disable` or any other lifecycle operation for a plug-in made on the dispatch thread (from a done-callback,
+  a `may_ask` hook, or a bus subscriber the host's publish runs) while another thread holds that plug-in's lock is
+  refused at once with `compose_plugins.lifecycle.DispatchThreadRefused` and changes nothing; the other operation goes
+  on and sets the state as it would have. A call on any other thread waits for the plug-in's lock as before, until that
+  operation is done, so it never sees one half done. One refusal comes after an effect, and its text and its
+  `started` say so: an `enable`, `resume` or `upgrade` on the dispatch thread that has started the plug-in, whose first
+  status the host did not take, and that then finds the lock held when it comes back to stop that run, leaves the run
+  as it is and records no failed status. No other lock of the package is held while its holder waits for the dispatch
+  thread: a caller that finds the hand-off queue full waits for room holding no lock of the host, and an in-process
+  plug-in's own `stop()` is called with no lock of its run held. From the moment a stop starts to end the requests
+  until its run is gone, the plug-in's verbs are `down`, so no new request is queued to the run being stopped; once
+  its run is stopped, an in-process plug-in that kept its `request_link` may ask no verb through it (`not-allowed`).
+  What the run's last requests get is stated for the cases the tests run, with the exceptions that are known; other
+  cases are not specified. For a plug-in in the host's process that right ends at a mark: each hand-off is numbered
+  as it arrives, and the stop marks that order when `stop()` returns. A request its `stop()` sends, on the thread that
+  runs it or, with the hand-off queue not full, from a thread of its own that it joins, is decided under its grant
+  and reaches its owner, with the stop on the dispatch thread (a hook's `disable`) or on another thread; so is one
+  queued before a stop on the dispatch thread with the hand-off queue full, or sent from the stop by a thread of its
+  own that still waits for room in it; and one sent through the kept link after the stop is `not-allowed`
+  (`test_reqrep_lifecycle_from_the_dispatch_thread.py`).
+  A plug-in in its own process takes no such mark once its run's `stop()` has returned: its right to ask ends when the
+  host closes its link, which the stop does once it has reaped the child's process. The requests the child sends from
+  its `stop()`, which reach the host before that close, are decided under the grant they were sent with: one, two or
+  three of them (the three more than the host reads at once) with the stop on the dispatch thread and the queue full;
+  one or two with it idle; two with the stop on another thread, the queue idle or full. A line written after the close by a process the child left behind that still holds
+  the link is never read, and once the stop is done and the host's reader has ended, that write fails. A run whose
+  `stop()` raised before it closed the link takes the mark as an in-process one does
+  (`test_reqrep_child_stop_and_its_link.py`). Known exceptions, measured and not tested: what such a leftover process
+  wrote before the close is read as the child's own lines are, and its requests are decided under the child's grant;
+  the reader of a run that has already failed (its link broken) stops after the line it is handling, so the lines
+  the link still held are dropped; and a `close()` of the host right after a stop on the dispatch thread with the
+  queue full can drop lines that had reached the host before the link's close.
+- **Bounded: a lifecycle call of a child plug-in on the dispatch thread while the hand-off queue is full.** When a
+  hook, a done-callback or a subscriber on the dispatch thread enables or disables a plug-in that runs in its own
+  process (its lock is free, so the call is allowed) while the hand-off queue is full, the child's reader or writer
+  waits for room that only the dispatch thread can make, while that thread waits for them: for the child's start
+  handshake up to the start bound, 15 s (measured 15.1 s), after which the plug-in ends
+  `failed(no start handshake within 15.0s)`. A disable (or any stop) can take up to 5 s waiting for the child to
+  exit, after which the child is killed, plus up to 2 s for the writer to end, after which the stop goes on. A child
+  whose `stop()` writes more than the link holds cannot exit meanwhile, and a child killed so loses the requests it
+  had not yet written (measured: a `stop()` that sends two requests of 20,000 bytes, 5.01 s, one of the two
+  delivered; with the queue idle, 0.02 s and both). Every request of the host waits meanwhile. A host that wants
+  neither hands such a call to a thread of its own.
+- **The dispatch thread never waits for itself, in a wait the library sees.** A wait made on the dispatch thread for an
+  outcome that only that thread can give, `result()` or `exception()` of a request's future that is not yet done, or an
+  `Asker.ask` through a host's link (from a hook, a done-callback or a subscriber, or plug-in code it runs, such as an in-process plug-in's
+  `stop()` inside a `disable` that a hook called), is refused at once with
+  `compose_plugins.errors.DispatchThreadWaitRefused`: nothing is waited for, and an ask sends nothing. A done future is
+  read there as ever, and on any other thread the waits are as before. The library does not see a wait made any
+  other way: code the dispatch thread runs that waits for its own locks or events, that joins a thread of its own
+  that waits for the dispatch thread (a `stop()` that joins a worker waiting on a request's `result()`, or, in a
+  `disable` on the dispatch thread, a thread that waits for room in the full hand-off queue, so that `disable` does
+  not return), or that waits with `concurrent.futures.wait`. The dispatch thread then waits as long as that code
+  does, without end for a `join()` with no timeout. A log handler of the host's "hand-off is dropped" warning runs
+  with no lock of the host held.
+- **Limit: two hosts in one process.** The rules above hold for one host and its own dispatch thread. A process with
+  two `PluginManager` or `RequestHost` objects that calls from one into the other can hang: a hook on A's dispatch
+  thread that calls `B.enable` waits for B's plug-in lock (B refuses only its own dispatch thread) while B's
+  `disable`, holding it, waits in its plug-in's `stop()` for a request of A; or each dispatch thread runs a lifecycle
+  call or a wait of the other host. A host must not make a lifecycle call, or wait for a request's outcome, of one host
+  on another host's dispatch thread; it hands such a call to a thread of its own.
+- **Limit: a request whose bus publish raises.** When the host's publish of a request on `verbs/<verb>/request` raises
+  (an exact subscriber there that raises), the request is not written to its owner. Measured, for a request made on a
+  thread other than the dispatch thread, with its owner and the host still running, for a future of
+  `RequestHost.request` and for an `Asker` through a carried link: the dispatch thread logs "a hand-off failed", the
+  request gets no outcome before its deadline, and at its deadline it ends `refusal(not-delivered)`, once (2.04 s and
+  2.05 s after a call with a 2 s deadline; the Asker gets it before its own give-up), and until then it counts in its
+  owner's pending requests and their weight (`test_reqrep_core.py`). Known exceptions, measured and not tested: when
+  the owner plug-in is disabled (`PluginManager.disable`) before the deadline, the request ends
+  `refusal(not-delivered)` at once; `RequestHost.close()` before the deadline ends a future of it `timeout(taken)` at
+  the close; and a `request()` called on the dispatch thread (from a future's done-callback, for example) runs there
+  at once, so the subscriber's error is raised to the caller of `request()`, no future is returned and "a hand-off
+  failed" is not logged, while the request counts in its owner's load until its deadline. Other cases are not
+  specified.
 - **`configure` validates before it stores.** A config that the plug-in's schema refuses raises `ConfigRefused` (a
   `ValueError` and a `PluginContractRefusal`) naming each field as `config:<field>`; the web manager answers 409.
   Nothing is stored or logged and a running plug-in is not touched. Before, the value was stored and the next start
@@ -17,7 +172,7 @@
 - **A ComposeServer tenant manifest with a config the schema refuses** parks an installed plug-in with its
   `config:<field>` reasons, one per invalid field.
 - Needs `composebus==0.1.7` (was 0.1.6), as composeio does: a plug-in's `subscribe_receipts` needs it. composebus
-  0.1.7 is not released yet (it is the in-tree kernel). The version is unchanged: the released 0.6.1 needs
+  0.1.7 is released (2026-12-27, tag `composebus-v0.1.7`). The version is unchanged: the released 0.6.1 needs
   `composebus==0.1.6`.
 - A plug-in that calls `subscribe_receipts` on a composebus without it (PyPI's 0.1.6) gets `KernelTooOld`, naming
   composebus 0.1.7, at the call (`compose_plugins.kernel_calls`), not a bare `AttributeError`; nothing is recorded

@@ -102,6 +102,13 @@ def wait_for(pred, timeout=10.0):
     return pred()
 
 
+def told(pm, timeout=10.0):
+    """(0.7) Wait until the manager's tellers have told the host every status queued so far: a status
+    reaches publish_status from the manager's own thread, after the call that recorded it returned."""
+    return wait_for(lambda: all(not t._waiting and not t._telling
+                                for t in list(getattr(pm, "_tellers", {}).values())), timeout)
+
+
 def pongs(bus, count=1, expect=1):
     got = []
     bus.subscribe_events(PONG, lambda ns, et, d: got.append(dict(d)))

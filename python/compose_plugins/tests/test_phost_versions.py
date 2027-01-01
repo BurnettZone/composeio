@@ -33,9 +33,11 @@ def check(data: dict):
 # Manifests
 # --------------------------------------------------------------------------- #
 def test_old_contract_the_host_has_0_6_with_its_own_schema_file():
-    assert HOST_CONTRACT == "0.6"
+    # (0.7) the host is 0.7 now (request and reply); 0.6 keeps its own file, read as before
+    assert HOST_CONTRACT == "0.7"
     raw = resources.files("compose_plugins.schema").joinpath("manifest-0.6.schema.json")
     assert json.loads(raw.read_text(encoding="utf-8")) == schema_for({"contract": "0.6"})
+    assert schema_for({"contract": "0.6"})["x-compose-plugins-contract"] == "0.6"
     assert schema_for({"contract": "0.5"})["x-compose-plugins-contract"] == "0.5"
     assert "notices" not in schema_for({"contract": "0.5"})["properties"]
 

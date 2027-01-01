@@ -44,6 +44,17 @@ within ``start_timeout`` is ``failed(<reason>)`` naming the exit code or
 signal. The reader is a daemon thread that catches everything, so the host's
 own loop never dies with the child.
 
+THE END OF A LINK (0.7). Once a stop has reaped the child's process, the host closes the
+child's link: the reader reads the bytes the link held at that moment, and none that came
+later, then ends and shuts the host's end. A process the child left behind, which still holds
+the other end: what it writes after the close is never read, and once the stop is done and the
+reader has ended, its write fails (``BrokenPipeError`` on macOS; tests in
+tests/test_reqrep_child_stop_and_its_link.py). What it wrote before the close is read as the
+child's own lines are, and a line it is writing at the close can be cut in two, which ends the
+reader on a protocol failure (measured, not tested). The reader of a run that has failed stops
+after the line it is handling, and the lines the link still holds are not read. Other cases are
+not specified; what the requests read get: WHEN A STOPPED RUN ASKS NO MORE in ``reqhost``.
+
 THE UI PORT ([CXC-PC-V05-UI-PROCESS]). A plug-in that declares ``ui`` is served
 from its OWN runner process. The host assigns the port; the runner is launched with
 the manifest's ``port_arg`` tokens appended (every ``{port}`` replaced by the
@@ -60,10 +71,12 @@ child polls it and sends ``_ctl: degraded`` / ``_ctl: health``.
 """
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
 import re
+import select
 import signal
 import socket
 import struct
@@ -80,6 +93,7 @@ from composebus.transport import BusMessage, MessageType, Transport
 from .errors import PluginContractRefusal
 from .kernel_calls import kernel_call
 from .manifest import is_notice, notice_covers
+from .requests import is_request_name
 from .weight import DIGITS_MAX, MESSAGE_WEIGHT_MAX, has_long_digit_run, is_too_heavy, too_heavy_unparsed
 
 logger = logging.getLogger(__name__)
@@ -254,7 +268,193 @@ def last_words(stream) -> bytes:
         return b""
 
 
+#: (0.7) a run's status sink. A run tells it through a StatusTeller of its own, after its lock, in
+#: the order of the changes; after ``tell_through`` (the manager) it is the RECORD instead
 StatusSink = Callable[[str], None]
+#: (0.7) the statuses of a plug-in that is up: its teller's thread waits for more after them
+UP = ("running", "degraded")
+#: (0.7) the most statuses one teller holds untold; beyond it the oldest that no start waits on is
+#: dropped, counted, and logged at most once in DROP_LOG_S seconds
+STATUS_QUEUE_MAX = 256
+DROP_LOG_S = 10.0
+
+
+def _parts(item: Any) -> "tuple[str, Any]":
+    """(status, the future of a start that waits for it, or None) of a queued item."""
+    return item if type(item) is tuple else (item, None)
+
+
+def _waited(item: Any) -> bool:
+    """A start still waits for this queued status: it has a future the start has not cancelled
+    (a start cancels it when its wait ends at its bound, or when it does not wait)."""
+    future = _parts(item)[1]
+    return future is not None and not future.cancelled()
+
+
+class StatusTeller:
+    """(0.7) The tell of one plug-in's recorded statuses: a listener of the record, never the
+    record. ``put`` queues an item (a status, or a status and the future of a start that waits for
+    it) under the lock it was recorded under, so the order is the order of the record. A sink that
+    raises is counted in ``raised``, logged once for each kind of error, and the next is told.
+
+    With ``thread`` (the manager's, one per plug-in name) no caller ever calls the sink: the
+    teller's own thread, started by the first ``put``, tells in order and gives each future its
+    status's outcome. It waits for more while the newest status is up, and ends when nothing is
+    queued and the plug-in is not up, or at ``close``. ``tell`` only runs ``first`` (the manager
+    ends pending requests there), called by the recording thread after its lock. The manager's
+    record is the authority and this tell only a notice of it, so the host hears every change of
+    state, newest last, but not every repeat: a queued status that a newer one of the SAME state
+    (``degraded(a)`` then ``degraded(b)``, or two ``running``) follows at once is replaced by it,
+    and counted in ``coalesced``. Under a sink slower than the statuses, at most
+    ``STATUS_QUEUE_MAX`` wait: beyond it the oldest is dropped, counted in ``dropped`` and logged
+    (the first, then at most a line in ``DROP_LOG_S`` s, with the total, written with no lock
+    held). A status a start waits for is never coalesced or dropped, and the status just
+    queued is never dropped, so the newest is told last; once that start stops waiting (its wait
+    ended at its bound, or it did not wait) its status is like any other.
+
+    Without it (a run used on its own), ``tell`` tells what is queued, with no lock held: whoever
+    finds nobody telling tells everything queued; a caller that races a teller leaves its status to
+    it, so the sink is never called twice at once. Once all is told, the first error is raised."""
+
+    def __init__(self, sink: "Callable[[Any], None]", name: str = "",
+                 first: "Callable[[], None] | None" = None, thread: bool = False) -> None:
+        self._sink, self.name, self.raised, self._kinds, self._first = sink, name, 0, set(), first
+        self._lock, self._waiting, self._telling = threading.Condition(), deque(), False
+        self._own, self._thread, self._up, self._closed = thread, None, False, False
+        self.coalesced, self.dropped, self._drop_logged = 0, 0, float("-inf")
+        self._drop_notes: list[int] = []
+
+    def put(self, item: Any) -> None:
+        with self._lock:
+            queue, (status, _) = self._waiting, _parts(item)
+            if self._own and queue and not _waited(queue[-1]) \
+                    and _parts(queue[-1])[0].split("(")[0] == status.split("(")[0]:
+                queue[-1] = item                       # a repeat of one state: the newer tells
+                self.coalesced += 1
+            else:
+                queue.append(item)
+            if self._own:
+                if len(queue) > STATUS_QUEUE_MAX:
+                    self._drop_oldest()
+                self._up = status.startswith(UP)
+                if self._thread is None:
+                    self._thread = threading.Thread(target=self._run, daemon=True,
+                                                    name=f"status-{self.name}")
+                    self._thread.start()
+                self._lock.notify()
+
+    def _drop_oldest(self) -> None:
+        """Under the lock: drop the oldest queued status that no start waits for, never the one
+        just queued. A line to log is noted here, and written with no lock held."""
+        newest = len(self._waiting) - 1
+        old = next((i for i, item in enumerate(self._waiting)
+                    if i < newest and not _waited(item)), None)
+        if old is None:
+            return
+        del self._waiting[old]
+        self.dropped += 1
+        now = time.monotonic()
+        if now - self._drop_logged >= DROP_LOG_S:
+            self._drop_logged = now
+            self._drop_notes.append(self.dropped)
+
+    def _log_drops(self) -> None:
+        """Write the noted drop lines, by ``tell`` or the teller's thread, whichever comes first,
+        with no lock held: a slow log handler holds up no record of any plug-in."""
+        with self._lock:
+            if not self._drop_notes:
+                return
+            totals, self._drop_notes = self._drop_notes, []
+            self._drop_logged = max(self._drop_logged, time.monotonic())
+        for total in totals:
+            logger.warning("status of %s: publish_status is slower than the statuses; the oldest "
+                           "beyond %d queued are dropped (%d so far)", self.name, STATUS_QUEUE_MAX,
+                           total)
+
+    def tell(self) -> None:
+        if self._first is not None:
+            self._first()
+        if self._own:
+            self._log_drops()
+            return
+        with self._lock:
+            if self._telling:
+                return
+            self._telling = True
+        error = None
+        try:
+            while True:
+                with self._lock:
+                    if not self._waiting:
+                        self._telling = False      # seen empty and let go under one lock: a
+                        break                      # status queued after it finds nobody telling
+                    item = self._waiting.popleft()
+                failed = self._tell(item)
+                error = error or failed
+        except BaseException:
+            with self._lock:
+                self._telling = False
+            raise
+        if error is not None:
+            raise error
+
+    def _run(self) -> None:
+        while True:
+            self._log_drops()
+            with self._lock:
+                self._telling = False
+                while not self._waiting and self._up and not self._closed:
+                    self._lock.wait()
+                if not self._waiting:
+                    self._thread = None
+                    return
+                item, self._telling = self._waiting.popleft(), True
+            self._tell(item)
+
+    def _tell(self, item: Any) -> "BaseException | None":
+        status, future = _parts(item)
+        if future is not None and not future.set_running_or_notify_cancel():
+            future = None                     # its start stopped waiting (it cancelled the future)
+        try:
+            self._sink(status)
+        except BaseException as exc:          # noqa: BLE001 - one tell never strands the next
+            if not self._own and not isinstance(exc, Exception):
+                raise                         # KeyboardInterrupt to a caller; the next still tells
+            self.raised += 1
+            if type(exc) not in self._kinds:
+                self._kinds.add(type(exc))
+                logger.error("status of %s: the sink raised %s (logged once for each kind, "
+                             "counted)", self.name, type(exc).__name__, exc_info=True)
+            if future is not None:
+                future.set_exception(exc)     # to the start that waits for this status alone
+            return exc
+        if future is not None:
+            future.set_result(status)
+        return None
+
+    def close(self, timeout: float) -> None:
+        """Let the thread tell what is queued, for at most ``timeout`` s; what is left is logged
+        and dropped."""
+        with self._lock:
+            self._closed = True
+            self._lock.notify()
+            thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
+        with self._lock:
+            if self._waiting:
+                logger.warning("status of %s: %d status(es) not told by the close", self.name,
+                               len(self._waiting))
+                self._waiting.clear()
+        self._log_drops()
+
+
+def tell_through(run: Any, teller: StatusTeller) -> None:
+    """(0.7) The manager's, before ``run`` starts: from then on the run's ``on_status`` is the
+    RECORD, called under the run's lock at the moment of a change (it queues the tell in ``teller``
+    and must not wait), and the run calls ``teller.tell`` after letting its lock go."""
+    run._teller, run._record = teller, run.on_status
+
 
 #: [CXC-PC-V05-UI-PROCESS] rule (2): the start failure of a port that is not recovered
 UI_PORT_NOT_RECOVERED = "ui port not recovered"
@@ -410,6 +610,9 @@ class InprocessPlugin:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._last: "str | None" = None
+        self._teller = StatusTeller(on_status, "in-process run")   # see StatusSink
+        self._record = self._teller.put
+        self._asked = self._newest = 0  # probes asked; the newest probe whose result was taken
 
     def start(self) -> None:
         try:
@@ -422,45 +625,61 @@ class InprocessPlugin:
             self.instance = None
             if self.bus is not None:
                 self.bus.unsubscribe_all()
-            self.on_status(f"failed(start raised {type(exc).__name__}: {exc})")
+            self._take(f"failed(start raised {type(exc).__name__}: {exc})", None)
             return
         self.tick()
         threading.Thread(target=self._poll, daemon=True, name="inprocess-health").start()
 
     def _poll(self) -> None:
-        # tick() already contains the health probe; what can still raise is on_status. The
+        # tick() already contains the health probe; what can still raise is the sink. The
         # package's one guard (survive_poll) keeps one exception from ending this loop.
         tick = survive_poll(self.tick, "in-process health poll")
         while not self._stop.wait(self.poll_s):
             tick()
 
     def tick(self) -> None:
+        """Probe the health with no lock held (the plug-in's code may wait for anything). The
+        result carries its probe's number, and is taken only if no newer probe's result was."""
+        inst = self.instance
+        if inst is None:
+            return
         with self._lock:
-            inst = self.instance
-            if inst is None:
+            self._asked += 1
+            seq = self._asked
+        probe = getattr(inst, "health_reason", None)
+        try:
+            reason = probe() if callable(probe) else None
+            status = f"degraded({reason})" if reason is not None else "running"
+        except Exception as exc:
+            status = f"failed(health_reason raised {type(exc).__name__}: {exc})"
+        self._take(status, inst, seq)
+
+    def _take(self, status: str, inst: Any, seq: int = 0) -> None:
+        """Record ``status`` at once, under the lock, while ``inst`` is still the run's instance and
+        no probe newer than ``seq`` (0: not a probe) was taken; then nudge the tell."""
+        with self._lock:
+            if self.instance is not inst or 0 < seq < self._newest:
                 return
-            probe = getattr(inst, "health_reason", None)
-            try:
-                reason = probe() if callable(probe) else None
-                status = f"degraded({reason})" if reason is not None else "running"
-            except Exception as exc:
-                status = f"failed(health_reason raised {type(exc).__name__}: {exc})"
-            if status != self._last:
-                self._last = status
-                self.on_status(status)
+            self._newest = max(self._newest, seq)
+            if status == self._last:
+                return
+            self._last = status
+            self._record(status)
+        self._teller.tell()
 
     def stop(self) -> None:
+        """The instance is taken out of the run under the lock, so no probe result of it is taken
+        from then on; its own ``stop`` is then called with NO lock of the run held: plug-in code
+        may wait for anything (for room in the request host's queue, say), and a ``tick`` of this
+        run on the host's dispatch thread must not wait for it."""
         self._stop.set()
         with self._lock:
-            if self.instance is not None:
-                try:
-                    self.instance.stop()
-                finally:
-                    self.instance = None
-            if self.bus is not None:
-                self.bus.unsubscribe_all()
-            self._last = None
-        self.on_status("stopped")
+            inst, self.instance = self.instance, None
+        if inst is not None:
+            inst.stop()
+        if self.bus is not None:
+            self.bus.unsubscribe_all()
+        self._take("stopped", None)
 
     @property
     def pid(self) -> "int | None":
@@ -506,6 +725,81 @@ class _LimitedLog:
                        f" ({more} more not logged)" if more else "")
 
 
+def _unread(fd: int) -> int:
+    """The bytes that the socket ``fd`` holds unread now (0 when that cannot be read)."""
+    import fcntl                               # POSIX only, as the link is
+    import termios
+    try:
+        return struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, b"\0\0\0\0"))[0]
+    except OSError:
+        return 0
+
+
+class _ReadEnd(io.RawIOBase):
+    """(0.7) The host's reading end of a child's link (THE END OF A LINK in the module text).
+
+    The reader reads through it to the end of the stream, until :meth:`close_after_reap`: from
+    then on it reads the bytes the link held at that call, and no byte more, and then it reads
+    an end of file. Its lock is held for one read that cannot wait (the poll found bytes or the
+    end of the stream, and the reader is the only thread that reads), or for that count and a
+    shutdown: never across a wait. :meth:`close`, the reader's own, shuts the host's end and
+    lets the socket's descriptor go."""
+
+    def __init__(self, sock: socket.socket):
+        super().__init__()
+        self._sock = sock
+        self._io = sock.makefile("rb", buffering=0)   # the descriptor stays open while it is
+        self._poll = select.poll()
+        self._poll.register(self._io.fileno(), select.POLLIN)
+        self._lock = threading.Lock()
+        self._left: "int | None" = None        # once closed after the reap: the bytes to read
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b) -> "int | None":
+        while True:
+            with self._lock:
+                if self._left is not None:
+                    return self._read_left(b)
+            self._poll.poll()                  # no lock held: a byte, the end, or the close
+            with self._lock:
+                if self._left is None:
+                    return self._io.readinto(b)   # the poll found something: no wait
+
+    def _read_left(self, b) -> int:
+        n = min(len(b), self._left)
+        got = self._io.readinto(memoryview(b)[:n]) if n > 0 else 0   # there: no wait
+        self._left = self._left - got if got else 0
+        return got
+
+    def close_after_reap(self) -> None:
+        """The host closes the link: what it holds now may still be read, nothing that comes
+        later is. With nothing left, the host's end is shut at once, which ends the reader's
+        poll."""
+        with self._lock:
+            if self._left is not None or self.closed:
+                return
+            self._left = _unread(self._io.fileno())
+            if self._left == 0:
+                self._shut()
+
+    def _shut(self) -> None:
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        with self._lock:
+            if self.closed:
+                return
+            self._left = 0
+            self._shut()
+            self._io.close()               # with the run's own close, the descriptor is let go
+            super().close()
+
+
 class _Writer(threading.Thread):
     """The one thread that writes to a plug-in's link, and the queue in front of it.
 
@@ -517,10 +811,24 @@ class _Writer(threading.Thread):
     this thread takes one line out under the lock, lets go, and then writes. Nobody else
     writes, so the link needs no lock of its own. The other locks of this module
     (``SubprocessPlugin._status_lock``, ``_LimitedLog._lock``) are held as shortly, and
-    no thread takes one of the three while it holds another.
+    no thread takes one of the three while it holds another; inside ``_status_lock`` only the
+    status sink's record runs, which takes the manager's guard and its teller's lock, holds
+    nothing else and never waits.
 
     HOW IT ENDS. After ``stop`` is written, when the link breaks, or within ``SLICE_S`` of
     :meth:`close`, also in the middle of a line. As a daemon it doesn't hold a host that ends.
+
+    (0.7) COMMANDS. A request line for an owner, and an ending for an asker, is a COMMAND of
+    request and reply: it waits in arrival order with the rest, and it is never dropped or
+    replaced. A request line counts in neither ``queue_limit`` nor ``queue_bytes`` (its bound is
+    the request host's). An ending or refusal OWED to the plug-in as an asker counts in
+    ``queue_bytes`` only, never in ``queue_limit``; when the owed lines alone would pass
+    ``queue_bytes`` (one ending alone may, as one line may enter an empty queue), the plug-in
+    reads too little to be held: it is STUCK, and its link ends as by the write timeout
+    (PHOST-R-STUCK).
+    A command may carry a ``Ticket``: ``queued`` until this thread takes it,
+    ``writing`` from then, ``written`` when all its bytes are in the link; one cancelled while
+    still queued, or left in the queue when the link ends, is ``unwritten`` and never written.
     """
 
     SLICE_S = 0.25
@@ -547,6 +855,9 @@ class _Writer(threading.Thread):
         self.closed = False                      # takes nothing more
         self._cut = False                        # ends in the middle of a line too
         self.replaced = self.dropped = 0
+        self._commands = 0                       # (0.7) request lines among the lines that wait
+        self._owed = [0, 0]                      # (0.7) owed endings that wait: lines, bytes
+        self._stuck: "str | None" = None         # (0.7) why the link ends, when it is stuck
 
     def put(self, state: "str | None", line: bytes) -> bool:
         """Queue a bus message (``state``: the name if it is a STATE). False: dropped.
@@ -557,13 +868,13 @@ class _Writer(threading.Thread):
         with self._ready:
             if self.closed:
                 return True
-            if len(self._waits) >= self._limit or self._bytes + len(line) > self.byte_limit:
+            if self._count() >= self._limit or self._bytes + len(line) > self.byte_limit:
                 if self._twice:
                     self._newest_states()
                 if state is not None and state in self._oldest:
                     self._replace(self._oldest[state], line)
-                elif state is None and (len(self._waits) >= self._limit or (
-                        self._bytes + len(line) > self.byte_limit and self._waits)):
+                elif state is None and (self._count() >= self._limit or (
+                        self._bytes + len(line) > self.byte_limit and self._bytes)):
                     self.dropped += 1
                     return False
                 elif state is None or not (self._is_over(line) and self._take_place(state, line)):
@@ -573,11 +884,47 @@ class _Writer(threading.Thread):
             self._ready.notify()
         return True
 
+    def _count(self) -> int:
+        """The lines that wait and count in ``queue_limit``: all but the commands."""
+        return len(self._waits) - self._commands - self._owed[0]
+
+    def put_command(self, line: bytes, ticket: Any = None, owed: bool = False) -> None:
+        """(0.7) Queue a command (see the class text); ``owed``: an ending owed to the plug-in.
+        A closed writer takes nothing: the ticket is then ``unwritten``."""
+        with self._ready:
+            if owed and not self.closed and self._owed[0] \
+                    and self._owed[1] + len(line) > self.byte_limit:
+                self._stuck = (f"stuck: {self._owed[1] + len(line)} bytes of endings owed and "
+                               f"not read pass queue_bytes {self.byte_limit}")
+                self._empty()
+            if self.closed:
+                if ticket is not None:
+                    ticket.state = "unwritten"
+                return
+            self._waits.append([None, line, ticket, owed])
+            if owed:
+                self._owe(line, 1)
+            else:
+                self._commands += 1
+            self._ready.notify()
+
+    def _owe(self, line: bytes, sign: int) -> None:
+        """An owed ending in (1) or out (-1): it counts in ``queue_bytes``, the one bound it has."""
+        self._owed = [self._owed[0] + sign, self._owed[1] + sign * len(line)]
+        self._bytes += sign * len(line)
+
+    def cancel(self, ticket: Any) -> bool:
+        """(0.7) True when no byte of the ticket's line was written and none will be."""
+        with self._ready:
+            if ticket.state == "queued":
+                ticket.state = "unwritten"
+            return ticket.state == "unwritten"
+
     def _is_over(self, line: bytes) -> bool:
         """Whether a STATE of a new name may not go to the end: the queue holds twice its limit in
         lines or in bytes. Below that, a STATE of a new name goes to the end all the same."""
-        return len(self._waits) >= 2 * self._limit or (
-            self._bytes + len(line) > 2 * self.byte_limit and bool(self._waits))
+        return self._count() >= 2 * self._limit or (
+            self._bytes + len(line) > 2 * self.byte_limit and bool(self._bytes))
 
     def _take_place(self, state: str, line: bytes) -> bool:
         """A STATE of a new name, in a queue that holds twice its limit, takes the place of the
@@ -627,7 +974,7 @@ class _Writer(threading.Thread):
             if item[0] is not None:
                 place[item[0]] = item
         self._waits, self._oldest, self._twice = kept, place, 0
-        self._bytes = sum(len(item[1]) for item in kept)
+        self._bytes = sum(len(item[1]) for item in kept if len(item) == 2 or item[3])
 
     def finish(self, line: bytes) -> None:
         """Write what waits, then ``line``, then end."""
@@ -638,39 +985,73 @@ class _Writer(threading.Thread):
     def close(self) -> None:
         """Empty the queue, take nothing more, and end."""
         with self._ready:
-            self.closed = self._cut = True
-            self._last = None
-            self._first.clear()
-            self._waits.clear()
-            self._oldest.clear()
-            self._bytes = self._twice = 0
-            self._ready.notify()
+            self._empty()
 
-    def _next(self) -> "bytes | None":
+    def _empty(self) -> None:
+        """``close`` under the lock."""
+        self.closed = self._cut = True
+        self._last = None
+        self._first.clear()
+        for item in self._waits:
+            if len(item) > 2 and item[2] is not None and item[2].state == "queued":
+                item[2].state = "unwritten"
+        self._waits.clear()
+        self._commands, self._owed = 0, [0, 0]
+        self._oldest.clear()
+        self._bytes = self._twice = 0
+        self._ready.notify()
+
+    def _next(self) -> "tuple[bytes, Any] | None":
+        """The next line to write and its ticket (None for any but a command's)."""
         with self._ready:
-            while not (self.closed or self._first or self._waits or self._last):
-                self._ready.wait()
-            if self._first:
-                return self._first.popleft()
-            if self._waits:
-                entry = self._waits.popleft()
-                if entry[0] is not None and self._oldest.get(entry[0]) is entry:
-                    del self._oldest[entry[0]]   # a later one of that name: `_twice` counts it
-                self._bytes -= len(entry[1])
-                return entry[1]
+            while True:
+                while not (self.closed or self._first or self._waits or self._last):
+                    self._ready.wait()
+                if self._first:
+                    return self._first.popleft(), None
+                if not self._waits:
+                    break
+                entry = self._take_entry()
+                if entry is not None:
+                    return entry
             line, self._last = self._last, None  # stop; None when closed or after it
             self.closed = True
-            return line
+            return None if line is None else (line, None)
+
+    def _take_entry(self) -> "tuple[bytes, Any] | None":
+        """The oldest line that waits, out of the queue; None for a cancelled command."""
+        entry = self._waits.popleft()
+        if len(entry) > 2:
+            if entry[3]:
+                self._owe(entry[1], -1)
+            else:
+                self._commands -= 1
+            ticket = entry[2]
+            if ticket is not None and ticket.state == "unwritten":
+                return None
+            if ticket is not None:
+                ticket.state = "writing"
+            return entry[1], ticket
+        if entry[0] is not None and self._oldest.get(entry[0]) is entry:
+            del self._oldest[entry[0]]   # a later one of that name: `_twice` counts it
+        self._bytes -= len(entry[1])
+        return entry[1], None
 
     def run(self) -> None:
         try:
-            while (line := self._next()) is not None:
-                self._write(line)
+            while (item := self._next()) is not None:
+                line, ticket = item
+                if self._write(line) and ticket is not None:
+                    with self._ready:
+                        ticket.state = "written"
+            if self._stuck:
+                self._broken(f"link broken: {self._stuck}")
         except OSError as exc:
             self._broken(f"link broken: {exc}")
 
-    def _write(self, line: bytes) -> None:
-        """Write all of ``line``, in pieces that each come back after SLICE_S at the latest."""
+    def _write(self, line: bytes) -> bool:
+        """Write all of ``line``, in pieces that each come back after SLICE_S at the latest.
+        True when all of it is in the link."""
         rest, taken = memoryview(line), time.monotonic()
         while rest and not self._cut:
             try:
@@ -679,6 +1060,7 @@ class _Writer(threading.Thread):
             except BlockingIOError:              # no byte was taken in this slice
                 if time.monotonic() - taken >= self._timeout_s:
                     raise TimeoutError(f"nothing read for {self._timeout_s:g}s") from None
+        return not rest
 
 
 @dataclass(kw_only=True, eq=False, repr=False)      # no repr: it would show the config
@@ -713,6 +1095,11 @@ class SubprocessPlugin:
     write_timeout_s: float = 300.0
     audiences_limit: int = AUDIENCES_LIMIT
     steady: "Callable[[], float]" = time.monotonic
+    #: (0.7) where a line of the child under ``verbs/`` or ``replies/`` goes: the request host's
+    #: ``(body, namespace, size)``; None refuses each such line as undeclared. ``reply_to``: the
+    #: reply namespace the host assigned, told to the child in ``configure`` (None: none)
+    requests: "Callable[[Any, str, int], None] | None" = None
+    reply_to: "str | None" = None
     #: the longest line that the host reads from the child, its end not counted
     LINE_MAX: ClassVar[int] = LINE_MAX
 
@@ -733,10 +1120,14 @@ class SubprocessPlugin:
         self._log = _LimitedLog(self.domain, self.steady)
         self._writer: "_Writer | None" = None
         self.status = "stopped"
-        self._status_lock = threading.Lock()     # only for the change itself, see _set
+        self._status_lock = threading.Lock()     # only for the change and its record, see _set
+        self._teller = StatusTeller(self.on_status, self.domain)   # see StatusSink
+        self._record = self._teller.put
         self._started = threading.Event()
         self._stopping = False
         self._reader: "threading.Thread | None" = None
+        self._read_end: "_ReadEnd | None" = None
+        self._verbs_refused = 0                  # (0.7) counted by the request host's thread
 
     # ---- lifecycle -------------------------------------------------------- #
     def start(self) -> None:
@@ -753,7 +1144,8 @@ class SubprocessPlugin:
                            sys_path=self.sys_path, config=self.config,
                            publishes=sorted(self.publishes),
                            subscribes=sorted(self.subscribes),
-                           ui_port_arg=self.ui_port_arg, given=self.given), ctl_frame("start")]
+                           ui_port_arg=self.ui_port_arg, given=self.given,
+                           **self._requests_told()), ctl_frame("start")]
         fd = child_end.fileno()
         os.set_inheritable(fd, True)
         argv = [sys.executable, "-m", "compose_plugins._child", "--fd", str(fd)]
@@ -765,7 +1157,8 @@ class SubprocessPlugin:
             stderr=subprocess.PIPE, close_fds=True)
         child_end.close()
         self.sock = host_end
-        self._rfile = host_end.makefile("rb")
+        self._read_end = _ReadEnd(host_end)
+        self._rfile = io.BufferedReader(self._read_end)
         self._writer = _Writer(host_end, first, self.queue_limit, self.write_timeout_s,
                                self._link_broken)
         self._writer.byte_limit = self.queue_bytes
@@ -794,6 +1187,8 @@ class SubprocessPlugin:
             except Exception:
                 self.proc.kill()
                 self.proc.wait(timeout=5)
+        if self._read_end is not None:
+            self._read_end.close_after_reap()   # (0.7) the process is reaped: THE END OF A LINK
         self._close()
         self._set("stopped")
         self._started.set()                      # a start that still waits ends now
@@ -802,7 +1197,36 @@ class SubprocessPlugin:
         """(0.6) What this run replaced and dropped in its queue, and refused to publish."""
         w = self._writer
         return {"states_replaced": w.replaced if w else 0, "events_dropped": w.dropped if w else 0,
-                "publishes_refused": self._refused}
+                "publishes_refused": self._refused + self._verbs_refused}
+
+    # ---- (0.7) request and reply ------------------------------------------- #
+    def _requests_told(self) -> dict:
+        """What ``configure`` tells the child of request and reply: its reply namespace."""
+        return {} if self.reply_to is None else {"reply_to": self.reply_to}
+
+    def deliver_command(self, line: bytes, ticket: Any = None, owed: bool = False) -> Any:
+        """Write a COMMAND of request and reply to the child: never dropped or replaced.
+        ``owed``: an ending for the child as an asker, which counts in its link's limits."""
+        if self._writer is None:
+            if ticket is not None:
+                ticket.state = "unwritten"
+        else:
+            if ticket is not None:
+                ticket._cancel = self._writer.cancel
+            self._writer.put_command(line, ticket, owed)
+        return ticket
+
+    def deliver_event(self, line: bytes) -> bool:
+        """Write a request to a watching child as an EVENT: dropped, and counted in
+        ``events_dropped``, when its queue is full."""
+        return self._writer is not None and self._writer.put(None, line)
+
+    def refused_request_publish(self, name: Any, why: str) -> None:
+        """Count and log a publish under ``verbs/`` or ``replies/`` that the request host
+        refused (only that host's one thread comes here)."""
+        self._verbs_refused += 1
+        name = shown(name)
+        self._log.note(name, "refused", self._without_token(f"message {name!r} refused: {why}"))
 
     @property
     def pid(self) -> "int | None":
@@ -815,20 +1239,18 @@ class SubprocessPlugin:
 
     # ---- internals -------------------------------------------------------- #
     def _set(self, status: str) -> bool:
-        """Take ``status`` and tell the host; False when the run has failed, which stays.
-        The host is told without the lock, since it may wait for another thread in there.
-        If a failure overtook this call meanwhile, the host hears that last."""
+        """Take ``status`` and record it at once, under the lock; False when the run has failed,
+        which stays until its ``stopped``. The tell is nudged after the lock."""
         # a reason can be the plug-in's own words, of any length
         status = shown(self._without_token(status), STATUS_SHOWN)
         with self._status_lock:
-            if self.status.startswith("failed"):
+            if self.status.startswith("failed") and status != "stopped":
                 return False
             self.status = status
+            self._record(status)
         if status.startswith("failed"):
             self._end_link()
-        self.on_status(status)
-        if self.status != status:
-            self.on_status(self.status)
+        self._teller.tell()
         return True
 
     def _without_token(self, text: str) -> str:
@@ -928,7 +1350,10 @@ class SubprocessPlugin:
         except Exception as exc:  # the host's loop never dies with the child
             self._fail(f"reader error {type(exc).__name__}: {exc}")
         finally:
-            self._on_eof()
+            try:
+                self._on_eof()
+            finally:
+                self._rfile.close()            # (0.7) the host's end is shut: THE END OF A LINK
 
     def _may_publish(self, msg: BusMessage) -> bool:
         return (msg.namespace, msg.type.name) in self.publishes or (
@@ -965,8 +1390,7 @@ class SubprocessPlugin:
         if not isinstance(obj, dict):
             self._fail(f"protocol: a line from the child is not one JSON object: {raw[:80]!r}")
             return
-        # the reason of a control frame is the one text that is cut and kept; all else is weighed
-        if is_too_heavy({k: v for k, v in obj.items() if not (k == "reason" and isinstance(v, str))}):
+        if self._overweight(obj):
             self._refuse_heavy("exact", obj.get("ns"), obj.get("type"))
             return
         if "_ctl" in obj:
@@ -989,9 +1413,23 @@ class SubprocessPlugin:
             return
         self._publish(msg, len(raw))
 
+    @staticmethod
+    def _overweight(obj: dict) -> bool:
+        """Whether a parsed line is over its weight. The reason of a control frame is the one
+        text that is cut and kept; all else is weighed. (0.7) A bus frame under ``verbs/`` or
+        ``replies/`` has the bounds of request and reply instead: at most 256 KiB, read by the
+        request host, which holds no more of it than the line. A control frame is weighed
+        whatever ``ns`` it names."""
+        if is_request_name(obj.get("ns")) and "_ctl" not in obj:
+            return False
+        return is_too_heavy({k: v for k, v in obj.items()
+                             if not (k == "reason" and isinstance(v, str))})
+
     def _publish(self, msg: BusMessage, size: int) -> None:
         """Put a bus message of the child on the host bus, or refuse it; *size*: its line's."""
-        if not self._may_publish(msg):
+        if is_request_name(msg.namespace):
+            self._to_requests(msg, size)
+        elif not self._may_publish(msg):
             self._refuse(msg.namespace, msg.type.name)
         elif size > NOTICE_MAX and is_notice(msg.namespace):
             self._refuse(msg.namespace, msg.type.name, "")
@@ -999,6 +1437,15 @@ class SubprocessPlugin:
             self._refuse(msg.namespace, msg.type.name, kind)
         elif self.bus is not None:
             apply_to_bus(self.bus, msg, self.tag)
+
+    def _to_requests(self, msg: BusMessage, size: int) -> None:
+        """(0.7) A line under ``verbs/`` or ``replies/``: to the request host, which decides it
+        and counts what it refuses (a line that is not a STATE too); refused here if there is
+        no request host."""
+        if self.requests is None:
+            self._refuse(msg.namespace, msg.type.name)
+        else:
+            self.requests(msg.value, msg.namespace, size, msg.type is MessageType.STATE)
 
     def _on_eof(self) -> None:
         proc = self.proc

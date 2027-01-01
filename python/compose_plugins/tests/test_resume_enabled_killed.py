@@ -27,7 +27,7 @@ import pytest
 from test_resume_enabled import plugin_source, stack
 from test_v05_ui_process import free_port, ping_answered
 from v03_helpers import D
-from wave2_helpers import wait_for
+from wave2_helpers import told, wait_for
 
 TESTS = str(Path(__file__).resolve().parent)
 
@@ -210,6 +210,7 @@ def test_while_the_old_runner_holds_the_port_resume_fails_with_that_reason_and_a
     status = pm.resume(D)
     assert status.startswith("failed(") and "Address already in use" in status, status
     assert str(port) in status
+    told(pm)
     assert pm.record(D)["state"] == "enabled" and host.statuses[-1] == (D, status)
     assert host.assigned == [port], "the library chose no other port"
     assert pm.instantiations == 1

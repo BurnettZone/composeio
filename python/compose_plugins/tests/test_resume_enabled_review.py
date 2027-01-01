@@ -12,7 +12,7 @@ import compose_plugins.runner as runner
 from test_resume_enabled import (D, Host, do_install, enabled_host, files, plugin_source, stack,
                                  untouched)
 from test_v05_ui_process import free_port, ping_answered
-from wave2_helpers import pongs
+from wave2_helpers import pongs, told
 
 from compose_plugins.lifecycle import TransitionRefused
 
@@ -30,6 +30,7 @@ def test_a_plugin_that_exits_at_import_is_a_failed_start(tmp_path, level):
     before = files(host.state_root)
     status = pm.resume(D)                                  # does not raise
     assert status.startswith("failed(") and "needs a newer thing" in status, status
+    told(pm)
     assert pm.status(D) == status and host.statuses[-1] == (D, status)
     assert pm.state(D) == "enabled" and pm.running(D) is None
     untouched(host, before)
@@ -43,6 +44,7 @@ def test_a_plugin_that_exits_in_start_is_a_failed_start_and_resume_works_once_it
     before = files(host.state_root)
     status = pm.resume(D)                                  # does not raise
     assert status.startswith("failed(") and pm.status(D) == status, status
+    told(pm)
     assert host.statuses[-1] == (D, status) and pm.state(D) == "enabled"
     assert pm.running(D) is None or level == "subprocess"
     untouched(host, before)
@@ -181,6 +183,7 @@ def test_a_degraded_plugin_is_started_already_and_resume_does_not_restart_it(tmp
     do_install(pm, plugin_source(tmp_path, "src", ui=False))
     pm.configure(D, {"greeting": ""}, operator="op")        # health_reason: "empty greeting"
     assert pm.enable(D, operator="op") == "degraded(empty greeting)"
+    told(pm)
     run, statuses = pm.running(D), list(host.statuses)
     assert pm.resume(D) == "degraded(empty greeting)"
     assert pm.running(D) is run and pm.instantiations == 1 and host.statuses == statuses

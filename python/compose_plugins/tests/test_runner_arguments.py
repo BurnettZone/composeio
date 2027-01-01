@@ -16,7 +16,10 @@ NEEDED = ("domain", "entry", "sys_path", "config", "bus", "publishes", "subscrib
 DEFAULTS = {"start_timeout": 15.0, "socketpair": R.make_socketpair, "ui_port_arg": None,
             "ui_port": None, "notice_publishes": (), "notice_subscribes": (),
             "queue_limit": 1000, "queue_bytes": 64 * 1024 * 1024, "write_timeout_s": 300.0,
-            "audiences_limit": 64, "steady": time.monotonic}
+            "audiences_limit": 64, "steady": time.monotonic,
+            # (0.7) request and reply: where a line under verbs/ or replies/ goes, and the reply
+            # namespace told in configure; None for a plug-in without ``verbs``
+            "requests": None, "reply_to": None}
 TOKEN, PASSWORD = "tok-5a1d", "pw-77e0"
 
 

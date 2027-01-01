@@ -246,12 +246,12 @@ def test_SCEN_PLIST_AVAILABLE_NOTHING_WRITTEN(tmp_path):
 
 def test_SCEN_PLIST_RUNNABLE_ALL_REASONS():
     env = HostEnvironment((3, 10), "linux")
-    bad = entry("a" * 64, contract="0.7", requires_python=">=3.12", hosts=["gnomon"],
+    bad = entry("a" * 64, contract="0.8", requires_python=">=3.12", hosts=["gnomon"],
                 platforms=["windows"])
     (av,) = plugin_list.mark_items(ParsedList(source(), (bad,)), env, "composeio", lambda d: None)
     assert av.status == "blocked"
     assert [r.code for r in av.reasons] == ["contract", "python", "platform", "host"]
-    pairs = [("0.7", "0.6"), ("3.12", "3.10"), ("windows", "linux"), ("gnomon", "composeio")]
+    pairs = [("0.8", "0.7"), ("3.12", "3.10"), ("windows", "linux"), ("gnomon", "composeio")]
     for r, (a, b) in zip(av.reasons, pairs):
         assert a in r.text and b in r.text, r
     assert av.reasons[3].text == "written for gnomon; this host is composeio"

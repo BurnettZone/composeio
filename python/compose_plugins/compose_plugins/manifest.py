@@ -47,6 +47,7 @@ from composebus.bus import validate_pattern
 from composebus.transport import MessageType
 
 from .errors import ContractVersionRefused, HostNameRefused, ManifestRefused, Refusal
+from .requests import VERB
 from .package import eula_path_problem, read_eula
 from .version import HOST_CONTRACT, check_contract, parse_contract
 
@@ -58,7 +59,7 @@ REQUIRED_FIELDS = ("contract", "domain", "name", "version", "description",
 OPTIONAL_FIELDS = ("issue_tracker", "codeowners", "isolation_floor", "bus",
                    "standard_questions", "permissions", "license", "eula",
                    "capabilities", "warnings", "may_not_embed", "ui", "notices",
-                   "tab")
+                   "tab", "verbs")
 #: [CXC-PC-V02-VERSION-0-2] rule (3): fields defined from contract 0.2. A
 #: manifest is read by the contract it STATES, so one that states an earlier
 #: contract and carries any of these is refused naming the key.
@@ -75,6 +76,12 @@ FIELDS_FROM_0_5 = ("ui",)
 #: the fields defined from contract 0.6, read by the contract the manifest STATES, like
 #: the fields above: the notices a plug-in sends and reads, and its tab in the host
 FIELDS_FROM_0_6 = ("notices", "tab")
+#: (0.7) the one field defined from contract 0.7, read by the contract the manifest STATES: the
+#: verbs of request and reply that the plug-in answers, asks and watches ([SPEC:REQREP-REQUEST-REPLY],
+#: CFG-REQREP-VERB-MANIFEST)
+FIELDS_FROM_0_7 = ("verbs",)
+VERBS_KEYS = ("answers", "asks", "watches")
+VERBS_MAX = 16
 #: the one key inside ``ui`` defined from contract 0.6: why the page shall be reachable
 #: from the home network
 UI_HOME_KEY = "home_network"
@@ -284,6 +291,8 @@ PATTERNS = {
     # not blank, no control character other than line feed
     "warning_text": rf"^[^{_CC_NO_LF}]*[^{_BLANK}{_CC_NO_LF}][^{_CC_NO_LF}]*{_END}",
     "notice_kind": rf"^{_KIND}{_END}",
+    # (0.7) a verb of request and reply: requests.VERB, one word or two joined by one dot
+    "verb": rf"^{VERB}{_END}",
     # notice/*, notice/*/<kind>, notice/<audience>/* or notice/<audience>/<kind>
     "notice_entry": (rf"^notice/(?:\*|\*/{_KIND}|{_AUDIENCE}/\*|{_AUDIENCE}/{_KIND}){_END}"),
     "standard_questions": (r"^(?![/\\])(?![A-Za-z]:)"
@@ -587,6 +596,11 @@ class Manifest:
         """(0.6) The entries of the notices the plug-in may read; [] when none."""
         return list(self.data.get("notices", {}).get("subscribes", []))
 
+    def verbs(self, key: str) -> "list[str]":
+        """(0.7) The verbs of ``verbs.<key>`` (``answers``, ``asks`` or ``watches``); [] when
+        none."""
+        return list((self.data.get("verbs") or {}).get(key, []))
+
     @property
     def page_grants(self) -> "list[tuple[str, str, str]]":
         """(0.6) What the page asks for, as (label, consent line, grant)."""
@@ -662,6 +676,8 @@ def validate_manifest(manifest: Any, *, host: str,
     from_0_5 = _refuse_keys_of_a_later_contract(manifest, stated, 5, FIELDS_FROM_0_5, refuse)
     # (0.6) the same reading for the 0.6 key
     from_0_6 = _refuse_keys_of_a_later_contract(manifest, stated, 6, FIELDS_FROM_0_6, refuse)
+    # (0.7) the same reading for the 0.7 key
+    from_0_7 = _refuse_keys_of_a_later_contract(manifest, stated, 7, FIELDS_FROM_0_7, refuse)
 
     # 2. Unknown / reserved top-level keys, and 3. missing required fields.
     _check_key_set(manifest, refuse)
@@ -677,6 +693,8 @@ def validate_manifest(manifest: Any, *, host: str,
     _check_may_not_embed(manifest, from_0_4, refuse)
     ui_valid = _check_ui(manifest, from_0_5, out, refuse)
     _check_fields_from_0_6(manifest, from_0_6, refuse)
+    if "verbs" in manifest and from_0_7:
+        _validate_verbs(manifest["verbs"], refuse)
     _check_hosts(manifest, host, section_validator, ui_valid, refuse)
 
     if out:
@@ -995,6 +1013,39 @@ def _check_fields_from_0_6(manifest: dict, defined: bool, refuse) -> None:
     elif not matches("permission_purpose", why) or len(why) > HOME_REASON_MAX:
         refuse(f"ui.{UI_HOME_KEY}", f"{why!r} must be the reason that the consent shows: one "
                                     f"line of 1 to {HOME_REASON_MAX} characters, not blank")
+
+
+def _validate_verbs(verbs: Any, refuse) -> None:
+    """(0.7) ``verbs``: the verbs answered, asked and watched, each list optional, at most 16
+    entries, none twice. Anything else is refused naming only the wrong entry."""
+    if not isinstance(verbs, dict):
+        refuse("verbs", f"{verbs!r} must be an object {{answers, asks, watches}}")
+        return
+    for key, entries in verbs.items():
+        if key not in VERBS_KEYS:
+            refuse(f"verbs.{key}", f"unknown key {key!r} in verbs (the keys are "
+                                   f"{', '.join(VERBS_KEYS)})")
+        elif not isinstance(entries, list):
+            refuse(f"verbs.{key}", f"{entries!r} must be a list of verbs (may be [])")
+        else:
+            for i, entry in enumerate(entries[:VERBS_MAX + 1]):
+                problem = _verb_problem(entries, i)
+                if problem is not None:
+                    refuse(f"verbs.{key}[{i}]", problem)
+
+
+def _verb_problem(entries: list, i: int) -> "str | None":
+    """Why entry ``i`` of a ``verbs`` list is refused, with the right form; None when it is
+    right. A double or a 17th entry is only named."""
+    entry = entries[i]
+    if i >= VERBS_MAX:
+        return f"is one too many: at most {VERBS_MAX} entries are allowed"
+    if not matches("verb", entry):
+        near = re.sub(r"[^a-z0-9_.-]+", "_", entry.lower()).strip("_") \
+            if isinstance(entry, str) else ""
+        right = near if matches("verb", near) else "decision_file"
+        return f'{entry!r} is not a verb; write "{right}"'
+    return "stands in the list twice" if entry in entries[:i] else None
 
 
 def _validate_tab(tab: Any, manifest: dict, refuse) -> None:
@@ -1534,7 +1585,8 @@ def config_advisories(config_schema: Any) -> "tuple[Advisory, ...]":
 #: byte-identical to compose-plugins 0.1.0's.
 SCHEMA_RESOURCES = {"0.1": "manifest-0.1.schema.json", "0.2": "manifest-0.2.schema.json",
                     "0.3": "manifest-0.3.schema.json", "0.4": "manifest-0.4.schema.json",
-                    "0.5": "manifest-0.5.schema.json", "0.6": "manifest-0.6.schema.json"}
+                    "0.5": "manifest-0.5.schema.json", "0.6": "manifest-0.6.schema.json",
+                    "0.7": "manifest-0.7.schema.json"}
 #: the schema of the contract this library implements
 SCHEMA_RESOURCE = SCHEMA_RESOURCES[HOST_CONTRACT]
 #: the fields each shipped schema carries beyond contract 0.1's
@@ -1544,7 +1596,9 @@ _SCHEMA_FIELDS_FROM = {"0.1": (), "0.2": FIELDS_FROM_0_2,
                        "0.5": FIELDS_FROM_0_2 + FIELDS_FROM_0_3 + FIELDS_FROM_0_4
                        + FIELDS_FROM_0_5,
                        "0.6": FIELDS_FROM_0_2 + FIELDS_FROM_0_3 + FIELDS_FROM_0_4
-                       + FIELDS_FROM_0_5 + FIELDS_FROM_0_6}
+                       + FIELDS_FROM_0_5 + FIELDS_FROM_0_6,
+                       "0.7": FIELDS_FROM_0_2 + FIELDS_FROM_0_3 + FIELDS_FROM_0_4
+                       + FIELDS_FROM_0_5 + FIELDS_FROM_0_6 + FIELDS_FROM_0_7}
 
 #: the rules a JSON Schema cannot express; the validator alone enforces them
 SCHEMA_INEXPRESSIBLE = (
@@ -1598,14 +1652,19 @@ SCHEMA_INEXPRESSIBLE = (
     "notices is defined from contract 0.6: a manifest that states an earlier "
     "contract and carries it is refused naming the key (a cross-field rule); so are "
     "tab and ui.home_network; and tab.badge is a kind from notices.publishes",
+    # ---- (0.7) the rule below is in the 0.7 schema only ----
+    "verbs is defined from contract 0.7: a manifest that states an earlier contract and "
+    "carries it is refused naming the key (a cross-field rule); and each verb of "
+    "verbs.answers has one owner on a host (needs the host)",
 )
 
 
 #: how many SCHEMA_INEXPRESSIBLE entries each contract's schema lists
-_INEXPRESSIBLE_COUNT = {"0.1": 8, "0.2": 11, "0.3": len(SCHEMA_INEXPRESSIBLE) - 3,
-                        "0.4": len(SCHEMA_INEXPRESSIBLE) - 2,
-                        "0.5": len(SCHEMA_INEXPRESSIBLE) - 1,
-                        "0.6": len(SCHEMA_INEXPRESSIBLE)}
+_INEXPRESSIBLE_COUNT = {"0.1": 8, "0.2": 11, "0.3": len(SCHEMA_INEXPRESSIBLE) - 4,
+                        "0.4": len(SCHEMA_INEXPRESSIBLE) - 3,
+                        "0.5": len(SCHEMA_INEXPRESSIBLE) - 2,
+                        "0.6": len(SCHEMA_INEXPRESSIBLE) - 1,
+                        "0.7": len(SCHEMA_INEXPRESSIBLE)}
 
 
 def build_schema(contract: str = HOST_CONTRACT) -> dict:
@@ -1703,6 +1762,10 @@ def build_schema(contract: str = HOST_CONTRACT) -> dict:
                                       "text": pat("warning_text",
                                                   maxLength=WARNING_TEXT_MAX)}}},
            "may_not_embed": {"type": "boolean"},
+           "verbs": {"type": "object", "additionalProperties": False,
+                     "properties": {key: {"type": "array", "maxItems": VERBS_MAX,
+                                          "uniqueItems": True, "items": pat("verb")}
+                                    for key in VERBS_KEYS}},
            "notices": {"type": "object", "additionalProperties": False,
                        "properties": {
                            key: {"type": "array", "maxItems": NOTICES_MAX,
@@ -1781,7 +1844,8 @@ def schema_for(manifest: Any) -> dict:
 __all__ = [
     "BUS_TYPES_ALLOWED", "BUS_TYPES_RESERVED", "CORE_FIELDS", "GENERATED_FIELDS",
     "HA_OTHER_NAMES_RESERVED", "HA_RESERVED_KEYS", "HOST_PROVIDED_PACKAGES",
-    "FIELDS_FROM_0_2", "FIELDS_FROM_0_3", "FIELDS_FROM_0_4", "FIELDS_FROM_0_5", "FIELDS_FROM_0_6", "UI_KEYS", "ui_port_arg_tokens", "Advisory", "config_advisories", "warning_problem",
+    "FIELDS_FROM_0_2", "FIELDS_FROM_0_3", "FIELDS_FROM_0_4", "FIELDS_FROM_0_5", "FIELDS_FROM_0_6",
+    "FIELDS_FROM_0_7", "VERBS_KEYS", "VERBS_MAX", "UI_KEYS", "ui_port_arg_tokens", "Advisory", "config_advisories", "warning_problem",
     "name_tokens", "GRANT_NAME_TOKENS", "GRANT_FORMATS", "CAPABILITY_AGENT_MESSAGING",
     "CAPABILITIES_MAX", "WARNINGS_MAX", "WARNING_KEYS", "LICENSE_MAX_CHARS", "LICENSE_RESERVED_WORDS", "license_problem",
     "Manifest", "NO_PACKAGE", "OPTIONAL_FIELDS", "OTHER_RESERVED_KEYS",

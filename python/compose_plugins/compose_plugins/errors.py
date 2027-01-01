@@ -219,3 +219,25 @@ class WarningAckRefused(PluginContractRefusal):
         #: every acknowledgement key at fault (all the unticked warnings, not only the first)
         self.keys = tuple(keys) if keys is not None else ((key,) if key else ())
         super().__init__(message)
+
+
+class DispatchThreadWaitRefused(PluginContractRefusal):
+    """(0.7) A wait made on a request host's dispatch thread for an outcome that only that same
+    thread can give: ``result()`` or ``exception()`` of a request's future that is not yet done,
+    or an ``Asker.ask`` through a link of that host (from a ``may_ask`` hook, a done-callback, a
+    subscriber, or plug-in or host code the thread runs, such as a plug-in's ``stop()`` inside a
+    ``disable`` that a hook called). The thread would wait for itself and never move again, so the
+    wait is refused at once: nothing was waited for, and an ask sent nothing. A request whose
+    future was refused goes on and its future resolves once as ever (``add_done_callback`` sees
+    it). ``host`` names the request host; ``what`` the wait. It is a sibling of
+    ``DispatchThreadRefused`` (a lifecycle call on that thread while another thread holds the
+    plug-in's lock), not that class: no lock and no other thread is involved, and it is raised by
+    the request host, which needs no plug-in manager."""
+
+    def __init__(self, host: str, what: str):
+        self.host, self.what = host, what
+        super().__init__(
+            f"{what} REFUSED: this wait is on the dispatch thread of request host {host!r}, and "
+            "only that thread can give the outcome it waits for, so it would never end; nothing "
+            "was waited for; wait from another thread, or, instead of waiting, give a request's future "
+            "a done-callback")

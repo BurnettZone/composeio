@@ -19,7 +19,7 @@ import pytest
 from compose_plugins.lifecycle import ConsentDenied, ConsentPrompt, PluginManager
 
 from v02_helpers import consent_lines, cp, snapshot
-from wave2_helpers import fixture_copy, install, make, wait_for
+from wave2_helpers import fixture_copy, install, make, told, wait_for
 
 D = "hello_world"
 EIGHT = {"domain", "version", "manifest_sha256", "granted", "decided_by", "decided_at",
@@ -113,6 +113,7 @@ def test_CXC_PC_V02_T_RD_INSTALLED_DOMAIN_UNCHANGED(tmp_path, enabled):
     real_ps, real_pe = bus.publish_state, bus.publish_event
     bus.publish_state = lambda *a, **k: (published.append(a), real_ps(*a, **k))[1]
     bus.publish_event = lambda *a, **k: (published.append(a), real_pe(*a, **k))[1]
+    told(pm)
     statuses = list(host.statuses)
     pm.record_decline(q, decided_by="op")
     assert pm.record(D) == rec
