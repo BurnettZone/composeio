@@ -100,7 +100,8 @@ static void room_after_escaping() {
             const int n = bus_mqtt_state_text(payload, sizeof payload, ns, v.c_str(), kSrc, 1);
             CHECK(n == fixed + (int)(count * each));                 /* the size after escaping */
             CHECK(bus_fits(n, sizeof payload) == (count == fits));
-            if (count == fits) CHECK(payload[n - 1] == '}' && read_back(std::string(payload + strlen("{\"ns\":\"") + strlen(ns) + strlen("\",\"type\":\"state\",\"val\":\""), count * each)) == v);
+            const std::string head = std::string("{\"ns\":\"") + ns + "\",\"type\":\"state\",\"src\":\"" + kSrc + "\",\"scope\":\"global\",\"seq\":1,\"val\":\"";
+            if (count == fits) CHECK(payload[n - 1] == '}' && read_back(std::string(payload + head.size(), count * each)) == v);
         }
     }
     /* the same text a valid reader takes back: the escaped form of every byte value that is a control character */
@@ -120,7 +121,7 @@ static void numbers_and_topics() {
     CHECK(bus_mqtt_state_number(payload, sizeof payload, "n", INFINITY, "s", 1) == kBusJsonNotFinite);
     CHECK(bus_mqtt_state_number(payload, sizeof payload, "n", -INFINITY, "s", 1) == kBusJsonNotFinite);
     CHECK(!bus_fits(kBusJsonNotFinite, 256));
-    CHECK(bus_mqtt_state_number(payload, sizeof payload, "n", -0.5, "s", 1) > 0 && strstr(payload, "\"val\":-0.5,"));
+    CHECK(bus_mqtt_state_number(payload, sizeof payload, "n", -0.5, "s", 1) > 0 && strstr(payload, "\"val\":-0.5}"));
     CHECK(bus_mqtt_state_number(payload, sizeof payload, "n\"q", 3, "s", 1) > 0 && strstr(payload, "{\"ns\":\"n\\\"q\",") == payload);
     char topic[128];
     CHECK(bus_mqtt_topic(topic, sizeof topic, "composeio", "a/+/b") == kBusTopicWildcard && topic[0] == 0);
@@ -160,6 +161,37 @@ static void reader_escapes() {
     }
     /* \u0000 in particular: a C string cannot hold it, so it is refused, and never ends the text early */
     { BusJsonRead why; read_back("ab\\u0000cd", &why); CHECK(why == BusJsonRead::BadEscape); }
+    /* bus_json_read_counted: the same reader, \u0000 is the byte 0 and the length is given; every other answer is the old reader's */
+    {
+        char buf[16];
+        size_t n = 99;
+        CHECK(bus_json_read_counted("\"ab\\u0000cd\"", buf, sizeof buf, &n) == BusJsonRead::Ok && n == 5 && !memcmp(buf, "ab\0cd", 6));
+        CHECK(bus_json_read_counted("\"\\u0000\"", buf, sizeof buf, &n) == BusJsonRead::Ok && n == 1 && buf[0] == 0 && buf[1] == 0);
+        CHECK(bus_json_read_counted("\"a\\u0000\"", buf, sizeof buf, &n) == BusJsonRead::Ok && n == 2);       /* "a" and "a\0" differ by length */
+        CHECK(bus_json_read_counted("\"\"", buf, sizeof buf, &n) == BusJsonRead::Ok && n == 0);
+        CHECK(bus_json_read_counted("\"\\u00e9\"", buf, sizeof buf, &n) == BusJsonRead::Ok && n == 2);
+        char three[3];
+        CHECK(bus_json_read_counted("\"a\\u0000\"", three, sizeof three, &n) == BusJsonRead::Ok && n == 2);    /* the room counts the NUL byte */
+        CHECK(bus_json_read_counted("\"a\\u0000b\"", three, sizeof three, &n) == BusJsonRead::TooLong && n == 0 && three[0] == 0);
+        CHECK(bus_json_read_counted("12", buf, sizeof buf, &n) == BusJsonRead::NotString && n == 0);
+        /* a text the old reader refuses for another reason is refused the same way, the buffer empty and the length 0 */
+        const char* refused[] = {"\"\\ud83d\"", "\"\\ude00\"", "\"\\u00zz\"", "\"\\x41\"", "\"abc", "\"abc\\", "\"\\u00\\u0000\"", "\"\\ud83d\\u0000\""};
+        for (const char* r : refused) {
+            char a[16], b[16];
+            size_t m = 99;
+            memset(a, 'x', sizeof a); memset(b, 'x', sizeof b);
+            const BusJsonRead old_answer = bus_json_read(r, a, sizeof a);
+            const BusJsonRead new_answer = bus_json_read_counted(r, b, sizeof b, &m);
+            CHECK(old_answer == new_answer && new_answer != BusJsonRead::Ok && m == 0 && b[0] == 0 && a[0] == 0);
+        }
+        /* for a text with no \u0000 both readers give the same answer, bytes and length */
+        const char* same[] = {"\"abc\"", "\"a\\u0042c\"", "\"\\u20ac\"", "\"\\ud83d\\ude00\"", "\"\\n\\t\\\\\\\"\\/\"", "\"\""};
+        for (const char* s : same) {
+            char a[16], b[16];
+            size_t m = 99;
+            CHECK(bus_json_read(s, a, sizeof a) == BusJsonRead::Ok && bus_json_read_counted(s, b, sizeof b, &m) == BusJsonRead::Ok && m == strlen(a) && !strcmp(a, b));
+        }
+    }
     /* a backslash that ends the input: the literal does not end */
     { char buf[16]; CHECK(bus_json_read("\"abc\\", buf, sizeof buf) == BusJsonRead::Unterminated); }
     /* the room is counted in bytes of the result: \u20ac is three */
@@ -195,7 +227,7 @@ int main() {
         std::string v(len, 'v');
         const int n = bus_mqtt_state_text(payload, sizeof payload, ns, v.c_str(), kSrc, 7);
         CHECK(bus_fits(n, sizeof payload) && (size_t)n == strlen(payload));
-        CHECK(payload[n - 1] == '}' && strstr(payload, ("\"val\":\"" + v + "\",").c_str()) && strstr(payload, "\"seq\":7}"));
+        CHECK(payload[n - 1] == '}' && strstr(payload, ("\"val\":\"" + v + "\"}").c_str()) && strstr(payload, "\"seq\":7,"));
     }
     /* one byte over the room: not a whole message (what snprintf wrote is cut, its end is gone) */
     for (size_t len : {room + 1, room + 2, (size_t)400}) {
@@ -210,9 +242,9 @@ int main() {
     {
         char payload[256];
         int n = bus_mqtt_state_number(payload, sizeof payload, ns, 87.3, kSrc, 9);
-        CHECK(bus_fits(n, sizeof payload) && strstr(payload, "\"val\":87.3,"));
+        CHECK(bus_fits(n, sizeof payload) && strstr(payload, "\"val\":87.3}"));
         n = bus_mqtt_state_number(payload, sizeof payload, ns, 4294967295.0, kSrc, 9);
-        CHECK(bus_fits(n, sizeof payload) && strstr(payload, "\"val\":4294967295,"));      /* every 32-bit integer stays exact */
+        CHECK(bus_fits(n, sizeof payload) && strstr(payload, "\"val\":4294967295}"));      /* every 32-bit integer stays exact */
         std::string longns(300, 'n');
         n = bus_mqtt_state_number(payload, sizeof payload, longns.c_str(), 1, kSrc, 9);
         CHECK(!bus_fits(n, sizeof payload));

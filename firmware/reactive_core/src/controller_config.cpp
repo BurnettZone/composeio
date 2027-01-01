@@ -45,6 +45,48 @@ static const char* engine_for_ns(const YamlNode* root, const char* ns) {
     return nullptr;
 }
 
+/* A stored-speed key of the `relay_actuator:` block: absent = keep `out` (the
+ * default, open); `open` or `apply` exactly (lower case) = that; anything else,
+ * a key with no value or a list included, = false (the config is refused). */
+static bool parse_stored_speed(const YamlNode* block, const char* key,
+                               StoredSpeed& out) {
+    const YamlNode* n = block->get(key);
+    if (!n) return true;
+    if (n->type != YamlNode::Type::Scalar || !n->scalar) return false;
+    if (strcmp(n->scalar, "open") == 0) { out = StoredSpeed::Open; return true; }
+    if (strcmp(n->scalar, "apply") == 0) { out = StoredSpeed::Apply; return true; }
+    return false;
+}
+
+/* A whole-number key of the `relay_actuator:` block: absent = keep `out` (the
+ * default); otherwise an unquoted plain decimal number, digits only (no sign, no
+ * point, no exponent, no underscore, no leading zero, no hex), 0..hi.  Anything
+ * else (a fraction, `nan`, `5m`, `off`, an empty value, a list, a number out of
+ * range) = false: the config is refused, never read as 0 or as the default.  A
+ * quoted number is refused by relay_numbers_quoted below (the parser does not tell
+ * a quoted scalar from a plain one).  The Python parser (relay_actuator.py) gives
+ * the same verdict for the forms the host tests list (test_config_numbers_are_strict
+ * and python/tests/render/test_relay_actuator.py), not for every possible input:
+ * the known differences are named at relay_numbers_quoted below. */
+static bool parse_whole_number(const YamlNode* block, const char* key, int hi,
+                               int& out) {
+    const YamlNode* n = block->get(key);
+    if (!n) return true;
+    if (n->type != YamlNode::Type::Scalar || !n->scalar) return false;
+    const char* s = n->scalar;
+    const size_t len = strlen(s);
+    if (len == 0 || len > 9) return false;
+    if (len > 1 && s[0] == '0') return false;
+    long v = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+        v = v * 10 + (s[i] - '0');
+    }
+    if (v > hi) return false;
+    out = (int)v;
+    return true;
+}
+
 ControllerConfig controller_config_from_yaml(const YamlNode* root) {
     ControllerConfig cfg;
     if (!root) {
@@ -150,9 +192,27 @@ ControllerConfig controller_config_from_yaml(const YamlNode* root) {
         }
         r.ns = rns;
         r.active_high  = ra->get_bool("active_high", true);
-        r.dead_time_ms = ra->get_int("dead_time_ms", 80);
         const char* dv = ra->get_str("default", nullptr);
         r.default_value = (dv && *dv) ? dv : "off";
+        if (!parse_stored_speed(ra, "stored_speed_at_start",
+                                r.stored_speed_at_start) ||
+            !parse_stored_speed(ra, "stored_speed_at_return",
+                                r.stored_speed_at_return)) {
+            cfg.error = "relay_actuator: stored_speed_at_start and "
+                        "stored_speed_at_return must each be `open` or `apply`";
+            return cfg;
+        }
+        /* The three numbers are each a whole decimal number in range or the
+         * config is refused (the board then drives no relay from this file),
+         * never read as "off", as 0, or as the default. */
+        if (!parse_whole_number(ra, "link_loss_off_s", 86400, r.link_loss_off_s) ||
+            !parse_whole_number(ra, "retained_settle_ms", 60000, r.retained_settle_ms) ||
+            !parse_whole_number(ra, "dead_time_ms", 60000, r.dead_time_ms)) {
+            cfg.error = "relay_actuator: link_loss_off_s must be a whole number "
+                        "0..86400, retained_settle_ms and dead_time_ms a whole "
+                        "number 0..60000";
+            return cfg;
+        }
 
         /* ALL owned relay pins (break de-energizes every one). */
         const YamlNode* pins = ra->get("pins");
@@ -204,6 +264,56 @@ ControllerConfig controller_config_from_yaml(const YamlNode* root) {
     return cfg;
 }
 
+/* True when one of the three numeric keys of the `relay_actuator:` block is
+ * written with a quote (`link_loss_off_s: "300"`, also inside a flow block).
+ * yaml_min keeps no mark of a quote, and a quoted number is refused like any
+ * other thing that is not a plain whole decimal number, so the text is read: one
+ * line at a time, a comment (a `#` at the start or after a blank, outside
+ * quotes) cut off, then each key as a whole word followed by `:` and a quote.
+ * The whole text is read, not only the relay block, and that is why this and the
+ * Python parser differ.  Known differences, not tested as equal: a quoted key
+ * (`"link_loss_off_s": "0"`, in a block or a flow map) and a quoted value on the
+ * next line of a flow map are not seen here, so the board reads the number (0 = the
+ * rule off) and Python refuses; one of the three keys with a quoted value outside the
+ * relay block, or in a comment after an apostrophe, is refused here (the board
+ * drives nothing) and Python accepts it. */
+static bool relay_numbers_quoted(const char* text, size_t len) {
+    static const char* const kKeys[3] = {"link_loss_off_s", "retained_settle_ms",
+                                         "dead_time_ms"};
+    size_t i = 0;
+    while (i < len) {
+        size_t j = i;
+        while (j < len && text[j] != '\n') j++;
+        /* the line is text[i..e): cut at a comment outside quotes */
+        size_t e = i;
+        char quote = 0;
+        for (; e < j; e++) {
+            const char c = text[e];
+            if (quote) { if (c == quote) quote = 0; continue; }
+            if (c == '"' || c == '\'') { quote = c; continue; }
+            if (c == '#' && (e == i || text[e - 1] == ' ' || text[e - 1] == '\t')) break;
+        }
+        for (const char* key : kKeys) {
+            const size_t kl = strlen(key);
+            for (size_t p = i; p + kl <= e; p++) {
+                if (memcmp(text + p, key, kl) != 0) continue;
+                if (p > i) {
+                    const char b = text[p - 1];
+                    if (b != ' ' && b != '\t' && b != '{' && b != ',') continue;
+                }
+                size_t q = p + kl;
+                while (q < e && (text[q] == ' ' || text[q] == '\t')) q++;
+                if (q >= e || text[q] != ':') continue;
+                q++;
+                while (q < e && (text[q] == ' ' || text[q] == '\t')) q++;
+                if (q < e && (text[q] == '"' || text[q] == '\'')) return true;
+            }
+        }
+        i = j + 1;
+    }
+    return false;
+}
+
 ControllerConfig controller_config_parse(const char* text, size_t len) {
     YamlDoc doc;
     const YamlNode* root = doc.parse(text, len);
@@ -215,5 +325,12 @@ ControllerConfig controller_config_parse(const char* text, size_t len) {
     }
     /* from_yaml COPIES every string into std::string, so the config is safe
      * after this transient YamlDoc arena is destroyed on return. */
-    return controller_config_from_yaml(root);
+    ControllerConfig cfg = controller_config_from_yaml(root);
+    if (cfg.ok() && cfg.relay.present && relay_numbers_quoted(text, len)) {
+        ControllerConfig bad;
+        bad.error = "relay_actuator: link_loss_off_s, retained_settle_ms and "
+                    "dead_time_ms must be plain whole numbers, not quoted";
+        return bad;
+    }
+    return cfg;
 }

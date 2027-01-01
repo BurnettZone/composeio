@@ -1,0 +1,1166 @@
+---
+lts: "1.1"
+title: "The rule grammar and class library: configured facts, rule kinds, schedules and the composebus.rules library"
+id: "SPEC:BUS-RULE-GRAMMAR"
+domain: plt.cio
+scope: "The grammar of a state profile and the class library that evaluates it: the profile document and its keys, durations, facts, every rule kind (cases, roll-up, chain, state machine with the latch and the escalation ladder as special cases, count_within, timetable), predicates, three-valued inputs, on_unknown, explain, emits, cycles and unknown keys refused; and the library composebus.rules that the YAML loader and a Python app share (evaluate with an injected clock, saved and restored state, instancing, determinism, equivalence with YAML). Testable with no bus."
+audience: "The builders of composebus.rules and of the YAML profile loader; spec-test-writer (which turns each scenario into a test); the QA agent that gates the result; the maker-architect (Q-SPE-MAKER-ARCHITECT-HYBRID-INPUT, answered); the writers of the engine spec (114-state-profile-engine.lts) and the route table spec (115-route-table.lts), which cite this one."
+boundary: "IN: the profile document and its grammar (IF- nodes), the rule kinds, durations, three-valued inputs, on_unknown, explain, emits, the _why body, cycles and unknown keys refused, the library as it runs with no bus and no engine (evaluate, injected clock, saved state, instancing, determinism), the class library, the equivalence of YAML and library, worked examples 5 (the crisis ladder) and 6 (the house alarm) as library tests, the supersession and folding decisions, the open questions and the empty evidence slots. OUT, in the sibling specs: the engine host, status, liveness, fact expiry, rule_state, local overrides, and the remote site that moved whole to the site-boundary contract (not yet written), schedules' clock trust, the view widget and worked examples 1 to 4 (114-state-profile-engine.lts, SPEC:BUS-STATE-PROFILE-ENGINE); the route table (115-route-table.lts, SPEC:BUS-ROUTE-TABLE). OUT, not here at all: the device-level rule tier (the C++ leaf's subset of the grammar, CXC-CBK-EMBEDDED-STATE-MANAGER): one boundary line, not build-ready, a later round; source peers for sun and calendar; migrating the CAN and UART bridges to the route table; a mobile view; simulation over time (kinematics, AI choice, random rolls); the renderer's widget binding layer (CXC-BIND); the bus client contract (spec 109), cited for the freshness verdicts and the age of a retained value."
+not-this: "Not a statement that anything is tested: every evidence slot is EMPTY and no requirement is supported until its test passes. Not code: the library is written from this spec. Not a second evaluator: the YAML profile and the library are the same objects. Not a database of record. Not a home-automation product: a house is one profile, not the scope."
+depends-on: [84-composebus-kernel.lts, 96-composeio-spec-checklist.lts, 109-bus-client-contract.lts, 00-composeio-spec-annex-profile.lts]
+# Not in this repository: 00-composeio-spec-annex-profile.lts and 109-bus-client-contract.lts.
+confidentiality: public
+artifact-readiness: design-review
+status: draft
+created: 2026-12-30
+updated: 2026-12-31
+---
+# The rule grammar and class library: configured facts, rule kinds, schedules and the composebus.rules library [SPEC:BUS-RULE-GRAMMAR]
+
+> A ComposeBus owner writes facts as rules in a profile instead of a program, and the same rule classes serve a complex Python bus app as a library that needs no bus.
+
+**Version**: 0.3 draft, revision 2.19, 2026-12-31.
+**Status**: RATIFIED for build: the project owner SELECTED (the version-1 build approval). [PLACEMENT UNRATIFIED]: the number is chosen at entry to the repository and the home is not decided (CXC-VISION-PLACEMENT).
+
+**INCOMPLETE for the remote site until the site-boundary contract exists.** This file holds the grammar and the library, which are complete as written and are those of a home's own engine, declared home-only by its operator (114-state-profile-engine.lts, REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION). Two keys of the profile document, consent: and pause:, belong to the remote site: version 1 of the engine refuses a profile that carries either, with the reason boundary-not-built, and their grammar moved whole to the site-boundary contract (not yet written; owned with bus bridge v2); the engine spec (114-state-profile-engine.lts) says the same in its notice, and version 1 runs at a home site while the remote site waits for the contract; that sequencing is the project owner's selection, no longer [A]: the project owner SELECTED (the sequencing decision).
+
+- owner: composeux-architect
+- status: draft
+- alias: CXC-RULE-GRAMMAR
+- x-incomplete: yes, for the remote site, until the site-boundary contract is built: the keys consent: and pause: are refused by version 1 and move to the contract; see the notice under Status
+- x-moves-to-boundary-contract: the site-boundary contract (not yet written; owned with bus bridge v2): the grammar of the keys consent: and pause: and the names <fact>.windows.ok and <fact>.windows.concern.
+- spec-lifecycle-state: revision 2.19
+- x-key-alignment: (revision 2.14) the project owner SELECTED (the key-alignment decision). The names of the rename table are the architect's [A]; the two expression languages are not unified in version 1 (the grammar has no expr key) and each of the two documents, profile and boot file, keeps its own unknown-key rule. The key alignment also judges the further names that compose files also spell, by meaning [A]: schedule becomes timetable and transitions becomes moves here; direction, match.name and to become flow, match.namespace and rename_to in the route table; description, in, on, rate_limit, action, kind, scope, source and switch are kept. The key alignment first kept facts; it was then renamed to derive, because the boot YAML uses facts for a build-time provenance list (hookup.facts) that never reaches the bus [A: the name]. Old and new names, for a reader of an earlier revision: when -> if, value -> then (a case and a ladder stage), default -> otherwise, schedule -> timetable, from and to -> opens and closes or exit and enter, states -> phases, initial -> first_phase, transitions -> moves, map -> lookup, scale -> linear, count_within name -> namespace, facts -> derive.
+- x-estimate: [A] share of the revision-0 estimate (the narrative gave one estimate for the whole: engine extension and library 900 to 1,400 production lines, YAML loader 150 to 250, view widget 200 to 300, route table 250 to 400, tests about twice that; the split of the 900 to 1,400 between library and engine host is the editor's [A]): the library and its evaluators 600 to 900 and the YAML loader 150 to 250, so 750 to 1,150 production lines; tests about twice that.
+- x-placement: [PLACEMENT UNRATIFIED] this change places the spec at corpora/platform-specs/113-rule-grammar.lts beside spec 84 (the kernel); the number is the next one no other spec has taken (DEC-SPE-PLACEMENT, which covers the three files).
+- x-supersedes: (not superseded, and listed so: the built compound-binding rule "a missing input satisfies only !=" stays for the existing bindings, REQ-SPE-THREE-VALUED-INPUTS); CXC-CBK-EMBEDDED-STATE-MANAGER (its out-of-scope note: this set of specs IS that undispatched spec); DEC-COMPOSEIO-EXTENSIONS-ROADMAP-2026-08 (item 3, realized here); spec/02-composeio-config-schema.smd (its bindings section, with the stale keys clamp, threshold default, condition and authority); BLOCK-STATE-MANAGER (extended: YAML now carries cases, roll-ups, state machines and emits). (DEC-SPE-SUPERSESSION-AND-FOLDING)
+- x-superseded-by: none (this spec is not superseded)
+- x-kept-and-cited: CXC-IM-MODEL-STATE-MANAGER-CONFIG (the reason this exists); CXC-BIND (renderer only); DX-CONNECTOR-FORWARDS-NEVER-TRANSFORMS and DX-A-NEW-FACT-IS-STATE-NEVER-A-HANDLER (govern it); DX-BRIDGE-ONE-CONTRACT-ASYMMETRY-FIRST and DEC-COMPOSEBUS-BRIDGE-ONE-CONTRACT-EVERY-TRANSPORT-2026-11-30 (the near relatives of the route table, cited in 115-route-table.lts); spec 109 freshness verdicts and the age of a retained value (inputs to rules).
+- x-follow-up-work: not here, each a change of another spec or a build of its own: one implementation of rate_limit and debounce on an injected clock, the built transforms moved to it so that the two do not drift; both Python YAML loaders move to the YAML 1.2 core schema; unifying the boot expression language with the grammar's predicates is a roadmap item; the device-level rule tier (the C++ leaf) later; source peers for sun and calendar; migrating the CAN and UART bridges to the route table; a mobile view; the composebus version that carries composebus.rules and the matching pin bump in composeio and compose-plugins, named at the build (CXC-SCL-COMPOSEBUS-PIN-MATCHES-TREE) [A].
+- x-test-convention: a scenario's test is named `test_<scenario id, lower case, underscores>`; a requirement is supported only when its scenario's test passes.
+- x-applies-to-convention: a requirement and its scenario carry `x-applies-to: python`: the library and the YAML loader are Python; nothing here is built in cpp.
+- x-functional-summary: 17 requirements, each with one when/then scenario and one measure (22 scenarios in all, 2 of them worked examples); 3 goal nodes; 7 decision nodes; 1 components; 14 IF- nodes; 0 NS- nodes; 10 open-question nodes (all answered); 11 evidence slots, all EMPTY; 1 closed-loop entries. Cross-references between the three files are node ids in plain text.
+- x-owner-selected: key-alignment decision: 'The grammar yields: one key, one meaning across every ComposeIO YAML document; where a concept is the same the grammar takes the boot YAML's form, and where it differs the grammar renames its key, before the rule library is built'
+
+Profile: the ComposeIO spec annex (`00-composeio-spec-annex-profile.lts`, domain PLT.CIO; not in this repository), which extends the software-engineering profile. No domain extension: the grammar is YAML described by IF- and REQ- nodes, not new LTS kinds [A]. A statement marked [A] is the architect's. Words of the project owner are not quoted in this file: a requirement he asked for is stated in the architect's words, and a decision he took is named in words or by its node id. A selected option label stays (x-owner-selected, x-provenance) only where it carries no personal setting. The scenarios use the key `when` and `then`. Facts about code are those of composeio origin/main 2ca5514, as read on 2026-12-30 and not as run: StateManagerPlugin (plugins/state_manager.py) has simple, compound and event bindings, all outputs state; the YAML loader (composeio/config.py) accepts only simple bindings {source, target, transform}, so compound and event bindings exist only as Python calls today. Sibling specs cite this file by node id in plain text: the revision-1 draft is split into this file, 114-state-profile-engine.lts and 115-route-table.lts.
+
+## Goals
+
+## [GOAL-SPE-CONFIGURED-STATE-MODEL] A configured state model in place of a custom program
+
+- statement: G1 (the grammar's share): for simpler and more common scenarios no custom program is written: a configured state model knows whether a reported state is good or bad and optionally triggers events. This file holds how such a model is written (the grammar and the rule kinds); the sibling 114-state-profile-engine.lts holds GOAL-SPE-ENGINE-HOSTS-THE-MODEL, how it runs on a bus.
+- source: The project owner, 21:22Z, 2026-12-30
+- x-provenance: architect-synthesis — the restatement in `statement` of what the project owner asked is the architect's [A]
+
+## [GOAL-SPE-SHARED-BUILDING-BLOCKS] One set of building blocks, as configuration and as a class library
+
+- statement: G2 (hedged by the project owner, so a commitment only for the library, DEC-SPE-LIBRARY-COMMITMENT): one small set of building blocks is used the same way across apps, as configuration for the common cases and as a class library for a complex Python bus application.
+- source: The project owner, 21:41Z, 2026-12-30
+- x-provenance: architect-synthesis — the restatement in `statement` of what the project owner asked is the architect's [A]
+
+## [GOAL-SPE-CONFIG-OVER-CODE] Behaviour in configuration read by small code
+
+- statement: G3 (this file's share: the guard lesson as it applies to the evaluator code; the forwarder half of what he asked belongs to 115-route-table.lts, GOAL-SPE-CONFIGURED-ROUTE-TABLE): behaviour lives in configuration that small code reads; adding a rule never grows the code.
+- source: The project owner, 21:41Z, 2026-12-30
+- x-provenance: architect-synthesis — the restatement in `statement` of what the project owner asked is the architect's [A]
+
+## Decisions
+
+## [DEC-SPE-THREE-SPEC-SPLIT] The state-profile spec split in three
+
+- status: decided
+- decision: Decided by the project owner's selection (the three-spec split decision). The three files are this one (the rule grammar and class library), 114-state-profile-engine.lts (the engine host with its view widget) and 115-route-table.lts (the route table). The device-level rule tier is cut to one boundary line in this spec (not build-ready, a later round). Each file has its own root, its own goals (its share of G1 to G5), the revision-0 estimate with its share and a revision 2 line; they cite each other by node id in plain text.
+- rationale: the split follows the project owner's view, given at 21:46Z, that any one spec has a logical limit and a split check (a stable interface, a different set of users, its own test setup, its own module). It is a different subject with different users, not size [A].
+- invalidating_assumption: That the three parts share only the selector forms and the loader's whole-document validation; a requirement that needs all three to be tested at once invalidates the split.
+- x-provenance: owner-selection — the project owner SELECTED 'Three specs: the rule grammar and class library; the engine host with its view widget; the route table (the device-level rule tier later)' (the three-spec split decision); the label's author is composeux-architect, the author of the question [A]
+- x-owner-selected: three-spec split decision: 'Three specs: the rule grammar and class library; the engine host with its view widget; the route table (the device-level rule tier later)'
+
+## [DEC-SPE-ONE-GRAMMAR-TWO-WAYS-IN] One grammar, one evaluator, two ways in
+
+- status: proposed
+- decision: Proposed ([A]): a profile is YAML and the class library is Python, and they are the SAME objects: the YAML loader builds the library's objects, and there is no second evaluator anywhere. The engine is ONE host of the evaluator and a program that embeds composebus.rules is another (REQ-SPE-LIBRARY-STANDALONE-EVALUATE). A test runs each worked example that is a profile (examples 1 to 4 of the engine spec, and example 6 of this one) both ways on one recorded input trace and requires identical output, message by message.
+- rationale: Proposed ([A]): the grammar is the waist (DX-NARROW-WAIST); two evaluators would drift, which is the fork the guard lesson of the project owner 21:41Z warns about.
+- invalidating_assumption: That one set of evaluator classes can serve both the loader and a hand-written Python app without a second code path; an equivalence test that needs a different evaluator for the library invalidates the decision.
+- x-owner-selected-d1: The project owner SELECTED 'Behaviour is data on every tier that can hold it: a Python ComposeApp fetches its device file by device id from bus_storage and reloads it on change, the rule profile is its own document beside it, and Python code supplies only the vocabulary or an escape hatch for behaviour that truly needs code' (the behaviour-as-data decision): this class library is the vocabulary or escape hatch it names [A].
+- x-implemented-by: REQ-SPE-ONE-EVALUATOR (and, in 114-state-profile-engine.lts, REQ-SPE-WORKED-EXAMPLES-AS-PROFILES)
+- x-provenance: architect-synthesis — the architect's proposal [A]; it answers what the project owner asked at 21:41Z: a roadmap item of its own, the grammar grown from the existing bindings, and a small class library for consistency across apps
+
+## [DEC-SPE-LIBRARY-HOME] Home of the class library
+
+- status: proposed
+- decision: Proposed ([A]): the class library lives in composebus, where StateManagerPlugin and the transforms already live, as the module composebus.rules.
+- rationale: Proposed ([A]): the engine extends StateManagerPlugin and reuses the transforms; a second home would fork them.
+- invalidating_assumption: That composebus is the package a complex Python bus app imports anyway; if a later reading of the maker-architect's input (Q-SPE-MAKER-ARCHITECT-HYBRID-INPUT, answered) needs the library outside composebus, the home changes.
+- x-provenance: architect-synthesis — the architect's proposal [A]
+
+## [DEC-SPE-LIBRARY-COMMITMENT] The class library is a commitment
+
+- status: decided
+- decision: Decided by the project owner's selection (the library and forwarder-gate decision). The library composebus.rules is a commitment of this spec; the forwarder half of the label is the build gate of 115-route-table.lts (DEC-SPE-ROUTE-TABLE-BUILD-GATE).
+- rationale: The project owner hedged both ideas. The maker-architect's input (Q-SPE-MAKER-ARCHITECT-HYBRID-INPUT, answered) is the reason the library is built first (REQ-SPE-LIBRARY-STANDALONE-EVALUATE).
+- invalidating_assumption: That the ship program (the maker-architect's, named in the label) is a user of composebus.rules; if it is not, the commitment is re-asked.
+- x-implemented-by: REQ-SPE-LIBRARY-STANDALONE-EVALUATE, REQ-SPE-INJECTED-CLOCK, REQ-SPE-RULE-STATE-SAVE-RESTORE, REQ-SPE-RULE-INSTANCING-BY-KEY, REQ-SPE-EVALUATION-DETERMINISM
+- x-provenance: owner-selection — the project owner SELECTED 'The class library is a commitment (maker-architect's ship program needs it); the forwarder is built only after the bus bridge v2 design confirms it will use this table instead of its own' (the library and forwarder-gate decision); the label's author is composeux-architect, the author of the question [A]
+- x-owner-selected: library and forwarder-gate decision: 'The class library is a commitment (maker-architect's ship program needs it); the forwarder is built only after the bus bridge v2 design confirms it will use this table instead of its own'
+
+## [DEC-SPE-STATE-MACHINE-RULE-KIND] A state-machine rule kind, with the latch and the ladder as special cases
+
+- status: decided
+- decision: Decided by the project owner's selection (the state-machine rule-kind decision). The grammar has one more rule kind, the state machine (IF-SPE-RULE-STATE-MACHINE): named states, an initial state, transitions that fire when a condition holds or after a time in the state, the current state published as the fact, and the time it entered that state in the fact's _why. The latch (IF-SPE-RULE-LATCH) and the escalation ladder (IF-SPE-RULE-LADDER) are written in it; its evaluator replaces the latch and ladder evaluators. The YAML keys are phases, first_phase and moves [A], a list of {exit, enter, if or after} (IF-SPE-RULE-STATE-MACHINE). The sticky end is a terminal state with no way out.
+- rationale: The project owner asked for a type of bus state machine that could be dynamically configured (21:22Z); revision 1 built derived facts only, and the question was whether that was what he meant. His selection answers it: add the kind.
+- invalidating_assumption: That a state machine with a condition or a time in the state as its only transitions covers the latch and the ladder without a second evaluator; a special case that needs one invalidates the replacement.
+- x-implemented-by: REQ-SPE-STATE-MACHINE-RULE, REQ-SPE-LADDER-STAGES, IF-SPE-RULE-STATE-MACHINE
+- x-provenance: owner-selection — the project owner SELECTED 'Add a small state-machine rule kind (named states, transitions on a condition or after a time, the current state published as the fact), and make the latch and the escalation ladder special cases of it' (the state-machine rule-kind decision); the label's author is composeux-architect, the author of the question [A]
+- x-owner-selected: state-machine rule-kind decision: 'Add a small state-machine rule kind (named states, transitions on a condition or after a time, the current state published as the fact), and make the latch and the escalation ladder special cases of it'
+
+## [DEC-SPE-SUPERSESSION-AND-FOLDING] Supersession and folding of adjacent specs
+
+- status: proposed
+- decision: Proposed ([A]): the following are folded in and marked superseded where they held the grammar: the out-of-scope note of CXC-CBK-EMBEDDED-STATE-MANAGER (this spec IS that undispatched spec); item 3 of DEC-COMPOSEIO-EXTENSIONS-ROADMAP-2026-08 (realized here); the bindings section of spec/02-composeio-config-schema.smd (its stale keys clamp, threshold default, condition and authority) superseded by this grammar; BLOCK-STATE-MANAGER extended (YAML now carries cases, roll-ups and emits). Kept and cited: CXC-IM-MODEL-STATE-MANAGER-CONFIG, CXC-BIND (renderer only), DX-CONNECTOR-FORWARDS-NEVER-TRANSFORMS, DX-A-NEW-FACT-IS-STATE-NEVER-A-HANDLER, the bus bridge v2 (adopts the route table; owed there) and the freshness verdicts of spec 109. The limit: one grammar and its two ways in. The near relatives of the route table (DX-BRIDGE-ONE-CONTRACT-ASYMMETRY-FIRST, DEC-COMPOSEBUS-BRIDGE-ONE-CONTRACT-EVERY-TRANSPORT-2026-11-30, the bus bridge v2 Route, the CAN and UART bridges' own lists) are named and answered in 115-route-table.lts (DEC-SPE-ROUTE-TABLE-AFTER-GUARD-TABLE). The inverse functionality the project owner asked about is read as the command direction, one fact fanned out to many devices, as scenes, overrides and the heat registers do, which the grammar and the engine already cover: the project owner SELECTED (the command-direction decision).
+- rationale: The project owner leaned to folding it in (21:46Z); his reading of the inverse direction is the selection cited in `decision` (Q3). The limit stated in `decision` is the architect's [A].
+- invalidating_assumption: That the folded items hold nothing this spec does not state; a reader of a superseded node who finds a rule that is not here must find it restored here or in the superseded node.
+- x-supersedes: CXC-CBK-EMBEDDED-STATE-MANAGER (its out-of-scope note); DEC-COMPOSEIO-EXTENSIONS-ROADMAP-2026-08 (item 3); spec/02-composeio-config-schema.smd (its bindings section); BLOCK-STATE-MANAGER (extended, not replaced)
+- x-keeps-built-rule: the built compound-binding rule "a missing input satisfies only !=" (plugins/state_manager.py) is NOT superseded: the existing bindings grammar is unchanged, its one caller, simulator/app.py (the ftl_jump_led binding), does not move, and its tests, test_compound_bindings.py in python/composebus/tests and in tests, pass unchanged (REQ-SPE-THREE-VALUED-INPUTS)
+- x-provenance: architect-synthesis — the project owner leaned to yes; the list and the limit are the architect's [A]; the reading of "inverse functionality" is owner-selection — the project owner SELECTED 'You meant the command direction (one fact fanned out to many devices, as scenes, overrides and the heat registers do), which the spec already covers' (the command-direction decision); the label's author is composeux-architect, the author of the question [A]
+- x-owner-selected: command-direction decision: 'You meant the command direction (one fact fanned out to many devices, as scenes, overrides and the heat registers do), which the spec already covers'
+
+## [DEC-SPE-PLACEMENT] Placement and numbers of the three specs
+
+- status: proposed
+- decision: Proposed ([A]): the files are corpora/platform-specs/113-rule-grammar.lts, 114-state-profile-engine.lts and 115-route-table.lts, beside spec 84 (the kernel); 105 to 107 are passed over and 109 to 112 are claimed by specs not yet in this repository. [PLACEMENT UNRATIFIED] (CXC-VISION-PLACEMENT). The engine extends the kernel's state manager and is not a host of spec 95's plug-in contract, so CXC-SCL-HOST-CITES-VERSION and CXC-SCL-BUS-NAMESPACE do not apply unless the engine or the view widget ships as a compose-plugin; if it does, it cites plugin-contract-vX.Y and names the exception for its facts outside plugins/<domain>/ [A].
+- rationale: Proposed ([A]): the specs extend the kernel's state manager; three consecutive files already carry the placement flag (CXC-VISION-PLACEMENT).
+- invalidating_assumption: That platform-specs is the owner's home for these specs; the owner has not decided.
+- x-provenance: architect-synthesis — the architect's proposal [A]
+
+## Functionality
+
+## [CMP-SPE-RULE-EVALUATORS] The rule evaluators and the class library
+
+- status: proposed
+- statement: One evaluator class per rule kind (the state machine replaces the latch and ladder classes, DEC-SPE-STATE-MACHINE-RULE-KIND), in the module composebus.rules [A]; the YAML loader builds these objects and a Python app builds them directly (DEC-SPE-ONE-GRAMMAR-TWO-WAYS-IN). It runs with no bus and no engine: evaluate(inputs, now) returns the changes synchronously on an injected clock, its state can be saved and restored exactly, and a rule can be instanced from one template by an instance key (IF-SPE-RULE-HOST-API). The engine host of 114-state-profile-engine.lts is ONE host of this evaluator; a program that embeds the library is another.
+- consumes: composebus.transforms
+
+## Interfaces
+
+## [IF-SPE-PROFILE-DOCUMENT] The profile document
+
+- status: proposed
+- contract-version: 0.1
+- compat: beta
+- x-serves-requirements: REQ-SPE-ONE-EVALUATOR, REQ-SPE-FACT-CYCLE-REFUSAL, REQ-SPE-UNKNOWN-KEY-REFUSAL
+- x-moves-to: the site-boundary contract (not yet written; owned with bus bridge v2)
+- x-moves-note: the rows state_profile.pause and state_profile.consent.
+- x-note: A profile is a named, versioned YAML document stored in bus_storage at state_profiles/<id>.yaml [A]. It is validated WHOLE before it replaces the running one (REQ-SPE-BAD-PROFILE-REFUSAL of 114-state-profile-engine.lts). Two profiles that publish the same fact name are refused at load: one owner per fact. A profile whose facts read each other in a cycle is refused at load, naming the cycle (REQ-SPE-FACT-CYCLE-REFUSAL). A profile or route-table document with a key the grammar does not know is refused as a whole, and the error names the key and its line; an unknown key is never read as absent (REQ-SPE-UNKNOWN-KEY-REFUSAL). Keys are those of the narrative (decided, and renamed since by the key alignment: state_profile, derive, cases, if, then, otherwise, all_of, any_of, none_of, worst_of, count_of, latch, held_for, seen_within, becomes, count_within, ladder, ends, timetable [A], state_machine [A], overrides, emits, once_per, on_unknown, explain, routes; consent and pause belong to the remote site and are refused by version 1, below); the keys that neither the narrative nor the decisions name, as the worked examples and the interface tables spell them, are RATIFIED (Q-SPE-GRAMMAR-KEY-REMAINDER, answered). A route table is not part of a profile: it is its own document (IF-SPE-ROUTES of 115-route-table.lts). A duration is a string with one unit, ms, s, m, h or d ("250ms", "5m", "4h"); a bare number is seconds (as the built debounce takes "50ms" and seconds); the spellings "5 min" and "60s" of the narrative are read as "5m" and "60s" [A]. The facts a profile publishes reference NAMESPACES, never devices (the project owner, 2026-08-22).
+
+| key | meaning |
+|---|---|
+| state_profile.id | the profile's name; the file is state_profiles/<id>.yaml [A] |
+| state_profile.version | the profile's version, carried in the status state |
+| state_profile.description | text |
+| state_profile.derive | the facts the profile publishes, a map by fact name (IF-SPE-FACTS-BLOCK); a fact is a derived value |
+| state_profile.modes | mode and schedule facts (IF-SPE-MODES-AND-SCHEDULE), a block beside derive, each entry a fact entry of any rule kind, for example {timetable, on_unknown}; a mode is a fact like any other, in the same name space and with the same refusal of two owners |
+| state_profile.emits | events announced on a fact's change (IF-SPE-EMITS) |
+| state_profile.overrides | declared overrides (IF-SPE-OVERRIDES) |
+| state_profile.pause | MOVED to the site-boundary contract (the block {switch, fact}): a profile that carries it is refused whole by version 1 of the engine with the reason boundary-not-built (REQ-SPE-REMOTE-KEYS-REFUSAL of 114-state-profile-engine.lts) |
+| state_profile.consent | MOVED to the site-boundary contract (the consent list, with its two window entries <fact>.windows.ok and <fact>.windows.concern): a profile that carries it is refused whole by version 1 of the engine with the reason boundary-not-built (REQ-SPE-REMOTE-KEYS-REFUSAL of 114-state-profile-engine.lts) |
+| state_profile.timezone | the profile's local time zone, an IANA name read with zoneinfo; a profile that has any schedule and no timezone is refused, ProfileError key state_profile.timezone |
+| duration | a string with one unit (ms, s, m, h, d); a bare number is seconds |
+| YAML reading | the loader reads with the YAML 1.2 core schema: on, off, yes and no stay strings, only true and false are booleans; in a predicate == and != compare str(value), the other operators compare as floats, and a bool input compares as "true" or "false" |
+| ProfileError | the one refusal exception, composebus.rules.ProfileError(ValueError), with the attributes key, line and cycle, each None when not applicable, and a str() that names them; a test asserts the attributes, not the wording. key is the dotted path from the document root (state_profile.derive.house/x.on_unkown), a position in a list written in brackets, counted from 0, after the key it indexes (state_profile.emits[0].value.state; the same for cases, moves, windows and every list), a key segment holding a dot or a bracket being double-quoted; cycle is the list of fact names in dependency order, starting at the lexicographically smallest one and following reads edges (A reads B: A then B), ending with the first repeated; line is 1-based |
+| (no scene key) | a document with a key scenes, like any key the grammar does not know, is refused whole |
+| (loading) | Profile.from_yaml(text) returns a Profile; a Python app may also build the rule classes directly, and the YAML loader builds the same objects. PyYAML (>= 6.0) is the optional extra composebus[rules], imported only in composebus/rules/_yaml.py: from_yaml without it raises ImportError naming the extra (pip install composebus[rules]); the classes, evaluate and from_spec need no extra |
+| (also refused) | a duplicate key, a recursive alias or a key that is not a scalar in the text; an id that is not a non-empty string; and, by the library as by the engine, consent:, pause: and an override of origin remote (boundary-not-built) (G21, G25, G26) |
+
+## [IF-SPE-FACTS-BLOCK] The derive block of a profile (its facts)
+
+- status: proposed
+- contract-version: 0.1
+- compat: beta
+- x-serves-requirements: REQ-SPE-SILENT-INPUT-VALUE (here); REQ-SPE-FACT-EXPLANATION, REQ-SPE-EXPLAIN-SCOPE, REQ-SPE-KEEP-LAST-IN-STATUS, REQ-SPE-FACT-EXPIRY-AND-REASSERT (114-state-profile-engine.lts)
+- x-note: The YAML key of the block is derive; fact is the word for one derived value. A fact is one output namespace, published as STATE on change and reasserted every reassert period (default 60 s), each publication carrying an expiry of 3 times that period (REQ-SPE-FACT-EXPIRY-AND-REASSERT). Its value comes from exactly one rule kind (the IF-SPE-RULE- nodes and IF-SPE-MODES-AND-SCHEDULE). Every fact has an on_unknown, which is the value unknown unless the author writes another, except that a state machine has none of its own: a transition whose condition is unknown never fires and the machine keeps its state (there is no machine-wide on_unknown). The unwatched tolerance of a recency rule is a constant of 15 minutes, not a key of a fact (which cuts the key unwatched_tolerance of revision 2.6): a document that writes the key is refused as a key the grammar does not know (REQ-SPE-UNKNOWN-KEY-REFUSAL).
+
+| key | meaning |
+|---|---|
+| (fact name) | the output namespace, for example house/front_door/verdict |
+| one rule kind | exactly one of cases, roll-up, chain, state_machine (latch and ladder are accepted short forms that the loader expands into a state machine), count_within or a timetable; the key names are the narrative's (decided, Q-SPE-GRAMMAR-KEY-NAMES) as the key alignment renames them; the short form latch is latch: {set: <if>, reset: <if>} |
+| otherwise | the value of a cases fact when no case matches; false when not written (G2) |
+| on_unknown | a value, or keep_last; the value published when the deciding predicate is unknown (REQ-SPE-THREE-VALUED-INPUTS); default the value unknown; keep_last (the fact keeps its last value) must be written explicitly by the author, and the loader names every fact that uses it in the profile status (REQ-SPE-KEEP-LAST-IN-STATUS); a state machine has no on_unknown of its own: while an input that a transition reads is unknown the fact keeps the state's name (IF-SPE-RULE-STATE-MACHINE); a fact that reads another fact whose rule judged unknown reads it as unknown when that fact's on_unknown is the value unknown or keep_last, and reads an explicit on_unknown value as that value (G1) |
+| explain | on, local or off; default on. on publishes <fact>/_why at the fact's scope and local publishes it with scope "local"; off publishes no _why (hidden truth in a game) (REQ-SPE-EXPLAIN-SCOPE). <fact>/_detail takes the same scope: local gives it scope "local", and off does not suppress it, _detail being state the fact carries, which is published at the fact's scope |
+| reassert | reassert: <duration> on the fact, the period at which it is reasserted; default 60s |
+| (order) | evaluate() returns the changes of the derive facts in the order the document declares them, then those of the modes in their order, each fact's value before its _why and _detail, and the events after all of the state changes, in the order of the emits; a fact is evaluated after the facts it reads |
+
+## [IF-SPE-RULE-CASES] The cases rule
+
+- status: proposed
+- contract-version: 0.1
+- compat: beta
+- x-serves-requirements: REQ-SPE-ONE-EVALUATOR, REQ-SPE-ONE-EVALUATOR, REQ-SPE-THREE-VALUED-INPUTS, REQ-SPE-SEEN-WITHIN-BROKER-AGE, REQ-SPE-SCHEDULE-WITH-PREDICATE
+- x-note: The built condition table, spelled cases: [{if: {<ns>: "<op> <value>", ...}, then: <value>}] with otherwise: <value>, first match wins, then otherwise. Operators == != < > <= >=; == and != compare as strings, the rest as floats. In a state-profile fact a predicate that reads an input with no value, or with an unknown or stale verdict, is UNKNOWN, not false; cases are read in order, a false case is skipped, a true case wins, and the first case that is neither false nor true (an unknown deciding predicate) stops the reading and the fact takes on_unknown [A]. This reading is for a state-profile fact only: the existing bindings grammar is unchanged, and an existing binding keeps reading an unset name as today (the built rule "a missing input satisfies only !=" stays for it; REQ-SPE-THREE-VALUED-INPUTS). The table's meaning is unchanged. Extended with NEW predicates inside if; an `if` entry may also be an any_of, all_of or none_of roll-up over predicates [A], which is how seen_within is written over a set of names.
+
+| predicate | meaning |
+|---|---|
+| {held_for: <duration>} | a sibling key inside if: the whole if it sits in has been true continuously that long (the timer; debounce is not one) |
+| {seen_within: <duration>} | activity of that name was seen within that time. SEEN means a counting arrival lies inside the window: a live message counted at its arrival, or a retained value counted at its arrival less the age the broker carries (spec 109), both by the receiver's own clock; a timestamp the sender wrote is never used, and a namespace's registered default is never an arrival. seen_within is EXEMPT from the unknown rule of REQ-SPE-THREE-VALUED-INPUTS and has its own table (REQ-SPE-SEEN-WITHIN-BROKER-AGE): true when a counting arrival or a saved last counted time lies inside the window (FIRST, before every other case of the table); otherwise false only when the box has WATCHED the whole window (and, for a name never heard, the name's own first wait has ended); unknown when any part of the window was unwatched (a gap in watching of at most the unwatched tolerance, a constant of 15 min, counts as watched; unwatched is any span in which the engine was not both running and connected to its bus, disabled spans and spans in which the host's all_entry_local was false included), or while the first wait of the name lasts. Over a set of names it is the roll-up any_of over the per-name seen_within (IF-SPE-RULE-ROLL-UP). Every recency rule counts an arrival the same way. A window of length W at time now is (now - W, now]: a counted time exactly W before now is OUTSIDE it and one at now is inside |
+| {becomes: <value>} | edge: true only at the change |
+| {in: [..]} | the value is one of the list |
+| {verdict: fresh\|stale\|...} | the receiver's freshness verdict of the name (spec 109, REQ-BCC-UNHEARD-*; the verdict set is that of REQ-BCC-VERDICT-SET) |
+| (reading of verdicts) | in a cases or state-machine predicate on a name's value (the predicate {verdict: ...} reads the verdict itself) fresh reads the value; stale, expired and not_yet_judged read unknown; an input absent from this call's inputs reads unknown, whatever an earlier call carried; seen_within reads by its own table and its saved counted times, and an absent input does not erase a counted time |
+| (comparisons) | == and != compare str(value); <, >, <= and >= compare as floats, a present value that is not a number reading false (not unknown), and a literal that is not a number being refused at load (G3) |
+| (edges and timers) | becomes compares the value's text, the first value after none counts as a change, an unknown reading is unknown and leaves the last known value as it was; an unknown reading ends a held_for run as a false one does; {verdict: v} on a name absent from the inputs reads the verdict "unknown" (G4, G5, G6) |
+| (every tick) | every predicate of a rule is tested on every evaluate() call, with no short cut, so that a predicate with state sees every tick and _why names every input the rule reads |
+
+## [IF-SPE-RULE-ROLL-UP] The roll-up rule
+
+- status: proposed
+- contract-version: 0.1
+- compat: beta
+- x-serves-requirements: REQ-SPE-ONE-EVALUATOR (example 4 of 114-state-profile-engine.lts runs it)
+- x-note: NEW. all_of, any_of, none_of, worst_of and count_of over a list of names or predicates. worst_of takes an ordered domain (stop_light, or a declared order). Example: jump_capable = all_of(engines/ok, pumps/ok, fuel/level > 0), which is the architect's proposal [A], not the project owner's idea; the project owner's own doubt whether the example crosses into a custom program is kept (21:54Z; DEC-SPE-ENGINE-PEER-BOUNDARY). Three-valued reading [A] (REQ-SPE-THREE-VALUED-INPUTS): any_of is true when any operand is true, unknown when none is true and any is unknown, false when all are false; all_of is false when any operand is false, unknown when none is false and any is unknown, true when all are true; none_of is the negation of any_of.
+
+| form | meaning |
+|---|---|
+| all_of / any_of / none_of | true when all, any or none of the listed names or predicates hold; a bare name holds iff str(value) is "true", any other present value is false, and an absent, stale, expired or not_yet_judged one is unknown |
+| worst_of | worst_of: {of: [names], order: [best .. worst]}, the worst value of the list in that order (stop_light = [green, amber, red]); a value outside the order reads unknown, and a known worst value decides even when another operand is unknown |
+| count_of | the number of true operands; unknown when any operand is unknown |
+
+## [IF-SPE-RULE-CHAIN] The chain rule
+
+- status: proposed
+- contract-version: 0.1
+- compat: beta
+- x-serves-requirements: REQ-SPE-ONE-EVALUATOR
+- x-note: A chain fact is derive: {<name>: {chain: {namespace: <source>, steps: [<step>, ...]}}}, a step being exactly one of lookup, linear, deadzone, threshold, rate_limit and debounce, and the steps applying in order. deadzone, threshold, linear and lookup are the built transforms on one source, unchanged (linear and lookup are the built Scale and Map under the grammar's own keys). rate_limit and debounce run on the injected clock inside composebus.rules, because the built ones read time.monotonic (accepted for now). debounce keeps its built meaning and is NOT a timer: it passes a value only when a later arrival repeats it after the window. held_for is the timer. A step runs once per new arrival of the source; a source with no fresh value is unknown; a step that suppresses leaves the fact's value as it was, and with nothing yet published the fact takes on_unknown.
+
+| transform | meaning |
+|---|---|
+| namespace | the one source name: chain: {namespace, steps} |
+| steps | an ordered list; each step is a map with exactly one of the keys below |
+| {deadzone: x} | x a number, as the built Deadzone takes it |
+| {threshold: x} | as the built Threshold takes it, a list of {above, emit} |
+| {rate_limit: <duration>} | a value that comes sooner than that after the last one passed is suppressed, on the injected clock (the built transform takes a rate in Hz; this one takes a duration) |
+| {debounce: <duration>} | a value passes only when a later arrival repeats it after the window, and once; on the injected clock |
+| {linear: {in_range: [a, b], out_range: [c, d]}} | the built Scale transform |
+| {lookup: {<in>: <out>, ...}} | the built Map transform: a miss SUPPRESSES, no change |
+
+## [IF-SPE-RULE-STATE-MACHINE] The state-machine rule
+
+- status: proposed
+- contract-version: 0.1
+- compat: beta
+- x-serves-requirements: REQ-SPE-STATE-MACHINE-RULE, REQ-SPE-LADDER-STAGES, REQ-SPE-RULE-STATE-SAVE-RESTORE
+- x-note: NEW (DEC-SPE-STATE-MACHINE-RULE-KIND). A fact whose value is the current state of a machine of named states, written as phases: a first phase (first_phase), and transitions that fire when a condition holds or after a time in the state. The current state is published as the fact; the time it entered that state is carried in the fact's _why (IF-SPE-WHY-STATE). A transition's condition is any cases predicate (IF-SPE-RULE-CASES), including held_for and becomes. The machine takes at most ONE transition per evaluation, the first listed transition from the current state whose condition holds or whose time has passed [A]: this is what makes a ladder enter one stage per evaluation and never skip (REQ-SPE-LADDER-STAGES). A transition fired by time sets the time the new state was entered to the moment the transition was DUE (the time entered in the state it leaves plus its after), not to the evaluation's now, so that a late evaluation never stretches the stages [A]: it is what keeps the narrative's ladder at 0, 60 s and 300 s since the condition began. A terminal state is a state with no transition out of it: it sticks, and the state reached stays readable. Time in the state runs on the injected clock (REQ-SPE-INJECTED-CLOCK). The current state and the time it was entered are part of the saved state (REQ-SPE-RULE-STATE-SAVE-RESTORE). A state may declare a payload, a map of values (the ladder's per-stage payload): the fact's value is the state's NAME, and the payload is published on <fact>/_detail, a state with the same expiry and the same explain scope as the fact (NS-NS-DETAIL of the engine spec). A transition whose condition is unknown NEVER fires and the machine stays in its state; an unknown condition does not stop the reading of the transitions listed after it: each later transition from the state is read in listed order and the first whose condition holds fires, so that an opening window still triggers an armed alarm whose entry door is unknown [A] (the cases rule differs, it stops at the first unknown). The fact's _why names the unknown input (IF-SPE-WHY-STATE). The fact keeps the state's name and the machine has no on_unknown of its own (there is no machine-wide on_unknown). The keys latch and ladder stay accepted as short forms: the loader expands each into a state machine, one evaluator runs it, and the fact's _why names the expansion (IF-SPE-RULE-LATCH, IF-SPE-RULE-LADDER). The key spellings are ratified as written (Q-SPE-GRAMMAR-KEY-REMAINDER).
+
+| part | meaning |
+|---|---|
+| first_phase | the state the machine is in before any transition has fired; the first evaluation enters it at now and may take one transition in that same evaluation |
+| phases | the named states, each optionally with a payload (a map of values) |
+| moves | the transitions, an ordered list of {exit, enter, if} or {exit, enter, after}; exit is the state left and enter the state taken; if is a cases predicate, after is a duration of time in the state exit |
+| terminal state | a state that no transition exits; the machine sticks there |
+| payload | optional, per phase: a map of values published on <fact>/_detail while the machine is in that state; the fact's value is the state's name |
+| unknown condition | a transition whose condition is unknown never fires; the machine stays in its state, its _why names the unknown input, and the transitions after it are still read |
+
+## [IF-SPE-RULE-LATCH] The latch rule
+
+- status: proposed
+- contract-version: 0.1
+- compat: beta
+- x-serves-requirements: REQ-SPE-STATE-MACHINE-RULE
+- x-note: A special case of the state-machine rule (DEC-SPE-STATE-MACHINE-RULE-KIND): two states, set when one predicate holds, reset when another holds; the state is itself the published fact, so a restart reads it back (the saved state of REQ-SPE-RULE-STATE-SAVE-RESTORE restores it exactly). It has no evaluator of its own: the state-machine evaluator replaces it. The key `latch:` stays accepted as a short form that the loader expands into this two-state machine, and the fact's _why names the expansion.
+
+| part | meaning |
+|---|---|
+| set | latch: {set: <if>, reset: <if>}; the short form expands to a state machine with the phases set and reset and first_phase reset, and the fact's value is the phase name; set is the condition of the transition from reset to set |
+| reset | the condition of the transition from set to reset |
+| (_why) | rule is "state_machine:<phase>" and _why carries expanded_from: "latch" |
+
+## [IF-SPE-RULE-LADDER] The ladder rule
+
+- status: proposed
+- contract-version: 0.1
+- compat: beta
+- x-serves-requirements: REQ-SPE-LADDER-STAGES, REQ-SPE-STATE-MACHINE-RULE
+- x-note: A special case of the state-machine rule (DEC-SPE-STATE-MACHINE-RULE-KIND), from the BSG crises: stages by time since a condition began, for example warn, then escalate after 60 s, then terminal after 300 s. It has no evaluator of its own: the state-machine evaluator replaces the held_for-with-thresholds evaluator of revision 1. Written in the state-machine kind a ladder is an idle state, a stage state per stage (each with its payload, a map of values, not only one value), transitions after a time in the stage, and TWO terminal states with no way out: the contained state (entered when the contained predicate holds while a stage is held) and the last stage. The first of the two that holds wins and STICKS: no later input changes it, and the stage reached stays readable. The ladder enters ONE stage per evaluation, in order, never skipping (after a long tick the next evaluation enters the next stage), on the injected clock, and is instanced per event (REQ-SPE-RULE-INSTANCING-BY-KEY). The optional per-stage condition is left out: no crisis uses one. The key `ladder:` stays accepted as a short form that the loader expands into this state machine, the per-stage payload being the payload of the state (published on <fact>/_detail), and the fact's _why names the expansion. Worked example 5 shows it written in the state-machine kind (SCEN-SPE-EXAMPLE-CRISIS-LADDER).
+| part | meaning |
+|---|---|
+| (short form) | ladder: {if, stages: [{phase, after, payload?}], contained}; it expands to the phases idle, one per stage in order, and contained; _why carries expanded_from: "ladder" |
+| if | the condition whose start begins the ladder |
+| stages[].phase | the stage's name, which is the fact's value while in it; new among the stages, and neither idle nor contained |
+| stages[].after | the time since the condition began after which the stage is entered, one stage per evaluation (the narrative's 0, 60 s and 300 s); the after times do not go down, and a first stage with after over 0 is entered through held_for on the condition |
+| stages[].payload | optional: a map of values published on <fact>/_detail in that stage |
+| contained | required: a predicate; when it holds while a stage before the last is held, the ladder enters the contained phase, a terminal phase |
+| (terminal) | the contained phase and the last stage are the two terminal phases; they stick |
+
+## [IF-SPE-RULE-COUNT-WITHIN] The count_within rule
+
+- status: proposed
+- contract-version: 0.1
+- compat: beta
+- x-serves-requirements: REQ-SPE-ONE-EVALUATOR
+- x-note: NEW. The number of events or changes of a name in a sliding window: count_within: {namespace, within, at_least?}. The host says by the input's kind whether the name is an event or a state. An event name counts every arrival; a state name counts every change of value, the first value after none counting as a change. A retained value of unknown age is no arrival (REQ-SPE-SEEN-WITHIN-BROKER-AGE). The counted times are saved state.
+
+| part | meaning |
+|---|---|
+| namespace | the bus name whose events or changes are counted |
+| within | the sliding window, a duration W: at time now it is (now - W, now], so a counted time exactly W old is outside and one at now is inside |
+| at_least | optional: a whole number n. With it the fact's value is true or false (count >= n); without it, the count, an integer |
+| (watched) | with at_least the value is TRUE as soon as the count in the window reaches n, even over a part of the window that was unwatched; otherwise it is unknown while any part of the window is unwatched, and false when the window is watched in full. Without at_least it is the count, unknown while the window is not watched in full. It is never unknown merely because nothing arrived (watched as the table of REQ-SPE-SEEN-WITHIN-BROKER-AGE says) |
+
+## [IF-SPE-MODES-AND-SCHEDULE] Modes and the timetable
+
+- status: proposed
+- contract-version: 0.1
+- compat: beta
+- x-serves-requirements: REQ-SPE-SCHEDULE-WINDOW-AND-SEASON-WRAP, REQ-SPE-SCHEDULE-WITH-PREDICATE (here); REQ-SPE-SCHEDULE-WINDOW-EDGE, REQ-SPE-REMOTE-SITE-LINK-DOWN, REQ-SPE-SCHEDULE-TIME-TRUST (114-state-profile-engine.lts, which holds the clock the engine reads, the edge wake-up and the clock trust)
+- x-note: A mode is a fact like any other (house/mode/asleep, house/mode/away), so every rule reads modes as plain namespaces. NEW timetable rule: a fact whose value comes from time windows, otherwise false, written under the key timetable [A]. The timetable rule kind is what the project owner calls a schedule (22:13Z, 2026-12-30), and the prose of these specs keeps that word for it; the block is timetable: {windows: [{days, opens, closes, season: {opens, closes}, then}], otherwise}. The schedule reads the time it is given (the injected clock of the library; on the engine, the bus time _bus/time, BLOCK-BUS-TIME), and the engine re-evaluates at each window edge, not only on an input change (114-state-profile-engine.lts, REQ-SPE-SCHEDULE-WINDOW-EDGE). The local time zone is declared on the profile. A window whose opens is later than its closes crosses midnight and belongs to the day it starts; a season whose opens is later than its closes wraps the year; a schedule reads a time-trusted input and while time is not trusted its fact is unknown, so it takes on_unknown (REQ-SPE-SCHEDULE-TIME-TRUST of the engine spec); a schedule may be combined with any predicate through cases (for example "and the heat is on"). A scene is one mode fact (house/scene = asleep): each leaf realizes it if it can (its own rule, PRINCIPLE-CHEAPEST-NODE-OWNS-BEHAVIOR); for a device that cannot, the profile derives per-device targets. A scene that needs ordered, timed steps belongs in the device or a program.
+
+| window key | meaning |
+|---|---|
+| days | the days of the week, whole days: times of day are half-open and days are not; every day when not written |
+| opens, closes | the window, for example "22:00" to "06:30"; opens is inside it and closes is outside; opens later than closes: it crosses midnight and belongs to the day it starts |
+| season: {opens, closes} | month-day range, for example "11-01" to "03-31" (opens later than closes: it wraps the year); both named days are inside the season, so opens "11-01" and closes "03-31" is [11-01 00:00, 04-01 00:00) in the profile's time zone |
+| then | the value in the window (example: true) |
+| otherwise | the value outside every window; false when not written |
+| (local time) | the profile's timezone converts now to local time; a window starting in a local time that does not exist (spring forward) starts at the first existing instant after it, and a repeated local time (fall back) is read at its first occurrence, zoneinfo fold=0 |
+| (time of day) | HH:MM or HH:MM:SS; opens equal to closes is a window of 24 hours |
+| (time trust) | while evaluate() is given time_trusted False every schedule reads unknown and takes on_unknown |
+
+## [IF-SPE-EMITS] The emits block
+
+- status: proposed
+- contract-version: 0.1
+- compat: beta
+- x-serves-requirements: REQ-SPE-STATE-MACHINE-RULE (example 6 emits), REQ-SPE-ONE-EVALUATOR
+- x-note: The built event bindings, now in YAML, a LIST like the boot YAML's: emits: [{namespace: <name>, value: <payload map>, on: {<fact>: {becomes: <v>}}, once_per: <duration>}]. On the fact's change an EVENT is published on namespace, with once_per (the warn-once pattern) and an optional value, a map whose entries take the boot YAML's form; namespace and value mean what they mean in a boot emit entry, including a value that names a bus name, and on and once_per are the grammar's additions. This block IS the emitter of the forwarder the project owner asked about (21:41Z): the project owner SELECTED (the emitter decision); the route table never emits. An event is a fact's announcement; a reaction (a notification, a siren) is a consumer's binding on it, never code in the engine.
+- x-owner-selected: emitter decision: 'The emitter is the profile's emits block (an event sent when a fact changes); the route table only forwards, renames, drops, counts and logs'
+
+| key | meaning |
+|---|---|
+| namespace | the name the EVENT is published on |
+| on | a fact's change, as {<fact>: {becomes: <value>}}: it names one fact or mode of the profile and takes only becomes. The emit fires when the watched fact's published value changes to the watched value, the first value published after a load with no saved state included; a restore that republishes nothing fires nothing |
+| once_per | the shortest time between two events of this emit; the time it last fired is saved state |
+| value | optional: a map, the event's payload. As in a boot emit (python/composeio/render/engine/parser.py:396-399; widgets/emit_button.py:35-61 and 98-106, 143-146), an entry, at any depth, that is a map of namespace and optionally default and nothing else is replaced at the moment of the emit by that name's current value, and by the default (null when default is omitted) while the name has no value; any other entry is literal, a map with a further key included, as is one with a blank namespace. A stale value is still the current value, as in a boot emit. The published payload has exactly the map's keys, and {} when value is absent. The emit's Change has value = that payload and kind "event"; Emit(value=...) takes the same map |
+| (the names in value) | a namespace named by a value entry MUST be one the profile declares (a key of derive or modes) or reads (a name a rule of the profile takes as input); any other name refuses the profile at load, ProfileError with the key path to the entry |
+
+## [IF-SPE-WHY-STATE] The _why state of a fact
+
+- status: proposed
+- contract-version: 0.1
+- compat: beta
+- x-serves-requirements: REQ-SPE-STATE-MACHINE-RULE; REQ-SPE-FACT-EXPLANATION, REQ-SPE-EXPLAIN-SCOPE (114-state-profile-engine.lts)
+- x-note: Every fact publishes a sibling state <fact>/_why: {profile: id, version: n, rule: "<see the rule row>", inputs: {ns: {value, verdict}}, since: a float}. The view widget and a human read it; nothing binds to it for behaviour. Its namespace is NS-NS-WHY of the engine spec. For a state-machine fact the _why also carries the time the machine entered its current state, names the unknown input of a transition whose condition is unknown and, for a latch or a ladder written as a short form, names the expansion. What _why carries across a bridge is the engine spec's (REQ-SPE-EXPLAIN-SCOPE): with explain local or off it is not seen across a ComposeBus bridge. A fact publishes it by its explain key: on (the default) at the fact's own scope, local at LOCAL scope only, off not at all (REQ-SPE-EXPLAIN-SCOPE).
+
+| field | meaning |
+|---|---|
+| profile, version | the profile that derived the fact; both None for a bare rule |
+| rule | "cases[<i>]" with i counted from 0 (also the case that stopped the reading as unknown); "otherwise" when no case matched; "state_machine:<current phase>"; a roll-up its kind (for example "any_of"); a timetable "timetable:windows[<i>]", "timetable:otherwise", or "timetable:untrusted" while time is not trusted; "override:<origin>" while an override is in force |
+| inputs | {ns: {value, verdict}} for each name read; an absent input is carried with verdict "unknown", a stale, expired or not_yet_judged one with its verdict, never a bare None |
+| expanded_from | "latch" or "ladder", carried beside rule for a fact written as a short form |
+| unknown | for a state machine, the list of the inputs of its unknown transitions, empty when none |
+| since | since when the value has held; for a state machine, the time it entered the current state |
+
+## [IF-SPE-RULE-HOST-API] The library's host interface: evaluate, clock, saved state, instancing
+
+- status: proposed
+- contract-version: 0.1
+- compat: beta
+- x-serves-requirements: REQ-SPE-LIBRARY-STANDALONE-EVALUATE, REQ-SPE-INJECTED-CLOCK, REQ-SPE-RULE-STATE-SAVE-RESTORE, REQ-SPE-RULE-INSTANCING-BY-KEY, REQ-SPE-EVALUATION-DETERMINISM
+- x-note: library first. composebus.rules runs with no bus and no engine. The engine is ONE host of the evaluator; a program that embeds it is another. The signatures are the rows below.
+
+| call or rule | meaning |
+|---|---|
+| evaluate(inputs, now, *, first_wait=None, watching=True, time_trusted=True) | returns a list of Change, synchronously, in the caller's tick, and only changes (the reassert is the engine's, REQ-SPE-FACT-EXPIRY-AND-REASSERT); `inputs` is a mapping of the current values of the names the rules read; now is the injected clock |
+| Change | a NamedTuple (name, value, kind, scope): kind is "state" or "event", scope "default" (the default) or "local". A fact's value and its <fact>/_why and <fact>/_detail are state; an emit is an event |
+| what is returned first | the first evaluate() returns every fact's value, defaults and a machine's initial state included, and its _why |
+| one input | {value, verdict: fresh, stale, expired or not_yet_judged, arrived_at, broker_age, retained, kind}: arrived_at is the receiver's clock (the clock of now) when the host received that message, so two inputs with one arrived_at are one message and a later one is a new arrival even with equal bytes; broker_age is None for a live message and, for a retained one, the age the broker carried or None; retained (default False) tells a live message from a retained one of unknown age; the counted time is arrived_at when live and arrived_at less broker_age when retained of known age, and a retained message of unknown age is no arrival; kind is "event" or "state" (default "state"), the declared type of the name, which the host knows; a name never published is absent from inputs and there is no unknown input object |
+| no namespace registry | the library takes no registry and no registered default; the registry is the host's |
+| time_trusted | keyword-only, default True, beside watching; while False every schedule reads unknown |
+| the clock | injected and may stop: the evaluator never reads a wall clock. now is float POSIX epoch seconds (UTC), the one clock type; a timetable converts it to local time with the profile's timezone |
+| the first wait | the host says, FOR EACH NAME, whether that name's first wait of spec 109 is still running (spec 109 gives each name its own; first_wait: Mapping[name, bool], True while that name's own first wait runs, a name absent from it reading as ended); the library takes the per-name first-wait state from the host, never one flag for all, never times it itself, and seen_within reads it (REQ-SPE-SEEN-WITHIN-BROKER-AGE) [A] |
+| watching | the host says, with `now`, whether it is watching: running, connected to its bus, enabled and, for the engine host, with all_entry_local true; watching is a property of each span between two evaluate() calls: a span is watched iff watching is True on the call that ends it and it is not longer than the 15-minute tolerance, on one live object and across a restore alike; watched-until moves to the now of every call, watching or not, and a span not watched is unwatched, disabled spans, broker outages and spans in which the engine host's all_entry_local was false included |
+| save and restore | every timer, latch, count, override and state-machine state, and every recency rule's last counted time, watched-until time and unwatched-until time, can be saved and restored exactly: a fire 8 s old restores 8 s old; the engine keeps this saved state in its rule_state (114-state-profile-engine.lts, NS-SPE-RULE-STATE). profile.save_state() returns JSON-serializable data carrying the profile id and version and, for each fact, a digest of its derive entry (its modes entry for a mode); profile.restore_state(state) on a new Profile restores it. A state saved by another profile id is refused (ProfileError key "profile"). Across versions of the same id the state is restored per fact: a fact whose digest is unchanged restores exactly; a new fact, or one whose definition changed, starts fresh, as at a first load; the state of a removed fact is dropped. What belongs to no one fact crosses versions by what it belongs to: the watch clock (watched-until, unwatched-until) always restores, a name's counted times restore per name, and an emit's last fired time restores when the emit's entry is unchanged and else starts fresh. The saved state keeps a digest of each emit's entry for this. Data that is not of the saved shape is refused (key "facts" or the fact's name). The saved state includes the last published value of each fact, so that a restored profile returns no Change for an unchanged fact, the overrides in force and each emit's last fired time; one watch clock serves all the recency rules of a profile, one last counted time per name, and an arrival dated after now reads inside the window |
+| instancing | rule.instance(key) is on every rule class and on Fact, each instance with its own state and the same evaluate signature; an instance's name is <name>/<key> (two fires, ten sections) |
+| a bare rule | a rule evaluated with no Fact returns Changes named by its own name= argument (required), its _why and _detail named <name>/_why and <name>/_detail; a bare rule evaluated with name None is refused, ProfileError key "name" |
+| overrides | profile.override(name, value, *, origin, max_for=None, now) applies one and returns its end; max_for None means the declared max_for. It is refused when the value is not in the declared allowed, when origin is not declared for the fact or the fact declares none, or when max_for is longer than declared (ProfileError reasons not-declared, source-not-allowed, out-of-range). profile.clear_override(name, *, origin, now) ends it, and one not in force is left as it is. Overrides are saved state; their precedence is IF-SPE-OVERRIDES of the engine spec; the engine calls these from its override commands; the library publishes no <fact>/_override |
+| determinism | the same inputs in the same order give the same outputs |
+
+## [IF-SPE-LIBRARY-CLASSES] The class library
+
+- status: proposed
+- contract-version: 0.1
+- compat: beta
+- x-serves-requirements: REQ-SPE-ONE-EVALUATOR, REQ-SPE-ENGINE-CODE-SIZE, REQ-SPE-STATE-MACHINE-RULE
+- x-note: The library is the module composebus.rules [A]. Each rule kind is ONE evaluator class; the YAML loader builds these objects and a Python app builds them directly. One class per rule kind, named for it (decided, Q-SPE-LIBRARY-CLASS-NAMES; exported by composebus.rules with Change, ProfileError and Rule): Fact, Cases, AllOf, AnyOf, NoneOf, WorstOf, CountOf, StateMachine, HeldFor, CountWithin, Timetable, Override, Emit, Profile (Latch and Ladder of that answer are replaced by StateMachine; Route and RouteTable, decided in the same list, belong to 115-route-table.lts). The signatures are the constructors row below and IF-SPE-RULE-HOST-API. How a program runs them with no bus is IF-SPE-RULE-HOST-API. It is the building block the project owner names (21:41Z).
+
+| class (one per kind) | evaluates |
+|---|---|
+| Fact, Cases | IF-SPE-FACTS-BLOCK, IF-SPE-RULE-CASES, including the predicates held_for, seen_within, becomes, in and verdict |
+| AllOf, AnyOf, NoneOf, WorstOf, CountOf | IF-SPE-RULE-ROLL-UP |
+| (the chain) | IF-SPE-RULE-CHAIN: the built transforms, reused; no exported class of its own [A] |
+| StateMachine | IF-SPE-RULE-STATE-MACHINE, with the latch (IF-SPE-RULE-LATCH) and the ladder (IF-SPE-RULE-LADDER) written in it |
+| HeldFor | the timer of the cases predicate held_for (the state machine's time in a state is its own) |
+| CountWithin | IF-SPE-RULE-COUNT-WITHIN |
+| Timetable | IF-SPE-MODES-AND-SCHEDULE |
+| Override, Emit | IF-SPE-OVERRIDES (114-state-profile-engine.lts, which holds the origin classes and their precedence), IF-SPE-EMITS |
+| Profile | IF-SPE-PROFILE-DOCUMENT |
+| (constructors) | keyword-only and spelled as the YAML keys: Fact(name=, rule=, on_unknown="unknown", explain="on", reassert="60s"), StateMachine(name=, first_phase=, phases=, moves=), Emit(namespace=, value=, on={<name>: {becomes: <v>}}, once_per=) with on the YAML map and never a tuple, Override(fact=, origin=, allowed=, max_for=, ends=), Profile(id=, version=, derive=, modes=(), emits=(), overrides=(), timezone=None, description=""), a roll-up's list as of= (AllOf(of=[..])) and HeldFor(condition=, held_for=) (G22, G23) |
+| (from a mapping) | every rule class has from_spec(mapping, *, name=None) taking the YAML mapping of its kind; StateMachine.from_spec is the direct path. Also Profile.from_spec(document) (parsed data), Fact.from_spec(entry, *, name) and Profile.keep_last, the facts that use keep_last |
+
+## Requirements
+
+## [REQ-SPE-ENGINE-CODE-SIZE] engine code size against the number of rules
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-RULE-EVALUATORS
+- statement: The engine's code size and the library's MUST be independent of the number of rules: each rule kind is one evaluator class, and every function stays within the ratchet limits (complexity 10). [A]
+- source: section 6 of the narrative [A]
+- testable: yes
+- x-measure: The ratchet in CI; a test that loads a 500-rule profile and changes no code.
+- see-also: [SCEN-SPE-ENGINE-CODE-SIZE]
+- x-applies-to: python
+
+### [SCEN-SPE-ENGINE-CODE-SIZE] engine code size against the number of rules: the scenario
+
+- when: a test loads a profile of 500 rules, and the CI ratchet runs over the engine and the library
+- then: the profile loads and evaluates with no code changed, and no function exceeds complexity 10
+- exercises: [REQ-SPE-ENGINE-CODE-SIZE]
+- x-test: test_scen_spe_engine_code_size
+- x-applies-to: python
+
+## [REQ-SPE-ONE-EVALUATOR] one evaluator for the YAML profile and the library objects
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-RULE-EVALUATORS
+- statement: The YAML profile and the library objects MUST give identical output on the same input trace, message by message. [A]
+- source: section 6 of the narrative [A]
+- testable: yes
+- x-measure: The equivalence test of section 4.1 of the narrative (DEC-SPE-ONE-GRAMMAR-TWO-WAYS-IN) over every worked example that is a profile (examples 1 to 4 of 114-state-profile-engine.lts and example 6 here, which are profiles; example 5 runs on the library only).
+- see-also: [SCEN-SPE-ONE-EVALUATOR], [SCEN-SPE-EMIT-VALUE-NAME]
+- x-applies-to: python
+
+### [SCEN-SPE-ONE-EVALUATOR] one evaluator for the YAML profile and the library objects: the scenario
+
+- when: a worked example that is a profile (1 to 4, and 6) is run once as its YAML profile and once as library objects built in Python, on one recorded input trace
+- then: the two runs publish identical messages, in the same order, message by message
+- exercises: [REQ-SPE-ONE-EVALUATOR]
+- x-test: test_scen_spe_one_evaluator
+- x-applies-to: python
+
+### [SCEN-SPE-EMIT-VALUE-NAME] the name an emit value entry points at, at the emit and at load: the scenario
+
+- when: a profile derives house/door/alarm by cases (open if house/door/state == open, low if house/door/battery < 20, otherwise closed, on_unknown closed) and has one emit on house/door/alarm becoming open with the value {door: {namespace: house/door/state, default: closed}, battery: {namespace: house/door/battery, default: 100}, level: high, meta: {namespace: x, extra: 1}}; the fact first reads closed, the door state then arrives as open while the battery has never been published, the door later closes, the battery publishes 40 and the door opens again; then the same profile with one more value entry {namespace: house/nowhere} is loaded
+- then: the first event has the payload {door: open, battery: 100, level: high, meta: {namespace: x, extra: 1}}, the second the same with battery 40 (the named value is read at each emit, the default only while the name has none, and a map with a further key is literal); the second load raises ProfileError naming the entry under state_profile.emits, and no part of that profile is applied
+- exercises: [REQ-SPE-ONE-EVALUATOR]
+- see-also: [IF-SPE-EMITS], [Q-SPE-PROFILE-ERROR-LIST-PATH]
+- x-measure-note: attached to REQ-SPE-ONE-EVALUATOR, which IF-SPE-EMITS serves, so that no requirement is added [A]; the list position in the key is written in brackets, state_profile.emits[0] (Q-SPE-PROFILE-ERROR-LIST-PATH)
+- x-test: test_scen_spe_emit_value_name
+- x-applies-to: python
+
+## [REQ-SPE-LIBRARY-STANDALONE-EVALUATE] the library run with no bus and no engine
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-RULE-EVALUATORS
+- statement: composebus.rules MUST run with no bus and no engine: evaluate(inputs, now) MUST return the changes synchronously, in the caller's tick, and the engine MUST be one host of the same evaluator, a program that embeds the library another. [A]
+- source: composeux-architect, 2026-12-30 [A]
+- testable: yes
+- x-measure: A test imports composebus.rules in a process where no bus and no engine module is imported (asserted on sys.modules), calls evaluate(inputs, now) and asserts the returned changes in the same call; a second test runs the same trace through the engine and through the bare call and compares.
+- see-also: [SCEN-SPE-LIBRARY-STANDALONE-EVALUATE]
+- x-applies-to: python
+
+### [SCEN-SPE-LIBRARY-STANDALONE-EVALUATE] the library run with no bus and no engine: the scenario
+
+- when: a program imports composebus.rules alone and calls evaluate(inputs, now) with the current values of the names a rule reads and a time
+- then: the call returns the changes before it returns to the caller, with no thread started, no bus connection opened and no engine module imported; the engine's output on the same inputs and time is the same changes
+- exercises: [REQ-SPE-LIBRARY-STANDALONE-EVALUATE]
+- x-test: test_scen_spe_library_standalone_evaluate
+- x-applies-to: python
+
+## [REQ-SPE-INJECTED-CLOCK] the injected clock of the library
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-RULE-EVALUATORS
+- statement: The evaluator MUST take its time only from the now it is given and never read a wall clock; the clock MAY stop (a paused game), and while it is stopped no held_for, time in a state of a state machine, seen_within, count_within or schedule evaluation advances. [A]
+- source: composeux-architect, 2026-12-30 [A]
+- testable: yes
+- x-measure: A test calls evaluate with a now that does not change for 1000 evaluations and asserts that no timer fires; a scan of composebus.rules asserts no call that reads the wall clock.
+- see-also: [SCEN-SPE-INJECTED-CLOCK]
+- x-applies-to: python
+
+### [SCEN-SPE-INJECTED-CLOCK] the injected clock of the library: the scenario
+
+- when: a held_for of 10 s begins at now = 0 and evaluate is called repeatedly with now = 5 s, the clock stopped; then now is advanced to 10 s
+- then: nothing fires while now stays at 5 s, however many evaluations are made; the held_for fires at the evaluation where now reaches 10 s
+- exercises: [REQ-SPE-INJECTED-CLOCK]
+- x-test: test_scen_spe_injected_clock
+- x-applies-to: python
+
+## [REQ-SPE-RULE-STATE-SAVE-RESTORE] saving and restoring the library's state exactly
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-RULE-EVALUATORS
+- statement: Every timer, latch, count, override and state-machine state (its current state and the time it was entered) of the library, and every recency rule's last counted time, watched-until time and unwatched-until time (the receiver's own clock, REQ-SPE-SEEN-WITHIN-BROKER-AGE), MUST be savable and restorable exactly: a fire 8 s old restores 8 s old. What belongs to no one fact crosses versions by what it belongs to: the watch clock (watched-until, unwatched-until) always restores, a name's counted times restore per name, and an emit's last fired time restores when the emit's entry is unchanged and else starts fresh. [A]
+- source: composeux-architect, 2026-12-30 [A]
+- testable: yes
+- x-measure: A round-trip test over every rule kind saves the state, restores it into a new evaluator and asserts equal state and equal outputs on the same continuing trace; the held_for test below asserts the fire at exactly 10 s; the recency rule's three times are in the round trip. One test per case of restore_state across documents: a state of another profile id is refused; under the same id and another version an unchanged fact restores exactly, a new fact starts fresh, a fact whose definition changed starts fresh, and the state of a removed fact is dropped and the restore succeeds. One test per case: across another version of the same id the watch clock restores; a name's counted times restore for that name and a new name starts fresh; an unchanged emit's last fired time restores (once_per still holds) and a changed emit's starts fresh.
+- see-also: [SCEN-SPE-RULE-STATE-SAVE-RESTORE]
+- x-applies-to: python
+
+### [SCEN-SPE-RULE-STATE-SAVE-RESTORE] saving and restoring the library's state exactly: the scenario
+
+- when: a held_for of 10 s has been true for 8 s, the state is saved, restored into a new evaluator, and now is advanced by 2 s
+- then: the held_for fires at exactly 10 s after it began, not 2 s and not 10 s after the restore; a latch, a count and an override restored the same way read as they did when saved, and so do a recency rule's last counted, watched-until and unwatched-until times
+- exercises: [REQ-SPE-RULE-STATE-SAVE-RESTORE]
+- x-test: test_scen_spe_rule_state_save_restore
+- x-applies-to: python
+
+## [REQ-SPE-RULE-INSTANCING-BY-KEY] instancing a rule from one template by an instance key
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-RULE-EVALUATORS
+- statement: A rule MUST be instanceable at run time from one template with an instance key, each instance with its own state, so that two fires or ten sections run from one template. [A]
+- source: composeux-architect, 2026-12-30 [A]
+- testable: yes
+- x-measure: A test instances one ladder template with two keys and then with ten keys and asserts independent stages and that no code changed.
+- see-also: [SCEN-SPE-RULE-INSTANCING-BY-KEY]
+- x-applies-to: python
+
+### [SCEN-SPE-RULE-INSTANCING-BY-KEY] instancing a rule from one template by an instance key: the scenario
+
+- when: one ladder template (a state machine, IF-SPE-RULE-LADDER) is instanced with the keys fire-a and fire-b, the condition of fire-a begins at now = 0 and that of fire-b at now = 30 s
+- then: each instance keeps its own clock of stages: fire-b enters its first stage at 30 s while fire-a is in its own stage; ten keys give ten independent instances with no new code
+- exercises: [REQ-SPE-RULE-INSTANCING-BY-KEY]
+- x-test: test_scen_spe_rule_instancing_by_key
+- x-applies-to: python
+
+## [REQ-SPE-EVALUATION-DETERMINISM] the same inputs in the same order give the same outputs
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-RULE-EVALUATORS
+- statement: The same inputs in the same order MUST give the same outputs. [A]
+- source: composeux-architect, 2026-12-30 [A]
+- testable: yes
+- x-measure: A test replays one recorded trace twice in two processes with different hash seeds and asserts identical output, change by change.
+- see-also: [SCEN-SPE-EVALUATION-DETERMINISM]
+- x-applies-to: python
+
+### [SCEN-SPE-EVALUATION-DETERMINISM] the same inputs in the same order give the same outputs: the scenario
+
+- when: one recorded input trace is replayed in two processes with different PYTHONHASHSEED values
+- then: the two runs return identical changes in identical order
+- exercises: [REQ-SPE-EVALUATION-DETERMINISM]
+- x-test: test_scen_spe_evaluation_determinism
+- x-applies-to: python
+
+## [REQ-SPE-THREE-VALUED-INPUTS] three-valued inputs in the cases grammar
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-RULE-EVALUATORS
+- statement: A predicate of a state-profile fact (its when, its cases and the transitions of a state machine; seen_within is exempt, below; count_within reads unknown only as IF-SPE-RULE-COUNT-WITHIN says, for an unwatched window, and never merely because nothing arrived) that reads an input with no value, or with an unknown or stale verdict, MUST be unknown, not false, and a fact whose deciding predicate is unknown MUST take on_unknown. seen_within and the other recency rules are EXEMPT from this rule: what they read for a name never heard, an expired, a stale and an ignored input is the table of REQ-SPE-SEEN-WITHIN-BROKER-AGE. A namespace's REGISTERED DEFAULT does NOT count as a value for such an input: an input that has never been published reads as no value, hence unknown, whatever its namespace registers, so that 'never heard' cannot read as normal. The grammar has no syntax that names a default inside an expression; a fact that wants a default names it in the fact (on_unknown does this). The existing bindings grammar is UNCHANGED: its conditions keep reading an unset name as today, a missing input satisfying only != (the built compound-binding rule is not superseded), the simulator's ftl_jump_led binding does not move, and no existing binding needs an explicit default; growing the grammar from the existing bindings extends it and never changes what a working binding does. Two tests of that binding exist on composeio origin/main 2ca5514: test_condition_priority in python/composebus/tests/test_compound_bindings.py and in tests/test_compound_bindings.py; both carry the ftl_jump_led binding and never publish ftl_coord_status, which is registered with the default "dark", and expect `!= committed` to hold; they pass unchanged. [A]
+- source: composeux-architect, 2026-12-30 [A]
+- testable: yes
+- x-measure: A table test runs every operator, for a state-profile fact, against a present value, a missing value, a stale verdict and an unknown verdict and asserts true, false or unknown; a test of a fact that reads ftl_coord_status with `!= committed`, absent from the inputs because never published, asserts unknown and the fact's on_unknown taken (the half 'whatever the registry holds' is the engine's, SCEN-SPE-REGISTRY-DEFAULT-FOR-ABSENT-INPUT of the engine spec: the library takes no registry); a test that a document that writes a default inside an expression is refused as a key the grammar does not know (REQ-SPE-UNKNOWN-KEY-REFUSAL); a test that the existing bindings are unchanged: both test_condition_priority tests are run unchanged and pass, and the ftl_jump_led binding with ftl_coord_status missing reads as it does today.
+- see-also: [SCEN-SPE-THREE-VALUED-INPUTS]
+- x-applies-to: python
+
+### [SCEN-SPE-THREE-VALUED-INPUTS] three-valued inputs in the cases grammar: the scenario
+
+- when: a cases fact reads ftl_coord_status with the case "!= committed", and the input has never had a value, so it is absent from the inputs given to evaluate(); then the existing simulator binding ftl_jump_led, with the same input never published, is evaluated by the existing bindings code
+- then: the predicate of the fact is unknown, not true, and the fact publishes its on_unknown value (unknown when none is declared), where the built rule would have taken the case; the existing binding reads the unset name as today, `!= committed` holds, and the two test_condition_priority tests pass unchanged
+- exercises: [REQ-SPE-THREE-VALUED-INPUTS]
+- x-test: test_scen_spe_three_valued_inputs
+- x-applies-to: python
+
+## [REQ-SPE-SILENT-INPUT-VALUE] a silent input and the declared value
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-RULE-EVALUATORS
+- statement: A silent input MUST fail a fact to its declared on_unknown value, and the fact MUST never keep a dead input's last value unless its author wrote on_unknown: keep_last explicitly (REQ-SPE-KEEP-LAST-IN-STATUS). [A]
+- source: section 6 of the narrative [A]
+- testable: yes
+- x-measure: A test gives evaluate() an input whose verdict goes stale and then unknown (the input stopped) and asserts the value within the input's freshness bound; the engine's own run is covered by REQ-SPE-FACT-EXPIRY-AND-REASSERT.
+- see-also: [SCEN-SPE-SILENT-INPUT-VALUE]
+- x-applies-to: python
+
+### [SCEN-SPE-SILENT-INPUT-VALUE] a silent input and the declared value: the scenario
+
+- when: a fact reads an input that is then stopped
+- then: within the input's freshness bound the fact publishes its on_unknown value ("unknown" when none is declared)
+- exercises: [REQ-SPE-SILENT-INPUT-VALUE]
+- x-test: test_scen_spe_silent_input_value
+- x-applies-to: python
+
+## [REQ-SPE-SEEN-WITHIN-BROKER-AGE] seen_within and every recency rule count an arrival only by a known age
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-RULE-EVALUATORS
+- statement: seen_within and every recency rule MUST count an arrival only when its age is known and inside the window: a live message at its arrival, a retained value at its arrival less the age the broker carries (spec 109), both by the receiver's own clock; a timestamp the sender wrote is never used for age; a registered default, an expired value, a stale value and an ignored value are never arrivals. The library MUST save, in rule_state, each recency rule's last counted time and its watched-until time (both the receiver's own clock, never a sender's), and after a restart MUST carry both over: the time between the saved watched-until and the restart is UNWATCHED only when it is longer than the unwatched tolerance (a constant of 15 minutes, so one missed pause copy and one reboot read the same): unwatched is any span in which the engine was not both running and connected to its bus, disabled spans and spans in which the host's all_entry_local was false included, so a broker outage while the engine keeps running and a profile disabled and enabled again are each an unwatched span and not a restart only, and watched-until advances only while the engine is watching; a gap of at most the tolerance counts as WATCHED and leaves unwatched-until as it was, and a longer one is unwatched; the end of the latest unwatched span longer than the tolerance is kept as a third saved time, unwatched-until, which is also the time of the first evaluation for a rule with no saved state [A]. seen_within is EXEMPT from the unknown rule of REQ-SPE-THREE-VALUED-INPUTS and MUST read by the table below. A live or saved counted time inside the window W MUST read true FIRST, before every other row of the table: a last counted time carried over a restart wins over the first wait and over an unwatched part of the window, and a value of known broker age counts by that age even when spec 109's verdict for its name is stale, because seen_within asks about activity and not freshness. It MUST read false (so that a concern can follow) only when the box has watched the whole window since the last counted time, that is when the start of the window is not before unwatched-until; any unwatched part of the window MUST make it unknown, until new activity arrives or the window has been watched in full. A name never heard MUST read false only after its OWN first wait (spec 109 gives each name its own; the library takes per-name first-wait state from the host, not one flag) AND a fully watched window. Over a set of names it MUST be any_of over the per-name results. When the history is shorter than the window the part of the window before the box first ran is unwatched, so the result is unknown until the window has been watched in full (the answer is 'unknown until it has watched for the full window' [A]). watched-until MUST be saved with every rewrite of rule_state and at least once a minute while the engine is watching (the engine's requirement and test: REQ-SPE-WATCHED-UNTIL-SAVE of 114-state-profile-engine.lts), so that a crash overstates the unwatched time by at most a minute and never understates it (a gap that this overstatement carries past the tolerance reads unknown, the safe side) [A]. The tolerance is a constant of 15 minutes (the per-fact key unwatched_tolerance of revision 2.6 is cut, and a document that writes it is refused as an unknown key); a history shorter than the window (the part before the box first ran) is not a gap and is never covered by it.
+- source: composeux-architect, 2026-12-30 [A]
+- testable: yes
+- x-measure: A table test gives seen_within a live value, a retained value of known age inside the window, one of known age outside it and one of unknown age, once during the first wait and once after it, with the window watched in full, and asserts true, true, false, unknown during the wait and false after it (ignored); a table test over every row of the table below (live, retained of known age inside and outside, never heard in and after its own first wait, retained of unknown age in and after the first wait, expired, stale, a registered default) with the window watched in full and with the window partly unwatched asserts the result of each row; a test with two names whose first waits end at different times asserts the per-name first wait; a test saves and restores a recency rule and asserts its three times equal; a test that stops the library without a save for 90 s asserts that unwatched-until is unchanged after the restart (a gap within the tolerance counts as watched) and one that stops it for 20 min asserts that unwatched-until is the restart time; a test with a gap of exactly the tolerance and one of the tolerance plus 1 s asserts watched and unwatched; a test that a document that writes the key unwatched_tolerance is refused naming the key and its line; a test that a saved last counted time inside W reads true during the first wait, over an unwatched part of W, and with spec 109's verdict for the name stale, and that a retained value of known broker age 2 h on a name whose verdict is stale counts by that age; a test with a broker outage of 24 h while the engine keeps running asserts the span unwatched and seen_within unknown, never false, until W is watched in full, and a test with no counted motion inside either window that disables a profile for 20 min and enables it asserts the same for that span, as does a test with the host's all_entry_local false for 20 min; a set of two names with live motion and a door of unknown age during the first wait asserts true; with nothing arriving after the wait asserts false at 8 h and at 24 h; the engine restart of worked example 2 (SCEN-SPE-EXAMPLE-ALIVE-AND-WELL, in 114-state-profile-engine.lts) asserts the whole: the fact reaches ok on live motion after a restart and concern when nothing arrives.
+- x-split-with-spec-109: spec 109's REQ-BCC-UNHEARD-RETAINED-VALUE is not in conflict with this requirement: 109's verdict says whether a value may be READ as the current state (after the first wait a value of unknown age is judged from its arrival), while seen_within asks whether ACTIVITY happened in a window, and a value already on the broker at a restart is no evidence of activity whatever its verdict; so seen_within reads only live arrivals and broker-aged values, and a door value of unknown age may still be shown as the door's state under 109's verdict.
+- see-also: [SCEN-SPE-SEEN-WITHIN-BROKER-AGE]
+- x-applies-to: python
+
+What seen_within reads, by the state of its input (the rows are read in this order and the first that applies decides; W is the window; a window is WATCHED IN FULL when its start is not before unwatched-until, and a gap in watching of at most the unwatched tolerance, a constant of 15 min, does not move unwatched-until; unwatched is any span in which the engine was not both running and connected to its bus, disabled spans and spans in which the host's all_entry_local was false included):
+
+| the input | counts as an arrival | seen_within reads |
+|---|---|---|
+| a live message, a retained value of known broker age (even when spec 109's verdict for its name is stale or expired), or a saved last counted time carried over a restart, whose counted time lies inside W | yes | true: FIRST, before every row below |
+| the last counted time lies before the window | no | false when W is watched in full; unknown when any part of W is unwatched |
+| a name never heard, its own first wait still running | no | unknown |
+| a name never heard, its own first wait ended | no | false when W is watched in full; unknown otherwise |
+| a retained value of unknown age, during the first wait of its name | no (not yet judged) | unknown |
+| a retained value of unknown age, after the first wait of its name | no (IGNORED: neither seen nor unknown) | as if it had not been delivered: the other rows decide |
+| a value whose freshness has expired (spec 109) | its earlier arrival still counts at its counted time; the expiry undoes nothing | by the last counted time: true inside W, otherwise false or unknown as above |
+| a value that is stale (spec 109) | the same as expired; a value of known broker age counts by that age even when stale (row 1) | the same as expired |
+| a namespace's registered default, never published | no | as a name never heard |
+
+### [SCEN-SPE-SEEN-WITHIN-BROKER-AGE] seen_within and every recency rule count an arrival only by a known age: the scenario
+
+- when: a retained door-activity value of unknown age and a retained motion value 25 hours old of known age are redelivered to evaluate() at a restart, the rules read seen_within 8h and 24h over the set of the two names, and live motion arrives during the first wait; in a second run nothing arrives, the first wait passes and 25 hours go by
+- then: during the first wait the door is not yet judged (unknown) and the 25-hour-old motion is outside both windows; with live motion in the set the roll-up reads true and the fact reads ok; with nothing arriving it reads unknown until the first wait ends; in the second run, after the first wait and with both windows watched in full (the engine having run for 25 hours), the door value is ignored, the set is false at 8 h and at 24 h and the fact reads its otherwise value concern, never ok
+- exercises: [REQ-SPE-SEEN-WITHIN-BROKER-AGE]
+- x-test: test_scen_spe_seen_within_broker_age
+- x-applies-to: python
+
+### [SCEN-SPE-SEEN-WITHIN-RESTART-CARRIED-OVER] activity, a restart one hour later and no new event: the scenario
+
+- when: live motion is counted at T0 and the wellbeing fact reads ok; the engine is stopped at T0 + 1 h for one minute (the unwatched minute) and restarted, the broker giving no age for the retained motion value; no new event arrives; seen_within 8 h and 24 h over the motion are read for the next 26 hours
+- then: the one-minute gap is within the unwatched tolerance (a constant of 15 min), so it counts as watched and the restart changes nothing: after the restart seen_within 8 h still reads true, the last counted time having been carried over, so the fact stays ok as before the restart; from T0 + 8 h seen_within 8 h reads false and 24 h reads true, so the fact reads check-in until T0 + 24 h, and from T0 + 24 h both read false and the fact reads concern, the same as with no restart; at no moment is the restart the cause of any change, and no read of unknown arises from it
+- exercises: [REQ-SPE-SEEN-WITHIN-BROKER-AGE]
+- x-test: test_scen_spe_seen_within_restart_carried_over
+- x-applies-to: python
+
+### [SCEN-SPE-SEEN-WITHIN-BOX-OFF-FOR-HOURS] a box off for 20 hours: the scenario
+
+- when: live motion is counted at T0; the box is stopped at T0 + 1 h and restarted at T0 + 21 h (a gap of 20 hours, longer than the unwatched tolerance of 15 minutes); nothing arrives at the restart; in one run nothing arrives afterwards, in another live motion arrives at T0 + 22 h
+- then: from the restart the 8 h window holds the unwatched 20 hours, so seen_within 8 h reads unknown and the fact reads unknown, never concern, until the 8 h window has been watched in full (T0 + 29 h); then seen_within 8 h reads false, but 24 h reads unknown (its window holds the unwatched hours) until T0 + 45 h, so the fact still reads unknown, and reads concern only from T0 + 45 h, when the box has watched the whole 24 h window; in the run with live motion at T0 + 22 h both read true at once and the fact reads ok
+- exercises: [REQ-SPE-SEEN-WITHIN-BROKER-AGE]
+- x-test: test_scen_spe_seen_within_box_off_for_hours
+- x-applies-to: python
+
+## [REQ-SPE-SCENE-AS-MODE-FACT] a scene is one mode fact
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-RULE-EVALUATORS
+- statement: A scene MUST be one mode fact whose value names the scene (house/scene = asleep), read by every rule as a plain namespace (IF-SPE-MODES-AND-SCHEDULE); a leaf that can realize the scene does so by its own rule, and for a device that cannot, the profile MUST derive that device's target from the mode fact through cases; a profile MUST NOT declare a scene with ordered, timed steps, which belong in the device or a program, and a document with such a key is refused as a whole as a key the grammar does not know (REQ-SPE-UNKNOWN-KEY-REFUSAL). This adds no function: it states the scene as the mode fact the grammar already has. [A]
+- source: composeux-architect, 2026-12-31 [A]
+- x-goal-served: kept with this goal: it gives an existing function its test. The function is the scene the project owner named when he asked (22:13Z, 2026-12-30, a question and not a decision), and the architect's placement he approved (22:15Z; DEC-SPE-SCHEDULES-AND-OVERRIDES-IN-ENGINE of the engine spec); the goal is GOAL-SPE-CONFIGURED-STATE-MODEL (a configured state model in place of a custom program). The requirement adds no function, one scenario and one test.
+- testable: yes
+- x-measure: A test sets house/scene to asleep and asserts that a profile deriving one device's target from it through cases publishes the target, and that a leaf rule reading the same fact acts on it; a second test loads a document that declares a scene with ordered, timed steps and asserts the refusal of the whole document naming the key.
+- see-also: [SCEN-SPE-SCENE-AS-MODE-FACT]
+- x-applies-to: python
+
+### [SCEN-SPE-SCENE-AS-MODE-FACT] a scene is one mode fact: the scenario
+
+- when: the mode fact house/scene becomes asleep; one leaf with its own rule reads it and a device that cannot realize a scene has its target derived by the profile from the same fact through cases; then a document declares a scene with ordered, timed steps
+- then: the leaf acts on the fact by its own rule; the profile publishes the device's target from the one fact, with no per-device scene steps; the document with the steps is refused as a whole and the status names the key and its line
+- exercises: [REQ-SPE-SCENE-AS-MODE-FACT]
+- x-test: test_scen_spe_scene_as_mode_fact
+- x-applies-to: python
+
+## [REQ-SPE-LADDER-STAGES] the stages of a ladder, written in the state-machine kind
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-RULE-EVALUATORS
+- statement: A ladder, written in the state-machine kind (DEC-SPE-STATE-MACHINE-RULE-KIND), MUST end in two terminal states, contained (entered when the contained predicate holds) and the terminal stage, of which the first that holds wins and sticks (no later input changes it and the stage reached stays readable); each stage MUST carry a payload, a map of values, not only one value, published on <fact>/_detail while the fact's value is the stage's name; the ladder MUST enter one stage per evaluation, in order, never skipping, on the injected clock, and MUST be instanceable per event. The optional per-stage condition is left out. [A]
+- source: composeux-architect, 2026-12-30 [A]
+- testable: yes
+- x-measure: The library trace test of worked example 5: the crises' data as ladder rules written as state machines, run by evaluate() on a game clock, asserting the stage name on the fact and the payload on <fact>/_detail at each evaluation, the stickiness after contained and after terminal, and the one-stage step after a long tick. The short form ladder: {if, stages: [{phase, after, payload?}], contained} gives the same trace and expanded_from: "ladder".
+- see-also: [SCEN-SPE-LADDER-STAGES]
+- x-applies-to: python
+
+### [SCEN-SPE-LADDER-STAGES] the stages of a ladder, written in the state-machine kind: the scenario
+
+- when: a ladder of stages at 0, 60 s and 300 s since the condition began, written as a state machine, runs on a game clock; the first evaluation is at 0, the next after the clock has jumped to 400 s, the next at 401 s; in a second run the contained predicate holds after the first stage
+- then: the evaluations enter warn, then escalate, then terminal, one stage each, none skipped; in the second run the machine enters contained and stays there; after contained holds or terminal is entered the machine stays where it ended and the stage reached is still readable with its payload
+- exercises: [REQ-SPE-LADDER-STAGES]
+- x-test: test_scen_spe_ladder_stages
+- x-applies-to: python
+
+## [REQ-SPE-STATE-MACHINE-RULE] the state-machine rule kind
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-RULE-EVALUATORS
+- statement: The grammar MUST have a state-machine rule kind: named states, an initial state, and transitions that fire when a condition holds or after a time in the state (the keys phases, first_phase and moves, a list of {exit, enter, if or after}, IF-SPE-RULE-STATE-MACHINE); the machine MUST publish its current state as the fact, carry the time it entered that state in the fact's _why, take at most one transition per evaluation, and keep a terminal state (a state with no transition out of it) for ever. The latch and the escalation ladder MUST be written in it, and ONE evaluator MUST replace the latch and ladder evaluators; the keys latch and ladder MUST stay accepted as short forms that the loader expands into a state machine, the _why naming the expansion. A state MAY declare a payload: the fact's value MUST be the state's name and the payload MUST be published on <fact>/_detail with the fact's expiry and explain scope, which for explain off is the fact's own scope (off suppresses only _why). A transition whose condition is unknown MUST NOT fire: the machine MUST stay in its state, its fact keep the state's name and its _why name the unknown input; a machine MUST have no on_unknown of its own (there is no machine-wide on_unknown); an unknown condition MUST NOT stop the reading of the transitions listed after it [A]. [A]
+- source: The project owner SELECTED (the state-machine rule-kind decision; label in DEC-SPE-STATE-MACHINE-RULE-KIND); composeux-architect, 2026-12-31
+- testable: yes
+- x-measure: A test runs the house alarm of worked example 6 on a recorded trace and asserts the state and its time entered at each step; a second test writes one latch and one ladder as state machines and asserts the outputs the latch and ladder rules gave in revision 1 (the traces of REQ-SPE-LADDER-STAGES); the library has one evaluator class for the three kinds and no Latch or Ladder class; a latch and a ladder written as the short forms latch: and ladder: expand and give the same outputs and a _why that names the expansion; a state with a payload shows its name on the fact and the payload on <fact>/_detail with the fact's expiry and explain scope; a transition whose input is unknown does not fire, the fact keeps the state's name and the _why names the input; an unknown transition ahead of a true one does not stop the true one firing. A latch short form has the phases set and reset with first_phase reset, and its _why carries expanded_from: "latch".
+- see-also: [SCEN-SPE-STATE-MACHINE-RULE]
+- x-implements: DEC-SPE-STATE-MACHINE-RULE-KIND
+- x-applies-to: python
+
+### [SCEN-SPE-STATE-MACHINE-RULE] the state-machine rule kind: the scenario
+
+- when: a house alarm of the states disarmed, arming (an exit delay of 30 s), armed, entry_delay (30 s) and triggered runs on a scripted trace: an arm request, 30 s, the entry door opening, 30 s, a disarm request; in a second run the entry door's reading is unknown while the machine is armed; in a third run the entry door's reading is unknown and a window opens
+- then: the fact reads disarmed, arming, armed, entry_delay, triggered, disarmed at those steps; its _why carries the time the machine entered each state; no step takes two transitions (the terminal state is held by the ladder run of REQ-SPE-LADDER-STAGES, the house alarm having none); in the second run no transition fires, the fact keeps reading armed and its _why names the entry door as the unknown input; in the third run the machine goes to triggered
+- exercises: [REQ-SPE-STATE-MACHINE-RULE]
+- x-test: test_scen_spe_state_machine_rule
+- x-applies-to: python
+
+## [REQ-SPE-FACT-CYCLE-REFUSAL] a cycle among facts refused at load
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-RULE-EVALUATORS
+- statement: A profile whose facts read each other in a cycle MUST be refused when it is validated (by the library's Profile class, with no bus; the engine publishes the refusal as the profile status), with an error that names the cycle. [A]
+- source: composeux-architect, 2026-12-30 [A]
+- testable: yes
+- x-measure: A test loads a profile in which a reads b and b reads a, and one with a three-fact cycle, and asserts the refusal and the named cycle; a profile with a chain and no cycle loads.
+- see-also: [SCEN-SPE-FACT-CYCLE-REFUSAL]
+- x-applies-to: python
+
+### [SCEN-SPE-FACT-CYCLE-REFUSAL] a cycle among facts refused at load: the scenario
+
+- when: a profile is loaded in which house/a reads house/b and house/b reads house/a
+- then: the profile is refused, the status state is refused and its error names the cycle house/a, house/b, house/a; a running older version keeps running
+- exercises: [REQ-SPE-FACT-CYCLE-REFUSAL]
+- x-test: test_scen_spe_fact_cycle_refusal
+- x-applies-to: python
+
+## [REQ-SPE-UNKNOWN-KEY-REFUSAL] a key the grammar does not know
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-RULE-EVALUATORS
+- statement: A profile or route-table document with a key the grammar does not know MUST be refused as a whole, and the error MUST name the key and its line; an unknown key MUST never be read as absent. The route-table half applies when the route table is built, after its gate (DEC-SPE-ROUTE-TABLE-BUILD-GATE of 115-route-table.lts); the profile half is built now [A]. [A]
+- source: composeux-architect, 2026-12-30 [A]
+- testable: yes
+- x-measure: A test validates a profile with one misspelt key at each depth (a fact key, a rule key, a predicate key, an override key) and, once the gated route table is built, a route-table document with one, and asserts the refusal, the key and the line each time; the same documents with the keys corrected validate.
+- see-also: [SCEN-SPE-UNKNOWN-KEY-REFUSAL]
+- x-applies-to: python
+
+### [SCEN-SPE-UNKNOWN-KEY-REFUSAL] a key the grammar does not know: the scenario
+
+- when: a profile that says on_unkown: open on line 14 is validated, and a route-table document that says otherwsie: drop on line 6
+- then: each is refused as a whole, the error names the key and the line (on_unkown, line 14; otherwsie, line 6), and no part of either document is applied
+- exercises: [REQ-SPE-UNKNOWN-KEY-REFUSAL]
+- x-test: test_scen_spe_unknown_key_refusal
+- x-applies-to: python
+
+## [REQ-SPE-SCHEDULE-WINDOW-AND-SEASON-WRAP] a window across midnight and a season across the year
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-RULE-EVALUATORS
+- statement: A window whose opens is later than its closes MUST cross midnight and belong to the day it starts; a season whose opens is later than its closes MUST wrap the year. [A]
+- source: composeux-architect, 2026-12-30 [A]
+- testable: yes
+- x-measure: A test on an injected clock over a window days [fri] 22:00 to 06:30 and a season 11-01 to 03-31 asserts the value at each probe time below.
+- see-also: [SCEN-SPE-SCHEDULE-WINDOW-AND-SEASON-WRAP]
+- x-applies-to: python
+
+### [SCEN-SPE-SCHEDULE-WINDOW-AND-SEASON-WRAP] a window across midnight and a season across the year: the scenario
+
+- when: a schedule has the window 22:00 to 06:30 on days [fri] and the season 11-01 to 03-31; the clock is probed on Saturday 05:00, on Saturday 23:00, on 15 January and on 1 June
+- then: Saturday 05:00 is inside the window (it belongs to the Friday it started); Saturday 23:00 is outside it; 15 January is inside the season and 1 June outside
+- exercises: [REQ-SPE-SCHEDULE-WINDOW-AND-SEASON-WRAP]
+- x-test: test_scen_spe_schedule_window_and_season_wrap
+- x-applies-to: python
+
+## [REQ-SPE-SCHEDULE-WITH-PREDICATE] a schedule combined with another predicate
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-RULE-EVALUATORS
+- statement: A schedule's fact MUST be usable as a predicate in cases together with any other predicate, for example "asleep and the heat is on". [A]
+- source: composeux-architect, 2026-12-30 [A]
+- testable: yes
+- x-measure: A test with a cases fact on house/mode/asleep == true and heat/on == true asserts the four combinations.
+- see-also: [SCEN-SPE-SCHEDULE-WITH-PREDICATE]
+- x-applies-to: python
+
+### [SCEN-SPE-SCHEDULE-WITH-PREDICATE] a schedule combined with another predicate: the scenario
+
+- when: a cases fact reads the schedule fact house/mode/asleep and heat/on, both must be true for the value closed
+- then: the fact is closed only when both hold; with either false it takes its otherwise value
+- exercises: [REQ-SPE-SCHEDULE-WITH-PREDICATE]
+- x-test: test_scen_spe_schedule_with_predicate
+- x-applies-to: python
+
+## Worked examples
+
+### [SCEN-SPE-EXAMPLE-CRISIS-LADDER] Example 5: the BSG crisis ladder as a library trace test
+
+- when: the crises' data is written as ladder rules, each a state machine (one rule per hand-written ladder, instanced per crisis, REQ-SPE-RULE-INSTANCING-BY-KEY) and run by evaluate() of the library on a game clock, with no bus and no profile on it; the first evaluation is at 0, the next after a long tick, then one tick later; later the contained predicate holds
+- then: each ladder enters its stages in order, one stage per evaluation and none skipped (after the long tick the next evaluation enters the next stage), with the payload of the stage; once contained holds, or the terminal stage is entered, the machine is in a terminal state, sticks, and the stage reached stays readable; BSG's per-tick worsening stays in the program, not in the ladder; this scenario is a test of the grammar's reach (the maker-architect's reading, Q-SPE-MAKER-ARCHITECT-HYBRID-INPUT, answered)
+- exercises: [REQ-SPE-LADDER-STAGES]
+- see-also: [IF-SPE-RULE-LADDER], [IF-SPE-RULE-STATE-MACHINE], [Q-SPE-MAKER-ARCHITECT-HYBRID-INPUT]
+- x-profile: not a profile on the bus: a library trace test; the ladder data is in x-profile-text, and the test runs on the library alone, so the two-ways equivalence of REQ-SPE-ONE-EVALUATOR does not apply to it
+- x-profile-text: the ladder data is the block at the end of this node, in the narrative's stage times 0, 60 s and 300 s since the condition began (the second stage is entered after 60 s in the first and the third after 240 s in the second, the due-time rule of IF-SPE-RULE-STATE-MACHINE); the payload maps, the crisis predicates and the instance key are [A], and the values of the three real crises are the maker-architect's.
+- x-provenance: architect-synthesis — the architect's example [A]; no quotation of the project owner
+- x-test: test_scen_spe_example_crisis_ladder
+- x-applies-to: python
+
+```yaml
+ladder_data:
+  instance_key: crisis id
+  state_machine:
+    first_phase: idle
+    phases: {idle: {}, warn: {payload: {level: 1}}, escalate: {payload: {level: 2}}, terminal: {payload: {level: 3}}, contained: {payload: {level: 0}}}
+    moves:
+      - {exit: idle, enter: warn, if: {crisis/active: "== true"}}
+      - {exit: warn, enter: contained, if: {crisis/contained: "== true"}}
+      - {exit: warn, enter: escalate, after: 60s}
+      - {exit: escalate, enter: contained, if: {crisis/contained: "== true"}}
+      - {exit: escalate, enter: terminal, after: 240s}
+```
+
+### [SCEN-SPE-EXAMPLE-HOUSE-ALARM] Example 6: a house alarm as a state machine
+
+- when: house/alarm/state is a state machine of the states disarmed, arming (an exit delay), armed, entry_delay and triggered; an arm request arrives; 30 s later the exit delay ends; the entry door opens; 30 s pass with no disarm; later a disarm request arrives
+- then: the fact reads disarmed, then arming at the arm request, armed after 30 s in arming, entry_delay when the entry door opens, triggered after 30 s in entry_delay, and disarmed at the disarm request; the _why of each carries the time the machine entered that state; one siren event with the payload {state: triggered, sound: pulse} is published on entering triggered and no more than one per 10 minutes
+- exercises: [REQ-SPE-STATE-MACHINE-RULE]
+- see-also: [IF-SPE-RULE-STATE-MACHINE], [IF-SPE-EMITS], [IF-SPE-WHY-STATE]
+- x-profile: a profile: no Python is added; the scenario is run both ways (REQ-SPE-ONE-EVALUATOR); the profile text is in x-profile-text (Q-SPE-WORKED-EXAMPLE-PROFILE-TEXT, answered)
+- x-profile-text: the YAML of the profile is the block at the end of this node. The states and the shape of a transition are those of DEC-SPE-STATE-MACHINE-RULE-KIND; the names, the 30 s delays, the 10 minutes of the siren and the entries of its value map and their defaults are [A]; a transition whose input is unknown never fires and the machine keeps its state (Q-SPE-STATE-MACHINE-UNKNOWN-CONDITION, answered), and a machine has no on_unknown of its own.
+- x-provenance: architect-synthesis — the architect's example [A], asked for by DEC-SPE-STATE-MACHINE-RULE-KIND; no quotation of the project owner
+- x-test: test_scen_spe_example_house_alarm
+- x-applies-to: python
+
+```yaml
+state_profile:
+  id: house-alarm
+  version: 1
+  description: "A house alarm as a state machine: disarmed, arming, armed, entry delay, triggered"
+  derive:
+    house/alarm/state:
+      state_machine:
+        first_phase: disarmed
+        phases: {disarmed: {}, arming: {}, armed: {}, entry_delay: {}, triggered: {}}
+        moves:
+          - {exit: disarmed, enter: arming, if: {house/alarm/arm_request: "== true"}}
+          - {exit: arming, enter: disarmed, if: {house/alarm/arm_request: "== false"}}
+          - {exit: arming, enter: armed, after: 30s}
+          - {exit: armed, enter: disarmed, if: {house/alarm/arm_request: "== false"}}
+          - {exit: armed, enter: entry_delay, if: {house/entry_door/state: "== open"}}
+          - {exit: armed, enter: triggered, if: {house/window/state: "== open"}}
+          - {exit: entry_delay, enter: disarmed, if: {house/alarm/arm_request: "== false"}}
+          - {exit: entry_delay, enter: triggered, after: 30s}
+          - {exit: triggered, enter: disarmed, if: {house/alarm/arm_request: "== false"}}
+  emits:
+    - {namespace: house/alarm/siren, value: {state: {namespace: house/alarm/state, default: disarmed}, sound: pulse}, on: {house/alarm/state: {becomes: triggered}}, once_per: 10m}
+```
+
+## Open questions
+
+## [Q-SPE-GRAMMAR-KEY-NAMES] Key names the narrative does not give
+
+- status: answered
+- question: The narrative names the rule kinds but not every key: the key that selects a rule kind on a fact (cases, roll-up, chain, latch, count_within, ladder, schedule are used here [A]); the parts of latch and of count_within; the order key of worst_of; the reassert period; the time zone key; the meaning of `ends: after`. Which names does the grammar fix?
+- owner: composeux-architect
+- x-answer: composeux-architect, 2026-12-30 22:23Z: the narrative's names are the keys: state_profile, facts, cases, when, value, default, all_of, any_of, none_of, worst_of, count_of, latch, held_for, seen_within, becomes, count_within, ladder, ends, schedule, overrides, emits, once_per, on_unknown, explain, routes. The rest is Q-SPE-GRAMMAR-KEY-REMAINDER.
+- x-amended: the key alignment (revision 2.14) renames keys of this list and of the remainder: when to if, value to then, default to otherwise, from and to to opens and closes (schedule) and to exit and enter (transition), states to phases, initial to first_phase, map to lookup, scale to linear, an override's source to origin and values to allowed, count_within's name to namespace; the earlier words in the answer above and in Q-SPE-GRAMMAR-KEY-REMAINDER are its history
+
+## [Q-SPE-DURATION-SYNTAX] The syntax of a duration
+
+- status: answered
+- question: The narrative writes durations as 4h, 60s, 300s, "5 min" and "10 min", and a clock time as "22:00". Which spellings does the grammar accept?
+- owner: composeux-architect
+- x-answer: composeux-architect, 2026-12-30 22:23Z: a string with one unit, ms, s, m, h or d ("250ms", "5m", "4h"); a bare number is seconds. Written into IF-SPE-PROFILE-DOCUMENT.
+
+## [Q-SPE-LIBRARY-CLASS-NAMES] Class names and signatures of the library
+
+- status: answered
+- question: What are the names and signatures of the classes of composebus.rules?
+- owner: composeux-architect
+- x-answer: composeux-architect, 2026-12-30 22:23Z: one class per rule kind, named for it; revised by DEC-SPE-STATE-MACHINE-RULE-KIND (StateMachine replaces Latch and Ladder). Written into IF-SPE-LIBRARY-CLASSES; the signatures come with the stubs.
+
+## [Q-SPE-WORKED-EXAMPLE-PROFILE-TEXT] The profile text and the input traces of the five examples
+
+- status: answered
+- question: The narrative describes each worked example in words; the YAML and the scripted traces are not in it, and the windows that separate ok, check-in and concern of example 2 are not either. Who writes them?
+- owner: composeux-architect
+- x-answer: composeux-architect, 2026-12-30 22:23Z: the specs carry the full YAML of the worked examples (x-profile-text on each scenario), written from the narrative and the decisions; a value they do not give is marked [A]. Done in revisions 1 and 2.
+
+## [Q-SPE-MAKER-ARCHITECT-HYBRID-INPUT] The maker-architect's input on the hybrid model
+
+- status: answered
+- question: Does a hybrid make sense for BSG (a profile for basic capabilities, a program for advanced ones), and does the class library serve a Python bus app ten times the size of the current BSG app?
+- owner: composeux-architect
+- x-answer: answered by the maker-architect (22:21Z): the library comes first and runs with no bus, so a Python app a size larger than BSG can embed it (REQ-SPE-LIBRARY-STANDALONE-EVALUATE); the crisis ladders become rules of the library on a game clock while BSG's per-tick worsening stays in the program (SCEN-SPE-EXAMPLE-CRISIS-LADDER), which is the hybrid; the library is a commitment (DEC-SPE-LIBRARY-COMMITMENT). The BSG apps are kept, as the project owner asked.
+- x-source: The project owner, 21:41Z, 2026-12-30 (the push to the maker-architect), in section 1 of the narrative
+
+## [Q-SPE-GRAMMAR-KEY-REMAINDER] Key names that neither the narrative nor the decisions give
+
+- status: answered
+- question: The decisions fix the narrative's key names (Q-SPE-GRAMMAR-KEY-NAMES, answered) and leave these without a name: the key of the state-machine kind (written state_machine here) and its parts (initial, states, transitions, from, to, when, after, payload); the reassert period of a fact; the time zone of a profile; the parts of count_within (the name and the window) and the order of worst_of; the key that names an override's source class (written source here), the meaning of `ends: after` of an override and the form of a fact with entries of more than one class; the instance key of a rule; the save format of the library's state; the time-trusted flag a schedule reads; the predicate that compares two names (written differs); the form of seen_within on a name (written {<ns>: {seen_within: <duration>}}); the direction key of a route table; the key names of an entry of the consent: block (written name and direction here, the direction being the values the command may set, a list or any [A]); the form of seen_within over a set of names (written an any_of roll-up inside a when); the form in which an expression names a default: there is none, the syntax is withdrawn. The key that designates the pause fact is answered: the route table's paused_by. Which names does the grammar fix?
+- owner: composeux-architect
+- x-answer: composeux-architect, 2026-12-31T04:03Z: the key spellings the editor wrote as [A] in the worked examples and interface tables of revision 2.7 are RATIFIED as written: state_machine and its parts, the reassert period, the profile time zone, count_within's parts, worst_of's order, the override source key, ends: after, the rule instance key, the library save format and the time-trusted flag. Any key the examples do not spell stays as the interface table names it. [A], the architect's.
+- x-residue: The spellings are ratified and not the meanings. The meaning of ends: after is answered in Q-SPE-OVERRIDE-ENDS-AFTER-MEANING of the engine spec (the override ends for_s seconds after it is applied, on the engine's clock; the only end form in version 1) and next_change is refused whole: IF-SPE-OVERRIDES and Q-SPE-OVERRIDE-ENDS-AFTER-MEANING of the engine spec. The keys of the Q's list that the ratified spellings do not name (the predicate differs, the forms of seen_within on a name and over a set of names, the route table's direction key, the consent: entries) stay as the interface tables and the route table spec spell them; the consent: entries moved with the remote site.
+
+## [Q-SPE-STATE-MACHINE-SPECIAL-CASES] The spellings of the latch and the ladder once the state machine replaces their evaluators
+
+- status: answered
+- question: Q-SPE-GRAMMAR-KEY-NAMES fixed `latch` and `ladder` as keys, and DEC-SPE-STATE-MACHINE-RULE-KIND makes both special cases written in the state-machine kind with no evaluator of their own. Does the loader still accept `latch:` and `ladder:` as spellings that expand to a state machine, or are they removed so that a profile writes the state machine itself? Where does a ladder's per-stage payload live in the state-machine form (written as a payload of a state here)?
+- owner: composeux-architect
+- x-answer: composeux-architect, 2026-12-31 00:48Z: latch: and ladder: stay accepted as short forms that the loader expands into a state machine (one evaluator); _why names the expansion. A state may declare a payload map; the fact's value is the state's name and the payload is published on <fact>/_detail (a state, same expiry and explain scope as the fact). Written into IF-SPE-RULE-STATE-MACHINE, IF-SPE-RULE-LATCH, IF-SPE-RULE-LADDER, IF-SPE-WHY-STATE and REQ-SPE-STATE-MACHINE-RULE here, and NS-NS-DETAIL of the engine spec.
+- x-answer-followup: composeux-architect: the latch expands to the phases set and reset (first_phase reset); the ladder short form is {if, stages: [{phase, after, payload?}], contained}; each names itself in _why as expanded_from. Written into IF-SPE-RULE-LATCH, IF-SPE-RULE-LADDER and IF-SPE-WHY-STATE. [A], the architect's.
+
+## [Q-SPE-STATE-MACHINE-UNKNOWN-CONDITION] A state-machine transition whose condition is unknown
+
+- status: answered
+- question: Under the three-valued reading (REQ-SPE-THREE-VALUED-INPUTS) a predicate can be unknown. What does a state machine do when the condition of a transition from its current state is unknown: stay in the state, take on_unknown as the published value while the state is kept, or move to a declared state? The decisions give a fact's on_unknown for cases and roll-ups, and say nothing for a machine.
+- owner: composeux-architect
+- x-answer: composeux-architect, 2026-12-31 00:48Z: a transition whose condition is unknown never fires; the machine stays in its state, its fact keeps the state's name, and _why names the unknown input. A machine has no on_unknown of its own (the machine-wide on_unknown is withdrawn: nothing used it). Written into IF-SPE-RULE-STATE-MACHINE, IF-SPE-FACTS-BLOCK, IF-SPE-WHY-STATE and REQ-SPE-STATE-MACHINE-RULE.
+
+## [Q-SPE-EMIT-VALUE-FORM] How an emit's value map names fact values
+
+- status: answered
+- question: The key alignment gives an emit entry's value as a payload map with the meaning it has in a boot emit entry, which is the literal value sent; IF-SPE-EMITS says the emit's Change value is a dict of the fact values it names, {} when it names none. Neither says how a value map names a fact (a fact name as the entry's value, a list of fact names, or a marked reference), what the keys of the published dict are, or whether a literal in the map is sent as written. A test writer cannot write an emit with a non-empty value without it.
+- owner: composeux-architect
+- x-answer: composeux-architect (corrected): the value is a map in the boot YAML's form; an entry {namespace: <name>, default: <v>} is replaced by that name's current value at the emit, any other entry is literal, a name the profile neither declares nor reads is refused at load, and the published keys are the map's keys; Emit(value=...) mirrors it. The project owner SELECTED (the key-alignment decision).
+- x-evidence: EMPTY
+- x-owner-selected: key-alignment decision: 'The grammar yields: one key, one meaning across every ComposeIO YAML document; where a concept is the same the grammar takes the boot YAML's form, and where it differs the grammar renames its key, before the rule library is built'
+
+## [Q-SPE-PROFILE-ERROR-LIST-PATH] How ProfileError.key writes a position in a list
+
+- status: answered
+- question: The library gives ProfileError.key as the dotted path from the document root and no decision says how it writes an entry of a list such as emits, cases or moves; REQ-SPE-UNKNOWN-KEY-REFUSAL asks for the key path to an emit's value entry. Is it state_profile.emits.0.value.state, state_profile.emits[0].value.state, or another form, and is the position counted from 0?
+- x-lean: none
+- owner: composeux-architect
+- x-evidence: EMPTY
+- x-answer: composeux-architect, 2027-01-01: a list position is written in brackets, 0-based, after the key it indexes, so the path to an emit's value entry is state_profile.emits[0].value.state; the same for cases, moves, windows and every list; a key that holds a dot or a bracket is written in double quotes inside the path (state_profile.derive."house/x".otherwise is not needed because / is plain, but "a.b" would be quoted). [A], the architect's.
+
+## Evidence slots (each stays EMPTY until a real run fills it)
+
+## [AC-SPE-EV-EXAMPLES-BOTH-WAYS] Worked examples run as profiles and as library objects
+
+- statement: Each worked example that is a profile (examples 1 to 4 of the engine spec and example 6) loaded as a profile and as library objects, replayed on one recorded trace: the count of identical messages and the count of differing ones per example; paired control: a planted difference in one evaluator path is reported as a difference.
+- exercises: [REQ-SPE-ONE-EVALUATOR]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## [AC-SPE-EV-RATCHET-AND-500-RULES] The ratchet and the 500-rule profile
+
+- statement: The CI ratchet result over the engine and the library, and the load of a 500-rule profile with no code changed; paired control: a function planted over complexity 10 fails the ratchet.
+- exercises: [REQ-SPE-ENGINE-CODE-SIZE]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## [AC-SPE-EV-SILENT-INPUT] A stopped input in the library
+
+- statement: The value a fact publishes from evaluate() after its input goes stale and then unknown, with the time from the stop; paired control: an input that does not stop never fails its fact.
+- exercises: [REQ-SPE-SILENT-INPUT-VALUE]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## [AC-SPE-EV-LIBRARY-WITH-NO-BUS] The library run with no bus, on a stopped clock, saved and restored
+
+- statement: The returned changes of evaluate() in a process with no bus or engine module, the timers across a stopped clock, a held_for 8 s old restored 8 s old, ten instances of one template, and two runs under different hash seeds; paired control: a planted wall-clock read in one evaluator is reported.
+- exercises: [REQ-SPE-LIBRARY-STANDALONE-EVALUATE], [REQ-SPE-INJECTED-CLOCK], [REQ-SPE-RULE-STATE-SAVE-RESTORE], [REQ-SPE-RULE-INSTANCING-BY-KEY], [REQ-SPE-EVALUATION-DETERMINISM]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## [AC-SPE-EV-THREE-VALUED-INPUTS] Three-valued inputs and the simulator binding
+
+- statement: The result (true, false, unknown) of each operator, for a state-profile fact, against a present, a missing, a stale and an unknown input, the registry half being the engine's; the ftl_jump_led binding of simulator/app.py with its input missing, and both test_condition_priority tests (python/composebus/tests/test_compound_bindings.py and tests/test_compound_bindings.py) run unchanged; paired control: the built rule "a missing input satisfies only !=" run on the old code gives the old answer, and the binding on the present code gives the same.
+- exercises: [REQ-SPE-THREE-VALUED-INPUTS]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## [AC-SPE-EV-LADDER-LIBRARY-TRACE] The crisis ladder, written as a state machine, as a library trace
+
+- statement: The stage and payload at each evaluation of a ladder across a long tick, after contained holds and after the terminal stage, with the evaluation times; paired control: a ladder that skips a stage fails the trace.
+- exercises: [REQ-SPE-LADDER-STAGES]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## [AC-SPE-EV-STATE-MACHINE] The house alarm as a state machine
+
+- statement: The state of house/alarm/state and its time entered at each step of the trace of worked example 6, with a latch and a ladder written as state machines, and as the short forms latch: and ladder:, giving the outputs of revision 1; paired control: a machine that takes two transitions in one evaluation fails the trace.
+- exercises: [REQ-SPE-STATE-MACHINE-RULE]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## [AC-SPE-EV-SEEN-WITHIN-AGE] seen_within against the age of a retained value
+
+- statement: The result of seen_within for a live value, a retained value of known age inside and outside the window and a retained value of unknown age, during the first wait and after it, and over a set of two names (live motion with a door of unknown age during the wait; nothing arriving after it), with the window watched in full and partly unwatched, per-name first waits, and the two restart scenarios (activity, a restart one hour later and no new event: a one-minute reboot changes nothing; a box off for 20 hours: unknown, never concern, until the windows are watched); a broker outage of 24 hours with the engine running, a profile disabled for 20 minutes, a saved last counted time inside the window during the first wait, and a value of known broker age whose verdict is stale; paired control: a retained value of known age inside the window still counts as seen.
+- exercises: [REQ-SPE-SEEN-WITHIN-BROKER-AGE]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## [AC-SPE-EV-FACT-CYCLE-REFUSAL] A profile with a cycle among its facts
+
+- statement: The status state and error of a profile with a two-fact and a three-fact cycle; paired control: a chain with no cycle loads.
+- exercises: [REQ-SPE-FACT-CYCLE-REFUSAL]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## [AC-SPE-EV-UNKNOWN-KEY-REFUSAL] A document with a key the grammar does not know
+
+- statement: The refusal, the key and the line for a misspelt key at each depth of a profile and, once the gated route table is built, of a route-table document; paired control: the same documents with the keys corrected validate.
+- exercises: [REQ-SPE-UNKNOWN-KEY-REFUSAL]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## [AC-SPE-EV-SCHEDULE-WRAP-AND-PREDICATE] A schedule across midnight and across the year, and with a second predicate
+
+- statement: The value at each probe time of the window across midnight and the season across the year, with a second predicate combined; paired control: a day outside the window changes nothing.
+- exercises: [REQ-SPE-SCHEDULE-WINDOW-AND-SEASON-WRAP], [REQ-SPE-SCHEDULE-WITH-PREDICATE]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## The closed loop
+
+## [LOOP-SPE-LIBRARY-RETURN] What the library returns
+
+- output: the changes returned by evaluate(), the saved state of the rules and the refusal of a document by the Profile class (an unknown key, a cycle), each returned to the caller
+- receiver: the embedding program (the engine of 114-state-profile-engine.lts is one such program)
+- action: not-applicable: the changes and the saved state are returned to the embedding program, which acts on them in its own tick; this spec has no bus receiver, so the loop is closed in the host (the engine spec holds the closed loop of what the engine publishes)
+- recorded-in: not-applicable: returned to the embedding program (the program's own record)
+- query: not-applicable: the program holds the return value; the engine publishes its own state under the names of the engine spec
+
+## Relationships
+
+### Causal
+
+- [REQ-SPE-ENGINE-CODE-SIZE] swe.SERVES [GOAL-SPE-CONFIG-OVER-CODE]
+- [CMP-SPE-RULE-EVALUATORS] swe.REALIZES [REQ-SPE-ENGINE-CODE-SIZE]
+- [REQ-SPE-ONE-EVALUATOR] swe.SERVES [GOAL-SPE-SHARED-BUILDING-BLOCKS]
+- [CMP-SPE-RULE-EVALUATORS] swe.REALIZES [REQ-SPE-ONE-EVALUATOR]
+- [REQ-SPE-LIBRARY-STANDALONE-EVALUATE] swe.SERVES [GOAL-SPE-SHARED-BUILDING-BLOCKS]
+- [CMP-SPE-RULE-EVALUATORS] swe.REALIZES [REQ-SPE-LIBRARY-STANDALONE-EVALUATE]
+- [REQ-SPE-INJECTED-CLOCK] swe.SERVES [GOAL-SPE-SHARED-BUILDING-BLOCKS]
+- [CMP-SPE-RULE-EVALUATORS] swe.REALIZES [REQ-SPE-INJECTED-CLOCK]
+- [REQ-SPE-RULE-STATE-SAVE-RESTORE] swe.SERVES [GOAL-SPE-SHARED-BUILDING-BLOCKS]
+- [CMP-SPE-RULE-EVALUATORS] swe.REALIZES [REQ-SPE-RULE-STATE-SAVE-RESTORE]
+- [REQ-SPE-RULE-INSTANCING-BY-KEY] swe.SERVES [GOAL-SPE-SHARED-BUILDING-BLOCKS]
+- [CMP-SPE-RULE-EVALUATORS] swe.REALIZES [REQ-SPE-RULE-INSTANCING-BY-KEY]
+- [REQ-SPE-EVALUATION-DETERMINISM] swe.SERVES [GOAL-SPE-SHARED-BUILDING-BLOCKS]
+- [CMP-SPE-RULE-EVALUATORS] swe.REALIZES [REQ-SPE-EVALUATION-DETERMINISM]
+- [REQ-SPE-THREE-VALUED-INPUTS] swe.SERVES [GOAL-SPE-CONFIGURED-STATE-MODEL]
+- [CMP-SPE-RULE-EVALUATORS] swe.REALIZES [REQ-SPE-THREE-VALUED-INPUTS]
+- [REQ-SPE-SILENT-INPUT-VALUE] swe.SERVES [GOAL-SPE-CONFIGURED-STATE-MODEL]
+- [CMP-SPE-RULE-EVALUATORS] swe.REALIZES [REQ-SPE-SILENT-INPUT-VALUE]
+- [REQ-SPE-SEEN-WITHIN-BROKER-AGE] swe.SERVES [GOAL-SPE-CONFIGURED-STATE-MODEL]
+- [CMP-SPE-RULE-EVALUATORS] swe.REALIZES [REQ-SPE-SEEN-WITHIN-BROKER-AGE]
+- [REQ-SPE-SCENE-AS-MODE-FACT] swe.SERVES [GOAL-SPE-CONFIGURED-STATE-MODEL]
+- [CMP-SPE-RULE-EVALUATORS] swe.REALIZES [REQ-SPE-SCENE-AS-MODE-FACT]
+- [REQ-SPE-LADDER-STAGES] swe.SERVES [GOAL-SPE-SHARED-BUILDING-BLOCKS]
+- [CMP-SPE-RULE-EVALUATORS] swe.REALIZES [REQ-SPE-LADDER-STAGES]
+- [REQ-SPE-STATE-MACHINE-RULE] swe.SERVES [GOAL-SPE-CONFIGURED-STATE-MODEL]
+- [CMP-SPE-RULE-EVALUATORS] swe.REALIZES [REQ-SPE-STATE-MACHINE-RULE]
+- [REQ-SPE-FACT-CYCLE-REFUSAL] swe.SERVES [GOAL-SPE-CONFIGURED-STATE-MODEL]
+- [CMP-SPE-RULE-EVALUATORS] swe.REALIZES [REQ-SPE-FACT-CYCLE-REFUSAL]
+- [REQ-SPE-UNKNOWN-KEY-REFUSAL] swe.SERVES [GOAL-SPE-CONFIGURED-STATE-MODEL]
+- [CMP-SPE-RULE-EVALUATORS] swe.REALIZES [REQ-SPE-UNKNOWN-KEY-REFUSAL]
+- [REQ-SPE-SCHEDULE-WINDOW-AND-SEASON-WRAP] swe.SERVES [GOAL-SPE-CONFIGURED-STATE-MODEL]
+- [CMP-SPE-RULE-EVALUATORS] swe.REALIZES [REQ-SPE-SCHEDULE-WINDOW-AND-SEASON-WRAP]
+- [REQ-SPE-SCHEDULE-WITH-PREDICATE] swe.SERVES [GOAL-SPE-CONFIGURED-STATE-MODEL]
+- [CMP-SPE-RULE-EVALUATORS] swe.REALIZES [REQ-SPE-SCHEDULE-WITH-PREDICATE]
+- [DEC-SPE-ONE-GRAMMAR-TWO-WAYS-IN] swe.SERVES [GOAL-SPE-SHARED-BUILDING-BLOCKS]
+- [DEC-SPE-LIBRARY-COMMITMENT] swe.SERVES [GOAL-SPE-SHARED-BUILDING-BLOCKS]
+- [DEC-SPE-STATE-MACHINE-RULE-KIND] swe.SERVES [GOAL-SPE-CONFIGURED-STATE-MODEL]
+
+### Semantic
+
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [GOAL-SPE-CONFIGURED-STATE-MODEL]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [GOAL-SPE-SHARED-BUILDING-BLOCKS]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [GOAL-SPE-CONFIG-OVER-CODE]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [DEC-SPE-THREE-SPEC-SPLIT]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [DEC-SPE-ONE-GRAMMAR-TWO-WAYS-IN]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [DEC-SPE-LIBRARY-HOME]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [DEC-SPE-LIBRARY-COMMITMENT]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [DEC-SPE-STATE-MACHINE-RULE-KIND]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [DEC-SPE-SUPERSESSION-AND-FOLDING]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [DEC-SPE-PLACEMENT]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [CMP-SPE-RULE-EVALUATORS]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [IF-SPE-PROFILE-DOCUMENT]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [IF-SPE-FACTS-BLOCK]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [IF-SPE-RULE-CASES]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [IF-SPE-RULE-ROLL-UP]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [IF-SPE-RULE-CHAIN]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [IF-SPE-RULE-STATE-MACHINE]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [IF-SPE-RULE-LATCH]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [IF-SPE-RULE-LADDER]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [IF-SPE-RULE-COUNT-WITHIN]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [IF-SPE-MODES-AND-SCHEDULE]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [IF-SPE-EMITS]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [IF-SPE-WHY-STATE]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [IF-SPE-RULE-HOST-API]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [IF-SPE-LIBRARY-CLASSES]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [REQ-SPE-ENGINE-CODE-SIZE]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [SCEN-SPE-ENGINE-CODE-SIZE]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [REQ-SPE-ONE-EVALUATOR]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [SCEN-SPE-ONE-EVALUATOR]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [SCEN-SPE-EMIT-VALUE-NAME]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [REQ-SPE-LIBRARY-STANDALONE-EVALUATE]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [SCEN-SPE-LIBRARY-STANDALONE-EVALUATE]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [REQ-SPE-INJECTED-CLOCK]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [SCEN-SPE-INJECTED-CLOCK]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [REQ-SPE-RULE-STATE-SAVE-RESTORE]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [SCEN-SPE-RULE-STATE-SAVE-RESTORE]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [REQ-SPE-RULE-INSTANCING-BY-KEY]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [SCEN-SPE-RULE-INSTANCING-BY-KEY]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [REQ-SPE-EVALUATION-DETERMINISM]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [SCEN-SPE-EVALUATION-DETERMINISM]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [REQ-SPE-THREE-VALUED-INPUTS]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [SCEN-SPE-THREE-VALUED-INPUTS]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [REQ-SPE-SILENT-INPUT-VALUE]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [SCEN-SPE-SILENT-INPUT-VALUE]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [REQ-SPE-SEEN-WITHIN-BROKER-AGE]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [SCEN-SPE-SEEN-WITHIN-BROKER-AGE]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [SCEN-SPE-SEEN-WITHIN-RESTART-CARRIED-OVER]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [SCEN-SPE-SEEN-WITHIN-BOX-OFF-FOR-HOURS]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [REQ-SPE-SCENE-AS-MODE-FACT]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [SCEN-SPE-SCENE-AS-MODE-FACT]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [REQ-SPE-LADDER-STAGES]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [SCEN-SPE-LADDER-STAGES]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [REQ-SPE-STATE-MACHINE-RULE]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [SCEN-SPE-STATE-MACHINE-RULE]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [REQ-SPE-FACT-CYCLE-REFUSAL]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [SCEN-SPE-FACT-CYCLE-REFUSAL]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [REQ-SPE-UNKNOWN-KEY-REFUSAL]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [SCEN-SPE-UNKNOWN-KEY-REFUSAL]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [REQ-SPE-SCHEDULE-WINDOW-AND-SEASON-WRAP]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [SCEN-SPE-SCHEDULE-WINDOW-AND-SEASON-WRAP]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [REQ-SPE-SCHEDULE-WITH-PREDICATE]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [SCEN-SPE-SCHEDULE-WITH-PREDICATE]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [SCEN-SPE-EXAMPLE-CRISIS-LADDER]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [SCEN-SPE-EXAMPLE-HOUSE-ALARM]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [Q-SPE-GRAMMAR-KEY-NAMES]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [Q-SPE-DURATION-SYNTAX]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [Q-SPE-LIBRARY-CLASS-NAMES]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [Q-SPE-WORKED-EXAMPLE-PROFILE-TEXT]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [Q-SPE-MAKER-ARCHITECT-HYBRID-INPUT]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [Q-SPE-GRAMMAR-KEY-REMAINDER]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [Q-SPE-STATE-MACHINE-SPECIAL-CASES]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [Q-SPE-STATE-MACHINE-UNKNOWN-CONDITION]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [Q-SPE-EMIT-VALUE-FORM]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [Q-SPE-PROFILE-ERROR-LIST-PATH]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [AC-SPE-EV-EXAMPLES-BOTH-WAYS]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [AC-SPE-EV-RATCHET-AND-500-RULES]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [AC-SPE-EV-SILENT-INPUT]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [AC-SPE-EV-LIBRARY-WITH-NO-BUS]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [AC-SPE-EV-THREE-VALUED-INPUTS]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [AC-SPE-EV-LADDER-LIBRARY-TRACE]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [AC-SPE-EV-STATE-MACHINE]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [AC-SPE-EV-SEEN-WITHIN-AGE]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [AC-SPE-EV-FACT-CYCLE-REFUSAL]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [AC-SPE-EV-UNKNOWN-KEY-REFUSAL]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [AC-SPE-EV-SCHEDULE-WRAP-AND-PREDICATE]
+- [SPEC:BUS-RULE-GRAMMAR] CONTAINS [LOOP-SPE-LIBRARY-RETURN]

@@ -95,6 +95,13 @@ struct RelayState {
     int pin = -1;                   /* energized MCU GPIO (-1 = none/off)     */
 };
 
+/* What a speed the broker only stored does at one kind of connect (the keys
+ * stored_speed_at_start and stored_speed_at_return of `relay_actuator:`).
+ *   Open  a stored speed never closes a relay: equal to the running speed it
+ *         changes nothing, a different one opens every relay.
+ *   Apply the stored speed is applied through break-before-make. */
+enum class StoredSpeed { Open, Apply };
+
 /* A break-before-make relay-bank actuator ([CXC-HAL-ACTUATE] Output Tier 1):
  * subscribe one SEMANTIC ENUM namespace, drive a set of relay pins through a
  * value->pin map, NEVER two energized at once (dead_time_ms between break and
@@ -108,6 +115,48 @@ struct RelayActuatorSpec {
     bool active_high = true;        /* relay energizes on GPIO HIGH           */
     int dead_time_ms = 80;          /* break-before-make dead-time            */
     std::string default_value = "off"; /* state asserted at boot              */
+    /* --- FAIL-SAFE (a block that names none of these gets the safe values) -
+     * The relays switch a mains motor.  With both stored-speed keys `open`, a
+     * stored speed never closes one; with the defaults (all three keys), a
+     * link lost for link_loss_off_s seconds or more, and a start, never leave
+     * one closed.  `apply` and link_loss_off_s 0 each give some of that up, as
+     * the keys below say.
+     *   link_loss_off_s        after this many seconds without a broker
+     *                          connection every owned relay is open (0 = off:
+     *                          no relay is opened for a lost link; it does not
+     *                          change what a return key does).  Where stored_speed_at_return
+     *                          is `open`, the return does not close one: only a
+     *                          NEW speed does.
+     *   stored_speed_at_start  `open` (default) or `apply`: what a stored speed
+     *                          does at the first connect after a start (power
+     *                          cut, restart, a live re-fetch, an update).
+     *                          open: every owned relay stays open until a NEW
+     *                          speed is set and the `default:` state is not
+     *                          closed.  apply: the default is asserted and the
+     *                          speed the broker holds is applied.
+     *   stored_speed_at_return `open` (default) or `apply`: the same for every
+     *                          later connect, after a short loss and after the
+     *                          link-loss off alike.  open: a stored speed never
+     *                          closes a relay (equal to the running one:
+     *                          nothing; a different one opens every relay).
+     *                          apply: it is applied through break-before-make.
+     *   retained_settle_ms     a second lock, at a connect whose key is `open`
+     *                          only: a speed that arrives this long after the
+     *                          connect or less is held back as the broker's
+     *                          stored copy, whatever its retain flag says.  The
+     *                          first lock is the flag itself: a speed the
+     *                          broker sends with RETAIN = 1 is a stored copy at
+     *                          any time (mqtt_publish_mark.h).  0 = no second
+     *                          lock.
+     * Any other word for either key is a refused config.  So is any value of
+     * link_loss_off_s (0..86400), retained_settle_ms (0..60000) or dead_time_ms
+     * (0..60000, default 80) that is not a plain whole decimal number: a fraction,
+     * a sign, `nan`, `5m`, `1_000`, `off`, a quoted number, an empty value or a
+     * list is refused, never read as 0 or as the default. */
+    int link_loss_off_s = 300;
+    StoredSpeed stored_speed_at_start = StoredSpeed::Open;
+    int retained_settle_ms = 3000;
+    StoredSpeed stored_speed_at_return = StoredSpeed::Open;
 };
 
 /* The DY-SV5F audio cover config (a pure bus SUBSCRIBER + UART actuator). */

@@ -4,7 +4,8 @@ A small message bus for Python programs. One part of a program publishes a value
 every part that subscribed to the name is called when the value changes. No part has to know another. The same bus can link
 programs, on one computer or on several.
 
-It needs Python 3.10 or newer and one other package, pydantic.
+It needs Python 3.10 or newer and one other package, pydantic. One part is optional: reading a state profile from YAML
+(`composebus.rules`, `Profile.from_yaml`) needs PyYAML, installed by `pip install "composebus[rules]"`.
 
     pip install composebus
 
@@ -142,6 +143,12 @@ to every computer that can reach it, and a warning in the log says so. Do that o
 - **Set a token.** Without one, anybody who can reach the hub can join it. Whoever joins can read every name on the hub's
   bus, except those that you declared local or remote there, and can write every name, also those. To let a linked program
   switch a real device only with your permission, use `ActuationGuard`.
+  `ActuationGuard` takes input that a component puts on the bus with a plain publish call as the host's own: frames
+  from the clients of composeio's WebSocket connector (`WSPeer`), a call of the MCP endpoint of a ComposeServer, and
+  what a `ComposeApp` crossover forwards from its other bus drive a protected name without any `actuation_allow` entry.
+  This hub's edges are not such clients, although they connect by WebSocket too: the hub's table judges their frames on
+  the hub's bus. The guard judges only input that entered through a transport (by that transport's table), through a
+  gateway, or with the old relayed mark.
 - **Nothing is encrypted.** The token, too, crosses the network readable.
 - **The number of connections has no limit.**
 - **There is no heartbeat.** When an edge vanishes without closing its connection (a pulled cable, a lost power supply), the

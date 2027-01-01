@@ -164,8 +164,15 @@ bool config_source_set_selection(const char* name) {
         ESP_LOGE(TAG, "nvs_open failed — selection NOT stored");
         return false;
     }
-    esp_err_t e = nvs_set_str(h, CXC_NVS_KEY_SOURCE, name);
-    if (e == ESP_OK) e = nvs_commit(h);
+    /* write only a changed value: read the stored name first; the same name is not written or committed */
+    char cur[16];
+    size_t cur_len = sizeof(cur);
+    esp_err_t e = ESP_OK;
+    bool same = nvs_get_str(h, CXC_NVS_KEY_SOURCE, cur, &cur_len) == ESP_OK && strcmp(cur, name) == 0;
+    if (!same) {
+        e = nvs_set_str(h, CXC_NVS_KEY_SOURCE, name);
+        if (e == ESP_OK) e = nvs_commit(h);
+    }
     nvs_close(h);
     if (e != ESP_OK) {
         ESP_LOGE(TAG, "nvs write failed (%s) — selection NOT stored",
@@ -230,6 +237,33 @@ bool config_source_on_bus_value(const char* ns, int kind, double num, bool b,
 
 static CacheTrust s_trust;   /* a write of the copy failed in this boot (config_cache_rule.h) */
 
+#ifdef CXC_NO_FLASH_WRITES_AFTER_PANEL
+/* A display whose settings live on the store (the master copy) keeps no local copy of the scene: a write to flash stalls
+ * the panel's refill for up to 40 ms (a visible shift of the picture), and the copy was two thirds of the NVS store.
+ * config_boot_prepare() runs BEFORE the panel starts: it does the boot count and removes the old copy (those three keys
+ * only), so nothing writes to NVS once the picture is on. */
+void config_boot_prepare(void) {
+    ensure_nvs();
+    (void)config_source();            /* resolves the source and bumps the boot count: both writes, before the panel */
+    nvs_handle_t h;
+    if (nvs_open(CXC_NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) return;
+    size_t have = 0;
+    if (nvs_get_blob(h, CXC_NVS_KEY_CACHE, nullptr, &have) == ESP_OK) {
+        esp_err_t e = nvs_erase_key(h, CXC_NVS_KEY_CACHE);
+        (void)nvs_erase_key(h, CXC_NVS_KEY_CACHE_HASH);
+        (void)nvs_erase_key(h, CXC_NVS_KEY_CACHE_BOOT);
+        if (e == ESP_OK) e = nvs_commit(h);
+        ESP_LOGW(TAG, "[Q10] old stored scene (config.text, %u bytes, and its config.hash, config.boot) removed before the panel starts: %s",
+                 (unsigned)have, esp_err_to_name(e));
+    } else {
+        ESP_LOGI(TAG, "[Q10] no stored scene in NVS (nothing to remove)");
+    }
+    nvs_close(h);
+}
+bool config_cache_store(const char*, size_t) { return false; }
+void config_cache_keep(const char*, size_t, bool, bool) {}
+char* config_cache_load(size_t* out_len) { if (out_len) *out_len = 0; return nullptr; }
+#else
 bool config_cache_store(const char* text, size_t len) {
     if (!text) return false;
     if (len == 0 || len > kConfigCacheMax) {
@@ -363,6 +397,8 @@ char* config_cache_load(size_t* out_len) {
              (unsigned long)config_cache_age_boots());
     return buf;
 }
+
+#endif /* CXC_NO_FLASH_WRITES_AFTER_PANEL */
 
 uint32_t config_cache_age_boots(void) {
     nvs_handle_t h;

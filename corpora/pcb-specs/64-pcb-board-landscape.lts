@@ -93,6 +93,18 @@ created: 2026-08-13
 - confidence-basis: generator docstring + net map + engineering log ir-002, three sources agreeing on parts and topology. Attach method and namespaces are INFERRED and carry no part of this number ([PCB-PROVENANCE]).
 - part-of: [SPEC:PCB-BOARDS-OVERVIEW]
 
+#### button_matrix_4x4: five board findings from the first firmware, with the way round and the next revision [PCB-BTNMATRIX-FINDINGS]
+
+- definition: five faults or limits of the fabricated board (generator v2) with a nanoCH32V003 v1.0 module (MuseLab) in its sockets, found while the first firmware for it was written
+- finding-1-tx-is-reset: the net UART_TX (the TX pin of the host header and of the Grove port) goes to left header pin 11, which on this module is D7 = PD7 = NRST: the pin printed TX is the reset line. The chip sends on PD5, left pin 9, brought out only on the expansion header, and no pin map of its USART1 puts TX on PD7. Way round: a wire from the expansion header's PD5 pin to the host; the printed TX pins stay empty. Next revision: TX on PD5
+- finding-2-swio-grounded: right header pin 11 is D1 = PD1 = SWIO, the programming line, and the board ties it to GND: the module cannot be programmed in its socket. Way round: program the module out of the board. Next revision: SWIO to a header, not to GND
+- finding-3-interrupt-at-5v: the module makes 3.3 V and its chip runs on it. INTA of U1 is a push-pull output at 5 V from power-on and goes to PD0, which is not 5 V tolerant (at most the supply + 0.3 V). SDA and SCL are on 5 V tolerant pins. Way round: U1 pin 20 out of its socket; the firmware polls the keys every 5 ms and uses no interrupt. Next revision: INTA not wired, or open drain with a pull-up to 3.3 V
+- finding-4-keys-8-and-16: button inputs 8 and 16 are on GPA7 and GPB7 of U1, which are output only on this part (MCP23017 data sheet DS20001952D): the two keys cannot be read. Their lights work. Way round: none in firmware; a wire from each of the two keys to a spare, 5 V tolerant module pin (PC5, PC6). Next revision: no button on GPA7 or GPB7
+- finding-5-light-current: all 16 lights are fed through U2, whose supply current may be 125 mA at most (absolute maximum, same data sheet). At 5 V a light takes 9 to 15 mA through 150 ohm, so 16 are 150 to 235 mA. Way round: the firmware lights at most 8 at 150 ohm and 6 at 120 ohm and says which key it refused. Next revision: 330 ohm (at most 6.7 mA a light, 107 mA for 16), or a driver
+- evidence: read, not measured: the board file, the module's silkscreen on photos and its maker's schematic, the data sheets of the CH32V003 and the MCP23017, checked against each other. Findings 2 and 3 contradict nothing in [PCB-BTNMATRIX] but its `BTN_INT` line, which the first firmware does not use
+- measured: EMPTY
+- part-of: [PCB-BTNMATRIX]
+
 ### [PCB-CANGW] can_controller — CH32V003 + MCP2515 CAN gateway, the ComposeBus-over-CAN bridge
 
 - definition: a minimal CAN node and gateway: a CH32V003 talks SPI to an MCP2515 CAN controller into an SN65HVD230 transceiver onto a physical CAN bus, with switchable 120R termination. This is **how other boards get onto the ComposeBus over CAN**. 25 footprints, compact SMD. Source: generator docstring line 7; nets CANH/CANL/SPI_*/CAN_INT/TERM_MID.

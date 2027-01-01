@@ -43,9 +43,20 @@ CASES = [
     # The text the MQTT transport puts in a JSON message and reads out of one: Python's json module is the oracle.
     ("python/scripts/gen_json_text_corpus_header.py",
      "cyd/test/json_text_corpus_generated.h"),
+    # What a board publishes with BusTransport::publish (an object in val, an event, a retained state with an age limit):
+    # Python's own json writer and reader, composebus.BusMessage.from_json and the transport's tables are the oracle.
+    ("python/scripts/gen_bus_build_corpus_header.py",
+     "cyd/test/bus_build_corpus_generated.h"),
     # The 32-bit build and health words on a classic CAN frame: a tagged int32, read back by device_announce.
     ("python/scripts/gen_announce_word_header.py",
      "cyd/test/announce_word_corpus_generated.h"),
+    # The camera display's reading of a media stream description (spec 108) and of an address: composeio.media and the
+    # media_view widget's address rules are the oracle, over more than a thousand descriptions.
+    ("python/scripts/gen_mv_desc_corpus_header.py",
+     "cyd/test/mv_desc_corpus_generated.h"),
+    # The media lane's frame header: composebus.media writes and reads it, the golden files of spec 108 are in it.
+    ("python/scripts/gen_mv_frame_golden_header.py",
+     "cyd/test/mv_frame_golden_generated.h"),
 ]
 
 

@@ -112,3 +112,8 @@ backups/**/*.bin
 
 # carried from public main (leak-check layer)
 /private/
+
+# The generated conformance table of spec 109 and its digest: written by every run of
+# python/tests/bus_client_contract (CFG-BCC-CONFORMANCE-TABLE), never by hand.
+python/tests/bus_client_contract/conformance.generated.tsv
+python/tests/bus_client_contract/conformance.generated.tsv.digest.json

@@ -19,6 +19,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 
 /* Split `uri` into host[cap] + *port.  *port is default_port unless an
@@ -46,6 +47,23 @@ static inline void bus_uri_host_port(const char* uri, char* host, size_t cap,
         long v = strtol(p + 1, nullptr, 10);
         if (v > 0 && v < 65536 && port) *port = (uint16_t)v;
     }
+}
+
+/* The compiled rescue floor's broker address of a controller: `explicit_uri` when one is given (a non-empty
+ * -DMQTT_BROKER_URI), else `mqtt://<host of store_url>:<port>`.  Never the demo shell's MQTT_BROKER (a `.local` name that
+ * does not resolve on these boards): the store URL is a compiled address, and the broker lives on the same host.
+ * Written into out[cap], always NUL-terminated.  A host name longer than 63 characters is cut, as it always was. */
+static inline void bus_uri_floor_mqtt(char* out, size_t cap, const char* explicit_uri,
+                                      const char* store_url, unsigned port) {
+    if (!cap) return;
+    if (explicit_uri && explicit_uri[0]) {
+        snprintf(out, cap, "%s", explicit_uri);
+        return;
+    }
+    char host[64];
+    uint16_t unused = 0;
+    bus_uri_host_port(store_url, host, sizeof(host), &unused, 0);
+    snprintf(out, cap, "mqtt://%s:%u", host, port);
 }
 
 #endif /* BUS_URI_H */

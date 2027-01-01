@@ -48,6 +48,14 @@ int r503_protocol_tests(int* out_checks);
  * (src/hosttest/tm1637_panel_tests.cpp), same folding idiom as the R503 suite. */
 int tm1637_panel_tests(int* out_checks);
 
+/* The relay bank's fail-safe rules (link loss, start, stored speed) with a
+ * simulated clock: src/hosttest/relay_failsafe_tests.cpp, folded in the same way. */
+int relay_failsafe_tests(int* out_checks);
+
+/* The MQTT client id built from the whole MAC (src/client_id.h) is host-tested in
+ * src/hosttest/client_id_tests.cpp, folded in the same way. */
+int client_id_tests(int* out_checks);
+
 static int checks = 0;
 static int failures = 0;
 
@@ -2900,6 +2908,21 @@ int main() {
         const int tm_failures = tm1637_panel_tests(&tm_checks);
         checks += tm_checks;
         failures += tm_failures;
+    }
+
+    {
+        int rf_checks = 0;
+        const int rf_failures = relay_failsafe_tests(&rf_checks);
+        checks += rf_checks;
+        failures += rf_failures;
+    }
+
+    /* CLIENT ID -- the whole MAC, in printed order, never cut. */
+    {
+        int ci_checks = 0;
+        const int ci_failures = client_id_tests(&ci_checks);
+        checks += ci_checks;
+        failures += ci_failures;
     }
 
     if (failures == 0)

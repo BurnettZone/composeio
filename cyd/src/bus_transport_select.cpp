@@ -201,8 +201,15 @@ bool bus_transport_set_selection(const char* name) {
         ESP_LOGE(TAG, "nvs_open failed — selection NOT stored");
         return false;
     }
-    esp_err_t e = nvs_set_str(h, CXC_NVS_KEY_TRANSPORT, name);
-    if (e == ESP_OK) e = nvs_commit(h);
+    /* write only a changed value: read the stored name first; the same name is not written or committed */
+    char cur[16];
+    size_t cur_len = sizeof(cur);
+    esp_err_t e = ESP_OK;
+    bool same = nvs_get_str(h, CXC_NVS_KEY_TRANSPORT, cur, &cur_len) == ESP_OK && strcmp(cur, name) == 0;
+    if (!same) {
+        e = nvs_set_str(h, CXC_NVS_KEY_TRANSPORT, name);
+        if (e == ESP_OK) e = nvs_commit(h);
+    }
     nvs_close(h);
     if (e != ESP_OK) {
         ESP_LOGE(TAG, "nvs write failed (%s) — selection NOT stored",

@@ -71,7 +71,11 @@
 
 static const char* TAG = "qualia_main";
 
+#ifdef CXC_NO_FLASH_WRITES_AFTER_PANEL
+static constexpr int64_t kConfigPollSec = 15;   /* no local copy: keep asking the store */
+#else
 static constexpr int64_t kConfigPollSec = 60;
+#endif
 static constexpr int64_t kLoadPublishUs = 1000000;  /* CPU-load gauge cadence */
 
 /* Boot-loop guard window ([CXC-ER-RESTART-BUS]). */
@@ -500,6 +504,9 @@ extern "C" void app_main(void) {
              geo.shape == PanelShape::Round ? "round" : "rect");
     ESP_LOGI(TAG, "Device id: %s", device_id());
 
+#ifdef CXC_NO_FLASH_WRITES_AFTER_PANEL
+    config_boot_prepare();      /* every NVS write of the boot happens here, before the panel starts */
+#endif
     /* 1. Panel up (NV3052C init + LCD_CAM RGB scan-out). */
     board.display().init();
 
@@ -681,6 +688,9 @@ extern "C" void app_main(void) {
                  (long long)((t_first - t_boot) / 1000),
                  scene_title(scene), scene_widget_count(scene));
     } else {
+#ifdef CXC_NO_FLASH_WRITES_AFTER_PANEL
+        show_splash(canvas, id_line, "waiting for the store...");
+#endif
         ESP_LOGW(TAG, "No config yet — idling on the boot splash "
                  "(re-polling every %lld s)", (long long)kConfigPollSec);
     }

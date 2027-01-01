@@ -3,7 +3,8 @@
 # (Output Tier 1 — break-before-make relay bank).
 #
 # IDENTICAL board + firmware to office_fan (ESP32-WROOM-32E integrated 4-relay,
-# env:office_hepa) — only the device id + namespace differ.  A generic
+# env:office_hepa) — only the device id, the namespace and the two stored-speed
+# keys (stored_speed_at_start, stored_speed_at_return) differ (see FAIL-SAFE below).  A generic
 # reactive_core firmware GETs THIS file from the bus asset store at boot by
 # device id and self-configures its relay HAL.  Reflash-free reconfigure: edit,
 # PUT, then publish truthy to `_device/office_hepa/restart` for a live re-fetch
@@ -30,6 +31,29 @@ relay_actuator:
   active_high: true
   dead_time_ms: 80
   default: "off"                   # quote "off": unquoted off/on are YAML booleans
+  # FAIL-SAFE.  This air filter differs from office_fan on purpose (owner's
+  # decision 2026-12-30): after a restart and at every reconnect (after a short
+  # loss and after the 5-minute off) it returns to its last STORED speed: publish every
+  # speed, off included, with -r, or the older stored speed comes back at the next
+  # reconnect.  After this many seconds without a broker connection (counted from when
+  # the board notices the loss) every relay is open; 0 turns the rule off: no relay is
+  # opened for a lost link.
+  link_loss_off_s: 300
+  # apply = after a start (power cut, restart, update) the speed the broker
+  # still holds (published with -r) is applied at the first connect, at any
+  # time after it; with nothing stored the relays stay open ("off").  office_fan
+  # sets open here: it stays open until a speed is newly set.
+  stored_speed_at_start: apply
+  # apply = at every reconnect (after a short loss or after the 5-minute off) the
+  # speed the broker holds is applied, so the filter is at its last stored speed.
+  # office_fan sets open: a stored speed never closes a relay there.
+  stored_speed_at_return: apply
+  # A second lock, at a connect whose key is open only (so not at this device's
+  # connects): a speed that arrives within this many ms of such a connect is
+  # held back as the broker's stored copy, whatever its retain flag says
+  # (0 = off).  A speed the broker hands over with its "retained" flag set is a
+  # stored copy at any time at such a connect.
+  retained_settle_ms: 3000
   pins: [mcu.GPIO32, mcu.GPIO33, mcu.GPIO25, mcu.GPIO26]
   states:
     - {value: "off",  pin: none}        # RY1..RY4 all open

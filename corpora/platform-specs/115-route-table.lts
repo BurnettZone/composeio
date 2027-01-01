@@ -1,0 +1,298 @@
+---
+lts: "1.1"
+title: "The route table: an ordered, deny-by-default forwarder and monitor for the bridges of a ComposeBus"
+id: "SPEC:BUS-ROUTE-TABLE"
+domain: plt.cio
+scope: "The route table, moved whole from the state-profile spec: one ordered table, deny by default, first match wins, the otherwise action stated, with examples decided by tests, that forwards, renames, drops, counts and logs and never derives a value; its own document kind (route_tables/<id>.yaml) loaded and refused as a whole, its status and its counts as published state, and the rule that a route that matches a fact never matches a reserved sibling of its name (_why, _detail, _override, _override_refused) unless the route names the sibling. BUILD GATED: only after the bus bridge v2 design confirms it uses this table instead of its own Route (DEC-SPE-ROUTE-TABLE-BUILD-GATE)."
+audience: "The owner of the bus bridge v2 (w-99), who confirms or declines the table; the owners of the CAN and UART bridges, whose lists migrate to it later; the builders of the table, if the gate opens; spec-test-writer; the QA agent; the writers of the grammar and engine specs, which this one cites."
+boundary: "IN: the route table document and its keys, its deny-by-default rule, first match, the stated otherwise, examples as tests, the refusal of a route that computes, the refusal of a document whole, the table's status and counts as state, the rule on _why, the near relatives of the table and the build gate, the uplink table of a remote site as a pointer to the site-boundary contract, the open questions, the empty evidence slots and the closed loop of the table. OUT, in the sibling specs: the grammar and library (113-rule-grammar.lts, SPEC:BUS-RULE-GRAMMAR), which this spec cites for durations and the refusal of an unknown key; the engine host and its loader (114-state-profile-engine.lts, SPEC:BUS-STATE-PROFILE-ENGINE), whose whole-document validation the table shares. OUT, not here at all: the emitter, which is the profile's emits block and not a route action (DEC-SPE-EMITTER-ROLE); migrating the CAN and UART bridges to the table (owed later); the device-level rule tier; the transport conditions of a remote command (the relay and bus bridge v2)."
+not-this: "Not a statement that anything is tested: every evidence slot is EMPTY and no requirement is supported until its test passes. Not a decision to build: the build is gated. Not a transform: a route forwards, renames, drops, counts and logs, and anything that computes is a fact rule of the grammar spec (DX-CONNECTOR-FORWARDS-NEVER-TRANSFORMS)."
+depends-on: [84-composebus-kernel.lts, 96-composeio-spec-checklist.lts, 109-bus-client-contract.lts, 00-composeio-spec-annex-profile.lts, 113-rule-grammar.lts, 114-state-profile-engine.lts]
+# Not in this repository: 00-composeio-spec-annex-profile.lts and 109-bus-client-contract.lts.
+confidentiality: public
+artifact-readiness: design-review
+status: draft
+created: 2026-12-30
+updated: 2026-12-31
+---
+# The route table: an ordered, deny-by-default forwarder and monitor for the bridges of a ComposeBus [SPEC:BUS-ROUTE-TABLE]
+
+> One configured table, deny by default, decides what a bridge forwards, renames, drops, counts and logs, and never computes a value.
+
+**Version**: 0.3 draft, revision 2.19, 2026-12-31.
+**Status**: RATIFIED for build, BUILD GATED: the project owner SELECTED (the version-1 build approval). [PLACEMENT UNRATIFIED]: the number is chosen at entry to the repository and the home is not decided (CXC-VISION-PLACEMENT).
+
+**INCOMPLETE for the remote site until the site-boundary contract exists.** What works without it: nothing is built (the build is gated); the table's own rules, deny by default, first match wins, no derivation, the four reserved siblings of a fact, its status and its counts, are complete as written and are built only after bus bridge v2 confirms the table. What does not exist here, MOVED WHOLE to the contract: the table-level key paused_by and its suspension, and the uplink table of a remote site, with the enforcement of the pause at the crossing. This table is NOT an enforcement of the remote site's pause: its suspension read a derived fact and opened again when that fact expired, went unknown or was missing, and it excepted one route and not one message. Version 1 of the engine is a home's own engine, declared home-only by its operator (114-state-profile-engine.lts, REQ-SPE-ALL-ENTRY-LOCAL-PRECONDITION), so no uplink exists to be deployed; the remote site waits for the contract; that sequencing is the project owner's selection, no longer [A]: the project owner SELECTED (the sequencing decision).
+
+- owner: composeux-architect
+- status: draft
+- alias: CXC-ROUTE-TABLE
+- x-incomplete: yes, for the remote site, until the site-boundary contract is built: paused_by and the uplink table moved whole to it; see the notice under Status
+- x-moves-to-boundary-contract: the site-boundary contract (not yet written; owned with bus bridge v2): the enforcement of the pause at the crossing and its failure behaviour; the table-level paused_by suspension and the uplink table are pointers marked x-moves-to below.
+- x-build-gate: build gated: only after the bus bridge v2 design confirms it uses this table instead of its own Route (the project owner SELECTED, the library and forwarder-gate decision; DEC-SPE-ROUTE-TABLE-BUILD-GATE); the open question is Q-SPE-ROUTE-TABLE-ADOPTION-BY-BRIDGE-V2, owned by composeux-architect
+- x-key-alignment: (revision 2.16) the names of this table follow the project owner SELECTED (the key-alignment decision). Old and new names: default -> otherwise, direction -> flow, match.name -> match.namespace, to -> rename_to.
+- spec-lifecycle-state: revision 2.19
+- x-estimate: [A] share of the revision-0 estimate (the narrative gave one estimate for the whole; its figure for the route table was 250 to 400 production lines, tests about twice that).
+- x-placement: [PLACEMENT UNRATIFIED] this change places the spec at corpora/platform-specs/115-route-table.lts beside spec 84 (the kernel); the number is the next one no other spec has taken (DEC-SPE-PLACEMENT of the grammar spec, which covers the three files).
+- x-supersedes: none (the bridges' own list shapes are named in GOAL-SPE-CONFIGURED-ROUTE-TABLE; none is superseded until the gate opens and the bridges migrate)
+- x-superseded-by: none (this spec is not superseded)
+- x-kept-and-cited: DX-CONNECTOR-FORWARDS-NEVER-TRANSFORMS (governs it); DX-BRIDGE-ONE-CONTRACT-ASYMMETRY-FIRST and DEC-COMPOSEBUS-BRIDGE-ONE-CONTRACT-EVERY-TRANSPORT-2026-11-30 (its near relatives); the bus bridge v2 Route (w-99); Gnomon's guard table (guard_table.lts, read by guard_plane/engine.py) as the model; the grammar and engine specs.
+- x-follow-up-work: not here: migrating the CAN and UART bridges' lists to the table (after the gate opens); the bus bridge v2's confirmation (Q-SPE-ROUTE-TABLE-ADOPTION-BY-BRIDGE-V2).
+- x-test-convention: a scenario's test is named `test_<scenario id, lower case, underscores>`; a requirement is supported only when its scenario's test passes.
+- x-applies-to-convention: a requirement and its scenario carry `x-applies-to: python`: the table is Python; nothing here is built in cpp.
+- x-functional-summary: 2 requirements, each with one when/then scenario and one measure (2 scenarios in all; the worked example moved whole to the contract and its pointer was cut at revision 2.9); 1 goal nodes; 3 decision nodes; 1 components; 1 IF- nodes; 2 NS- nodes; 3 open-question nodes (2 answered, 1 open); 2 evidence slots, all EMPTY; 2 closed-loop entries. Cross-references between the three files are node ids in plain text.
+- x-owner-selected: key-alignment decision: 'The grammar yields: one key, one meaning across every ComposeIO YAML document; where a concept is the same the grammar takes the boot YAML's form, and where it differs the grammar renames its key, before the rule library is built'
+
+Profile: the ComposeIO spec annex (`00-composeio-spec-annex-profile.lts`, domain PLT.CIO; not in this repository), which extends the software-engineering profile. No domain extension [A]. A statement marked [A] is the architect's. Words of the project owner are not quoted in this file: a requirement he asked for is stated in the architect's words, and a decision he took is named in words or by its node id. A selected option label stays (x-owner-selected, x-provenance) only where it carries no personal setting. The worked example describes "a remote site" (the project owner SELECTED, the private-specifics decision).
+
+## Goals
+
+## [GOAL-SPE-CONFIGURED-ROUTE-TABLE] A configurable forwarder and monitor
+
+- statement: G4: one configurable forwarder and monitor exists on the bus, if none is designed already; the emitter of the forwarder the project owner asked about is the profile's emits block, not this table (DEC-SPE-EMITTER-ROLE). What is designed already, and what is not: the near relatives are DX-BRIDGE-ONE-CONTRACT-ASYMMETRY-FIRST and DEC-COMPOSEBUS-BRIDGE-ONE-CONTRACT-EVERY-TRANSPORT-2026-11-30 (one contract for every transport: deny by default, an allow-list per direction, a mount prefix, no payload rewriting, each side declaring its bandwidth and delivery semantics), DX-CONNECTOR-FORWARDS-NEVER-TRANSFORMS, the bus bridge v2 Route (w-99: source, destination, kinds) and the CAN and UART bridges' own list shapes. No single configured table that all of them read is designed; that is the architect's reading of the survey [A], which is why the table is built only after the bridge v2 design confirms it will use it (DEC-SPE-ROUTE-TABLE-BUILD-GATE).
+- source: The project owner, 21:41Z, 2026-12-30
+- x-provenance: architect-synthesis — the answer to the project owner's condition that no such capability be designed already (the near relatives named above, and that no shared configured table exists) is the architect's reading of the survey of section 3 of the narrative [A]
+
+## Decisions
+
+## [DEC-SPE-ROUTE-TABLE-AFTER-GUARD-TABLE] The route table modelled on Gnomon's guard table
+
+- status: proposed
+- decision: Proposed ([A]): one ordered table, deny by default, first match wins, the otherwise action stated, with examples decided by tests: the model of Gnomon's guard table (guard_table.lts, read by guard_plane/engine.py). A route never derives a value: forward, rename, drop, count and log only (DX-CONNECTOR-FORWARDS-NEVER-TRANSFORMS). Anything that computes is a fact rule of 113-rule-grammar.lts.
+- rationale: Proposed ([A]): the project owner's guard lesson (21:41Z): configuration took a block of code of cyclomatic complexity above 150 down to a config file.
+- invalidating_assumption: That the four axes the survey found (selector, direction, who declares it, action) are all the bridges need; a bridge route that must compute invalidates the split between a route and a fact rule.
+- x-implemented-by: REQ-SPE-ROUTE-TABLE-DENY-DEFAULT, IF-SPE-ROUTES
+- x-provenance: architect-synthesis — the architect's proposal [A]; it answers what the project owner asked at 21:41Z: configuration over custom code, with a standard lightweight configurable forwarder and monitor
+
+## [DEC-SPE-ROUTE-TABLE-BUILD-GATE] The route table is built only after bus bridge v2 confirms it
+
+- status: decided
+- decision: Decided by the project owner's selection (the library and forwarder-gate decision). The route table is written as a spec and marked build gated: it is built only after the bus bridge v2 design confirms it uses this table instead of its own Route. That confirmation is an open question owned by composeux-architect (Q-SPE-ROUTE-TABLE-ADOPTION-BY-BRIDGE-V2). The class library half of the same selection is a commitment (DEC-SPE-LIBRARY-COMMITMENT of the grammar spec).
+- rationale: The project owner hedged the forwarder, and bridge v2 already has its own Route.
+- invalidating_assumption: That bridge v2 can adopt a shared table without losing the asymmetry rules of DX-BRIDGE-ONE-CONTRACT-ASYMMETRY-FIRST; if it cannot, the table is not built and this spec is withdrawn.
+- x-implemented-by: Q-SPE-ROUTE-TABLE-ADOPTION-BY-BRIDGE-V2
+- x-provenance: owner-selection — the project owner SELECTED 'The class library is a commitment (maker-architect's ship program needs it); the forwarder is built only after the bus bridge v2 design confirms it will use this table instead of its own' (the library and forwarder-gate decision); the label's author is composeux-architect, the author of the question [A]
+- x-owner-selected: library and forwarder-gate decision: 'The class library is a commitment (maker-architect's ship program needs it); the forwarder is built only after the bus bridge v2 design confirms it will use this table instead of its own'
+
+## [DEC-SPE-EMITTER-ROLE] The emitter is the profile's emits block
+
+- status: decided
+- decision: Decided by the project owner's selection (the emitter decision). The route table has no emit action; the actions are forward, drop, count and log. An event on a fact's change is the profile's emits block (IF-SPE-EMITS of the grammar spec).
+- rationale: Revision 1 left the word "emitter" with no meaning in the table and the roadmap draft turned it into "counter" (Q2).
+- invalidating_assumption: That nothing a bridge must announce is outside a fact's change; an event a bridge must raise by itself would need a route action to emit, and the decision is re-asked.
+- x-provenance: owner-selection — the project owner SELECTED 'The emitter is the profile's emits block (an event sent when a fact changes); the route table only forwards, renames, drops, counts and logs' (the emitter decision); the label's author is composeux-architect, the author of the question [A]
+- x-owner-selected: emitter decision: 'The emitter is the profile's emits block (an event sent when a fact changes); the route table only forwards, renames, drops, counts and logs'
+
+## Functionality
+
+## [CMP-SPE-ROUTE-TABLE] The route table
+
+- status: proposed
+- statement: The ordered, deny-by-default table of forward, drop, count and log actions, evaluated first match wins, loaded from route_tables/<id>.yaml by the loader of the engine spec (CMP-SPE-PROFILE-LOADER, whose route-table half is built with this table, after the gate) and refused as a whole; BUILD GATED (DEC-SPE-ROUTE-TABLE-BUILD-GATE).
+- consumes: the Route of the bus-to-bus bridge v2 (w-99), guard_table.lts as the model
+
+## Interfaces
+
+## [IF-SPE-ROUTES] The route table block
+
+- status: proposed
+- contract-version: 0.1
+- compat: beta
+- x-serves-requirements: REQ-SPE-ROUTE-TABLE-DENY-DEFAULT, REQ-SPE-ROUTE-MATCH-OF-A-FACTS-WHY
+- x-moves-to: the site-boundary contract (not yet written; owned with bus bridge v2)
+- x-moves-note: the table-level key paused_by and its suspension: whole, with the uplink table; this table is not an enforcement of the pause
+- x-note: One ordered table, deny by default, first match wins, the otherwise action stated. A route NEVER derives a value. A monitor is a route with action count or log, published as state (_routes/<table>/counts). The bus-to-bus bridge v2 (w-99) is to adopt this table as its route table only if its design confirms it (the build gate, DEC-SPE-ROUTE-TABLE-BUILD-GATE); the CAN and UART bridges' lists migrate to it later (owed, not built here). The classes are Route and RouteTable of composebus.rules (named in Q-SPE-LIBRARY-CLASS-NAMES of the grammar spec). One table per direction of a membrane. A route table is its own document in bus_storage, route_tables/<id>.yaml, loaded and refused as a whole exactly as a profile is. The counts state carries {matched, forwarded, dropped} per rule id and a total (_routes/<table>/counts). The document's status is published as state (_state_manager/route_tables/<id>/status, NS-SPE-ROUTE-TABLE-STATUS [A]); a document that is refused (a computed route, an unknown key, a bad example) is refused as a whole and the status names the line. A route that matches a fact's name never matches a reserved sibling of it (_why, _detail, _override, _override_refused) unless the route names that sibling (REQ-SPE-ROUTE-MATCH-OF-A-FACTS-WHY). The table-level key paused_by moved whole to the site-boundary contract.
+
+| key | meaning |
+|---|---|
+| route_table | the document root of route_tables/<id>.yaml |
+| route_table.id | the table's name; the file is route_tables/<id>.yaml [A] |
+| route_table.flow | out or in: one table per direction of a membrane [A] |
+| route_table.otherwise | the stated action for a message no route matches (drop) (accepted: the same concept as a fact's otherwise) |
+| route_table.paused_by | MOVED to the site-boundary contract (the key and its suspension): a table that carries it is refused as a whole in version 1, naming the key and its line |
+| routes | the ordered list of routes of the document |
+| match.namespace | the message's bus name: exact, prefix/* or * |
+| match.scope | local, global or any |
+| match.kind | a list from state, event, command, log |
+| match.source | a client id pattern |
+| action | forward, drop, count or log |
+| rename_to | a rename or mount pattern |
+| example_passes, example_refused | worked examples; decided by tests, as the guard's are |
+
+## Fixtures: namespaces
+
+## [NS-SPE-ROUTE-TABLE-STATUS] Namespace `_state_manager/route_tables/<id>/status`
+
+- owner: the route table (CMP-SPE-ROUTE-TABLE)
+- ns-scope: auto
+- ns-type: state
+- priority-tier: telemetry
+- max-payload-bytes: unknown
+- refresh-period-s: none
+- timeout-s: none
+- retain: true
+- expiry-s: none
+- event-max-age-s: none
+- note: {state: running|refused, error}; an error names the line, or the key, of the refused document. The name is the editor's [A], modelled on the profile status (revision 1 had no status name for a route table at all); the tier, the retain flag and the payload size are the architect's choice [A].
+
+## [NS-ROUTES-TABLE-COUNTS] Namespace `_routes/<table>/counts`
+
+- owner: the route table (CMP-SPE-ROUTE-TABLE)
+- ns-scope: auto
+- ns-type: state
+- priority-tier: telemetry
+- max-payload-bytes: unknown
+- refresh-period-s: none
+- timeout-s: none
+- retain: false
+- expiry-s: none
+- event-max-age-s: none
+- note: The counts of a monitor route: {matched, forwarded, dropped} per rule id and a total (decided). The tier, the retain flag and the payload size are the architect's choice [A].
+
+## Requirements
+
+## [REQ-SPE-ROUTE-TABLE-DENY-DEFAULT] the route table, deny by default, no derivation
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-ROUTE-TABLE
+- statement: Routes MUST be deny by default, first match wins, and a route MUST NEVER derive a value (forward, rename, drop, count and log only). A route with a computed value MUST be refused at load, and so MUST a document with a key the grammar does not know (REQ-SPE-UNKNOWN-KEY-REFUSAL of the grammar spec); the table's status then reads refused and names the line or the key; a table that carries the key paused_by is refused as a whole in version 1. [A]
+- source: section 6 of the narrative [A]
+- testable: yes
+- x-measure: The table's examples as tests; a test that a route with a computed value is refused at load; a test that a table carrying paused_by is refused as a whole, with the status refused naming the key and its line, and a paired control: the same table without it loads.
+- see-also: [SCEN-SPE-ROUTE-TABLE-DENY-DEFAULT]
+- x-moves-to: the site-boundary contract (not yet written; owned with bus bridge v2)
+- x-moves-note: the paused_by suspension sentence and its test, whole, taken out of the statement and the measure (the suspension moved to the site-boundary contract); the deny-by-default rule stays; the table is not the enforcement of the pause.
+- x-build-ready: no
+- x-build-gate: only after the bus bridge v2 design confirms it uses this table instead of its own Route (DEC-SPE-ROUTE-TABLE-BUILD-GATE)
+- x-applies-to: python
+
+### [SCEN-SPE-ROUTE-TABLE-DENY-DEFAULT] the route table, deny by default, no derivation: the scenario
+
+- when: a route table with example_passes and example_refused entries is loaded and run; then a table with a route that carries a computed value is loaded
+- then: each example is decided as written; a message that no route matches is dropped; the table with the computed value is refused at load and its status reads refused with the line of the computed route
+- exercises: [REQ-SPE-ROUTE-TABLE-DENY-DEFAULT]
+- x-test: test_scen_spe_route_table_deny_default
+- x-applies-to: python
+
+## [REQ-SPE-ROUTE-MATCH-OF-A-FACTS-WHY] a route that matches a fact and the reserved siblings of its name
+
+- status: proposed
+- priority: must
+- component: CMP-SPE-ROUTE-TABLE
+- statement: A route that matches a fact's name MUST NOT match any reserved sibling of that name, <fact>/_why, <fact>/_detail, <fact>/_override or <fact>/_override_refused, unless the route names the sibling; one rule for all four; a route that names a sibling is an explicit decision to carry it (a _why carries the fact's inputs, a _detail the state's payload, an _override who set the fact and until when, an _override_refused who was refused and why). [A]
+- source: composeux-architect, 2026-12-31
+- testable: yes
+- x-measure: A table test with a route whose namespace pattern is a prefix that would cover family/wellbeing/_why, family/wellbeing/_detail, family/wellbeing/_override and family/wellbeing/_override_refused and a fact family/wellbeing asserts that the fact passes and each of the four siblings does not; a second test with a route that names one sibling asserts that it passes and the other three still do not; the example_refused entries of the test's table name the four siblings.
+- see-also: [SCEN-SPE-ROUTE-MATCH-OF-A-FACTS-WHY]
+- x-build-ready: no
+- x-build-gate: only after the bus bridge v2 design confirms it uses this table instead of its own Route (DEC-SPE-ROUTE-TABLE-BUILD-GATE)
+- x-applies-to: python
+
+### [SCEN-SPE-ROUTE-MATCH-OF-A-FACTS-WHY] a route that matches a fact and the reserved siblings of its name: the scenario
+
+- when: a route table has a route with the namespace pattern family/* for state, and the fact family/wellbeing and its four reserved siblings (family/wellbeing/_why, _detail, _override and _override_refused) are all published
+- then: family/wellbeing passes and each of the four siblings is dropped by otherwise; a route that names a sibling by its full name is the only way that sibling passes
+- exercises: [REQ-SPE-ROUTE-MATCH-OF-A-FACTS-WHY]
+- x-test: test_scen_spe_route_match_of_a_facts_why
+- x-applies-to: python
+
+## Worked examples
+
+None in version 1: the uplink table of the remote site moved whole to the site-boundary contract and its pointer was cut at revision 2.9.
+
+## Open questions
+
+## [Q-SPE-ROUTE-TABLE-LOCATION] Where a route table is declared
+
+- status: answered
+- question: The profile unit lists id, version, description, derive, modes, emits and overrides, and no routes. Is a route table a block of a profile or a document of its own, and how is it loaded and refused?
+- owner: composeux-architect
+- x-answer: composeux-architect, 2026-12-30 22:23Z: a route table is its own document in bus_storage, route_tables/<id>.yaml, loaded and refused as a whole exactly as a profile is; one table per direction of a membrane. Written into IF-SPE-ROUTES.
+
+## [Q-SPE-ROUTE-COUNTS-BODY] The body of the route counts state
+
+- status: answered
+- question: What does _routes/<table>/counts carry (per route, per window)?
+- owner: composeux-architect
+- x-answer: composeux-architect, 2026-12-30 22:23Z: {matched, forwarded, dropped} per rule id and a total. Written into IF-SPE-ROUTES and NS-ROUTES-TABLE-COUNTS.
+
+## [Q-SPE-ROUTE-TABLE-ADOPTION-BY-BRIDGE-V2] Does bus bridge v2 use this table instead of its own Route
+
+- status: open
+- question: Does the bus bridge v2 design confirm that it will use this table instead of its own Route (source, destination, kinds)? The build of this spec is gated on the answer (DEC-SPE-ROUTE-TABLE-BUILD-GATE).
+- owner: composeux-architect
+- x-lean: lean: none
+- x-until-decided: the bus bridge v2 design's confirmation, asked of its owner
+- x-evidence: EMPTY
+
+
+## Evidence slots (each stays EMPTY until a real run fills it)
+
+## [AC-SPE-EV-ROUTE-EXAMPLES] The route table's examples and a computed route
+
+- statement: The result of every example_passes and example_refused entry, the refusal of a route with a computed value and of a document with an unknown key, each with the status naming the line; paired control: a planted wrong example fails.
+- exercises: [REQ-SPE-ROUTE-TABLE-DENY-DEFAULT]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## [AC-SPE-EV-ROUTE-WHY] A route and the reserved siblings of the fact it matches
+
+- statement: Whether each of family/wellbeing/_why, _detail, _override and _override_refused passes a route that matches family/wellbeing and a prefix route, and whether a route that names one passes it; paired control: a route that names a sibling does pass that sibling.
+- exercises: [REQ-SPE-ROUTE-MATCH-OF-A-FACTS-WHY]
+- last-result: not-run
+- as-of: EMPTY
+- coverage-note: EMPTY
+
+## The closed loop
+
+## [LOOP-SPE-ROUTE-COUNTS] The route counts
+
+- output: the counts state of a monitor route
+- receiver: a person looking into what crosses a bridge
+- action: a person reads which route counts or drops
+- recorded-in: _routes/<table>/counts
+- query: a subscription to the counts namespace of the table
+
+## [LOOP-SPE-ROUTE-TABLE-STATUS] The status of a route table
+
+- output: the status state of a route table document (running, or refused with the line or the key)
+- receiver: a person who loaded the table and the bridge that reads it
+- action: a person reads the refusal and its line and corrects the document; the bridge keeps the previous table or forwards nothing, never a half-read one
+- recorded-in: _state_manager/route_tables/<id>/status (NS-SPE-ROUTE-TABLE-STATUS)
+- query: a subscription to the status namespace of the table
+
+## Relationships
+
+### Causal
+
+- [REQ-SPE-ROUTE-TABLE-DENY-DEFAULT] swe.SERVES [GOAL-SPE-CONFIGURED-ROUTE-TABLE]
+- [CMP-SPE-ROUTE-TABLE] swe.REALIZES [REQ-SPE-ROUTE-TABLE-DENY-DEFAULT]
+- [REQ-SPE-ROUTE-MATCH-OF-A-FACTS-WHY] swe.SERVES [GOAL-SPE-CONFIGURED-ROUTE-TABLE]
+- [CMP-SPE-ROUTE-TABLE] swe.REALIZES [REQ-SPE-ROUTE-MATCH-OF-A-FACTS-WHY]
+- [DEC-SPE-ROUTE-TABLE-AFTER-GUARD-TABLE] swe.SERVES [GOAL-SPE-CONFIGURED-ROUTE-TABLE]
+- [DEC-SPE-ROUTE-TABLE-BUILD-GATE] swe.SERVES [GOAL-SPE-CONFIGURED-ROUTE-TABLE]
+- [DEC-SPE-EMITTER-ROLE] swe.SERVES [GOAL-SPE-CONFIGURED-ROUTE-TABLE]
+
+### Semantic
+
+- [SPEC:BUS-ROUTE-TABLE] CONTAINS [GOAL-SPE-CONFIGURED-ROUTE-TABLE]
+- [SPEC:BUS-ROUTE-TABLE] CONTAINS [DEC-SPE-ROUTE-TABLE-AFTER-GUARD-TABLE]
+- [SPEC:BUS-ROUTE-TABLE] CONTAINS [DEC-SPE-ROUTE-TABLE-BUILD-GATE]
+- [SPEC:BUS-ROUTE-TABLE] CONTAINS [DEC-SPE-EMITTER-ROLE]
+- [SPEC:BUS-ROUTE-TABLE] CONTAINS [CMP-SPE-ROUTE-TABLE]
+- [SPEC:BUS-ROUTE-TABLE] CONTAINS [IF-SPE-ROUTES]
+- [SPEC:BUS-ROUTE-TABLE] CONTAINS [NS-SPE-ROUTE-TABLE-STATUS]
+- [SPEC:BUS-ROUTE-TABLE] CONTAINS [NS-ROUTES-TABLE-COUNTS]
+- [SPEC:BUS-ROUTE-TABLE] CONTAINS [REQ-SPE-ROUTE-TABLE-DENY-DEFAULT]
+- [SPEC:BUS-ROUTE-TABLE] CONTAINS [SCEN-SPE-ROUTE-TABLE-DENY-DEFAULT]
+- [SPEC:BUS-ROUTE-TABLE] CONTAINS [REQ-SPE-ROUTE-MATCH-OF-A-FACTS-WHY]
+- [SPEC:BUS-ROUTE-TABLE] CONTAINS [SCEN-SPE-ROUTE-MATCH-OF-A-FACTS-WHY]
+- [SPEC:BUS-ROUTE-TABLE] CONTAINS [Q-SPE-ROUTE-TABLE-LOCATION]
+- [SPEC:BUS-ROUTE-TABLE] CONTAINS [Q-SPE-ROUTE-COUNTS-BODY]
+- [SPEC:BUS-ROUTE-TABLE] CONTAINS [Q-SPE-ROUTE-TABLE-ADOPTION-BY-BRIDGE-V2]
+- [SPEC:BUS-ROUTE-TABLE] CONTAINS [AC-SPE-EV-ROUTE-EXAMPLES]
+- [SPEC:BUS-ROUTE-TABLE] CONTAINS [AC-SPE-EV-ROUTE-WHY]
+- [SPEC:BUS-ROUTE-TABLE] CONTAINS [LOOP-SPE-ROUTE-COUNTS]
+- [SPEC:BUS-ROUTE-TABLE] CONTAINS [LOOP-SPE-ROUTE-TABLE-STATUS]

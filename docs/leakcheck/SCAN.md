@@ -47,7 +47,7 @@ For a range: every commit reachable from the head and not from the base. For eac
 - **Every object is written into the work folder under a numbered name**, never its own, and is matched from there.
   The paths stand in a table, one a line, and are matched from that table. A finding names a path by its number.
 - **Nothing takes the place of what stands there.** Each reading, form and join below is matched *beside* the text itself. The
-  one exception is the base64 of a proven signature (see the commit object).
+  one exception is the random bytes of a proven signature (see the commit object).
 - **The folders:** the names of folders stand in the paths of their files. An empty folder has none, so it is refused.
 - **Text:** UTF-8, always (a byte that is not UTF-8 is a replacement mark there and hides nothing else); UTF-16 and UTF-32
   with a byte-order mark; latin-1 when the bytes are not UTF-8 as a whole. A file with a mark is also read without it. UTF-16
@@ -82,6 +82,26 @@ For a range: every commit reachable from the head and not from the base. For eac
   that they hold, because random letters match a short rule by chance. The signature must be proven: full lines of one length,
   60 letters or more; the right checksum when OpenPGP gives one; and bytes that are OpenPGP signature packets, one SSH
   signature or one X.509 signed message from the first to the last. Everything else in those headers is matched both ways.
+  Of a proven OpenPGP or SSH signature, the bytes are read as text except those that the structure proves to be random *at their
+  exact length*: the signature value (its MPIs, or the fixed size of Ed25519 and Ed448), the two bytes of the hash prefix, the
+  salt of a version 6 packet, and in a subpacket a time (4 bytes), a one-byte flag, a list of assigned algorithm numbers, an
+  issuer key id (8 bytes), an issuer or intended-recipient fingerprint (a version byte and 20 or 32 bytes) and a digest of the
+  size of its hash. A subpacket of any other kind (a notation, a user id, a policy URI, a key server, a key block with the user ids
+  in it, a signature inside a signature, a kind that is not known, the attested certifications of kind 37 at any length), or of a
+  known kind but not of its length, is read, as are bytes
+  after the signature value, a signature value that does not parse exactly, and a version 3 packet unless it parses exactly. In an
+  SSH signature the key is left out (its numbers only) when it is a plain public key of a known type that parses exactly, never a
+  certificate (its key id and principals are read), and the signature blob when it parses exactly as one of a known algorithm.
+  The fields that are read are matched one by one and joined, so that a term split over two of them is found. A signature that
+  does not parse is read whole. The scan checks the length and the shape of a field, not that its bytes are random: a term as
+  short as such a field, laid into one at its exact length, is not found.
+  Some values have no fixed size, and are left out at whatever length their own encoding says: the numbers of an RSA, DSA or
+  ECDSA OpenPGP signature value (any bit count that fits the packet), the value of an SSH `ssh-rsa` or `rsa-sha2-*` signature
+  (any length), and the numbers of an `ssh-rsa` or `ssh-dss` public key (only the count of their parts is checked). Text that
+  someone crafted into one of those is not found. Two values have a size that the scan checks: the two numbers of a legacy EdDSA
+  OpenPGP signature value (the curve is Ed25519) are left out only when each is at most 32 bytes, and the value of an SSH
+  `ecdsa-sha2-nistp256`, `-nistp384` or `-nistp521` signature only when r and s are each at most 33, 49 or 67 bytes; a longer
+  one, and an ECDSA name of any other curve, is read whole.
 - **Link targets** and the paths of submodules are read; a submodule's commit id is not a text.
 
 ## What is refused (never passed)
@@ -153,7 +173,13 @@ Text:
 - more than 400 characters on each side of a line end;
 - a term with something inside it: markup, a colour code of a terminal, a control character, two blanks where the rule has one;
   letters of another script that only look the same;
-- base64 that spells a term inside a proven signature.
+- bytes of a proven signature that stand where its structure puts random bytes, at the exact length of their kind (the signature
+  value, the hash prefix, a salt, a time, a flag, an issuer key id or fingerprint, an SSH key's numbers): see the commit object;
+  a term that is as short as such a field and was laid in one is not found there;
+- text crafted into a value that has no fixed size and is left out at the length it declares: the numbers of an RSA, DSA or
+  ECDSA OpenPGP signature value, an SSH `ssh-rsa` or `rsa-sha2-*` signature value, the numbers of an `ssh-rsa` or `ssh-dss` key;
+- the signature of a merged tag (`mergetag`), the signature of an annotated tag object, and an armor in a message body: they are
+  read as text and never decoded, so base64 that spells a term inside them is not seen.
 
 The repository:
 

@@ -1,15 +1,17 @@
 /*
  * bus_uri_selftest.cpp — host positive-control for the PURE logic the Arduino
- * bus_binding glue adds over the host-tested core.  [SPEC:CXC-REPOINT]
+ * controllers add over the host-tested core and the shared glue (bus_uri.h).  [SPEC:CXC-REPOINT]
  * [CXC-VISION-EPISTEMICS] (an instrument that can only report SUCCESS is not an
  * instrument — every check here has a NEGATIVE control beside its positive one).
  *
  *   pio run -e native_bus_uri && .pio/build/native_bus_uri/program
  * Must print "ALL PASS" and exit 0.
  *
- * Two things are proven here:
- *  1. bus_uri_host_port() — the mqtt://host:port split PubSubClient needs
- *     (the glue's only new pure code), across scheme/no-scheme/bare/path forms.
+ * Three things are proven here:
+ *  1. bus_uri_host_port() — the mqtt://host:port split PubSubClient needs,
+ *     across scheme/no-scheme/bare/path forms.
+ *  1b. bus_uri_floor_mqtt() — the compiled floor's broker of a controller: an
+ *     explicit address, else mqtt://<host of the store URL>:<port>.
  *  2. THE POSITIVE CONTROL THE cyd/ QA DEMANDED: that a REAL, echoing broker
  *     plus a reachable store makes a commit-confirmed trial COMMIT — not merely
  *     that a bad one reverts.  This exercises binding_confirm_ready exactly as
@@ -65,6 +67,33 @@ static void test_uri_split(void) {
     CHECK(p == 1883, "null uri -> default port");
 }
 
+static void test_floor(void) {
+    printf("-- bus_uri_floor_mqtt: the compiled floor's broker --\n");
+    char o[64];
+
+    /* derived: the host of the store URL + the port, whatever scheme and port the store has */
+    bus_uri_floor_mqtt(o, sizeof(o), nullptr, "http://192.0.2.10:8420", 1883);
+    CHECK(strcmp(o, "mqtt://192.0.2.10:1883") == 0, "floor: host of the store URL, MQTT_PORT");
+    bus_uri_floor_mqtt(o, sizeof(o), nullptr, "http://192.0.2.10:8420/api", 1884);
+    CHECK(strcmp(o, "mqtt://192.0.2.10:1884") == 0, "floor: a path after the store port is ignored, the port is the given one");
+    bus_uri_floor_mqtt(o, sizeof(o), nullptr, "http://mqtt-broker.local:8420", 1883);
+    CHECK(strcmp(o, "mqtt://mqtt-broker.local:1883") == 0, "floor: the default store host gives the default broker host");
+
+    /* an explicit address wins, as it is (and an empty one is no address) */
+    bus_uri_floor_mqtt(o, sizeof(o), "mqtt://192.0.2.77:1885", "http://192.0.2.10:8420", 1883);
+    CHECK(strcmp(o, "mqtt://192.0.2.77:1885") == 0, "floor: an explicit MQTT_BROKER_URI is used whole");
+    bus_uri_floor_mqtt(o, sizeof(o), "", "http://192.0.2.10:8420", 1883);
+    CHECK(strcmp(o, "mqtt://192.0.2.10:1883") == 0, "floor: an empty explicit address is not one");
+
+    /* bounded: a short buffer is cut and still terminated; a zero-size buffer is not touched */
+    char small[12];
+    bus_uri_floor_mqtt(small, sizeof(small), nullptr, "http://192.0.2.10:8420", 1883);
+    CHECK(strcmp(small, "mqtt://192.") == 0 && strlen(small) == 11, "floor: a short buffer is cut and terminated");
+    char guard = 'x';
+    bus_uri_floor_mqtt(&guard, 0, nullptr, "http://192.0.2.10:8420", 1883);
+    CHECK(guard == 'x', "floor: zero capacity writes nothing");
+}
+
 /* Mirror the glue's try_confirm gate: store_required is TRUE under config:http
  * (this shell always fetches over HTTP), so a trial confirms only with BOTH the
  * store plane AND the broker echo plane. */
@@ -108,6 +137,7 @@ static void test_commit_positive_control(void) {
 int main(void) {
     printf("bus_uri + confirm-gate host test ([SPEC:CXC-REPOINT])\n");
     test_uri_split();
+    test_floor();
     test_commit_positive_control();
     int total = s_pass + s_fail;
     printf("%d/%d checks pass\n", s_pass, total);

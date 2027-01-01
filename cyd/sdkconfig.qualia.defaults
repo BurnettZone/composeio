@@ -22,14 +22,22 @@ CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16384
 # ISR_IRAM_SAFE=y that refill faults -> Guru Meditation (Cache error) reboot
 # loop (David 2026-07-10).  =n is the documented config for a PSRAM-fb bounce
 # buffer; the tradeoff (ISR paused during flash ops) is covered by
-# RESTART_IN_VSYNC below and is invisible on a steady display.
+# the driver's per-frame reset of its bounce-buffer counter (see RESTART_IN_VSYNC
+# below) and is invisible on a steady display.
 CONFIG_LCD_RGB_ISR_IRAM_SAFE=n
 CONFIG_GDMA_CTRL_FUNC_IN_IRAM=y
 
-# Resync the RGB DMA at each VSYNC — belt-and-suspenders now that the bounce
-# buffer eliminates steady-state underrun; still recovers cleanly from the rare
-# refill stall during an actual flash write (David 2026-07-10).
-CONFIG_LCD_RGB_RESTART_IN_VSYNC=y
+# Do NOT restart the RGB DMA at every VSYNC.  With RESTART_IN_VSYNC=y the
+# driver never resets its bounce-buffer counter (bb_eof_count) after a stall
+# that swallowed an odd number of DMA end-of-buffer interrupts (every flash
+# write: NVS, OTA), so the refill interrupt fills the buffer the DMA is about to
+# send, not the one it just sent.  The picture then sits one chunk (20 lines)
+# too high, with bands and dashes, until a later stall flips the counter back
+# (measured on the glass 2026-12-30: 56% of frames shifted, up to 446 frames in a
+# row).  With =n the driver resets the counter every frame and restarts only
+# when it counted fewer end-of-buffer interrupts than a frame holds: a shift
+# lasts at most 2 frames.  (ESP-IDF 5.5.2, esp_lcd rgb driver.)
+# CONFIG_LCD_RGB_RESTART_IN_VSYNC is not set
 
 # FreeRTOS run-time stats — the display meters its OWN CPU load onto the
 # demo gauge (sys/cpu).  uxTaskGetSystemState needs USE_TRACE_FACILITY;
@@ -37,3 +45,14 @@ CONFIG_LCD_RGB_RESTART_IN_VSYNC=y
 CONFIG_FREERTOS_USE_TRACE_FACILITY=y
 CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
 CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER=y
+
+# Bounce-buffer refill deadline (the 20-line refill must end in 1624 us): the
+# refill reads the PSRAM framebuffer through the data cache while the drawing
+# loop fights it for the same cache and PSRAM.  Measured on the board, 5 min
+# each, ~4,500 panel refreshes: -Og + 32 B lines: about 1 refill in 270 to 1000
+# late; 64 B lines + -O2: none late once the scene runs (3 in the first 30 s
+# after boot), the picture takes 360 ms instead of 456 ms.  Both lines are
+# needed here AND in sdkconfig.qualia_display (an existing sdkconfig wins over
+# the defaults).
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y

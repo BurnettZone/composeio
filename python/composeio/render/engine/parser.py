@@ -101,7 +101,7 @@ from .instances import seed_config_variables
 from .drag_value import attach_drag_value
 from .hookup import Hookup, HookupError, parse_hookup
 from .hookup_seam import seam_errors
-from .relay_actuator import RelayActuator, parse_relay_actuator
+from .relay_actuator import RelayActuator, check_relay_actuator_numbers, parse_relay_actuator
 from .layout import (Container, FlexContainer, GridContainer,
                      OrderedFlowContainer, PixelStackContainer)
 from .widget_registry import (WidgetDescriptor, canonical_key, get_descriptor,
@@ -2241,9 +2241,12 @@ def parse_compose_yaml(path: str,
 
     `variable_overrides`: see `parse_widget_tree`."""
     with open(path, encoding="utf-8") as f:
-        config = yaml.safe_load(f)
+        text = f.read()
+    config = yaml.safe_load(text)
     if not isinstance(config, dict):
         raise ValueError(f"not a .compose.yaml mapping: {path}")
+    if config.get("relay_actuator") is not None:
+        check_relay_actuator_numbers(text)       # the digits as written: YAML has read 1_000 as 1000
     # The scene's own directory is the anchor for `components_from:` — passed in rather
     # than derived later, because the import must resolve BEFORE the tree is built.
     comp = parse_widget_tree(config, base_dir=os.path.dirname(os.path.abspath(path)),

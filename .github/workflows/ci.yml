@@ -72,5 +72,5 @@ jobs:
       - name: install composebus alone and run its tests
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install --quiet ./python/composebus pytest
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet "./python/composebus[test]"
           cd python/composebus && "$RUNNER_TEMP/venv/bin/python" -m pytest -q -p no:cacheprovider tests

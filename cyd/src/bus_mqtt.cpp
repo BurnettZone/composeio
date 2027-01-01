@@ -38,6 +38,10 @@
 #include "bus_mqtt_read.h"
 #include "bus_text_refusal.h"
 #include "bus_mqtt_json.h"
+#include "bus_mqtt_build.h"
+#if CXC_BUS_PUBLISH_CAP > 0 || CXC_BUS_WILL_CAP > 0
+#include "bus_publish_core.h"
+#endif
 
 static const char* TAG = "bus_mqtt";
 
@@ -130,6 +134,52 @@ static bool publish_fits(const char* ns, int n_payload, size_t payload_cap, int 
                  ns, needed, (unsigned)room, (unsigned long)s_send_refused.total);
     return false;
 }
+
+/* ------------------------------------------------------------------ */
+/* The publish of a BusPublish and the last will (bus_publish.h)       */
+/* ------------------------------------------------------------------ */
+
+/* Built only when the build sets CXC_BUS_PUBLISH_CAP or CXC_BUS_WILL_CAP above zero (bus_mqtt_build.h); with both at zero
+ * none of this exists and MqttTransport keeps the answers of a transport that has no publish. */
+#if CXC_BUS_PUBLISH_CAP > 0 || CXC_BUS_WILL_CAP > 0
+static SemaphoreHandle_t s_pub_lock = nullptr;
+static portMUX_TYPE s_count_mux = portMUX_INITIALIZER_UNLOCKED;
+
+/* What bus_publish_core.h asks of the chip.  The esp-mqtt task is called "mqtt_task" (esp-mqtt creates it with that
+ * name); a publish made on it is refused, because the client's own lock is held there while a handler runs. */
+struct EspPublishPort {
+    bool lock() { return s_pub_lock && xSemaphoreTake(s_pub_lock, portMAX_DELAY) == pdTRUE; }
+    void unlock() { xSemaphoreGive(s_pub_lock); }
+    /* the refusal counter's own guard: it exists before start (the publish lock does not) and is held for a few instructions */
+    void count_lock() { portENTER_CRITICAL(&s_count_mux); }
+    void count_unlock() { portEXIT_CRITICAL(&s_count_mux); }
+    /* the login the client will take out of the broker's address: it takes room in the CONNECT message beside the will */
+    void login(size_t* user, size_t* pass) { bus_mqtt_uri_login(bus_binding_active_mqtt(), user, pass); }
+    bool on_client_task() { return strcmp(pcTaskGetName(nullptr), "mqtt_task") == 0; }
+    bool connected() { return s_client && s_connected; }
+    const char* client_id() { return s_client_id; }
+    unsigned long seq_next() { return s_seq + 1; }
+    void seq_commit() { s_seq++; }
+    int client_send(const char* topic, const char* payload, int qos, int retain) {
+        return esp_mqtt_client_publish(s_client, topic, payload, 0, qos, retain);
+    }
+    int64_t now_us() { return esp_timer_get_time(); }
+};
+static EspPublishPort s_pub_port;
+static BusPublishCore<EspPublishPort, CXC_BUS_PUBLISH_CAP, CXC_BUS_WILL_CAP> s_pub(s_pub_port, CIO_TOPIC_PREFIX, s_send_refused);
+
+/* The line for a refusal of publish() or set_will(), when its answer says it is due. */
+static void say_publish_refused(const char* ns, const BusPublishResult& r) {
+    if (!r.say) return;
+    if (r.needed > 0)
+        ESP_LOGW(TAG, "%.60s: a part of the message to publish needs %d bytes and this board builds at most %u - not sent "
+                 "(%lu refused in total; one line every 10 s at most)", ns ? ns : "?", r.needed, (unsigned)r.room,
+                 (unsigned long)r.total);
+    else
+        ESP_LOGW(TAG, "%.60s: publish refused, %s - not sent (%lu refused in total; one line every 10 s at most)",
+                 ns ? ns : "?", bus_publish_why(r.code), (unsigned long)r.total);
+}
+#endif
 
 /* The lines for a refusal of the incoming message.  bus_mqtt_read (bus_mqtt_read.h) has dropped the message and counted
  * it once, and says when its line is due; nothing below counts.  Only a subscription (further down) counts here. */
@@ -450,6 +500,9 @@ static void mqtt_event(void*, esp_event_base_t, int32_t event_id,
     switch ((esp_mqtt_event_id_t)event_id) {
         case MQTT_EVENT_CONNECTED:
             s_connected = true;
+#if CXC_BUS_PUBLISH_CAP > 0 || CXC_BUS_WILL_CAP > 0
+            s_pub.note_connected();
+#endif
             ESP_LOGI(TAG, "connected to %s as %s", MQTT_BROKER_URI,
                      s_client_id);
             subscribe_all();
@@ -478,13 +531,10 @@ static void mqtt_event(void*, esp_event_base_t, int32_t event_id,
     }
 }
 
-static bool mqtt_init(const char* client_id) {
-    if (s_client) return true;
-    if (client_id && *client_id)
-        snprintf(s_client_id, sizeof(s_client_id), "%s", client_id);
-
-    if (!s_lock) s_lock = xSemaphoreCreateMutex();
-
+/* The client: its configuration, its creation and its start.  Built with a will, the core counts as started only when this
+ * returns true (bus_publish_core.h start_client): a client that cannot be made or started leaves the will open to change and
+ * a second start tries again. */
+static bool mqtt_client_up(void) {
     esp_mqtt_client_config_t cfg = {};
     /* [CXC-REPOINT] the broker is the ACTIVE tier's binding (per-device >
      * global > compiled floor), resolved once through bus_binding.  On a TRIAL
@@ -493,13 +543,20 @@ static bool mqtt_init(const char* client_id) {
     cfg.broker.address.uri = bus_binding_active_mqtt();
     cfg.credentials.client_id = s_client_id;
     cfg.session.keepalive = 30;
-#ifdef QUALIA_DISPLAY
-    cfg.buffer.size = 4096;   /* structured states (contact arrays); a CXC_BUS_MQTT_BUFFER setting is refused at BUS_PAYLOAD_CAP */
-#elif defined(CXC_BUS_MQTT_BUFFER)
-    cfg.buffer.size = CXC_BUS_MQTT_BUFFER;   /* a build setting: a larger structured state */
-#else
-    cfg.buffer.size = 1024;
+#if CXC_BUS_WILL_CAP > 0
+    {
+        const BusWillView w = s_pub.will();
+        if (w.topic) {
+            cfg.session.last_will.topic = w.topic;
+            cfg.session.last_will.msg = w.msg;
+            cfg.session.last_will.msg_len = w.msg_len;
+            cfg.session.last_will.qos = w.qos;
+            cfg.session.last_will.retain = w.retain;
+        }
+    }
 #endif
+    /* the client builds its CONNECT message (the will in it) in this one buffer: kBusMqttBuffer is the number the will's size check uses */
+    cfg.buffer.size = (int)kBusMqttBuffer;
     cfg.task.stack_size = 5120;
 
     s_client = esp_mqtt_client_init(&cfg);
@@ -509,10 +566,37 @@ static bool mqtt_init(const char* client_id) {
     }
     esp_mqtt_client_register_event(s_client, MQTT_EVENT_ANY, mqtt_event,
                                    nullptr);
+#if CXC_BUS_PUBLISH_CAP > 0 || CXC_BUS_WILL_CAP > 0
+    if (esp_mqtt_client_start(s_client) != ESP_OK) {
+        ESP_LOGE(TAG, "client start failed");
+        esp_mqtt_client_destroy(s_client);
+        s_client = nullptr;
+        return false;
+    }
+#else
     esp_mqtt_client_start(s_client);
+#endif
     ESP_LOGI(TAG, "starting: %s (client id %s)", bus_binding_active_mqtt(),
              s_client_id);
     return true;
+}
+
+static bool mqtt_init(const char* client_id) {
+    if (s_client) return true;
+    if (client_id && *client_id)
+        snprintf(s_client_id, sizeof(s_client_id), "%s", client_id);
+
+    if (!s_lock) s_lock = xSemaphoreCreateMutex();
+#if CXC_BUS_PUBLISH_CAP > 0 || CXC_BUS_WILL_CAP > 0
+    if (!s_pub.may_start(s_client_id)) {
+        ESP_LOGE(TAG, "the last will was built for another client id than %s - not started", s_client_id);
+        return false;
+    }
+    if (!s_pub_lock) s_pub_lock = xSemaphoreCreateMutex();
+    return s_pub.start_client(s_client_id, mqtt_client_up);
+#else
+    return mqtt_client_up();
+#endif
 }
 
 static bool mqtt_connected(void) { return s_connected; }
@@ -662,6 +746,26 @@ public:
     }
 
     size_t max_raw_value() const override { return 0; }
+
+#if CXC_BUS_PUBLISH_CAP > 0 || CXC_BUS_WILL_CAP > 0
+    /* publish(), set_will() and connect_count() are bus_publish_core.h; the Port above is the chip's side of it. */
+    BusSend publish(const BusPublish& m) override {
+        const BusPublishResult r = s_pub.publish(m);
+        say_publish_refused(m.ns, r);
+        return r.send;
+    }
+    bool set_will(const char* client_id, const BusPublish& m) override {
+        BusPublishResult r;
+        const bool ok = s_pub.set_will(client_id, m, &r);
+        if (!ok && r.needed > 0)
+            ESP_LOGW(TAG, "%.60s: the last will is refused, %s (%d bytes needed, room for %u)", m.ns ? m.ns : "?",
+                     bus_publish_why(r.code), r.needed, (unsigned)r.room);
+        else if (!ok)
+            ESP_LOGW(TAG, "%.60s: the last will is refused, %s", m.ns ? m.ns : "?", bus_publish_why(r.code));
+        return ok;
+    }
+    uint32_t connect_count() const override { return s_pub.connect_count(); }
+#endif
 
     /* MQTT is the one substrate here with a genuine SESSION, so it is the one
      * that can answer this honestly without inventing anything: the broker

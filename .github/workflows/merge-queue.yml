@@ -1,18 +1,20 @@
 # merge-queue: the checks behind GitHub's merge queue, the only route to main once the branch rules require `merge-gate`.
 #
 # WHAT RUNS WHEN. The branch rules require one check, the job `merge-gate`. It decides, and it names what it needs:
-#   pull_request   `suite`, `composebus-pythons`, `render`, `python`, `plugins`, `limits` and `macos` on the PR's head. All seven must
-#                  succeed before GitHub lets the PR be queued. `leakcheck` is skipped by design. `render (x86_64, advisory)` runs
-#                  here only, and gates nothing.
+#   pull_request   `suite`, `composebus-pythons`, `render`, `python`, `plugins`, `limits` and `macos` on the PR's head. All seven
+#                  must succeed before GitHub lets the PR be queued, except that with the repository variable
+#                  QUEUE_MACOS_RUNNER set to `self-hosted` (see THE MACOS RUNNER) `macos` does not run on a PR, and merge-gate then
+#                  requires exactly `skipped` for it, never `success`. `leakcheck` is skipped by design. `render (x86_64,
+#                  advisory)` runs here only, and gates nothing.
 #   merge_group    GitHub has made the commit that would land (a merge of the PR onto main, on a gh-readonly-queue/ branch).
-#                  Those seven and `leakcheck` run on that commit, all eight must succeed, and the PR's title and body must still
-#                  be the text the leak check scanned. GitHub then moves main to that same commit.
+#                  Those seven and `leakcheck` run on that commit, all eight must succeed (in either runner mode), and the PR's title
+#                  and body must still be the text the leak check scanned. GitHub then moves main to that same commit.
 #   anything else  red. A skipped, cancelled, failed or missing result is never a yes.
 # The test folders: `suite` runs python/composebus/tests, `composebus-pythons` the same on Python 3.10 and on 3.11 (each leg
 # checks its own version), `render` python/tests/render, `python` the rest of python/tests, and
 # `plugins` python/compose_plugins/tests, all on Linux. `macos` runs python/tests and python/compose_plugins/tests whole, on Apple
-# silicon with Python 3.13 and the oldest paho-mqtt. The other suites (tests/, scripts/tests, services/, ...) run in the commit hook
-# only, except six files of tests/: `suite` runs the one that proves this workflow, the one that proves the gate's re-read of the
+# silicon with Python 3.13 and the oldest paho-mqtt (see the job's comment for its runner). The other suites (tests/, scripts/tests,
+# services/, ...) run in the commit hook only, except six files of tests/: `suite` runs the one that proves this workflow, the one that proves the gate's re-read of the
 # PR text and the register of listeners (every file that could open a port), `python` starts every listener and reads its address,
 # and `limits` runs the two that prove its own check. `suite` and `limits` each prove that the other one runs its tests.
 #
@@ -32,6 +34,15 @@
 # needs admin read, which neither the runner's account nor GITHUB_TOKEN has, and no admin token is stored anywhere. So the
 # maintainer's Mac runs the live check on a schedule and records a dated result in the Actions variable
 # RUNNER_PRECONDITIONS; the job reads it through `vars` (no token) and refuses when it is missing, stale or not a pass.
+#
+# THE MACOS RUNNER. The required `macos` job runs on GitHub's macos-15 by default. GitHub often has no macOS machine to give
+# ("The job was not acquired by Runner of type hosted"), and a required job that never starts blocks the queue. So the repository
+# variable QUEUE_MACOS_RUNNER (read as `vars.QUEUE_MACOS_RUNNER`; unset, empty or anything but `self-hosted` means hosted)
+# moves the merge group's run of that job to a self-hosted Apple-silicon runner. Only the merge group ever reaches that
+# runner, so only a change that was queued (reviewed and approved to merge) runs there, one queue job at a time. With the
+# variable at `self-hosted` a pull request does not run `macos`; merge-gate reads the variable and wants `skipped` there, and
+# `success` on the merge group in either mode. The job's comment says more; python/tests/test_queue_mac_runner_is_guarded.py
+# holds that the runner's labels appear only in that job, selected only for a merge group with the variable at `self-hosted`.
 #
 # KNOWN LIMIT. On both events GitHub uses the workflow file of the change itself, so a collaborator's change to this file
 # decides its own run, and a collaborator's workflow can name the self-hosted runner or a job called `merge-gate`. Only people
@@ -68,7 +79,7 @@ jobs:
       - name: composebus installs alone and its tests pass
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install --quiet ./python/composebus pytest
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet "./python/composebus[test]"
           cd python/composebus && "$RUNNER_TEMP/venv/bin/python" -m pytest -q -p no:cacheprovider tests
       - name: the register of listeners, and the tests of this workflow
         # The options are those of the tests in `limits`.
@@ -113,7 +124,7 @@ jobs:
         run: |
           python3.10 -m venv "$RUNNER_TEMP/venv-3.10"
           "$RUNNER_TEMP/venv-3.10/bin/python" -c 'import sys; assert sys.version_info[:2] == (3, 10), sys.version'
-          "$RUNNER_TEMP/venv-3.10/bin/pip" install --quiet ./python/composebus pytest
+          "$RUNNER_TEMP/venv-3.10/bin/pip" install --quiet "./python/composebus[test]"
           mkdir -p "$RUNNER_TEMP/composebus-out"
           cd python/composebus
           "$RUNNER_TEMP/venv-3.10/bin/python" -m pytest -q -rfEs -p no:cacheprovider tests 2>&1 | tee "$RUNNER_TEMP/composebus-out/python-3.10.txt"; exit "${PIPESTATUS[0]}"
@@ -124,7 +135,7 @@ jobs:
         run: |
           python3.11 -m venv "$RUNNER_TEMP/venv-3.11"
           "$RUNNER_TEMP/venv-3.11/bin/python" -c 'import sys; assert sys.version_info[:2] == (3, 11), sys.version'
-          "$RUNNER_TEMP/venv-3.11/bin/pip" install --quiet ./python/composebus pytest
+          "$RUNNER_TEMP/venv-3.11/bin/pip" install --quiet "./python/composebus[test]"
           mkdir -p "$RUNNER_TEMP/composebus-out"
           cd python/composebus
           "$RUNNER_TEMP/venv-3.11/bin/python" -m pytest -q -rfEs -p no:cacheprovider tests 2>&1 | tee "$RUNNER_TEMP/composebus-out/python-3.11.txt"; exit "${PIPESTATUS[0]}"
@@ -380,9 +391,26 @@ jobs:
   macos:
     # What the Linux jobs cannot show: both long suites whole, as the commit hook ran them on a developer's Mac. Apple silicon
     # (where the default goldens are the ones compared), Python 3.13 (its Unicode version is the frozen one) and paho-mqtt 1.6.1,
-    # the oldest that the package allows. The label is a fixed, standard one: `macos-latest` moves, and the larger runners cost money.
+    # the oldest that the package allows. The default runner is GitHub's `macos-15` for exactly that: a fixed, standard label
+    # (`macos-latest` moves, and the larger runners cost money) that is Apple silicon, so the goldens are the ones compared.
+    # It is the default because it is GitHub's own, needs no machine of ours and is what every earlier run used.
+    # THE RUNNER IS CHOSEN BY ONE REPOSITORY VARIABLE, QUEUE_MACOS_RUNNER. Unset, empty or any value but `self-hosted` (GitHub
+    # compares strings without regard to case) means hosted: exactly the job as it was, on both events. When GitHub has no macOS
+    # machine to give (runs end with "The job was not acquired by Runner of type hosted"), whoever maintains the repository
+    # settings (git-expert, on the owner's word) sets the variable to `self-hosted`, and sets it back when GitHub has capacity.
+    # With `self-hosted`: the merge-group run goes to a self-hosted Apple-silicon runner (labels in `runs-on` below), one queue
+    # job at a time (`concurrency`; GitHub keeps one PENDING run per group and cancels an older pending one, so a third merge
+    # group waiting there is cancelled: re-queue it); a pull request does not run this job at all (its `if`), so a change's own
+    # code never reaches that machine before it is queued, and merge-gate then wants `skipped` here on a pull request and
+    # `success` on the merge group. That machine runs a NEWER macOS than macos-15. Accepted: the macOS release is not among the
+    # things this job pins (its own check below still refuses any other machine type, Python, Unicode version, skia-python or
+    # paho-mqtt). Only this job names the runner's label; python/tests/test_queue_mac_runner_is_guarded.py holds that.
     name: macos
-    runs-on: macos-15
+    if: github.event_name == 'merge_group' || vars.QUEUE_MACOS_RUNNER != 'self-hosted'
+    runs-on: ${{ github.event_name == 'merge_group' && vars.QUEUE_MACOS_RUNNER == 'self-hosted' && fromJSON('["self-hosted", "macOS", "ARM64", "composeio-queue-mac"]') || 'macos-15' }}
+    concurrency:
+      group: ${{ github.event_name == 'merge_group' && vars.QUEUE_MACOS_RUNNER == 'self-hosted' && 'composeio-queue-mac' || format('macos-{0}', github.run_id) }}
+      cancel-in-progress: false
     # The two suites run one after the other in this one job: 13 to 17 minutes on a fast Mac, longer on GitHub's 3-core one.
     timeout-minutes: 90
     permissions:
@@ -399,7 +427,16 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Python 3.13, and mosquitto for the real-broker tests (Homebrew starts no service); lsof and node are on the image
-        run: brew install --quiet python@3.13 mosquitto
+        # On GitHub's image Homebrew installs both. A self-hosted runner's user may not write to Homebrew's folders, so there
+        # both must already be on its PATH, and the job stops, saying which is missing, if either is not.
+        run: |
+          if [ "$RUNNER_ENVIRONMENT" = self-hosted ]; then
+            for tool in python3.13 mosquitto; do
+              command -v "$tool" > /dev/null || { echo "macos: $tool is not on this self-hosted runner's PATH"; exit 1; }
+            done
+          else
+            brew install --quiet python@3.13 mosquitto
+          fi
       - name: install what `python` and `plugins` install, then the oldest paho-mqtt
         # paho-mqtt comes last: the extra allows 2.x, and pip would take that.
         run: |
@@ -446,7 +483,7 @@ jobs:
         if: ${{ failure() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: macos-15
+          name: macos-results
           path: ${{ runner.temp }}/macos-out
           retention-days: 14
           if-no-files-found: warn
@@ -723,6 +760,7 @@ jobs:
           PLUGINS: ${{ needs.plugins.result }}
           LIMITS: ${{ needs.limits.result }}
           MACOS: ${{ needs.macos.result }}
+          MACOS_RUNNER: ${{ vars.QUEUE_MACOS_RUNNER }}
           LEAK: ${{ needs.leakcheck.result }}
           TEXT_SAME: ${{ steps.text.outputs.same }}
         run: |
@@ -733,15 +771,20 @@ jobs:
             not-scanned) text="not scanned (leakcheck stopped first)" ;;
             *) text="no answer" ;;
           esac
+          # The six jobs that run on both events. `leakcheck` runs on a merge group only: on a pull request it must be `skipped`.
+          # `macos` must be `success` on a merge group, and on a pull request `success` too, unless QUEUE_MACOS_RUNNER is
+          # `self-hosted` (any case, as the job's own comparison reads it): then it does not run there and must be `skipped`.
           tests=RED
-          if [ "$SUITE" = success ] && [ "$COMPOSEBUS" = success ] && [ "$RENDER" = success ] && [ "$PYTHON" = success ] && [ "$PLUGINS" = success ] && [ "$LIMITS" = success ] && [ "$MACOS" = success ]; then tests=GREEN; fi
+          if [ "$SUITE" = success ] && [ "$COMPOSEBUS" = success ] && [ "$RENDER" = success ] && [ "$PYTHON" = success ] && [ "$PLUGINS" = success ] && [ "$LIMITS" = success ]; then tests=GREEN; fi
+          macos_on_pr=success
+          if [ "$(printf %s "$MACOS_RUNNER" | tr A-Z a-z)" = self-hosted ]; then macos_on_pr=skipped; fi
           verdict=RED
           case "$EVENT" in
             pull_request)
               text="not read (the merge group reads it)"
-              if [ "$tests" = GREEN ] && [ "$LEAK" = skipped ]; then verdict=GREEN; fi ;;
+              if [ "$tests" = GREEN ] && [ "$MACOS" = "$macos_on_pr" ] && [ "$LEAK" = skipped ]; then verdict=GREEN; fi ;;
             merge_group)
-              if [ "$tests" = GREEN ] && [ "$LEAK" = success ] && [ "$TEXT_SAME" = true ]; then verdict=GREEN; fi ;;
+              if [ "$tests" = GREEN ] && [ "$MACOS" = success ] && [ "$LEAK" = success ] && [ "$TEXT_SAME" = true ]; then verdict=GREEN; fi ;;
           esac
           echo "merge-gate: $verdict on ${EVENT:-no event}: suite: $SUITE; composebus-pythons: $COMPOSEBUS; render: $RENDER; python: $PYTHON; plugins: $PLUGINS; limits: $LIMITS; macos: $MACOS; leakcheck (main's checks): $LEAK; PR text: $text"
           test "$verdict" = GREEN
