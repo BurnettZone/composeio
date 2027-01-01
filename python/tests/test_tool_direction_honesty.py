@@ -39,10 +39,6 @@ from storage_monitor.plugin import StorageMonitorPlugin  # noqa: E402
 from time_service.plugin import TimeBasePublisherPlugin  # noqa: E402
 
 TENANT = "probe"
-# DEFECT-DESTRUCTIVE-MCP-TOOL-DECLARED-TOOLDIRECTION-CEEBBD. The fix removes this and both marks.
-KNOWN_MISMATCH = "fingerprint_template_store.delete_fingerprint_template_by_id"
-_KNOWN = pytest.mark.xfail(strict=True, raises=AssertionError,
-                           reason=f"{KNOWN_MISMATCH} deletes and is declared read")
 _SKIPPED_DIRS = {"tests", "node_modules", ".git", "build", "dist", ".venv", "venv"}
 
 
@@ -252,8 +248,7 @@ def test_every_read_tool_has_a_probe():
     assert [n for n in READ_TOOLS if n not in PROBES] == []
 
 
-@pytest.mark.parametrize(
-    "exposed", [pytest.param(n, marks=_KNOWN) if n == KNOWN_MISMATCH else n for n in READ_TOOLS])
+@pytest.mark.parametrize("exposed", READ_TOOLS)
 def test_a_read_tool_changes_nothing(exposed, tmp_path):
     assert exposed in PROBES, f"no probe for read tool {exposed}"
     rel, tool = REGISTERED[exposed]
@@ -320,7 +315,6 @@ def test_control_the_real_delete_redeclared_read_is_caught(tmp_path):
     assert effects == ["changed file seeded.tmpl"]
 
 
-@_KNOWN
 def test_delete_template_is_declared_command():
     """[CXC-MCP-TOOL-DECLARATION] `command-direction` names this tool."""
     _, tool = REGISTERED["fingerprint_template_store.delete_fingerprint_template_by_id"]
