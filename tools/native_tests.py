@@ -205,6 +205,9 @@ def main():
         return 1 if failed else 0
     if failed and not native:
         return 1
+    if not mine:
+        print("BOOKKEEPING-FAIL  no env in part %d/%d: the part would run nothing and pass" % part)
+        return 1
     for proj, env in mine:
         ok, word, secs, shown = do_env(pio, proj, env, a.log_dir)
         print("%-34s %-22s %6.1fs  %s" % (env, proj, secs, word), flush=True)

@@ -136,6 +136,13 @@ def test_parts_cover_every_env_once(tree):
     assert sorted(seen) == ["native_four", "native_one", "native_three", "native_two"]
 
 
+def test_part_that_holds_no_env_is_red_and_says_so(tree):
+    # 3 native envs, part 4 of 4: the part is empty; a job that runs nothing must not be green
+    rc, out = run(tree(), "--part", "4/4")
+    assert rc == 1, out
+    assert "no env in part 4/4" in out
+
+
 def test_missing_ini_is_exit_2(tree):
     root = tree()
     os.remove(root / "cyd" / "platformio.ini")
