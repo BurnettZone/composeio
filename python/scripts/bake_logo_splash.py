@@ -33,15 +33,15 @@ from PIL import Image
 _here = os.path.dirname(os.path.abspath(__file__))
 _repo = os.path.abspath(os.path.join(_here, os.pardir, os.pardir))
 
-SRC_PNG = os.path.join(_repo, "cyd", "assets", "compose_resources/compose_logo_1024.png")
+SRC_PNG = os.path.join(_repo, "cyd", "assets", "compose_logo_1024.png")
 OUT_DIR = os.path.join(_repo, "cyd", "src", "gen")
 
 # (symbol, macro-prefix, side px, background RRGGBB) — one hero per env.
 #   qualia : 720x720 round, PSRAM decode budget -> a large hero (400px)
 #   cyd    : 240x320 band tier, 120 KB decode budget -> 160px (51 KB)
 TARGETS = [
-    ("compose_resources/compose_logo_splash_qualia", "COMPOSE_LOGO_QUALIA", 400, (0x10, 0x12, 0x1C)),
-    ("compose_resources/compose_logo_splash_cyd",    "COMPOSE_LOGO_CYD",    160, (0x1E, 0x1E, 0x2E)),
+    ("compose_logo_splash_qualia", "COMPOSE_LOGO_QUALIA", 400, (0x10, 0x12, 0x1C)),
+    ("compose_logo_splash_cyd",    "COMPOSE_LOGO_CYD",    160, (0x1E, 0x1E, 0x2E)),
 ]
 
 
