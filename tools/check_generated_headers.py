@@ -12,6 +12,8 @@ committed file.  The working tree is never written.
   * a header that names a generator which does not exist is red ("no generator"); a generator that exits non-zero is red
     (its last output lines are printed); a header that differs after its generator ran is red with the file's name and
     the command that makes it fresh.
+  * a checked header that no generator wrote (its time, set back in the copy, did not move) is red too, with its name: a
+    rewrite with the same bytes counts as written; a generator that skips its write does not pass a stale header.
   * generators that need composebus get the one in this repository by PYTHONPATH (python/composebus, python), not
     whatever site-packages holds.
 
@@ -121,6 +123,13 @@ def main():
     try:
         shutil.copytree(ROOT, work, symlinks=True,
                         ignore=lambda d, names: [n for n in names if n in SKIP_DIRS])
+        # "written" is judged by the file's time: set every checked header's time far back in the copy, so that a
+        # generator that rewrites it (even with the same bytes) moves it, and one that does not leaves it at the old time.
+        old = 86400
+        for h in hdrs:
+            if h not in SKIP:
+                os.utime(os.path.join(work, h), ns=(old * 10**9, old * 10**9))
+        written = set()
         env = dict(os.environ)
         env["PYTHONPATH"] = os.pathsep.join([os.path.join(work, "python", "composebus"), os.path.join(work, "python")])
         env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -144,8 +153,12 @@ def main():
             for rel, st in sorted(after.items()):
                 if before.get(rel) == st:
                     continue
+                written.add(rel)
                 if not same_bytes(os.path.join(ROOT, rel), os.path.join(work, rel)):
                     red.append("RED %s: stale (or not in the tree) against %s\n      make it fresh: %s" % (rel, g, cmd))
+        for h in sorted(hdrs):
+            if h not in SKIP and h not in written and resolve(ROOT, h, hdrs[h]) is not None:
+                red.append("RED %s: no generator wrote it (its generator ran and left it alone), so it is not checked" % h)
         print("check_generated_headers: %d headers name a generator (%d skipped), %d generators run" % (nhdrs, len(SKIP), len(gens)))
         for line in red:
             print(line)

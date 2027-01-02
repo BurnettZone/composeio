@@ -94,3 +94,20 @@ def test_skip_entry_for_a_vanished_header_is_red(tree):
     os.remove(tree / "cyd/src/font_atlas.h")
     rc, out = run(tree)
     assert rc == 1 and "in SKIP but no such generated header" in out, out
+
+
+def test_generator_that_skips_its_write_leaves_a_stale_header_red(tree):
+    # the generator exits 0 without writing (for example a dry-run default): no file of the copy changed, so the
+    # diff of "what a generator wrote" is empty; the header must still be red, with its name
+    (tree / "python/scripts/gen_a_header.py").write_text("import sys\nsys.exit(0)\n")
+    (tree / "cyd/test/a_generated.h").write_text(HEADER.replace("= 7", "= 8"))
+    rc, out = run(tree)
+    assert rc == 1, out
+    assert "cyd/test/a_generated.h" in out and "no generator wrote it" in out
+
+
+def test_rewrite_with_the_same_bytes_counts_as_written(tree):
+    # fresh header, generator writes it again with the same bytes: green (that is the normal case, and it is the
+    # case the time check must not confuse with a skipped write)
+    rc, out = run(tree)
+    assert rc == 0 and "no generator wrote it" not in out, out
