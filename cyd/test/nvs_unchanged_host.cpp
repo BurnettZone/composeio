@@ -65,7 +65,8 @@ static const char* LINE_BETA = "bus=beta mqtt=mqtt://192.0.2.30:1883 store=http:
 
 static int g_reboots = 0;
 static void reboot_rec(void) { g_reboots++; }
-static void publish_rec(const char*, const char*) {}
+static std::string g_last_answer;
+static void publish_rec(const char*, const char* msg) { g_last_answer = msg ? msg : ""; }
 static int g_fail = 0, g_pass = 0;
 static void check(bool ok, const char* what) {
     if (ok) g_pass++; else { g_fail++; printf("  FAIL: %s\n", what); }
@@ -157,6 +158,103 @@ static void case_binding() {
     command(NS_ALL, LINE_ALPHA);
     check(writes_since(s) > 0, "a changed cached binding does write (the counter sees writes)");
 }
+// What a command wrote: the keys of the log since the last clear, as "set bus.g.pmqtt, set bus.g.state".  With D5_TRACE in the
+// environment the test prints them (which keys a repeated command writes).
+static std::string written_keys() {
+    std::string out;
+    for (size_t i = 0; i < nvs_sim_log_size(); i++) { if (i) out += ", "; out += nvs_sim_log_entry(i); }
+    return out;
+}
+static std::string str_of(const char* key) {
+    std::string v;
+    return nvs_sim_get_str(TIER_NS, key, &v) ? v : std::string("<none>");
+}
+static uint32_t num_of(const char* key) {
+    uint32_t v = 0xFFFFFFFFu;
+    nvs_sim_get_num(TIER_NS, key, &v);
+    return v;
+}
+static const char* MQ_ALPHA = "mqtt://192.0.2.20:1883";
+static const char* MQ_BETA = "mqtt://192.0.2.30:1883";
+static const char* LINE_BETA_AS_GAMMA = "bus=gamma mqtt=mqtt://192.0.2.30:1883 store=http://192.0.2.30:8420";
+// the per-device tier holds alpha confirmed; the global tier holds alpha, then beta (cached, confirmed): prev = alpha, cur = beta
+static void cached_beta_over_alpha() {
+    fresh();
+    confirm_alpha();
+    command(NS_ALL, LINE_ALPHA);
+    command(NS_ALL, LINE_BETA);
+}
+static void case_cached_repeat() {
+    printf("-- the binding command cached on the other tier: a repeat of what the tier holds as Confirmed\n");
+    cached_beta_over_alpha();
+    check(num_of("bus.g.state") == 1 && str_of("bus.g.mqtt") == MQ_BETA && str_of("bus.g.pmqtt") == MQ_ALPHA,
+          "the tier holds beta confirmed over alpha");
+    std::string tier = nvs_sim_dump(TIER_NS);
+    uint32_t seq = num_of("bus.g.seq");
+    for (int n = 2; n <= 4; n++) {
+        NvsSimStats s = nvs_sim_stats();
+        nvs_sim_log_clear();
+        g_last_answer.clear();
+        command(NS_ALL, LINE_BETA);
+        if (getenv("D5_TRACE")) printf("  command %d wrote: [%s]\n", n, written_keys().c_str());
+        check(writes_since(s) == 0, "cached repeat: no set, no erase");
+        check(nvs_sim_dump(TIER_NS) == tier, "cached repeat: the tier is as it was, key for key");
+        check(str_of("bus.g.pmqtt") == MQ_ALPHA, "cached repeat: the previous binding is still the real previous one (alpha)");
+        check(num_of("bus.g.seq") == seq, "cached repeat: seq unchanged");
+        check(g_last_answer.find("cached") != std::string::npos && g_last_answer.find("beta") != std::string::npos,
+              "cached repeat: the answer is still 'cached' with the name");
+        check(g_reboots == 0, "cached repeat: no restart");
+    }
+
+    // the same addresses under another name: the name is stored, the previous binding is not touched
+    nvs_sim_log_clear();
+    command(NS_ALL, LINE_BETA_AS_GAMMA);
+    check(str_of("bus.g.name") == "gamma", "same addresses, other name: the new name is stored");
+    check(str_of("bus.g.pmqtt") == MQ_ALPHA && str_of("bus.g.mqtt") == MQ_BETA, "same addresses, other name: prev still alpha, cur still beta's address");
+    check(num_of("bus.g.state") == 1, "same addresses, other name: still Confirmed");
+
+    // the other tier holds the same binding as a Trial (the board ran the other tier at the boot): the command confirms it
+    cached_beta_over_alpha();
+    nvs_sim_put_u8(TIER_NS, "bus.g.state", 2);
+    NvsSimStats s = nvs_sim_stats();
+    command(NS_ALL, LINE_BETA);
+    check(writes_since(s) > 0 && num_of("bus.g.state") == 1, "same binding held as Trial: the command writes and confirms it");
+    check(str_of("bus.g.pmqtt") == MQ_ALPHA, "same binding held as Trial: the previous binding stays the one before that trial");
+
+    // as Reverting
+    cached_beta_over_alpha();
+    nvs_sim_put_u8(TIER_NS, "bus.g.state", 3);
+    s = nvs_sim_stats();
+    command(NS_ALL, LINE_BETA);
+    check(writes_since(s) > 0 && num_of("bus.g.state") == 1 && str_of("bus.g.mqtt") == MQ_BETA,
+          "same binding held as Reverting: the command writes and ends Confirmed on it");
+
+    // as Empty with old keys: it reads as no record
+    cached_beta_over_alpha();
+    nvs_sim_put_u8(TIER_NS, "bus.g.state", 0);
+    s = nvs_sim_stats();
+    command(NS_ALL, LINE_BETA);
+    check(writes_since(s) > 0 && num_of("bus.g.state") == 1 && str_of("bus.g.mqtt") == MQ_BETA,
+          "same binding's keys under state Empty: the command writes and ends Confirmed on it");
+
+    // a repeat after a command that was cut half way finishes the job: the tier ends as after one whole command
+    cached_beta_over_alpha();
+    std::string whole = nvs_sim_dump(TIER_NS);
+    int bad = 0, cuts = 0;
+    for (int n = 0; n < 16; n++) {
+        fresh();
+        confirm_alpha();
+        command(NS_ALL, LINE_ALPHA);
+        nvs_sim_cut_after_sets(n);
+        command(NS_ALL, LINE_BETA);
+        boot();                                    // the power comes back
+        command(NS_ALL, LINE_BETA);
+        cuts++;
+        if (nvs_sim_dump(TIER_NS) != whole) { bad++; if (getenv("D5_TRACE")) printf("  cut after %d sets: tier differs\n", n); }
+    }
+    check(bad == 0, "a repeat after a command cut after 0..15 sets ends as one whole command (16 cuts)");
+    (void)cuts;
+}
 static void case_confirm() {
     printf("-- the trial's confirm: the store already holds the confirmed record\n");
     setup_trial();
@@ -216,6 +314,7 @@ static void case_transport() {
 }
 int main() {
     case_binding();
+    case_cached_repeat();
     case_confirm();
     case_revert();
     case_config_source();
