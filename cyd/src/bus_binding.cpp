@@ -973,7 +973,19 @@ static bool on_bus_value_locked(const char* ns, bool is_perdev, bool is_bcast, i
         /* the binding the tier holds (empty if none): a stop keeps it.  A tier that holds a Trial the board does not run (the
          * other tier won at the boot) keeps its own `prev`, the binding before that trial: the previous-binding keys must
          * hold a confirmed binding, never an unproven trial, and they are not rewritten while the record still reads Trial. */
-        if (r.state != BindState::Trial) r.prev = r.cur;
+        /* A repeat of what the tier already holds, Confirmed, is not a new binding: it does not turn `prev` into a copy of `cur`
+         * (the real previous binding would be lost), and with the name the same too it stores nothing at all.  A Trial,
+         * a Reverting or an Empty record with the same addresses is not a repeat: that one is finished below. */
+        const bool repeat = populated && r.state == BindState::Confirmed && binding_addresses_equal(&r.cur, &newb);
+        if (repeat && strcmp(r.cur.name, newb.name) == 0) {
+            char msg[96];
+            if (binding_ack_cached(msg, sizeof(msg), newb.name, p.unknown_key)) {
+                ack(msg);
+                ESP_LOGI(TAG, "%s", msg);
+            }
+            return true;
+        }
+        if (r.state != BindState::Trial && !repeat) r.prev = r.cur;
         r.cur = newb;
         r.state = BindState::Confirmed;
         char msg[96];
