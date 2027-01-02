@@ -130,6 +130,7 @@ def main():
             if h not in SKIP:
                 os.utime(os.path.join(work, h), ns=(old * 10**9, old * 10**9))
         written = set()
+        failed_gens = set()
         env = dict(os.environ)
         env["PYTHONPATH"] = os.pathsep.join([os.path.join(work, "python", "composebus"), os.path.join(work, "python")])
         env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -148,6 +149,7 @@ def main():
             if rc != 0:
                 tail = " | ".join(out.strip().splitlines()[-3:])
                 red.append("RED %s: generator failed (exit %d): %s\n      command: %s" % (g, rc, tail, cmd))
+                failed_gens.add(g)
                 continue
             after = snapshot(work)
             for rel, st in sorted(after.items()):
@@ -157,7 +159,8 @@ def main():
                 if not same_bytes(os.path.join(ROOT, rel), os.path.join(work, rel)):
                     red.append("RED %s: stale (or not in the tree) against %s\n      make it fresh: %s" % (rel, g, cmd))
         for h in sorted(hdrs):
-            if h not in SKIP and h not in written and resolve(ROOT, h, hdrs[h]) is not None:
+            g = resolve(ROOT, h, hdrs[h])      # a generator that failed is red already: not said twice
+            if h not in SKIP and h not in written and g is not None and g.replace(os.sep, "/") not in failed_gens:
                 red.append("RED %s: no generator wrote it (its generator ran and left it alone), so it is not checked" % h)
         print("check_generated_headers: %d headers name a generator (%d skipped), %d generators run" % (nhdrs, len(SKIP), len(gens)))
         for line in red:
