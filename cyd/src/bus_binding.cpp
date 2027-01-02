@@ -381,7 +381,12 @@ static bool load_record(BindTier t, BindRecord* r) {
  * affected (the downgrade procedure owes a check of the record's state).  Over a tier that reads as no record (no `state` key,
  * or Empty) a command writes no `state` before its last write, so a stopped one leaves the tier as it was and older firmware
  * finds no record there, as before the command; this is what the `no_record` test in store_record is for. */
-enum class StoreMode : uint8_t { Command, Confirm, Revert };
+/* Repeat: a command that repeats a binding the tier holds Confirmed (same addresses; the name may differ).  It never writes
+ * `prev`, `state`, `seq` or the addresses: the only key it may write is `name`, and then the commit is asked for.  One key cannot
+ * be a mix, so a stop leaves the tier reading as the old name or the new one over the same addresses, and `prev` stays the real
+ * previous binding.  (A Command would write `state` Reverting first, which reads as `prev`: right only when `prev` is a copy of
+ * the current binding.) */
+enum class StoreMode : uint8_t { Command, Confirm, Revert, Repeat };
 static bool store_record(BindTier t, const BindRecord* r, StoreMode mode) {
     ensure_nvs();
     nvs_handle_t h;
@@ -391,6 +396,17 @@ static bool store_record(BindTier t, const BindRecord* r, StoreMode mode) {
     }
     char k[16];
     keyname(k, sizeof(k), t, "state");
+    if (mode == StoreMode::Repeat) {
+        esp_err_t re = ESP_OK;
+        if (!str_key_equals(h, t, "name", r->cur.name)) re = nvs_set_string(h, t, "name", r->cur.name);
+        if (re == ESP_OK) re = nvs_commit(h);   /* asked for also when nothing was written: it reports an earlier failure */
+        nvs_close(h);
+        if (re != ESP_OK) {
+            ESP_LOGE(TAG, "nvs write failed (%s) - binding NOT stored", esp_err_to_name(re));
+            return false;
+        }
+        return true;
+    }
     {   /* a store writes only a changed value: a record the store already holds is not erased, written or committed */
         uint8_t cur_state = 0;
         bool same = nvs_get_u8(h, k, &cur_state) == ESP_OK && cur_state == (uint8_t)r->state;
@@ -973,6 +989,35 @@ static bool on_bus_value_locked(const char* ns, bool is_perdev, bool is_bcast, i
         /* the binding the tier holds (empty if none): a stop keeps it.  A tier that holds a Trial the board does not run (the
          * other tier won at the boot) keeps its own `prev`, the binding before that trial: the previous-binding keys must
          * hold a confirmed binding, never an unproven trial, and they are not rewritten while the record still reads Trial. */
+        /* A repeat of what the tier already holds, Confirmed AS THE KEY HOLDS IT (load_record reads a Reverting record as
+         * Confirmed, so the raw `state` is read here), is not a new binding: it leaves `prev` and `seq` alone and writes at most
+         * the name (store_record, Repeat), and the commit is still asked for.  A Trial, a Reverting or an Empty record with the
+         * same addresses is not a repeat: that one is finished below, as before. */
+        bool repeat = false;
+        if (populated && r.state == BindState::Confirmed && binding_addresses_equal(&r.cur, &newb)) {
+            nvs_handle_t rh;
+            char rk[16];
+            uint8_t raw = 0;
+            keyname(rk, sizeof(rk), target, "state");
+            if (nvs_open(CXC_NVS_NAMESPACE, NVS_READONLY, &rh) == ESP_OK) {
+                repeat = nvs_get_u8(rh, rk, &raw) == ESP_OK && raw == (uint8_t)BindState::Confirmed;
+                nvs_close(rh);
+            }
+        }
+        if (repeat) {
+            char msg[96];
+            r.cur = newb;
+            if (!store_record(target, &r, StoreMode::Repeat)) {
+                ESP_LOGE(TAG, "%s: cache write failed - nothing kept", ns);
+                if (binding_ack_refused(msg, sizeof(msg), "not stored (nvs)", p.unknown_key)) ack(msg);
+                return true;
+            }
+            if (binding_ack_cached(msg, sizeof(msg), newb.name, p.unknown_key)) {
+                ack(msg);
+                ESP_LOGI(TAG, "%s", msg);
+            }
+            return true;
+        }
         if (r.state != BindState::Trial) r.prev = r.cur;
         r.cur = newb;
         r.state = BindState::Confirmed;
