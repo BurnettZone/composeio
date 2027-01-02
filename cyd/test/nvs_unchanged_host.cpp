@@ -297,8 +297,8 @@ static void case_rename_stopped() {
             if (!ok) { bad++; printf("  LOST: %s %d: next start reads [%s] state=%u answer[%s]\n", kind_name(kind), n, next.c_str(), num_of("bus.g.state"), answer.c_str()); }
             if (!ok_prev) bad_prev++;
         }
-        check(runs == 12 && bad == 0, with_prev ? "rename stopped (12 stops), beta over alpha: the next start still reads beta's addresses"
-                                                : "rename stopped (12 stops), no previous binding: the next start still reads beta's addresses (not the compiled one)");
+        check(runs == 26 && bad == 0, with_prev ? "rename stopped (26 stops), beta over alpha: the next start still reads beta's addresses"
+                                                : "rename stopped (26 stops), no previous binding: the next start still reads beta's addresses (not the compiled one)");
         check(bad_prev == 0, with_prev ? "rename stopped, beta over alpha: prev and seq stay" : "rename stopped, no previous binding: prev and seq stay");
     }
     // the same, but the write that stops is the one of the name: the answer is 'not stored' and the tier still reads beta
