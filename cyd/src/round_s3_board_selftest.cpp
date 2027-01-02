@@ -13,6 +13,10 @@
  *   4. A missing DMA buffer stops start-up: no "ready" line, nothing queued, nothing left allocated.
  *   5. A failing backlight duty call is logged once, however often the backlight is set.
  *   6. Whatever brightness is asked, 0 to 255, the duty given to the PWM never exceeds the limit of the panel header. */
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include "boards/round_s3_gc9b72.cpp"
 
 static int fails = 0, runs = 0;

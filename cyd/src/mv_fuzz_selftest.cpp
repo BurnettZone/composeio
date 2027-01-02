@@ -21,6 +21,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <cstdint>
 
 static int fails = 0;
 static uint64_t g_status[4], g_pictures, g_broken, g_lane_accepted, g_lane_dropped, g_frames_ok;

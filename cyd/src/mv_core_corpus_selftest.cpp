@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <cstdint>
 
 static const char* word_of(MvDescStatus s, const MvDescriptor& d) {
     switch (s) {

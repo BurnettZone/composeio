@@ -1,6 +1,7 @@
 /* Host test of ann_health_changed (env native_announce_health): the on-change test of the self-announcement. */
 #include "announce_pack.h"
 #include <cstdio>
+#include <cstdint>
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
 int main() {

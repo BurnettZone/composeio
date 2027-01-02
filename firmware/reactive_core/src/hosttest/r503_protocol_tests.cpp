@@ -32,6 +32,8 @@
 #include <map>
 #include <string>
 #include <vector>
+#include <cstdint>
+#include <set>
 
 using r503::Ack;
 using r503::Bytes;

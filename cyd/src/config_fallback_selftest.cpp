@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <cstdint>
 static int live_texts = 0;                               /* texts handed out by the fake store and not yet freed */
 static void test_free(void* p) { if (p) --live_texts; free(p); }
 #define free(p) test_free(p)

@@ -18,6 +18,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <cstdint>
 
 static std::atomic<int> g_fails{0};
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); ++g_fails; } } while (0)

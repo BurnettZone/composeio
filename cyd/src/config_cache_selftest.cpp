@@ -1,6 +1,7 @@
 /* Host test (env native_config_cache): when the stored copy of the scene is written. */
 #include "config_cache_rule.h"
 #include <cstdio>
+#include <cstdint>
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
 

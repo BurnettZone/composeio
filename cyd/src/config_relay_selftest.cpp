@@ -37,6 +37,7 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include <cstdint>
 
 int g_host_log_error_count = 0;
 int g_host_log_warn_count = 0;

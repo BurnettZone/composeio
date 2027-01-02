@@ -38,6 +38,9 @@
 #include <set>
 #include <string>
 #include <vector>
+#include <cstdint>
+#include <map>
+#include <utility>
 
 /* The R503 wire-protocol + driver suite lives in its own translation unit
  * (src/hosttest/r503_protocol_tests.cpp).  It keeps its own counters and

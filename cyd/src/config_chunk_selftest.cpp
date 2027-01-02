@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include <cstdint>
 #include <cstdlib>
 
 static int s_pass = 0, s_fail = 0;

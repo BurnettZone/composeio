@@ -31,6 +31,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cstdint>
 
 static int s_pass = 0, s_fail = 0;
 

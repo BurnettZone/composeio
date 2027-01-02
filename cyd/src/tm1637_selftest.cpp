@@ -45,6 +45,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <cstdint>
 
 static int s_pass = 0, s_fail = 0;
 

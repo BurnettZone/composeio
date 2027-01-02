@@ -24,6 +24,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cstdint>
 
 static int g_fail = 0;
 #define CHECK(cond, ...) do { if (!(cond)) { \
