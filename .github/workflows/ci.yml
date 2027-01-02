@@ -82,7 +82,7 @@ jobs:
           cd python/composebus && "$RUNNER_TEMP/venv/bin/python" -m pytest -q -p no:cacheprovider tests
 
   native:
-    name: native tests (part ${{ matrix.part }}/4)
+    name: native tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
