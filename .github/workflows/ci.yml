@@ -6,6 +6,10 @@
 #   gitleaks  secrets only: tools/ci_gitleaks.py (pinned gitleaks 8.30.1, sha256-checked), the tree AND the PR's commits
 #             (BASE_REF..HEAD, `-m`), ignoring any gitleaks config or `gitleaks:allow` the PR supplies. Exit 2 (cannot run) is red.
 #   smoke     the composebus package installs on its own and its tests pass.
+#   native    every host ("native") PlatformIO env of cyd/ and firmware/reactive_core/, built and run by tools/native_tests.py, in four
+#             parts in parallel.  The script reads the env names from the two platformio.ini files, so a new env is run without anyone
+#             editing this file; an env it cannot run must be listed in the script with its reason.  No chip toolchain is installed:
+#             only PlatformIO's `native` platform.
 #
 # The private-term scan with the REAL vocabulary runs only in merge-queue.yml, on the self-hosted runner that holds it.
 name: ci
@@ -74,3 +78,43 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet "./python/composebus[test]"
           cd python/composebus && "$RUNNER_TEMP/venv/bin/python" -m pytest -q -p no:cacheprovider tests
+
+  native:
+    name: native tests (part ${{ matrix.part }}/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    env:
+      # the version PlatformIO and its native platform were run at when this job was written; change them here, together
+      PIO_VERSION: "6.1.19"
+      PIO_NATIVE_VERSION: "1.2.1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: PlatformIO and its native platform (no chip toolchain)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pio-venv"
+          "$RUNNER_TEMP/pio-venv/bin/pip" install --quiet "platformio==$PIO_VERSION"
+          echo "$RUNNER_TEMP/pio-venv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/pio-venv/bin/pio" pkg install --global --platform "platformio/native@$PIO_NATIVE_VERSION"
+      - name: cJSON for native_dradis_icons (the two files the ini reads from the ESP-IDF package; sha256-checked)
+        # cyd/platformio.ini points at $HOME/.platformio/packages/framework-espidf/components/json/cJSON; the whole ESP-IDF
+        # package is a chip framework and is not downloaded.  The hashes are those of the files in ESP-IDF 5.5.2 (cJSON 1.7.19).
+        run: |
+          D="$HOME/.platformio/packages/framework-espidf/components/json/cJSON"
+          mkdir -p "$D"
+          for f in cJSON.c cJSON.h; do
+            curl --fail --silent --show-error --location -o "$D/$f" "https://raw.githubusercontent.com/DaveGamble/cJSON/v1.7.19/$f"
+          done
+          printf '%s  %s\n' \
+            298581a04a36c0165da4b0aade235c23088cb2faa58651d720ea2f3706ed0b0d "$D/cJSON.c" \
+            25b0145150d500498e4d209cec69c18c42cf818bffcc54690be3b895a2a16dee "$D/cJSON.h" | sha256sum --check --strict
+      - name: build and run this part of the native envs
+        run: python3 -I tools/native_tests.py --part "${{ matrix.part }}/4" --log-dir "$RUNNER_TEMP/native-logs"
