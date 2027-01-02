@@ -20,6 +20,7 @@
 
 #include <cstdio>
 #include <string>
+#include <cstdint>
 
 static int tp_checks = 0;
 static int tp_fail = 0;

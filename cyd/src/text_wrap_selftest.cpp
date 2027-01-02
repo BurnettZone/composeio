@@ -34,6 +34,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cstdint>
 
 /* ------------------------------------------------------------------ */
 /* MockCanvas — a concrete Canvas whose measure_text sums the corpus     */

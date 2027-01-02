@@ -1,6 +1,7 @@
 /* Host test (env native_capture_deadline): the give-up time of a /capture.bmp stream. */
 #include "capture_deadline.h"
 #include <cstdio>
+#include <cstdint>
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
 int main() {

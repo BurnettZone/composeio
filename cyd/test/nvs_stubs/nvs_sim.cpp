@@ -21,6 +21,8 @@
 #include <cstring>
 #include <map>
 #include <vector>
+#include <cstdint>
+#include <string>
 
 struct SimTimer {
     void (*cb)(void*) = nullptr;

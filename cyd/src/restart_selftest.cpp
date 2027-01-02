@@ -22,6 +22,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cstdint>
 
 /* ------------------------------------------------------------------ */
 /* Seam recorders                                                      */

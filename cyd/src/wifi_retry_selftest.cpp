@@ -1,6 +1,7 @@
 /* Host test for the reconnect policy (env native_wifi_retry). */
 #include "wifi_retry.h"
 #include <cstdio>
+#include <cstdint>
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
 int main() {

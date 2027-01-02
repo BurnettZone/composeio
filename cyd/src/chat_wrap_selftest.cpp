@@ -37,6 +37,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cstdint>
 
 /* MockCanvas — measure_text sums the corpus per-char advances (the only
  * method the wrap path reads); every draw op is a no-op. */

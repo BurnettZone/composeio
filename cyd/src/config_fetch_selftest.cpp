@@ -7,6 +7,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <cstdint>
 /* The real bus_binding.h pulls in the board; this test needs one function of it. */
 #define BUS_BINDING_H
 const char* bus_binding_active_store(void) { return "http://192.0.2.1:8420"; }

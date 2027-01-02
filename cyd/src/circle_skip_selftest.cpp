@@ -4,6 +4,7 @@
 #include "canvas.h"
 #include "widgets/circle.h"
 #include <cstdio>
+#include <cstdint>
 
 class CountCanvas : public Canvas {
 public:
