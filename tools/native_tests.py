@@ -27,6 +27,7 @@ Exit: 0 all green; 1 some env red or the bookkeeping wrong; 2 cannot run at all 
 """
 import argparse
 import configparser
+import dataclasses
 import os
 import re
 import shlex
@@ -47,33 +48,40 @@ RUN_TIMEOUT = int(os.environ.get("NATIVE_RUN_TIMEOUT", "600"))
 BUILD_TIMEOUT = int(os.environ.get("NATIVE_BUILD_TIMEOUT", "900"))
 
 
+def platform_of(cp, sec, seen=()):
+    """the platform of section SEC, through `extends` (None when there is none, or a loop)"""
+    if sec in seen or not cp.has_section(sec):
+        return None
+    if cp.has_option(sec, "platform"):
+        return cp.get(sec, "platform").strip()
+    for parent in re.split(r"[\s,]+", cp.get(sec, "extends", fallback="").strip()):
+        for cand in ((parent, "env:" + parent) if parent else ()):
+            p = platform_of(cp, cand, seen + (sec,))
+            if p:
+                return p
+    return None
+
+
+def read_ini(proj):
+    """the parsed platformio.ini of the project; exits 2 when it is missing"""
+    ini = os.path.join(ROOT, proj, "platformio.ini")
+    if not os.path.isfile(ini):
+        print("native_tests: missing %s" % ini, file=sys.stderr)
+        sys.exit(2)
+    cp = configparser.RawConfigParser(strict=False, interpolation=None)
+    cp.optionxform = str
+    cp.read(ini, encoding="utf-8")
+    return cp
+
+
 def read_envs():
     """{(project, env): platform} for every env section, platform resolved through `extends`."""
     found = {}
     for proj in PROJECTS:
-        ini = os.path.join(ROOT, proj, "platformio.ini")
-        if not os.path.isfile(ini):
-            print("native_tests: missing %s" % ini, file=sys.stderr)
-            sys.exit(2)
-        cp = configparser.RawConfigParser(strict=False, interpolation=None)
-        cp.optionxform = str
-        cp.read(ini, encoding="utf-8")
-
-        def platform(sec, seen=()):
-            if sec in seen or not cp.has_section(sec):
-                return None
-            if cp.has_option(sec, "platform"):
-                return cp.get(sec, "platform").strip()
-            for parent in re.split(r"[\s,]+", cp.get(sec, "extends", fallback="").strip()):
-                for cand in ((parent, "env:" + parent) if parent else ()):
-                    p = platform(cand, seen + (sec,))
-                    if p:
-                        return p
-            return None
-
+        cp = read_ini(proj)
         for sec in cp.sections():
             if sec.startswith("env:"):
-                found[(proj, sec[4:])] = platform(sec)
+                found[(proj, sec[4:])] = platform_of(cp, sec)
     return found
 
 
@@ -133,21 +141,21 @@ def do_env(pio, proj, env, log_dir):
     key = proj + "/" + env
     tag = proj.replace("/", "-") + "-" + env
     pdir = os.path.join(ROOT, proj)
-    t0 = time.monotonic()
-    out = ""
+    ctx = Run(time.monotonic(), "", log_dir, tag)
     try:
         b = subprocess.run(pio + ["run", "-d", pdir, "-e", env], capture_output=True, text=True, errors="replace",
                            timeout=BUILD_TIMEOUT, stdin=subprocess.DEVNULL)
-        out += b.stdout + b.stderr
+        ctx.out += b.stdout + b.stderr
         if b.returncode != 0:
-            return finish(False, "BUILD-FAIL(exit %d)" % b.returncode, t0, out, log_dir, tag)
+            return finish(False, "BUILD-FAIL(exit %d)" % b.returncode, ctx)
     except subprocess.TimeoutExpired:
-        return finish(False, "BUILD-TIMEOUT", t0, out, log_dir, tag)
+        return finish(False, "BUILD-TIMEOUT", ctx)
     if key in NOT_RUN:
-        return finish(True, "built-not-run", t0, out, log_dir, tag)
+        return finish(True, "built-not-run", ctx)
     prog = os.path.join(pdir, ".pio", "build", env, "program")
     if not os.path.isfile(prog):
-        return finish(False, "NO-PROGRAM", t0, out + "\nnot found: %s\n" % prog, log_dir, tag)
+        ctx.out += "\nnot found: %s\n" % prog
+        return finish(False, "NO-PROGRAM", ctx)
     if key in DRIVERS:
         cmd, cwd = [x.replace("{program}", prog) for x in DRIVERS[key]], ROOT
     else:
@@ -157,20 +165,55 @@ def do_env(pio, proj, env, log_dir):
     try:
         r = subprocess.run(cmd, cwd=cwd, env=envv, capture_output=True, text=True, errors="replace",
                            timeout=RUN_TIMEOUT, stdin=subprocess.DEVNULL)
-        out += "\n--- run: %s ---\n" % " ".join(cmd) + r.stdout + r.stderr
+        ctx.out += "\n--- run: %s ---\n" % " ".join(cmd) + r.stdout + r.stderr
         if r.returncode != 0:
-            return finish(False, "RUN-FAIL(exit %d)" % r.returncode, t0, out, log_dir, tag)
+            return finish(False, "RUN-FAIL(exit %d)" % r.returncode, ctx)
     except subprocess.TimeoutExpired:
-        return finish(False, "RUN-TIMEOUT", t0, out, log_dir, tag)
-    return finish(True, "pass", t0, out, log_dir, tag)
+        return finish(False, "RUN-TIMEOUT", ctx)
+    return finish(True, "pass", ctx)
 
 
-def finish(ok, word, t0, out, log_dir, tag):
-    if log_dir:
-        os.makedirs(log_dir, exist_ok=True)
-        with open(os.path.join(log_dir, tag + ".log"), "w", encoding="utf-8") as f:
-            f.write(out)
-    return ok, word, time.monotonic() - t0, tail(out)
+@dataclasses.dataclass
+class Run:
+    """what one env's run has so far: its start time, the output, and where its log goes"""
+    t0: float
+    out: str
+    log_dir: str | None
+    tag: str
+
+
+def finish(ok, word, run):
+    if run.log_dir:
+        os.makedirs(run.log_dir, exist_ok=True)
+        with open(os.path.join(run.log_dir, run.tag + ".log"), "w", encoding="utf-8") as f:
+            f.write(run.out)
+    return ok, word, time.monotonic() - run.t0, tail(run.out)
+
+
+def parse_part(text):
+    """(i, n) from "i/n"; (1, 1) for no text; None when it is not 1 <= i <= n"""
+    if not text:
+        return 1, 1
+    m = re.fullmatch(r"(\d+)/(\d+)", text)
+    if not m or not (1 <= int(m.group(1)) <= int(m.group(2))):
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
+def list_envs(mine):
+    for proj, env in mine:
+        print("%-34s %-24s %s" % (env, proj, "built only: " + NOT_RUN[proj + "/" + env] if proj + "/" + env in NOT_RUN else "build+run"))
+
+
+def run_envs(pio, mine, log_dir, failed):
+    """build and run each env of MINE, one line each; returns the number of red ones plus FAILED"""
+    for proj, env in mine:
+        ok, word, secs, shown = do_env(pio, proj, env, log_dir)
+        print("%-34s %-22s %6.1fs  %s" % (env, proj, secs, word), flush=True)
+        if not ok:
+            failed += 1
+            print("    " + shown.replace("\n", "\n    "), flush=True)
+    return failed
 
 
 def main():
@@ -186,13 +229,10 @@ def main():
 
     native, bad = native_envs()
     errs = bad + check_book(native)
-    part = (1, 1)
-    if a.part:
-        m = re.fullmatch(r"(\d+)/(\d+)", a.part)
-        if not m or not (1 <= int(m.group(1)) <= int(m.group(2))):
-            print("native_tests: --part wants i/n with 1 <= i <= n", file=sys.stderr)
-            return 2
-        part = (int(m.group(1)), int(m.group(2)))
+    part = parse_part(a.part)
+    if part is None:
+        print("native_tests: --part wants i/n with 1 <= i <= n", file=sys.stderr)
+        return 2
     mine = [x for k, x in enumerate(native) if k % part[1] == part[0] - 1]
     print("native_tests: %d native envs, %d in this part (%d/%d), %d not run (built only)" %
           (len(native), len(mine), part[0], part[1], len(NOT_RUN)))
@@ -200,20 +240,14 @@ def main():
         print("BOOKKEEPING-FAIL  " + e)
     failed = len(errs)
     if a.list:
-        for proj, env in mine:
-            print("%-34s %-24s %s" % (env, proj, "built only: " + NOT_RUN[proj + "/" + env] if proj + "/" + env in NOT_RUN else "build+run"))
+        list_envs(mine)
         return 1 if failed else 0
     if failed and not native:
         return 1
     if not mine:
         print("BOOKKEEPING-FAIL  no env in part %d/%d: the part would run nothing and pass" % part)
         return 1
-    for proj, env in mine:
-        ok, word, secs, shown = do_env(pio, proj, env, a.log_dir)
-        print("%-34s %-22s %6.1fs  %s" % (env, proj, secs, word), flush=True)
-        if not ok:
-            failed += 1
-            print("    " + shown.replace("\n", "\n    "), flush=True)
+    failed = run_envs(pio, mine, a.log_dir, failed)
     print("native_tests: %d red of %d in this part" % (failed, len(mine)))
     return 1 if failed else 0
 
