@@ -125,7 +125,7 @@ jobs:
       - name: Python for the generators and for the tests of the two tools (part 1 only)
         if: always() && matrix.part == 1
         # The generators need these Python packages at the versions requirements.txt pins (Pillow and numpy decide the
-        # bytes of the logo headers); composebus comes from the tree.  pytest: the version of the maker's machine.
+        # bytes of the logo headers); composebus comes from the tree.  pytest: the version this job was tested with.
         run: |
           python3 -m venv "$RUNNER_TEMP/gen-venv"
           "$RUNNER_TEMP/gen-venv/bin/pip" install --quiet Pillow==11.3.0 numpy==2.2.3 PyYAML==6.0.1 freetype-py==2.5.1 pytest==9.0.2
